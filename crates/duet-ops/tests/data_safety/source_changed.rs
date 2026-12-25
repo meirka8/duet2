@@ -943,7 +943,12 @@ fn a_source_saved_while_a_resume_compares_it_stays() {
         change(&at, Change::Saved);
         set_mtime(&at, 1_200_000_000);
     });
-    let resume = block_on(duet_ops::prepare_resume(&fs, &report)).unwrap();
+    let resume = block_on(duet_ops::prepare_resume(
+        &fs,
+        &report,
+        crate::harness::no_journals(),
+    ))
+    .unwrap();
     assert!(fs.meanwhile.lock().unwrap().is_empty());
     let state = &moved.world.state;
     let report = run_job(
@@ -1181,7 +1186,12 @@ fn a_save_between_any_two_resumes_is_never_lost() {
                     change(&moved.from(name), Change::Saved);
                 }
                 let report = moved.world.scan(JOB + kill as u64).unwrap();
-                let resume = block_on(duet_ops::prepare_resume(&LocalFs, &report)).unwrap();
+                let resume = block_on(duet_ops::prepare_resume(
+                    &LocalFs,
+                    &report,
+                    crate::harness::no_journals(),
+                ))
+                .unwrap();
                 if gap == 2 * kill + 1 {
                     change(&moved.from(name), Change::Saved);
                 }
@@ -1222,7 +1232,12 @@ fn a_resumed_delete_deletes_a_file_that_changed() {
     };
     crash_at(&moved.world, &spec, "step.before_effect@1");
     let report = moved.world.scan(JOB).unwrap();
-    let resume = block_on(duet_ops::prepare_resume(&LocalFs, &report)).unwrap();
+    let resume = block_on(duet_ops::prepare_resume(
+        &LocalFs,
+        &report,
+        crate::harness::no_journals(),
+    ))
+    .unwrap();
     change(&moved.from("single"), Change::Saved);
     let state = &moved.world.state;
     let report = run_job(Arc::new(LocalFs), state, RESUME_JOB, kind, resume.plan, 1);
@@ -1362,7 +1377,12 @@ fn a_move_killed_before_its_link_and_resumed_loses_no_content() {
                 save();
             }
             let report = moved.world.scan(JOB).unwrap();
-            let resume = block_on(duet_ops::prepare_resume(&LocalFs, &report)).unwrap();
+            let resume = block_on(duet_ops::prepare_resume(
+                &LocalFs,
+                &report,
+                crate::harness::no_journals(),
+            ))
+            .unwrap();
             if decided {
                 save();
             }
@@ -1688,9 +1708,13 @@ fn a_rerun_and_a_resume_leave_an_open_source_until_it_is_closed() {
             let at = format!("step.before_effect@{removal}");
             crash_at(&moved.world, &spec, &at);
             let report = moved.world.scan(JOB).unwrap();
-            block_on(duet_ops::prepare_resume(&LocalFs, &report))
-                .unwrap()
-                .plan
+            block_on(duet_ops::prepare_resume(
+                &LocalFs,
+                &report,
+                crate::harness::no_journals(),
+            ))
+            .unwrap()
+            .plan
         } else {
             let fs = MeanwhileFs::new(Numbers::Kept);
             *fs.stuck.lock().unwrap() = vec!["a", "single"];

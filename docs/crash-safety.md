@@ -253,7 +253,15 @@ before every removal of a source, first and last):
    the caller sees the answer: in the process, for all jobs, and in the job's
    journal (`DriveFailed`: device, mount ids, boot). `JobStarted` also has
    what was known before (`Plan::drives`). It counts until the drive was
-   mounted again. In doubt about the mount it is the one that failed.
+   mounted again. In doubt about the mount it is the one that failed. Which
+   mount it is is asked before the call: afterwards the drive may not answer.
+   If it did not answer before either, the failure counts for every drive
+   without a certain journal until the computer is restarted. Once a drive
+   has failed, a thread waits for changes of `/proc/self/mountinfo` and
+   learns the ids of further places the drive is mounted in.
+   `prepare_resume` and `discard_orphaned_partials` go through the same
+   wrapper and write `DriveFailed` to the *interrupted* job's journal: the
+   job that goes on has none yet.
 2. **A resume or re-run goes on after the drive was mounted again.**
    `JobStarted` has the mounts the job began on. In doubt about the mount
    (no unique id, so before Linux 6.8; a journal from before the field) it is
@@ -263,6 +271,9 @@ before every removal of a source, first and last):
 |---|---|---|---|
 | The flush has failed, `DriveFailed` is not written | No record | Every source not removed yet is there: the step waits for the record before it reports its failure. **After a restart the failure is not known.** If the drive has stayed mounted a resume can then trust it (`documentation/known_issues.md`). Failpoint `journal.drive_failed.before_write`; not covered by a test. | (none) |
 | `DriveFailed` is fsync'd, the step has no `Completion` | `DriveFailed` | As above. The look at the journals at the next start puts it back for every job, a resume of this one and a new one alike: all copies are made, no source is removed. Failpoint `journal.drive_failed.after_fsync`. | `drives::a_drive_that_failed_is_still_known_after_a_restart`, `drives::a_drive_that_failed_before_a_restart_keeps_the_sources_of_a_new_move` |
+| A flush of `prepare_resume` has failed, and Duet ends before the resumed job's `JobStarted` | `DriveFailed` in the interrupted job's journal, which stays open | The job is offered again, and the failure is known to it and to every new job: no source is removed. Between the failure and the record as in the first row. | `drives::a_flush_that_failed_in_preparing_a_resume_is_still_known_after_a_restart` |
+| The resumed job waits in the queue, or its `JobStarted` is not fsync'd | The interrupted job's journal as it was; the new one absent or empty | The interrupted job is offered again. `prepare_resume` has removed its partial files, which a second one finds gone. | `queue::tests::an_interrupted_job_is_offered_until_its_resume_has_begun`, `queue::tests::a_resume_that_gets_no_journal_leaves_the_interrupted_job` |
+| The resumed job's `JobStarted` is fsync'd, the interrupted job's journal is not closed (`Journal::resolve`) | Both open | Both are offered; resuming both does no harm (`documentation/known_issues.md`). Not covered by a test of its own. | (none) |
 | Killed or cut anywhere, the drive mounted again before the resume | As for the step | Finished copies count as done and missing ones are made; no source is removed. The resume's own journal still has the first job's mounts, so its re-run does the same. | `drives::a_resume_on_a_drive_mounted_again_finishes_the_copies_and_keeps_the_sources`, `privileged::dm_flakey_a_move_resumed_after_a_cut_and_cut_again_loses_no_file` |
 
 Without a kill: `drives::a_flush_that_failed_once_keeps_every_source_until_the_drive_is_mounted_again`
@@ -478,6 +489,10 @@ was first run, and each is now pinned by the test named:
 | 41 | A drive without a journal that failed a write for a moment was trusted again by the next job: its flush had nothing left to write and succeeded, and the comparison read the page cache. Three flushes after a comparison were not noted at all, also within a job. | **Data loss when the drive was pulled out later:** files lost in 18 of 43 rounds on FAT, also on exFAT, NTFS, `ext2` and `ext4` without a journal. (Safety audit.) | `drives::*`, `privileged::dm_flakey_a_move_run_again_after_a_short_failure_loses_no_file` |
 | 42 | A move resumed after a power cut on `ext2`, `ext4` without a journal or `ntfs3` removed the sources of copies finished before the cut, which what it wrote itself could damage. | **Data loss.** (Safety audit.) | `drives::a_resume_on_a_drive_mounted_again_...`, `privileged::dm_flakey_a_move_resumed_after_a_cut_and_cut_again_loses_no_file` |
 | 43 | Every session numbered its jobs from 0, so that a new job could write into the journal of an earlier session's. | That journal became unreadable, and one unreadable journal failed the whole check at start: an interrupted job was not offered. | `queue::tests::every_session_has_journals_of_its_own`, `journal::tests::an_unreadable_journal_is_reported_and_left_and_the_others_are_read` |
+| 44 | A drive that did not say which one it is right after its flush had failed was not noted as failed: the mount was looked up after the call. | **Data loss when the drive was pulled out later**, as in 41: a re-run on the same mount removed sources in 35 of 35 rounds of the audit's model. (Safety audit.) | `drives::a_drive_that_does_not_answer_after_a_failure_is_known_all_the_same`, `drives::a_failure_on_an_unknown_drive_counts_for_every_drive_without_a_journal` |
+| 45 | A flush that failed while a resume was prepared was in no journal until the resumed job had one. A failed drive mounted in a second place and unmounted in the first was trusted. | **Data loss when the drive was pulled out later**, if Duet was closed in between, or for a new move to the second place. (Safety audit.) | `drives::a_flush_that_failed_in_preparing_a_resume_is_still_known_after_a_restart`, `drives::tests::the_ids_a_failed_drive_gets_later_are_learned`, `privileged::dm_flakey_a_failed_drive_is_known_under_a_mount_made_since` |
+| 46 | "Resume" closed the interrupted job's journal once the new job was in the queue, which can be long before that has a journal. | No file lost, but the job was not offered again if Duet was closed, or the waiting job cancelled, before it began. (Safety audit.) | `queue::tests::an_interrupted_job_is_offered_until_its_resume_has_begun`, `queue::tests::a_resume_that_gets_no_journal_leaves_the_interrupted_job` |
+| 47 | The look at the journals at the start took a journal that ended in bytes that are no text for unreadable, and waited for ever at a pipe called `*.journal`. | An interrupted job was not offered. (Safety audit.) | `journal::tests::a_tail_that_is_no_text_is_read_past_and_cut_off`, `journal::tests::what_is_not_a_regular_file_is_no_journal` |
 
 ### What recovery does with a row's journal state
 

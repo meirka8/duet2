@@ -403,6 +403,10 @@ impl FileSystem for FaultFs {
     fn sync_handles_supported(&self) -> bool {
         true
     }
+    /// A device that is gone does not show what was written to it.
+    async fn confirm_flushed(&self, p: &VPath) -> VfsResult<()> {
+        self.shared.vfs_gate(p)
+    }
     async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
         let Some(faults) = &self.flush_faults else {
             return Ok(SyncFsOutcome::Unsupported);

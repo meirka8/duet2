@@ -93,9 +93,8 @@ pub(crate) struct Watched<F> {
     notes: Arc<Notes>,
 }
 
-#[derive(Default)]
 struct Notes {
-    tell: Option<Tell>,
+    tell: Tell,
     /// What the journal has.
     told: Mutex<Vec<Mount>>,
 }
@@ -106,41 +105,34 @@ impl<F> Watched<F> {
         Watched {
             fs,
             notes: Arc::new(Notes {
-                tell: Some(tell),
+                tell,
                 told: Mutex::new(known),
             }),
         }
     }
+}
 
-    /// Without a journal: the job it prepares has all that is known in its own.
-    pub(crate) fn unwritten(fs: F) -> Self {
-        Watched {
-            fs,
-            notes: Arc::default(),
-        }
-    }
+/// Which drive a folder was on.
+struct Place {
+    at: VPath,
+    mount: Mount,
 }
 
 impl Notes {
-    /// A write to the drive of the first of `at` that is there failed.
-    async fn drive_failed(&self, fs: &dyn FileSystem, at: &[VPath]) {
-        for at in at {
-            let Some(mount) = Mount::of(fs, at).await else {
-                continue;
-            };
-            if !fs.journal_is_certain(at).await {
-                self.mount_failed(mount).await;
-            }
-            return;
+    /// A write to the drive of `on` failed.
+    async fn drive_failed(&self, fs: &dyn FileSystem, on: &Place) {
+        // Of what is mounted there now the answer about the journal is.
+        let certain = fs.journal_is_certain(&on.at).await;
+        if !certain || Mount::of(fs, &on.at).await.as_ref() != Some(&on.mount) {
+            self.mount_failed(on.mount.clone()).await;
         }
     }
 
     async fn mount_failed(&self, mount: Mount) {
-        let mount = mount.everywhere().await;
+        // At once: another job may be about to remove a source.
         remember(std::slice::from_ref(&mount));
-        let Some(tell) = &self.tell else {
-            return;
-        };
+        let mount = mount.everywhere();
+        remember(std::slice::from_ref(&mount));
         // Another failure of the same drive meanwhile waits for a record of
         // its own: this one may not be written yet.
         let is_told = self
@@ -149,7 +141,7 @@ impl Notes {
             .unwrap()
             .iter()
             .any(|told| told == &mount || told.may_be(&mount) && told.shares_an_id(&mount));
-        if !is_told && tell(mount.clone()).await {
+        if !is_told && (self.tell)(mount.clone()).await {
             add(&mut self.told.lock().unwrap(), &mount);
         }
     }
@@ -161,39 +153,66 @@ fn around(p: &VPath) -> Vec<VPath> {
     p.parent().into_iter().chain([p.clone()]).collect()
 }
 
+/// Where to ask which drive `p` leads to: a folder that is a symlink is flushed
+/// where it leads.
+fn here(p: &VPath) -> Vec<VPath> {
+    [p.clone()].into_iter().chain(p.parent()).collect()
+}
+
 impl<F> Watched<F>
 where
     F: Deref + Send + Sync,
     F::Target: FileSystem,
 {
-    async fn note<T>(&self, call: Call, at: &[VPath], answer: Result<T>) -> Result<T> {
+    /// The drive of the first of `at` that is there. To be asked before a call
+    /// that writes: after a failure the drive may not answer, or something else
+    /// may be mounted in its place.
+    async fn drive_of(&self, at: &[VPath]) -> Place {
+        for at in at {
+            let mount = match self.fs.device_of(at).await {
+                Ok(found) => Mount::from(found),
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(_) => Mount::unknown(),
+            };
+            let at = at.clone();
+            return Place { at, mount };
+        }
+        Place {
+            at: at[0].clone(),
+            mount: Mount::unknown(),
+        }
+    }
+
+    /// `on`: where the call was about to write.
+    async fn note<T>(&self, call: Call, on: &Place, answer: Result<T>) -> Result<T> {
         if let Err(e) = &answer
             && lost_a_write(call, e)
         {
-            self.notes.drive_failed(self, at).await;
+            self.notes.drive_failed(self, on).await;
         }
         answer
     }
 
     /// Remembers that the content of `p` could not be written, if that is what
-    /// `answer` says.
-    async fn note_file(&self, p: &VPath, answer: &Result<()>) {
+    /// `answer` says. `file`: what it was before.
+    async fn note_file(&self, p: &VPath, file: Option<FileId>, answer: &Result<()>) {
         if let Err(e) = answer
             && lost_a_write(Call::Flush, e)
-            && let Some(id) = file_id(self, p).await
         {
-            file_failed(id);
+            let now = match file {
+                None => file_id(self, p).await,
+                known => known,
+            };
+            if let Some(file) = now {
+                file_failed(file);
+            }
         }
     }
 
-    /// The mount `p` is on, unless a failed write there says nothing about the
+    /// The mount of `on`, unless a failed write there says nothing about the
     /// others: for what is written to later, and cannot ask then.
-    async fn in_question(&self, p: &VPath) -> Option<Mount> {
-        let at = p.parent()?;
-        if self.fs.journal_is_certain(&at).await {
-            return None;
-        }
-        Mount::of(self, &at).await
+    async fn in_question(&self, on: Place) -> Option<Mount> {
+        (!self.fs.journal_is_certain(&on.at).await).then_some(on.mount)
     }
 }
 
@@ -257,9 +276,10 @@ where
     }
 
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
+        let on = self.drive_of(&around(p)).await;
         let opened = self.fs.open_write(p, o).await;
-        let inner = self.note(Call::Change, &around(p), opened).await?;
-        Ok(match self.in_question(p).await {
+        let inner = self.note(Call::Change, &on, opened).await?;
+        Ok(match self.in_question(on).await {
             None => inner,
             Some(mount) => Box::new(WatchedWriter {
                 inner,
@@ -271,33 +291,39 @@ where
     }
 
     async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> Result<()> {
+        let on = self.drive_of(&around(p)).await;
         let made = self.fs.create_dir(p, mode).await;
-        self.note(Call::Change, &around(p), made).await
+        self.note(Call::Change, &on, made).await
     }
 
     async fn remove(&self, p: &VPath, kind: RemoveKind) -> Result<()> {
+        let on = self.drive_of(&around(p)).await;
         let removed = self.fs.remove(p, kind).await;
-        self.note(Call::Change, &around(p), removed).await
+        self.note(Call::Change, &on, removed).await
     }
 
     async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> Result<()> {
+        let on = self.drive_of(&around(to)).await;
         let renamed = self.fs.rename(from, to, flags).await;
-        self.note(Call::Change, &around(to), renamed).await
+        self.note(Call::Change, &on, renamed).await
     }
 
     async fn link(&self, source: &VPath, dest: &VPath) -> Result<()> {
+        let on = self.drive_of(&around(dest)).await;
         let linked = self.fs.link(source, dest).await;
-        self.note(Call::Change, &around(dest), linked).await
+        self.note(Call::Change, &on, linked).await
     }
 
     async fn symlink(&self, target: &str, link_path: &VPath) -> Result<()> {
+        let on = self.drive_of(&around(link_path)).await;
         let linked = self.fs.symlink(target, link_path).await;
-        self.note(Call::Change, &around(link_path), linked).await
+        self.note(Call::Change, &on, linked).await
     }
 
     async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> Result<()> {
+        let on = self.drive_of(&around(p)).await;
         let set = self.fs.set_meta(p, m).await;
-        self.note(Call::Change, &around(p), set).await
+        self.note(Call::Change, &on, set).await
     }
 
     fn watch(&self, p: &VPath) -> Result<BoxStream<'_, ChangeEvent>> {
@@ -310,37 +336,51 @@ where
         to: &VPath,
         on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
     ) -> Result<CopyOutcome> {
+        let on = self.drive_of(&around(to)).await;
         let copied = self.fs.server_side_copy(from, to, on_progress).await;
         if matches!(&copied, Err(e) if e.path() == Some(from)) {
             // It could not be read.
             return copied;
         }
-        self.note(Call::Change, &around(to), copied).await
+        self.note(Call::Change, &on, copied).await
     }
 
     async fn sync(&self, p: &VPath) -> Result<()> {
+        let on = self.drive_of(&here(p)).await;
+        let file = file_id(self, p).await;
         let flushed = self.fs.sync(p).await;
-        self.note_file(p, &flushed).await;
-        // A folder that is a symlink is flushed where it leads.
-        let at: Vec<VPath> = [p.clone()].into_iter().chain(p.parent()).collect();
-        self.note(Call::Flush, &at, flushed).await
+        self.note_file(p, file, &flushed).await;
+        self.note(Call::Flush, &on, flushed).await
     }
 
     async fn sync_published(&self, p: &VPath) -> Result<()> {
+        let on = self.drive_of(&around(p)).await;
+        let file = file_id(self, p).await;
         let flushed = self.fs.sync_published(p).await;
-        self.note_file(p, &flushed).await;
-        self.note(Call::Flush, &around(p), flushed).await
+        self.note_file(p, file, &flushed).await;
+        self.note(Call::Flush, &on, flushed).await
     }
 
     async fn confirm_flushed(&self, p: &VPath) -> Result<()> {
+        let on = self.drive_of(&around(p)).await;
+        let within = self.drive_of(&here(p)).await;
+        let file = file_id(self, p).await;
         let confirmed = self.fs.confirm_flushed(p).await;
-        self.note_file(p, &confirmed).await;
-        let mut at = around(p);
-        // `p` may be the top folder of the drive, or a symlink to a folder.
-        if confirmed.is_err() && matches!(self.fs.stat(p, true).await, Ok(meta) if meta.is_dir()) {
-            at.reverse();
+        self.note_file(p, file, &confirmed).await;
+        if confirmed.is_err() && within.mount != on.mount {
+            // `p` may be the top folder of the drive, or a symlink to a folder.
+            match self.fs.stat(p, true).await {
+                Ok(meta) if meta.is_dir() => {
+                    return self.note(Call::Flush, &within, confirmed).await;
+                }
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    let confirmed = self.note(Call::Flush, &within, confirmed).await;
+                    return self.note(Call::Flush, &on, confirmed).await;
+                }
+                _ => {}
+            }
         }
-        self.note(Call::Flush, &at, confirmed).await
+        self.note(Call::Flush, &on, confirmed).await
     }
 
     async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
@@ -352,9 +392,9 @@ where
     }
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
+        let on = self.drive_of(&here(p)).await;
         let flushed = self.fs.sync_fs(p).await;
-        let at: Vec<VPath> = [p.clone()].into_iter().chain(p.parent()).collect();
-        self.note(Call::Flush, &at, flushed).await
+        self.note(Call::Flush, &on, flushed).await
     }
 
     async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
@@ -363,7 +403,7 @@ where
         };
         Ok(Some(Box::new(WatchedHandle {
             inner,
-            mount: self.in_question(p).await,
+            mount: self.in_question(self.drive_of(&around(p)).await).await,
             // (It may have another name by then.)
             file: file_id(self, p).await,
             notes: Arc::clone(&self.notes),
@@ -536,6 +576,22 @@ mod tests {
         assert!(!lost_a_write(Call::Change, &e));
         let e = VfsError::new(ErrorKind::NotFound, "it is gone");
         assert!(!lost_a_write(Call::Flush, &e));
+    }
+
+    /// What is not there is asked for where it would be; anything else that
+    /// does not answer can be on any drive.
+    #[tokio::test]
+    async fn a_drive_that_does_not_answer_is_not_taken_for_its_folders() {
+        use duet_vfs::LocalFs;
+        let path = |p: &str| VPath::local(duet_types::UnixPathBuf::new(p).unwrap());
+        let tell: Tell = Box::new(|_| Box::pin(async { true }));
+        let fs = Watched::new(Arc::new(LocalFs) as Arc<dyn FileSystem>, tell, Vec::new());
+        let proc = Mount::of(&fs, &path("/proc")).await.unwrap();
+        let on = fs.drive_of(&here(&path("/proc/there is none"))).await;
+        assert_eq!((on.at, on.mount), (path("/proc"), proc));
+        // (No folder: another answer than "there is none".)
+        let on = fs.drive_of(&[path("/proc/version/x"), path("/proc")]).await;
+        assert_eq!(on.mount, Mount::unknown());
     }
 
     /// A failure is in the journal only once it is written there; and what was

@@ -212,7 +212,12 @@ fn crash_during_recovery(new_world: fn() -> World, setup: impl Fn(&World) -> Sce
             // it can be killed: prepare, close the old journal, start the
             // new job.
             let report = first.report().clone();
-            let decision = block_on(duet_ops::prepare_resume(&duet_vfs::LocalFs, &report)).unwrap();
+            let decision = block_on(duet_ops::prepare_resume(
+                &duet_vfs::LocalFs,
+                &report,
+                &world.state,
+            ))
+            .unwrap();
             Journal::open(report.job_id, &world.state)
                 .and_then(|journal| journal.resolve(&report, "resumed"))
                 .unwrap();
@@ -240,8 +245,12 @@ fn crash_during_recovery(new_world: fn() -> World, setup: impl Fn(&World) -> Sce
                 .scan(RESUME_JOB)
                 .expect("the resumed job journaled JobStarted");
             if second_report.needs_attention() {
-                let again =
-                    block_on(duet_ops::prepare_resume(&duet_vfs::LocalFs, &second_report)).unwrap();
+                let again = block_on(duet_ops::prepare_resume(
+                    &duet_vfs::LocalFs,
+                    &second_report,
+                    &world.state,
+                ))
+                .unwrap();
                 if !again.plan.steps.is_empty() {
                     let job = run_job(
                         Backend::Local.fs(),

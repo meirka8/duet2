@@ -40,6 +40,23 @@ journal (FAT, exFAT, NTFS, `ext4` or `ext2` made without one):
   goes for an empty folder on FAT or exFAT when the job has not yet put a
   file there that could be read back instead.
 
+**A failed drive that is still in use although it looks freshly mounted.**
+Unmounting a drive makes Linux forget what it could not write only if that was
+the last use of it. Duet recognises a further place the drive is mounted in as
+long as it sees both at once. It does not, and then removes sources there
+although something can be missing, if
+
+- the drive was unmounted while still in use (`umount -l`, or a desktop that
+  does the same when a drive is pulled out) and a program still has a file
+  open there, and it is then mounted again;
+- it is still mounted in another mount namespace (a container, a sandboxed
+  program, a service with a view of its own) and is mounted again in Duet's;
+- the second place appears and the first goes within the same instant, or
+  while Duet is not running.
+
+After a failed write the safe way is to unplug the drive, or to restart the
+computer.
+
 **Filesystems that cannot answer.** On FUSE (so NTFS through `ntfs-3g`)
 and network filesystems a read past the page cache is answered by the
 driver or the server from a cache of its own. Everything is flushed there
@@ -70,6 +87,15 @@ drive that is not certain to have a journal, because Duet cannot tell:
   one before it, so plugging it in again may not be enough; a restart of the
   computer is. The same if it is still mounted in another place, or in
   another mount namespace (a container), which Duet does not see at all.
+  A restart is needed too if the drive did not say which one it is, neither
+  before nor after the write that failed: then no drive without a journal is
+  trusted until then, and the report says so.
+- "Read-only file system" counts as a failed write. Linux answers that for a
+  drive that was mounted read-only from the start, where nothing is lost, and
+  for one it made read-only itself after an error, where something may be.
+  Duet cannot tell the two apart safely. So a drive made writable again
+  without unmounting it (`mount -o remount,rw`) keeps the sources of moves
+  until it was unmounted and mounted again.
 - A resume or re-run after the drive was mounted again makes the missing
   copies and keeps all sources, and so does every one of a job started by an
   earlier version, or before Linux 6.8. After a cut the drive's list of used
@@ -1133,8 +1159,8 @@ compares that.)
   treated the same way. Duet made such files itself: until 2026-12-25 every
   session numbered its jobs from 0, and wrote a second job into the journal
   of an earlier session's that had the same number.
-- **A crash between enqueueing a resumed job and closing the old
-  journal** (a window of microseconds) leaves both the old and the new
+- **A crash between the start of a resumed job and closing the old
+  journal** (a moment) leaves both the old and the new
   job listed as interrupted at the next start. Resuming both is safe --
   the second finds the first's work done or collides with it and
   reports skips -- but confusing.

@@ -49,6 +49,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macr
 # `drives::Watched` is a `FileSystem`, and tells one errno from another.
 async-trait.workspace = true
 libc.workspace = true
+# `drives` waits for changes of the table of mounts (`poll`).
+rustix = { workspace = true, features = ["event"] }
 # T-5.1.12: FR-OPS-08's post-copy verification algorithm.
 blake3.workspace = true
 

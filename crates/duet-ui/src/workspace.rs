@@ -17340,16 +17340,21 @@ mod tests {
                     vcx.dispatch_action(RecoveryDialogResume);
 
                     let state_dir = duet_config::paths::duet_state_dir().unwrap();
+                    let original = || {
+                        let reports = JournalReader::scan(&state_dir).unwrap();
+                        let mut reports = reports.into_iter();
+                        reports
+                            .find(|r| r.job_id == job_id)
+                            .expect("the original job's journal must still exist")
+                    };
+                    // (The queue closes it once the new job has begun.)
                     wait_until(vcx, |vcx| {
                         new_dir_path.is_dir()
                             && workspace.read_with(vcx, |ws, _| ws.recovery_dialog.is_none())
+                            && original().last_outcome.is_some()
                     });
 
-                    let reports = JournalReader::scan(&state_dir).unwrap();
-                    let original = reports
-                        .iter()
-                        .find(|r| r.job_id == job_id)
-                        .expect("the original job's journal must still exist");
+                    let original = original();
                     assert!(
                         original.incomplete_steps.is_empty(),
                         "resume must resolve the original job's dangling intent"

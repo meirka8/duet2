@@ -17,8 +17,8 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use duet_ops::{
-    CancelToken, ConflictPolicy, JobKind, JobReport, JournalRecord, Plan, PlanOptions, plan_copy,
-    plan_from_report, plan_move,
+    CancelToken, ConflictPolicy, JobId, JobKind, JobReport, Journal, JournalRecord, Plan,
+    PlanOptions, plan_copy, plan_from_report, plan_move,
 };
 use duet_types::{Caps, MetaPatch, Metadata, Result as VfsResult, VPath, VfsError};
 use duet_vfs::{
@@ -64,6 +64,8 @@ pub struct Drive {
     /// It has a flush for everything on it at once.
     pub whole_flush: bool,
     pub journal: bool,
+    /// So often after the failure it cannot be told which drive it is.
+    pub silent: u64,
 }
 
 impl Drive {
@@ -75,6 +77,7 @@ impl Drive {
             fails: Fails::Flush,
             whole_flush: false,
             journal: false,
+            silent: 0,
         }
     }
 
@@ -92,6 +95,7 @@ struct Faults {
     fails: Fails,
     made: AtomicU64,
     failed: AtomicBool,
+    silent: AtomicU64,
 }
 
 impl Faults {
@@ -130,6 +134,7 @@ impl DriveFs {
                 fails: drive.fails,
                 made: AtomicU64::new(0),
                 failed: AtomicBool::new(false),
+                silent: AtomicU64::new(drive.silent),
             }),
             sources_stuck: false,
             gone_too_late: Mutex::default(),
@@ -341,6 +346,17 @@ impl FileSystem for DriveFs {
         self.drive.journal || !on_drive(p)
     }
     async fn device_of(&self, p: &VPath) -> VfsResult<DeviceIdentity> {
+        let silent = &self.faults.silent;
+        let one_less = |left: u64| left.checked_sub(1);
+        if on_drive(p)
+            && self.faults.failed.load(Ordering::SeqCst)
+            && silent
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_less)
+                .is_ok()
+        {
+            let e = std::io::Error::from_raw_os_error(5);
+            return Err(Box::new(VfsError::from_io(e).with_path(p.clone())));
+        }
         let found = LocalFs.device_of(p).await?;
         Ok(match on_drive(p) {
             false => found,
@@ -546,6 +562,26 @@ fn a_failure_keeps_every_source(drives: &[(Drive, u64)]) {
     }
 }
 
+/// The same if the drive does not even say which one it is for a moment after
+/// the failure, or not again in that job.
+#[test]
+fn a_drive_that_does_not_answer_after_a_failure_is_known_all_the_same() {
+    let of = |silent, fails| Drive {
+        silent,
+        fails,
+        mounted: 200_000 + silent * 1000,
+        ..Drive::new()
+    };
+    a_failure_keeps_every_source(&[
+        (of(1, Fails::Flush), 10),
+        (of(3, Fails::Flush), 10),
+        (of(9_999, Fails::Flush), 10),
+        (of(1, Fails::Write), 3),
+        (of(1, Fails::CreateDir), 3),
+        (of(1, Fails::Rename), 3),
+    ]);
+}
+
 /// The same for a re-run that finds the copies there and only compares them
 /// with the sources: the flush of what was compared fails.
 #[test]
@@ -745,6 +781,172 @@ fn a_drive_that_failed_before_a_restart_keeps_the_sources_of_a_new_move() {
         mentions(&report, "Unmount it and mount it again"),
         "{report:?}"
     );
+}
+
+/// Runs the test `name` once more, in a process of its own that has `told` to
+/// go by: Duet at another time, or one whose memory must not reach other tests.
+fn in_a_process_of_its_own(name: &str, told: &str) {
+    let exe = std::env::current_exe().unwrap();
+    let ran = std::process::Command::new(exe)
+        .args(["--exact", name, "--nocapture"])
+        .env("DUET_DRIVES_ALONE", told)
+        .output()
+        .unwrap();
+    let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned());
+    assert!(ran.status.success(), "{}{}", said[0], said[1]);
+}
+
+fn told() -> Option<String> {
+    std::env::var("DUET_DRIVES_ALONE").ok()
+}
+
+/// A flush of preparing the resume fails, and Duet is closed before the job
+/// that goes on has a journal: the interrupted job's own one knows, for the next
+/// resume and for any new move.
+#[test]
+fn a_flush_that_failed_in_preparing_a_resume_is_still_known_after_a_restart() {
+    if let Some(told) = told() {
+        let (drive, state): (Drive, std::path::PathBuf) = serde_json::from_str(&told).unwrap();
+        let report = duet_ops::JournalReader::scan(&state).unwrap().remove(0);
+        let fs = DriveFs::new(drive);
+        block_on(duet_ops::prepare_resume(&fs, &report, &state)).unwrap();
+        let failed = fs.faults.failed.load(Ordering::SeqCst);
+        std::fs::write(state.join("failed"), failed.to_string()).unwrap();
+        return;
+    }
+    for failing in 1.. {
+        let what = format!("flush {failing} fails");
+        let moved = Moved::new();
+        let drive = Drive {
+            mounted: 300_000 + failing,
+            ..Drive::new()
+        };
+        let spec = moved.spec(drive);
+        let step = spec.plan.steps.len() / 2;
+        crash_at(&moved.world, &spec, &format!("step.after_effect@{step}"));
+        let left = moved.sources();
+        assert!(!left.is_empty());
+        let bad = Drive {
+            failing: Some(failing),
+            ..drive
+        };
+        let state = &moved.world.state;
+        in_a_process_of_its_own(
+            "drives::a_flush_that_failed_in_preparing_a_resume_is_still_known_after_a_restart",
+            &serde_json::to_string(&(bad, state)).unwrap(),
+        );
+        let report = moved.world.scan(JOB).expect("its journal is kept");
+        assert!(report.needs_attention(), "{what}");
+        let failed = std::fs::read_to_string(state.join("failed")).unwrap() == "true";
+        assert_eq!(moved.drive_failed_is_recorded(JOB), failed, "{what}");
+        let resumed = resume(&moved.world, Backend::Drive(drive), &report);
+        let resumed = resumed.report.expect("work was left");
+        assert!(moved.all_arrived(), "{what}: {resumed:?}");
+        if !failed {
+            assert!(failing > 2, "{failing} flushes");
+            assert!(moved.sources().is_empty(), "{what}: {resumed:?}");
+            break;
+        }
+        assert_eq!(moved.sources(), left, "{what}: {resumed:?}");
+        let (new, _, _) = moved.run(DriveFs::new(drive), 990, &moved.plan(drive), &what);
+        assert_eq!(moved.sources(), left, "{what}: {new:?}");
+    }
+}
+
+/// If it could not be told on which drive a write failed, it can have been any
+/// without a journal; and mounting one again does not help.
+#[test]
+fn a_failure_on_an_unknown_drive_counts_for_every_drive_without_a_journal() {
+    if told().is_none() {
+        return in_a_process_of_its_own(
+            "drives::a_failure_on_an_unknown_drive_counts_for_every_drive_without_a_journal",
+            "",
+        );
+    }
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let old = Moved::new();
+    let first = Drive {
+        mounted: 310_000,
+        ..Drive::new()
+    };
+    run_to_end(&old.world, &old.spec(first));
+    let mut journal = Journal::open(JobId(JOB), &old.world.state).unwrap();
+    let mount = duet_ops::Mount {
+        dev: None,
+        ids: Vec::new(),
+        boot: boot.trim().to_string(),
+    };
+    journal
+        .append(&JournalRecord::DriveFailed { mount })
+        .unwrap();
+    old.world.scan(JOB).expect("its journal is kept");
+
+    let other = Drive {
+        mounted: 320_000,
+        ..Drive::new()
+    };
+    for (drive, stays) in [
+        (other, true),
+        (other.mounted_again(), true),
+        (
+            Drive {
+                journal: true,
+                ..other
+            },
+            false,
+        ),
+    ] {
+        let moved = Moved::new();
+        let (report, _, _) = moved.run(DriveFs::new(drive), 990, &moved.plan(drive), "a move");
+        assert_eq!(moved.sources().is_empty(), !stays, "{report:?}");
+        assert!(moved.all_arrived(), "{report:?}");
+        assert_eq!(
+            mentions(&report, "Restart the computer"),
+            stays,
+            "{report:?}"
+        );
+    }
+}
+
+/// The number of a job is taken by another job's journal, so that its own has
+/// the next one: crash, scan, resume and closing all go by that, and the other
+/// job stays as it is.
+#[test]
+fn a_job_whose_number_is_taken_is_resumed_from_its_own_journal() {
+    let drive = Drive {
+        mounted: 330_000,
+        ..Drive::new()
+    };
+    let moved = Moved::new();
+    let spec = moved.spec(drive);
+    let text = || std::fs::read(moved.world.state.join(format!("jobs/{JOB}.journal"))).unwrap();
+    crash_at(&moved.world, &spec, "step.after_effect@2");
+    let first = text();
+    let other = Moved::new();
+    let mut other_spec = other.spec(drive);
+    other_spec.state_dir = moved.world.state.clone();
+    crash_at(&other.world, &other_spec, "step.after_effect@5");
+    assert_eq!(text(), first);
+
+    let offered = || {
+        let reports = duet_ops::JournalReader::scan(&moved.world.state).unwrap();
+        let mut ids: Vec<_> = reports
+            .into_iter()
+            .filter(|report| report.needs_attention())
+            .map(|report| report.job_id.0)
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(offered(), [JOB, JOB + 1]);
+    let report = moved.world.scan(JOB + 1).unwrap();
+    assert_eq!(report.plan.steps, other_spec.plan.steps);
+    // (The resume's own number is taken, too: by this very job.)
+    assert_eq!(RESUME_JOB, JOB + 1);
+    resume(&moved.world, Backend::Drive(drive), &report);
+    assert_eq!(offered(), [JOB]);
+    assert_eq!(text(), first);
+    assert!(other.sources().is_empty() && other.all_arrived());
 }
 
 /// A resume after the drive was mounted again finishes the copies and keeps

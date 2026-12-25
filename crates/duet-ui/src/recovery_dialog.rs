@@ -29,10 +29,12 @@
 //! having actually landed on disk, that exact report reappears on every
 //! future launch, forever.** Both actions are therefore built as the same
 //! two-phase shape: do the real work (enqueue a resume job / delete the
-//! partials), *then* resolve the original job's journal, and only remove
-//! the report from this dialog's own list ([`Self::retire`]) once
-//! `resolve` itself has actually succeeded — never optimistically, and
-//! never as a side effect of merely firing the keystroke.
+//! partials), *then* resolve the original job's journal. A discarded report
+//! leaves this dialog's own list ([`Self::retire`]) once `resolve` itself has
+//! succeeded. A resumed one leaves it when its job is in the queue, which
+//! resolves the journal the moment that job has one of its own, and not
+//! before: until then only the original journal knows of the work, and an
+//! early `resolve` would lose it with the process.
 //!
 //! # Overlay architecture: mirrors `crate::operation_manager`, not
 //! `crate::job_report_dialog`
@@ -314,13 +316,12 @@ impl RecoveryDialogState {
     }
 
     /// Enter: hands the cursor report's still-dangling steps to a fresh job
-    /// (`duet_ops::plan_from_recovery` -> `QueueManager::enqueue`) and,
-    /// only once that has actually run, durably resolves the *original*
-    /// job's journal so it stops being reported by a future scan -- see the
-    /// module doc comment's "the one thing this whole module exists to get
-    /// right" section. Both steps happen inline inside one
-    /// `tokio_handle.spawn`'d task; see the module doc comment for why no
-    /// `spawn_blocking` wrapper belongs here.
+    /// (`duet_ops::prepare_resume` -> `QueueManager::enqueue_resumed`). The
+    /// queue durably resolves the *original* job's journal, so that it stops
+    /// being reported by a future scan, once the fresh job has a journal of its
+    /// own: if that one is cancelled while it waits, or Duet is closed, the
+    /// original is offered again at the next start. See the module doc
+    /// comment's "the one thing this whole module exists to get right" section.
     fn resume_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -336,6 +337,7 @@ impl RecoveryDialogState {
         let resolver = self.conflict_resolver.clone();
         let job_id = report.job_id;
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let (later_tx, later) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
             let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
             // `prepare_resume` (T-10.2.1), not a bare `plan_from_recovery`:
@@ -347,39 +349,43 @@ impl RecoveryDialogState {
             // of the job that is away, or a partial that cannot be removed,
             // aborts before anything is enqueued or resolved: the job stays
             // in the list.
-            let resume = match prepare_resume(&*fs, &report).await {
+            let resume = match prepare_resume(&*fs, &report, &state_dir).await {
                 Ok(resume) => resume,
                 Err(e) => {
                     let _ = tx.send(Err(not_resumed(&e)));
                     return;
                 }
             };
-            let reason = if resume.plan.steps.is_empty() {
+            if resume.plan.steps.is_empty() {
                 // Every dangling step had in fact finished; only its
                 // `Completion` record was lost with the process.
-                "nothing left to resume: every interrupted step had already taken effect"
-                    .to_string()
-            } else {
-                queue.enqueue(
-                    report.kind,
-                    resume.plan,
-                    0,
-                    fs,
-                    state_dir.clone(),
-                    JOB_CONCURRENCY,
-                    Some(resolver),
-                );
-                "resumed".to_string()
-            };
-            let resolved = Journal::open(job_id, &state_dir)
-                .and_then(|journal| journal.resolve(&report, &reason))
-                // (A resumed job reports what was left behind itself.)
-                .map(|()| None)
-                .map_err(|e| not_resolved(&e));
-            let _ = tx.send(resolved);
+                let reason =
+                    "nothing left to resume: every interrupted step had already taken effect";
+                let resolved = Journal::open(job_id, &state_dir)
+                    .and_then(|journal| journal.resolve(&report, reason))
+                    .map(|()| None)
+                    .map_err(|e| not_resolved(&e));
+                let _ = tx.send(resolved);
+                return;
+            }
+            let (_, closed) = queue.enqueue_resumed(
+                report,
+                resume.plan,
+                0,
+                fs,
+                state_dir,
+                JOB_CONCURRENCY,
+                Some(resolver),
+            );
+            // It can wait behind others for long: this dialog does not. (What
+            // was left behind the resumed job reports itself.)
+            let _ = tx.send(Ok(None));
+            if let Ok(Err(e)) = closed.await {
+                let _ = later_tx.send(not_resolved(&e));
+            }
         });
 
-        self.finish_action(job_id, rx, window, cx);
+        self.finish_action(job_id, rx, Some(later), window, cx);
     }
 
     /// `D`: deletes every orphaned `.duet-partial-*` file the cursor
@@ -412,7 +418,7 @@ impl RecoveryDialogState {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
             let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-            let discarded = match discard_orphaned_partials(&*fs, &report).await {
+            let discarded = match discard_orphaned_partials(&*fs, &report, &state_dir).await {
                 Ok(discarded) => discarded,
                 Err(e) => {
                     let _ = tx.send(Err(not_resolved(&e)));
@@ -426,14 +432,15 @@ impl RecoveryDialogState {
             let _ = tx.send(resolved);
         });
 
-        self.finish_action(job_id, rx, window, cx);
+        self.finish_action(job_id, rx, None, window, cx);
     }
 
     /// The shared "await the tokio task, then reconcile GPUI state" half of
     /// both [`Self::resume_selected`] and [`Self::discard_selected`] --
     /// they differ only in what runs *before* this (enqueue-then-resolve
     /// versus delete-partials-then-resolve), never in how the outcome is
-    /// folded back.
+    /// folded back. `later`: a problem that shows only after the report has
+    /// left the dialog.
     ///
     /// Uses `window.spawn`, not `cx.spawn` -- see the module doc comment's
     /// own section on why that gives [`Self::retire`] a live `&mut Window`
@@ -444,6 +451,7 @@ impl RecoveryDialogState {
         &mut self,
         job_id: JobId,
         rx: tokio::sync::oneshot::Receiver<Result<Option<String>, String>>,
+        later: Option<tokio::sync::oneshot::Receiver<String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -481,13 +489,20 @@ impl RecoveryDialogState {
                         }
                     }
                 });
+                if let Some(later) = later
+                    && let Ok(problem) = later.await
+                {
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        workspace.push_pending_notice(NoticeLevel::Error, problem, cx);
+                    });
+                }
             })
             .detach();
     }
 
     /// Removes `job_id`'s report -- called only once its journal has
-    /// actually been marked resolved, never before (see the module doc
-    /// comment). Looks the report up by `job_id` rather than assuming it
+    /// actually been marked resolved, or the queue has the job that will do so
+    /// (see the module doc comment). Looks the report up by `job_id` rather than assuming it
     /// is still at `self.cursor`: the async gap between firing the action
     /// and this landing means the cursor may have moved on to a different
     /// report in the meantime. Clamps the cursor into the shrunk list, and

@@ -31,13 +31,20 @@
 //! the next boot). Before, ids are used again. Both doubts are resolved in
 //! favour of the source: such an id is enough to say "that is the one that
 //! failed", and not to say "that is still the one the job began on".
+//!
+//! A drive can be mounted in a second place and then unmounted in the first: it
+//! is the same drive, still not read afresh, under an id that nobody has seen
+//! fail. So once a drive has failed, its new ids are learned whenever the table
+//! of mounts changes ([`keep_learning`]).
 
 use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
+use std::os::fd::AsFd;
+use std::sync::{Mutex, Once, OnceLock};
 
 use duet_platform::mounts::mountinfo;
 use duet_types::{Timestamp, UnixPathBuf, VPath};
 use duet_vfs::{DeviceIdentity, FileSystem, LocalFs};
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 
 use crate::anchor::AnchorRole;
@@ -50,7 +57,7 @@ pub(crate) use watched::{Tell, Watched};
 /// One time a drive was mounted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mount {
-    /// `st_dev`.
+    /// `st_dev`. None: not known, so it can be any drive.
     pub dev: Option<u64>,
     /// Its ids ([`DeviceIdentity::mount_id`]): several if the drive could be
     /// reached in several places. None: not known.
@@ -121,31 +128,23 @@ const FIRST_UNIQUE: u64 = 1 << 31;
 impl Mount {
     /// The one `at` is on (a symlink is followed), by the id it has there.
     async fn of(fs: &dyn FileSystem, at: &VPath) -> Option<Mount> {
-        let DeviceIdentity { dev, mount_id } = fs.device_of(at).await.ok()?;
-        Some(Mount {
-            dev,
-            ids: mount_id.into_iter().collect(),
-            boot: boot_id().to_string(),
+        fs.device_of(at).await.ok().map(Mount::from)
+    }
+
+    /// One that could not be told: every drive can be it, until the computer is
+    /// started again.
+    fn unknown() -> Mount {
+        Mount::from(DeviceIdentity {
+            dev: None,
+            mount_id: None,
         })
     }
 
     /// The same with the ids it has in all other places: the drive stays
     /// mounted until it is gone from the last of them.
-    async fn everywhere(mut self) -> Mount {
-        let table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
-        for other in mountinfo::parse_mountinfo(&table) {
-            if Some(libc::makedev(other.dev_major, other.dev_minor)) != self.dev {
-                continue;
-            }
-            let at = other.mount_point.to_str().map(UnixPathBuf::new);
-            if let Some(Ok(at)) = at
-                && let Ok(there) = LocalFs.device_of(&VPath::local(at)).await
-                && there.dev == self.dev
-                && let Some(id) = there.mount_id
-                && !self.ids.contains(&id)
-            {
-                self.ids.push(id);
-            }
+    fn everywhere(mut self) -> Mount {
+        for there in mounted_now(&[self.dev]) {
+            self.learn(&there);
         }
         self
     }
@@ -154,10 +153,15 @@ impl Mount {
         self.ids.iter().any(|id| other.ids.contains(id))
     }
 
+    /// Whether it can be a mount of the same drive.
+    fn can_be_drive(&self, other: &Mount) -> bool {
+        self.boot == other.boot
+            && (self.dev == other.dev || self.dev.is_none() || other.dev.is_none())
+    }
+
     /// Whether it can be the same: also if that cannot be told.
     fn may_be(&self, other: &Mount) -> bool {
-        self.dev == other.dev
-            && self.boot == other.boot
+        self.can_be_drive(other)
             && (self.ids.is_empty() || other.ids.is_empty() || self.shares_an_id(other))
     }
 
@@ -165,12 +169,42 @@ impl Mount {
     fn is_surely(&self, other: &Mount) -> bool {
         let unique = |mount: &Mount| mount.ids.iter().all(|id| *id >= FIRST_UNIQUE);
         self.dev.is_some()
+            && self.dev == other.dev
             && self.may_be(other)
             && self.shares_an_id(other)
             && !self.boot.is_empty()
             && unique(self)
             && unique(other)
     }
+}
+
+impl From<DeviceIdentity> for Mount {
+    fn from(at: DeviceIdentity) -> Mount {
+        Mount {
+            dev: at.dev,
+            ids: at.mount_id.into_iter().collect(),
+            boot: boot_id().to_string(),
+        }
+    }
+}
+
+/// Where the drives `devs` are mounted now, each place by itself.
+fn mounted_now(devs: &[Option<u64>]) -> Vec<Mount> {
+    let table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+    let mut found = Vec::new();
+    for entry in mountinfo::parse_mountinfo(&table) {
+        let dev = Some(libc::makedev(entry.dev_major, entry.dev_minor));
+        let at = entry.mount_point.to_str().map(UnixPathBuf::new);
+        // (`LocalFs` answers this at once: one system call.)
+        if devs.contains(&dev)
+            && let Some(Ok(at)) = at
+            && let Some(Ok(there)) = LocalFs.device_of(&VPath::local(at)).now_or_never()
+            && there.dev == dev
+        {
+            found.push(Mount::from(there));
+        }
+    }
+    found
 }
 
 /// What failed, for as long as this process lives.
@@ -205,6 +239,58 @@ pub(crate) fn remember(mounts: &[Mount]) {
             add(&mut failed.mounts, mount);
         }
     });
+    if !mounts.is_empty() {
+        keep_learning();
+    }
+}
+
+/// From now on every change of the table of mounts is looked at
+/// ([`learn_places`]), on a thread that otherwise sleeps.
+fn keep_learning() {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        let thread = std::thread::Builder::new().name("duet-drives".to_string());
+        // Without it the ids are still learned whenever a move asks
+        // ([`has_failed`]): nothing better can be done here.
+        let _ = thread.spawn(learn_whenever_mounts_change);
+    });
+}
+
+/// Does not return unless that fails.
+fn learn_whenever_mounts_change() -> std::io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    // What changes after it was opened is reported (proc(5)), so that nothing
+    // is missed before the first wait.
+    let table = std::fs::File::open("/proc/self/mountinfo")?;
+    loop {
+        learn_places();
+        let mut changed = [PollFd::from_borrowed_fd(table.as_fd(), PollFlags::PRI)];
+        match poll(&mut changed, None) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Learns every id the drives that failed have now.
+fn learn_places() {
+    let devs: Vec<_> = failed(|failed| failed.mounts.iter().map(|mount| mount.dev).collect());
+    if devs.iter().any(Option::is_some) {
+        let there = mounted_now(&devs);
+        failed(|failed| learn_from(&mut failed.mounts, &there));
+    }
+}
+
+/// A drive in `known` is still mounted if one of its ids is `there`: then the
+/// others there are its own, too. (A device is one filesystem at a time.)
+fn learn_from(known: &mut [Mount], there: &[Mount]) {
+    for known in known.iter_mut().filter(|known| known.dev.is_some()) {
+        let of_it = |there: &&Mount| there.dev == known.dev && there.boot == known.boot;
+        let there: Vec<&Mount> = there.iter().filter(of_it).collect();
+        if there.iter().any(|there| known.shares_an_id(there)) {
+            there.into_iter().for_each(|there| known.learn(there));
+        }
+    }
 }
 
 /// Puts `mount` in `known`, and returns whether it is new there. One without
@@ -213,7 +299,9 @@ fn add(known: &mut Vec<Mount>, mount: &Mount) -> bool {
     if known.contains(mount) {
         return false;
     }
-    let same = |known: &&mut Mount| known.may_be(mount) && known.shares_an_id(mount);
+    let same = |known: &&mut Mount| {
+        known.dev == mount.dev && known.may_be(mount) && known.shares_an_id(mount)
+    };
     match known.iter_mut().find(same) {
         Some(known) => {
             known.learn(mount);
@@ -245,20 +333,21 @@ pub(crate) fn known_to_have_failed() -> Vec<Mount> {
     failed(|failed| failed.mounts.clone())
 }
 
-/// Whether a write to `now` failed, by whatever way it was reached.
-async fn has_failed(now: &Mount) -> bool {
-    let same_drive = |known: &Mount| known.dev == now.dev && known.boot == now.boot;
-    if !failed(|failed| failed.mounts.iter().any(same_drive)) {
-        return false;
+/// The mount a write to which failed, if it can be `now`, by whatever way that
+/// was reached: one that is known rather than [`Mount::unknown`].
+fn has_failed(now: &Mount) -> Option<Mount> {
+    if !failed(|failed| failed.mounts.iter().any(|known| known.can_be_drive(now))) {
+        return None;
     }
-    let now = now.clone().everywhere().await;
+    let now = now.clone().everywhere();
     failed(|failed| {
-        let has = failed.mounts.iter().any(|known| known.may_be(&now));
-        if has {
+        let same = failed.mounts.iter().filter(|known| known.may_be(&now));
+        let has = same.max_by_key(|known| known.dev.is_some()).cloned()?;
+        if has.dev.is_some() && has.dev == now.dev {
             // Mounted in one more place since: that counts as long as it lasts.
             add(&mut failed.mounts, &now);
         }
-        has
+        Some(has)
     })
 }
 
@@ -291,7 +380,14 @@ pub(crate) async fn why_kept(
         let Some(now) = Mount::of(fs, at).await else {
             return Some(format!("it cannot be told which drive {at} is on"));
         };
-        if has_failed(&now).await {
+        let failed = has_failed(&now);
+        if failed.as_ref().is_some_and(|mount| mount.dev.is_none()) {
+            return Some(format!(
+                "a write failed, and it could not be told on which drive, so it can have been the \
+                 one {at} is on. Restart the computer, then move again"
+            ));
+        }
+        if failed.is_some() {
             return Some(format!(
                 "a write to the drive {at} is on failed, and Duet can't tell whether more is \
                  missing there. Unmount it and mount it again (unplug a USB drive), then move again"
@@ -338,6 +434,10 @@ mod tests {
             dev: None,
             ..mount(1, &[one])
         };
+        let of_no_id = Mount {
+            dev: None,
+            ..mount(1, &[])
+        };
         for (then, now, may_be, surely) in [
             (mount(1, &[one]), mount(1, &[one]), true, true),
             // In one more place, or no longer in all of them.
@@ -350,13 +450,38 @@ mod tests {
             (mount(1, &[one, 40]), mount(1, &[one]), true, false),
             (mount(1, &[]), mount(1, &[one]), true, false),
             (mount(1, &[]), mount(1, &[]), true, false),
-            (mount(1, &[one]), of_another_boot, false, false),
+            (mount(1, &[one]), of_another_boot.clone(), false, false),
             (of_no_boot.clone(), of_no_boot, true, false),
             (of_no_drive.clone(), of_no_drive, true, false),
+            // One that could not be told can be any, in this boot.
+            (of_no_id.clone(), mount(1, &[one]), true, false),
+            (mount(1, &[one]), of_no_id.clone(), true, false),
+            (of_no_id, of_another_boot, false, false),
         ] {
             assert_eq!(then.may_be(&now), may_be, "{then:?}, {now:?}");
             assert_eq!(then.is_surely(&now), surely, "{then:?}, {now:?}");
         }
+    }
+
+    /// Mounted in a second place, then unmounted in the first: still the one
+    /// that failed. Mounted again it is not.
+    #[test]
+    fn the_ids_a_failed_drive_gets_later_are_learned() {
+        let mut known = vec![mount(1, &[10]), mount(2, &[20])];
+        let unknown = Mount {
+            dev: None,
+            ..mount(1, &[])
+        };
+        known.push(unknown.clone());
+        learn_from(&mut known, &[mount(1, &[10]), mount(1, &[11])]);
+        learn_from(&mut known, &[mount(1, &[11])]);
+        learn_from(&mut known, &[mount(1, &[12]), mount(1, &[11])]);
+        // Another drive, and this one mounted again.
+        learn_from(&mut known, &[mount(3, &[30]), mount(2, &[21])]);
+        assert_eq!(known, [mount(1, &[10, 11, 12]), mount(2, &[20]), unknown]);
+        learn_from(&mut known, &[]);
+        learn_from(&mut known, &[mount(1, &[13])]);
+        assert_eq!(known[0], mount(1, &[10, 11, 12]));
     }
 
     /// One without an id is not taken for the next that has one: it can still

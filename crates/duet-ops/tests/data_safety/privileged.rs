@@ -471,7 +471,7 @@ fn trashing_from_a_drives_top_folder_waits_for_the_drive() {
     assert!(entry.content_path.starts_with(&fs.mnt), "{entry:?}");
     let kind = JobKind::Delete { permanent: false };
     let report = crate::drive_trash::interrupted(kind, plan);
-    assert!(block_on(duet_ops::prepare_resume(&LocalFs, &report)).is_ok());
+    assert!(block_on(duet_ops::prepare_resume(&LocalFs, &report, &world.state)).is_ok());
     device(&["loop-down", fs.mnt.to_str().unwrap()]);
     assert!(!file.exists());
     crate::drive_trash::assert_waits_for_the_drive(&report);
@@ -1158,7 +1158,7 @@ fn dm_error_crash_then_device_loss_then_resume_loses_no_file() {
             let Some(report) = world.scan(JOB) else {
                 continue;
             };
-            match block_on(duet_ops::prepare_resume(&LocalFs, &report)) {
+            match block_on(duet_ops::prepare_resume(&LocalFs, &report, &world.state)) {
                 Ok(_) => {
                     let resumed = crate::harness::resume(&world, Backend::Local, &report);
                     let errors = resumed.report.map(|report| report.errors);
@@ -1804,6 +1804,60 @@ fn dm_flakey_a_move_run_again_after_a_short_failure_loses_no_file() {
     assert!(lost.is_empty(), "files lost: {lost:#?}");
 }
 
+/// A drive on which a write failed is mounted in a second place as well, and
+/// then unmounted in the first: it was never read afresh, so a new move to the
+/// second place leaves the sources.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_flakey_a_failed_drive_is_known_under_a_mount_made_since() {
+    // Where the failure hits the driver's own tables the drive becomes
+    // read-only, and nothing can be moved there: then another one is tried.
+    assert!(
+        (0..8).any(|_| a_failed_drive_in_a_second_place_was_written_to()),
+        "no drive could be written to after the failure"
+    );
+}
+
+fn a_failed_drive_in_a_second_place_was_written_to() -> bool {
+    let fs = FlakeyFs::vfat(64);
+    let world = World::new();
+    let (scenario, _) = move_onto(&world, &fs.mnt);
+    fs.settle();
+    let run = |job, plan| {
+        let fs = std::sync::Arc::new(LocalFs);
+        run_job(fs, &world.state, job, JobKind::Move, plan, 2)
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| run(JOB, scenario.plan.clone()));
+        wait_for_journal(&world.state, scenario.plan.steps.len() / 5);
+        fs.mode("error_writes");
+        std::thread::sleep(Duration::from_millis(100));
+        fs.mode("allow");
+        first.join().expect("the job runs to its end")
+    });
+    let failed = |record: &JournalRecord| matches!(record, JournalRecord::DriveFailed { .. });
+    if !read_journal(&world.state, JOB).iter().any(failed) {
+        return false;
+    }
+
+    let second = tempfile::TempDir::new().unwrap();
+    let bind = BindMount::new(&fs.mnt, second.path());
+    std::thread::sleep(Duration::from_millis(500));
+    device(&["bind-down", fs.mnt.to_str().unwrap()]);
+    let to = bind.mnt.join("dst");
+    let src = world.root.join("new");
+    write_file(&src.join("f"), &pattern(9, 100_000));
+    let cancel = CancelToken::new();
+    let options = PlanOptions::default();
+    let plan = block_on(plan_move(&LocalFs, &[vp(&src)], &vp(&to), options, &cancel));
+    let report = run(990, plan.unwrap());
+    assert!(src.join("f").exists(), "{report:?}");
+    let told = |skip: &duet_ops::SkipEntry| skip.reason.contains("Unmount it and mount it again");
+    let copied = to.join("new/f").exists();
+    assert!(!copied || report.skipped.iter().any(told), "{report:?}");
+    copied
+}
+
 /// Power goes in the middle of a move, the drive is mounted again as it is, the
 /// job is resumed, and power goes again. The first cut can leave the list of
 /// used blocks out of date, and what the resume writes is then written over
@@ -1849,7 +1903,7 @@ fn dm_flakey_a_move_resumed_after_a_cut_and_cut_again_loses_no_file() {
             let report = world.scan(JOB).expect("a journal was written");
             // FAT numbers its folders anew each time it is mounted, so that
             // the job's folder cannot be recognised: nothing is resumed.
-            let ready = block_on(duet_ops::prepare_resume(&LocalFs, &report));
+            let ready = block_on(duet_ops::prepare_resume(&LocalFs, &report, &world.state));
             if let Err(e) = &ready {
                 assert!(!journal, "{context}: {e}");
                 eprintln!("not resumed: {context}: {e}");

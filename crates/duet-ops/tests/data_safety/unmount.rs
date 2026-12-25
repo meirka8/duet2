@@ -704,7 +704,7 @@ fn a_resume_of_a_stopped_move_removes_no_source_while_the_drive_is_still_away() 
 
     // Refused before anything is decided: the journal stays as it is.
     let away = DeviceFs::new(Device::Unmounted);
-    let refused = block_on(duet_ops::prepare_resume(&away, &crashed)).unwrap_err();
+    let refused = block_on(duet_ops::prepare_resume(&away, &crashed, &world.state)).unwrap_err();
     assert!(
         matches!(
             refused,

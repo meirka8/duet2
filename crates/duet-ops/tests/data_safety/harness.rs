@@ -49,6 +49,11 @@ pub fn vp(path: &Path) -> VPath {
     VPath::local(UnixPathBuf::new(path.to_str().expect("utf-8 test path")).expect("absolute"))
 }
 
+/// Where the journal of a report that a test made up is not.
+pub fn no_journals() -> &'static Path {
+    Path::new("/there are no journals here")
+}
+
 /// Deterministic, incompressible-looking bytes: the same `(seed, len)`
 /// always yields the same content, and different seeds never collide, so
 /// "which file's bytes are these" always has an answer.
@@ -274,7 +279,7 @@ pub fn run_job(
     plan: Plan,
     concurrency: usize,
 ) -> JobReport {
-    let journal = Journal::open(JobId(job_id), state_dir).expect("open journal");
+    let journal = Journal::create(JobId(job_id), state_dir).expect("make a journal");
     block_on(async move {
         let (events, _keep) = tokio::sync::mpsc::unbounded_channel();
         execute(
@@ -460,7 +465,7 @@ pub fn resume(world: &World, backend: Backend, report: &RecoveryReport) -> Resum
 /// own state directory.
 pub fn resume_in(state_dir: &Path, backend: Backend, report: &RecoveryReport) -> Resumed {
     let fs = backend.fs();
-    let decision = block_on(prepare_resume(&*fs, report)).expect("prepare_resume");
+    let decision = block_on(prepare_resume(&*fs, report, state_dir)).expect("prepare_resume");
     let job_report = if decision.plan.steps.is_empty() {
         None
     } else {
@@ -485,7 +490,8 @@ pub fn resume_in(state_dir: &Path, backend: Backend, report: &RecoveryReport) ->
 /// The product's discard: remove the scratch files, close the journal.
 pub fn discard(world: &World, backend: Backend, report: &RecoveryReport) {
     let fs = backend.fs();
-    block_on(discard_orphaned_partials(&*fs, report)).expect("discard_orphaned_partials");
+    block_on(discard_orphaned_partials(&*fs, report, &world.state))
+        .expect("discard_orphaned_partials");
     Journal::open(report.job_id, &world.state)
         .and_then(|journal| journal.resolve(report, "discarded by the data-safety suite"))
         .expect("resolve the interrupted job's journal");

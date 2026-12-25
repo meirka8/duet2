@@ -1399,9 +1399,10 @@ mod tests {
                     unsuccessful_steps: Vec::new(),
                     last_outcome: None,
                 };
-                let resume = crate::recovery::prepare_resume(&*fs, &report)
-                    .await
-                    .unwrap();
+                let resume =
+                    crate::recovery::prepare_resume(&*fs, &report, "/no journals".as_ref())
+                        .await
+                        .unwrap();
                 let whole = matches!(found, Some("content" | "alternate"));
                 let context = format!("verify {verify}, found {found:?}: {:?}", resume.plan.steps);
                 assert_eq!(resume.redo.contains(&0), !whole, "{context}");
@@ -1445,7 +1446,7 @@ mod tests {
             last_outcome: None,
         };
         fill(&mut report);
-        let resume = crate::recovery::prepare_resume(&*fs, &report)
+        let resume = crate::recovery::prepare_resume(&*fs, &report, state)
             .await
             .unwrap();
         run(fs, 39, resume.plan, state).await
@@ -1711,7 +1712,9 @@ mod tests {
             }
             let fake = Arc::new(fake);
             let fs: Arc<dyn FileSystem> = fake.clone();
-            let resume = crate::prepare_resume(&*fs, &report).await.unwrap();
+            let resume = crate::prepare_resume(&*fs, &report, state.path())
+                .await
+                .unwrap();
             let made_again = resume
                 .plan
                 .steps
@@ -1855,7 +1858,7 @@ mod tests {
                 unsuccessful_steps: Vec::new(),
                 last_outcome: None,
             };
-            let resume = crate::recovery::prepare_resume(&*fs, &report)
+            let resume = crate::recovery::prepare_resume(&*fs, &report, "/no journals".as_ref())
                 .await
                 .unwrap();
             let synced = format!("sync {}", dst.path().display());

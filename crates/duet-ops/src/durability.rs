@@ -2756,7 +2756,9 @@ mod tests {
             gone: Mutex::new(vec![vp("/a/gone")]),
             ..CountingFs::default()
         };
-        let resume = crate::prepare_resume(&fs, &report).await.unwrap();
+        let resume = crate::prepare_resume(&fs, &report, "/no journals".as_ref())
+            .await
+            .unwrap();
         assert!(resume.redo.contains(&2) && resume.redo.contains(&5));
         assert!(!resume.redo.contains(&0) && !resume.redo.contains(&1));
         let synced = fs.synced.lock().unwrap().clone();

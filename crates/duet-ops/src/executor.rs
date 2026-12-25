@@ -2458,7 +2458,6 @@ pub async fn execute(
     }
     crate::drives::remember(&plan.drives.failed);
     plan.drives.failed = crate::drives::known_to_have_failed();
-    let _ = events.send(JobEvent::Started { job_id });
     if let Err(e) = journal
         .append(JournalRecord::JobStarted {
             job_id: journal_id,
@@ -2473,7 +2472,7 @@ pub async fn execute(
         // -- fail the whole job up front rather than run steps a crash
         // right now could never recover context for.
         let finished_at = Timestamp::from(SystemTime::now());
-        return JobReport {
+        let report = JobReport {
             files_completed: 0,
             bytes_completed: 0,
             skipped: Vec::new(),
@@ -2488,7 +2487,16 @@ pub async fn execute(
             renamed: Vec::new(),
             landed: Vec::new(),
         };
+        let _ = events.send(JobEvent::Finished {
+            job_id,
+            outcome: JobOutcome::Failed,
+            report: report.clone(),
+        });
+        return report;
     }
+    // From here on a crash finds the job: whoever hands over to it counts on
+    // that (`QueueManager::enqueue_resumed`).
+    let _ = events.send(JobEvent::Started { job_id });
 
     // The symlink-swap guard: every path below one of the plan's roots
     // is resolved without following a symlink in a folder on the way
@@ -12773,7 +12781,7 @@ mod tests {
         let reports = crate::journal::JournalReader::scan(state.path()).unwrap();
         let report = reports.into_iter().next().expect("the job's journal");
         assert!(report.needs_attention());
-        let resume = crate::recovery::prepare_resume(&LocalFs, &report)
+        let resume = crate::recovery::prepare_resume(&LocalFs, &report, state.path())
             .await
             .unwrap();
         let mut redone: Vec<String> = resume
