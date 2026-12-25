@@ -18,7 +18,8 @@ use std::sync::Arc;
 
 use zstd::zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer, get_error_name};
 
-use super::codec::{Charge, Decode, InBuf, MemBudget, Recorder, Restart, corrupt, truncated};
+use super::codec::{Decode, InBuf, Recorder, Restart, corrupt, truncated};
+use crate::solid::budget::{Charge, MemBudget};
 
 /// zstd's default decompression window limit (2^27).
 const MAX_WINDOW: u64 = 1 << 27;

@@ -31,7 +31,13 @@
 //! Every directory's `(dev, ino)` goes into one visited set before it is
 //! queued, so a symlink loop (with `follow_symlinks`), a bind mount of an
 //! ancestor, or two overlapping roots never walk the same directory
-//! twice. Crossing into another filesystem is refused outright with
+//! twice. A directory without an inode number (0: some FUSE drivers give it
+//! to all) goes in by its path with every symlink resolved: loops of symlinks
+//! end there too, but what a bind mount shows again is walked again. (A
+//! driver that follows links itself and gives no numbers would show a loop
+//! as ordinary directories, down to the longest path; none is known.)
+//!
+//! Crossing into another filesystem is refused outright with
 //! `one_filesystem`; otherwise it is allowed except into kernel pseudo-
 //! filesystems (/proc, /sys, cgroups, debugfs, ...), which hold no user
 //! files and can hang a reader. Searching *from* such a mount still
@@ -154,7 +160,7 @@ pub fn run(search: CompiledSearch, sink: SearchSink, cancel: Arc<AtomicBool>) ->
         queue: Mutex::new(Queue::default()),
         work: Condvar::new(),
         finished: Condvar::new(),
-        visited: Mutex::new(HashSet::new()),
+        visited: Mutex::default(),
         cancel,
         stats: Stats::default(),
         current: Mutex::new(None),
@@ -221,13 +227,46 @@ struct Stats {
     errors: AtomicU64,
 }
 
+/// Which directory it is, for the visited set (see "Mounts and loops").
+#[derive(PartialEq, Eq, Hash)]
+enum DirId {
+    /// `(dev, ino)`
+    Number(u64, u64),
+    /// Without a number: its resolved path.
+    Path(PathBuf),
+}
+
+impl DirId {
+    fn of(path: &Path, meta: &StdMetadata) -> DirId {
+        match inode_number(path, meta) {
+            // (If it cannot be resolved it cannot be listed either, or is
+            // gone by now.)
+            0 => DirId::Path(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())),
+            ino => DirId::Number(meta.dev(), ino),
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn inode_number(_: &Path, meta: &StdMetadata) -> u64 {
+    meta.ino()
+}
+
+/// A drive without numbers, for tests: whatever is below a folder
+/// `no-numbers`.
+#[cfg(test)]
+fn inode_number(path: &Path, meta: &StdMetadata) -> u64 {
+    let numbered = path.iter().all(|name| name != "no-numbers");
+    if numbered { meta.ino() } else { 0 }
+}
+
 struct Shared {
     queue: Mutex<Queue>,
     /// Signalled when work is queued or the walk is done.
     work: Condvar,
     /// Signalled when the walk is done (the coordinator waits on it).
     finished: Condvar,
-    visited: Mutex<HashSet<(u64, u64)>>,
+    visited: Mutex<HashSet<DirId>>,
     cancel: Arc<AtomicBool>,
     stats: Stats,
     current: Mutex<Option<PathBuf>>,
@@ -242,7 +281,7 @@ impl Shared {
             // A root is followed even if it is a symlink: the user named it.
             match fs::metadata(root) {
                 Ok(meta) if meta.is_dir() => {
-                    if self.first_visit(&meta) {
+                    if self.first_visit(root, &meta) {
                         pending.push_back(DirJob {
                             path: root.clone(),
                             depth: 0,
@@ -259,11 +298,12 @@ impl Shared {
         queue.done = queue.pending.is_empty();
     }
 
-    fn first_visit(&self, meta: &StdMetadata) -> bool {
+    fn first_visit(&self, path: &Path, meta: &StdMetadata) -> bool {
+        let id = DirId::of(path, meta);
         self.visited
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((meta.dev(), meta.ino()))
+            .insert(id)
     }
 
     fn error(&self, path: &Path, message: String) {
@@ -451,7 +491,7 @@ impl<'a> Worker<'a> {
                 return false;
             }
         }
-        self.shared.first_visit(meta)
+        self.shared.first_visit(path, meta)
     }
 
     /// Applies the metadata and content criteria to a name match.
@@ -653,6 +693,31 @@ mod tests {
         SearchSpec {
             roots: vec![dir.path().to_path_buf()],
             ..SearchSpec::default()
+        }
+    }
+
+    /// Every folder has the number 0: each is walked, and once, also with a
+    /// symlink to a folder above it, or two to one folder, or overlapping
+    /// roots.
+    #[test]
+    fn folders_without_a_number_are_walked_once_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("no-numbers");
+        write(&root.join("a.rs"), b"");
+        write(&root.join("sub/b.rs"), b"");
+        write(&root.join("sub/deep/c.rs"), b"");
+        write(&root.join("other/d.rs"), b"");
+        std::os::unix::fs::symlink("..", root.join("sub/up")).unwrap();
+        std::os::unix::fs::symlink("../other", root.join("sub/again")).unwrap();
+        for follow_symlinks in [false, true] {
+            let (names, progress) = search(SearchSpec {
+                name: "*.rs".into(),
+                follow_symlinks,
+                roots: vec![root.clone(), root.join("sub")],
+                ..SearchSpec::default()
+            });
+            assert_eq!(progress.dirs, 4, "{follow_symlinks} {names:?}");
+            assert_eq!(names.len(), 4, "{follow_symlinks} {names:?}");
         }
     }
 

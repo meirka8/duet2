@@ -46,7 +46,7 @@ use duet_vfs::mount::MountSource;
 use duet_vfs::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, ConfineRoot, CopyOutcome, DeviceIdentity,
     DirEntry, FileSystem, ListOpts, Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle,
-    VolumeStats, WriteOpts,
+    VolumeStats, WriteOpts, Writers,
 };
 use futures_core::stream::BoxStream;
 
@@ -182,6 +182,10 @@ impl FileSystem for VerifyingFs {
 
     async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
         self.verified(p, self.inner.open_regular(p)).await
+    }
+
+    async fn hold_off_writers(&self, p: &VPath) -> Result<Writers> {
+        self.inner.hold_off_writers(p).await
     }
 
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {

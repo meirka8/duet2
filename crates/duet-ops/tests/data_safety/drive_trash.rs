@@ -237,6 +237,41 @@ fn a_failed_move_into_the_trash_leaves_no_sidecar() {
     }
 }
 
+/// Two jobs that trash the same path, planned in the same second (two
+/// windows, or a file made anew at once), have the same entry down to its
+/// `.trashinfo`. The one that comes second must not take away the first's,
+/// without which the trashed file is not listed.
+#[test]
+fn a_second_job_leaves_the_sidecar_of_the_first() {
+    for made_anew in [false, true] {
+        let world = World::new();
+        let file = world.root.join("file");
+        write_file(&file, b"mine");
+        let data = world.root.join("data");
+        // Planned until both fall into one second.
+        let ((first, entry), (second, _)) = loop {
+            let both = (plan_trashing(&file, &data), plan_trashing(&file, &data));
+            if both.0.0.steps == both.1.0.steps {
+                break both;
+            }
+        };
+        let kind = JobKind::Delete { permanent: false };
+        clean(&run(Backend::Local, kind, first));
+        if made_anew {
+            write_file(&file, b"new");
+        }
+        let report = run(Backend::Local, kind, second);
+        let failed = report.errors.len() + report.skipped.len();
+        assert_eq!(failed, 1, "{report:?}");
+        assert_eq!(std::fs::read(&entry.content_path).unwrap(), b"mine");
+        assert!(entry.info_path.exists(), "made anew: {made_anew}");
+        assert_eq!(
+            std::fs::read(&file).ok(),
+            made_anew.then(|| b"new".to_vec())
+        );
+    }
+}
+
 #[test]
 fn a_prepared_trash_reaches_nothing_off_the_drive() {
     let world = World::new();
