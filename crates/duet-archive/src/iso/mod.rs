@@ -170,10 +170,13 @@ impl Volume {
         }
         // The root's own directory record is part of the descriptor.
         let root = &d[156..190];
+        let first = le32(root, 2)
+            .checked_add(u32::from(root[1]))
+            .ok_or_else(|| corrupt(at, "a block number is too large"))?;
         Ok(Volume {
             block,
             disc: (le16(d, 120) > 1).then(|| le16(d, 124)),
-            root: (le32(root, 2) + u32::from(root[1]), le32(root, 10)),
+            root: (first, le32(root, 10)),
             joliet,
         })
     }
@@ -217,7 +220,7 @@ fn volumes(image: &mut Image<'_>) -> Result<Volumes> {
 }
 
 const UDF_ONLY: &str = "its files are in a UDF file system, which Duet can\u{2019}t read. Mount the \
-     image to see them";
+     image, or use Open With, to see them";
 
 /// A directory record, without the parts this reader has no use for.
 struct Record<'a> {

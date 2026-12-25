@@ -243,8 +243,11 @@ fn detection() {
 
 // ------------------------------------------------------------ real images
 
+/// `DUET_REQUIRE_IMAGE_TOOLS` (set in CI) makes a missing one a failure.
 fn tool(name: &str, test: &str) -> bool {
     let there = Command::new(name).arg("--version").output().is_ok();
+    let required = std::env::var_os("DUET_REQUIRE_IMAGE_TOOLS").is_some();
+    assert!(there || !required, "{name} is not installed");
     if !there {
         eprintln!("SKIPPED {test}: {name} is not installed");
     }
@@ -408,6 +411,15 @@ async fn sizes_past_the_end_are_refused() {
         let e = parse_with(&img[..cut], ArchiveLimits::DEFAULT).await;
         assert_eq!(e.unwrap_err().kind(), ErrorKind::Fatal, "cut at {cut}");
     }
+}
+
+#[tokio::test]
+async fn a_root_past_the_last_block_is_refused() {
+    let mut img = iso(Names::Plain, &[]);
+    let root = 16 * SECTOR + 156;
+    img[root + 1] = 1;
+    img[root + 2..root + 6].fill(0xff);
+    fatal(&img, "a block number is too large").await;
 }
 
 #[tokio::test]

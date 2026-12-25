@@ -2154,6 +2154,8 @@ listings add at planning; forward `confined` through the test wrappers.
   open at all if a file reaches past its end.
 - **Names without Rock Ridge or Joliet** are shown as they are stored,
   mostly in capitals, without the version (`;1`).
+- **An empty folder `rr_moved`** is shown in images that genisoimage made of
+  deeply nested folders. What was in it is where it belongs.
 - **A folder that is in an image twice is shown once,** the second one is
   counted as left out. That is what ends a folder that contains itself.
 
