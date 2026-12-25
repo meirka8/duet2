@@ -175,6 +175,7 @@ impl Decoys {
                 Step::Link {
                     source,
                     dest,
+                    original: None,
                     depends_on,
                 },
             ]);

@@ -1591,21 +1591,14 @@ mod tests {
     use super::*;
 
     fn plan_with_totals(files: u64, bytes: u64) -> Plan {
-        Plan {
-            steps: Vec::new(),
-            totals: PlanTotals {
-                dirs: 0,
-                files,
-                bytes,
-                hardlinks_preserved: 0,
-            },
-            options: PlanOptions::default(),
-            anchors: Vec::new(),
-            renamed: Vec::new(),
-            claimed: Vec::new(),
-            landed: Vec::new(),
-            roots: Vec::new(),
-        }
+        let mut plan = Plan::new(Vec::new(), PlanOptions::default());
+        plan.totals = PlanTotals {
+            dirs: 0,
+            files,
+            bytes,
+            hardlinks_preserved: 0,
+        };
+        plan
     }
 
     fn job(id: u64, kind: JobKind, state: JobState) -> Job {

@@ -1007,10 +1007,56 @@ interrupted job had begun or finished
 - **A hard link or symlink can still replace a file**, when the job
   overwrites and somebody puts the file there between the resume's check
   and the moment the link is made. Copies and renames cannot.
-- **What changes after the comparison is not noticed**: a source edited,
-  or a copy deleted, between the resume and the removal of that source --
-  or before a *second* resume, whose removals no longer say which copy they
-  stood on.
+- **A copy deleted or damaged between its comparison and the removal of its
+  source is not noticed.** (A source edited then is, and stays.)
+- **A move first resumed by a version before 2026-12-25 and killed again**
+  does not say any more where its files were copied to. They are not removed;
+  the report says so, and they are moved again.
+
+## FR-OPS-01/05: files saved while they are copied or moved
+
+**Found during:** the review of the renames without flags, 2026-12-25. A
+move to another drive removes a source only if it still looks as it did when
+it was copied, or still has the copy's content.
+
+- **A file saved after its copy stays** and is listed as skipped; the
+  destination has the older content. The user moves it again.
+- **A hard link that is another file by then is copied itself**, so the names
+  are no longer links of each other at the destination.
+- **A moment remains.** A save between the last look and the removal right
+  after it is lost: no call does both.
+- **Changes that do not show are not noticed.** On ext2/3/4, btrfs, XFS, F2FS
+  and tmpfs a look compares size, modification time, change time and file
+  number, and a save escapes it only within the same clock tick (some
+  milliseconds) as the look. On all others -- FAT, exFAT, NTFS, ZFS, overlayfs,
+  NFS, SMB, squashfs, ISO 9660, every FUSE driver -- numbers and change times
+  are not relied on: a save that keeps the size and puts the time back is not
+  noticed. A file changed less than 2 s before its copy (FAT counts in steps
+  of 2 s) is compared by content there. So is every file where there are no
+  modification times at all; there a save of the same size while its file is
+  being compared is not noticed.
+- **Two saves within 2 s on a FAT drive**: a file saved, moved at once and
+  saved again with the same length while Duet compares it has the same time
+  both times, and the second save is lost (safety audit, 1 of 12 with a
+  150 MB file). exFAT and ext4 were not affected.
+- **A program that keeps a file mapped into memory** (databases, some editors
+  and virtual machines) can go on writing to it without the time changing,
+  until the system has written the pages out, which can take half a minute.
+  Such a write after the copy is not noticed. Close the program first.
+  A program that holds a file open goes on writing into the removed one, as
+  with `mv`: torrent downloads and databases in use should not be moved. To
+  come: a write lease on the source, which the kernel refuses while a file
+  is open for writing or mapped.
+- **Another hard link of the same file**: once the job has removed one name,
+  the change time says nothing about the others, only size, time and number.
+- **Hard links are read again on those other drives**: each is compared with the copy
+  before it is linked, which costs as much as copying it.
+- **The first resume of a move compares before the job starts**: every copied
+  file whose source is still there, without showing progress and without
+  Cancel. A move of 50 GB reads up to 100 GB then. A later resume compares
+  while the job runs.
+- **A plain copy does not say that a file changed after it was copied**, as
+  before.
 
 ## FR-OPS-07: what the device guard does not catch
 

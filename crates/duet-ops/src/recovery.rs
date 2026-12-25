@@ -77,6 +77,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::anchor::AnchorRole;
 use crate::conflict::ConflictPolicy;
+use crate::executor::sources::{Look, Looks};
 use crate::job::JobKind;
 use crate::journal::RecoveryReport;
 use crate::plan::Plan;
@@ -107,10 +108,10 @@ pub struct ResumePlan {
     /// turned out to have taken effect already -- there is then nothing to
     /// enqueue, only the old journal to close out.
     pub plan: Plan,
-    /// Original step indices `plan` was built from, ascending; `plan.
-    /// steps[i]` is the original plan's step `redo[i]`. Any after those are
-    /// `Skip`s that report a file left behind
-    /// ([`discard_orphaned_partials`]).
+    /// Original step indices `plan` was built from, ascending and in
+    /// `plan`'s order. `plan` has more: a `Verify` before each removal whose
+    /// copy is not made again, and at the end `Skip`s that report a file left
+    /// behind ([`discard_orphaned_partials`]).
     pub redo: Vec<u32>,
     /// Dangling steps found to have already taken effect on disk, and so
     /// left out of `plan`. Ascending.
@@ -182,6 +183,7 @@ pub async fn prepare_resume(
     // refused inspection means "redo it", and the executor refuses again.
     let confined = report.plan.confined(fs);
     let fs: &dyn FileSystem = confined.as_deref().unwrap_or(fs);
+    let mut looks = Looks::new();
 
     // A job that removes sources: a step left out as done takes the gate
     // off the removal that depends on it, so it must be on disk, not merely
@@ -342,9 +344,14 @@ pub async fn prepare_resume(
                 }
                 continue;
             }
+            let before = (Look::take(fs, target).await, Look::take(fs, at).await);
             if let Some(why) = same_entry(fs, target, at).await.objection() {
                 kept.insert(producer, Kept::new(why, at, true));
             } else if !is_absent(fs, at).await && is_durable(&step).await {
+                if let (Ok((source, _)), Ok((copy, _))) = before {
+                    looks.insert(target.clone(), source);
+                    looks.insert(at.clone(), copy);
+                }
                 stands.insert(producer);
                 continue;
             } else if let Some(objection) = link_objection(&step, target, &redo).await {
@@ -427,7 +434,14 @@ pub async fn prepare_resume(
     }
 
     let redo_list: Vec<u32> = redo.iter().copied().collect();
-    let mut plan = crate::rerun::rebuild_subset(&plan, redo, &[]);
+    let copies = if report.kind == JobKind::Move {
+        crate::rerun::copies_of_ungated(&plan, &redo, &[])
+    } else {
+        Default::default()
+    };
+    let rebuilt = crate::rerun::rebuild_subset(&plan, redo, &[]);
+    let mut plan = crate::rerun::compare_before_removal(rebuilt, &copies);
+    plan.looks = looks;
     plan.steps.extend(cleared.left.into_iter().map(|path| {
         Step::Skip {
             reason: "left there by an interrupted rename: it can be what another program saved \
@@ -574,7 +588,7 @@ impl Kept {
 
 /// The step that made what `gate` -- itself, or a `Verify` of it -- vouches
 /// for.
-fn producer_of(plan: &Plan, gate: u32) -> u32 {
+pub(crate) fn producer_of(plan: &Plan, gate: u32) -> u32 {
     let mut producer = gate;
     while let Some(Step::Verify {
         depends_on: Some(verified),
@@ -1007,14 +1021,25 @@ async fn already_took_effect(fs: &dyn FileSystem, step: &Step) -> bool {
         Step::Rename { source, dest, .. } => {
             is_absent(fs, source).await && fs.stat(dest, false).await.is_ok()
         }
-        // `dest` is another name for `source`'s inode.
-        Step::Link { source, dest, .. } => {
-            match (fs.stat(source, false).await, fs.stat(dest, false).await) {
+        // `dest` is another name for `source`'s inode, or a copy of what the
+        // link stands for.
+        Step::Link {
+            source,
+            dest,
+            original,
+            ..
+        } => {
+            let linked = match (fs.stat(source, false).await, fs.stat(dest, false).await) {
                 (Ok(a), Ok(b)) => {
                     a.dev.is_some() && a.dev == b.dev && a.ino.is_some() && a.ino == b.ino
                 }
                 _ => false,
-            }
+            };
+            linked
+                || match original {
+                    Some(original) => same_file_content(fs, original, dest).await,
+                    None => false,
+                }
         }
         // A symlink at `link_path` storing exactly `target` -- the text
         // as written, so a relative or dangling target compares as readily
@@ -1129,7 +1154,8 @@ pub fn orphaned_partial_path(
 ) -> Option<VPath> {
     let step = report.plan.steps.get(step_index as usize)?;
     let dest = match step {
-        Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } => dest,
+        // (A link copies the file itself if it turns out to be another one.)
+        Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } | Step::Link { dest, .. } => dest,
         _ => return None,
     };
     let parent = dest.parent()?;
@@ -1362,6 +1388,7 @@ mod tests {
                 Step::Link {
                     source: to("f"),
                     dest: to("g"),
+                    original: None,
                     depends_on: Some(0),
                 },
                 copy("h"),       // 2: was to go under another name
@@ -1492,6 +1519,25 @@ mod tests {
         let path = orphaned_partial_path(&report, 0, ".duet-partial-456-b.txt").unwrap();
 
         assert_eq!(path, vpath("/dst/.duet-partial-456-b.txt"));
+    }
+
+    #[test]
+    fn a_link_that_was_copying_leaves_a_partial_that_is_found() {
+        let link = Step::Link {
+            source: vpath("/dst/a"),
+            dest: vpath("/dst/b"),
+            original: Some(vpath("/src/b")),
+            depends_on: None,
+        };
+        // A journal from before `original` says no more than this.
+        let mut old = serde_json::to_value(&link).unwrap();
+        old["Link"].as_object_mut().unwrap().remove("original");
+        let read: Step = serde_json::from_value(old).unwrap();
+        assert!(matches!(read, Step::Link { original: None, .. }));
+
+        let report = report_with(Plan::new(vec![link], PlanOptions::default()), vec![0]);
+        let path = orphaned_partial_path(&report, 0, ".duet-partial-789-b").unwrap();
+        assert_eq!(path, vpath("/dst/.duet-partial-789-b"));
     }
 
     #[test]
