@@ -171,6 +171,23 @@ impl NameField {
     /// The field, as wide as its parent, with [`Self::refusal`] under it.
     pub fn element(&self, cx: &App) -> impl IntoElement + use<> {
         let error = TokenPalette::current(cx).color.error;
+        div()
+            .w_full()
+            .child(self.plain_element())
+            .when_some(self.refusal(), |this, why| {
+                this.child(
+                    div()
+                        .px_1()
+                        .text_size(px(10.))
+                        .text_color(error)
+                        .whitespace_normal()
+                        .child(why),
+                )
+            })
+    }
+
+    /// The field alone, where [`Self::refusal`] is shown elsewhere.
+    pub fn plain_element(&self) -> impl IntoElement + use<> {
         let copy = |cut: bool| {
             let (state, codes) = (self.state.clone(), self.codes.clone());
             move |window: &mut Window, cx: &mut App| {
@@ -192,16 +209,6 @@ impl NameField {
                 paste_into(&state, &codes, &refused, window, cx);
             })
             .child(Input::new(&self.state))
-            .when_some(self.refusal(), |this, why| {
-                this.child(
-                    div()
-                        .px_1()
-                        .text_size(px(10.))
-                        .text_color(error)
-                        .whitespace_normal()
-                        .child(why),
-                )
-            })
     }
 }
 

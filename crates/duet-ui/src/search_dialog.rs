@@ -34,7 +34,9 @@
 //! | Alt+H | include hidden entries |
 //! | Alt+Y | follow symlinks |
 //! | Alt+M | stay on one filesystem |
+//! | Alt+A | search archives too (TC's "Search archives", with a letter of Duet's own; see below) |
 //! | Alt+L | feed the results to the panel (TC's "Feed to listbox", same accelerator) |
+//! | Alt+S | the archives that were not searched, instead of the results, and back |
 //!
 //! None of these chords is claimed by the text input's own key context
 //! (`gpui-component`'s `InputState` binds only Alt+arrows/Backspace/
@@ -51,9 +53,25 @@
 //! propagates, the way `conflict_dialog` does it. In the list,
 //! Up/Down/PageUp/PageDown/Home/End move, and Enter goes to the result:
 //! the dialog closes and the panel opens the result's folder with the
-//! cursor on it (TC's "Go to file"). When a search finishes with results
+//! cursor on it (TC's "Go to file"). F3 views it: the viewer covers the
+//! dialog, which is there again when it closes. When a search finishes with results
 //! while the focus is still in a field, the focus moves to the list, as
 //! in TC.
+//!
+//! # Archives
+//!
+//! With Alt+A (off by default) the files Enter opens as folders are searched
+//! like folders, archives in them included, under the limits in
+//! `settings.toml` (`Archives::for_search`). A line says what that costs.
+//!
+//! A result in an archive has a path to show, `/home/u/a.zip/docs/x`, that
+//! names no file, or worse, another one. What acts on a result goes by its
+//! [`target`]: Enter goes there through the panel's own opening of archives,
+//! F3 opens the archive for the viewer ([`Viewing`]; Esc gives that up), and
+//! feeding the panel leaves it out and says so.
+//!
+//! Archives that were not searched, or only in part, are counted beside the
+//! status line; Alt+S lists them with the reason.
 //!
 //! # Streaming
 //!
@@ -76,6 +94,8 @@
 //! listing supports the whole selection and operation model -- F5/F6/F8,
 //! Enter, F3, Ctrl+Q, the clipboard -- with no second code path.
 //!
+//! A long list is named and sorted off the UI thread first; Esc gives up.
+//!
 //! # What persists
 //!
 //! The fields (except *Search in*, which always starts at the panel's
@@ -83,15 +103,19 @@
 //! session ([`SearchMemory`]), so refining a search is one Alt+F7 away.
 //! The results do not, as in TC.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use duet_index::{DirectoryModel, SortOptions};
 use duet_search::{
     ContentEncodings, ContentSpec, KindFilter, SearchEvent, SearchHandle, SearchHit,
-    SearchProgress, SearchSink, SearchSpec, parse_roots, parse_size, parse_time, relative_name,
+    SearchProgress, SearchSink, SearchSpec, SkippedArchive, parse_roots, parse_size, parse_time,
+    relative_name,
 };
-use duet_types::EntryKind;
+use duet_types::{EntryKind, ErrorKind, VPath};
+use duet_vfs::mount::{CacheDirProblem, CacheDirRefused};
 use duet_widgets::input::{Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
@@ -102,9 +126,12 @@ use gpui::{
     WeakEntity, Window, actions, div, px, uniform_list,
 };
 
+use crate::archives::{Archives, OpenError, OpenTicket};
 use crate::dialog_job::focus_at_end;
-use crate::file_table::{write_date, write_size};
-use crate::workspace::Workspace;
+use crate::file_table::{fed_model, write_date, write_size};
+use crate::location::{PanelLocation, escape_for_display};
+use crate::viewer::ViewPlace;
+use crate::workspace::{NoticeLevel, Workspace};
 
 actions!(
     duet_search_dialog,
@@ -120,6 +147,8 @@ actions!(
         SearchToggleHidden,
         SearchToggleSymlinks,
         SearchToggleOneFilesystem,
+        SearchToggleArchives,
+        SearchToggleSkipped,
         SearchFeedToPanel,
         SearchResultsUp,
         SearchResultsDown,
@@ -128,6 +157,7 @@ actions!(
         SearchResultsHome,
         SearchResultsEnd,
         SearchResultsOpen,
+        SearchResultsView,
         SearchResultsEscape,
         SearchFocusNext,
         SearchFocusPrev,
@@ -138,7 +168,14 @@ actions!(
 /// workspace sizes the dialog to the window), but never less than this
 /// many rows.
 const MIN_RESULT_ROWS: f32 = 3.0;
+/// In a window lower than this the dialog's lines are closer together.
+const LOW_WINDOW: f32 = 640.;
 const ROW_HEIGHT: f32 = 20.0;
+/// The list for a panel is made at once from no more results than this, and
+/// off the UI thread from more.
+const FEED_AT_ONCE: usize = 2_000;
+/// How often the progress of an archive being opened is shown.
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
 /// Registers the dialog's chords -- see the module doc comment's table.
 /// Called once from `workspace::run`.
@@ -157,6 +194,8 @@ pub(crate) fn bind_search_dialog_keys(cx: &mut App) {
         KeyBinding::new("alt-h", SearchToggleHidden, DIALOG),
         KeyBinding::new("alt-y", SearchToggleSymlinks, DIALOG),
         KeyBinding::new("alt-m", SearchToggleOneFilesystem, DIALOG),
+        KeyBinding::new("alt-a", SearchToggleArchives, DIALOG),
+        KeyBinding::new("alt-s", SearchToggleSkipped, DIALOG),
         KeyBinding::new("alt-l", SearchFeedToPanel, DIALOG),
         KeyBinding::new("up", SearchResultsUp, LIST),
         KeyBinding::new("down", SearchResultsDown, LIST),
@@ -165,6 +204,7 @@ pub(crate) fn bind_search_dialog_keys(cx: &mut App) {
         KeyBinding::new("home", SearchResultsHome, LIST),
         KeyBinding::new("end", SearchResultsEnd, LIST),
         KeyBinding::new("enter", SearchResultsOpen, LIST),
+        KeyBinding::new("f3", SearchResultsView, LIST),
         KeyBinding::new("escape", SearchResultsEscape, LIST),
         KeyBinding::new("tab", SearchFocusNext, LIST),
         KeyBinding::new("shift-tab", SearchFocusPrev, LIST),
@@ -185,6 +225,7 @@ pub(crate) struct SearchOptions {
     pub(crate) include_hidden: bool,
     pub(crate) follow_symlinks: bool,
     pub(crate) one_filesystem: bool,
+    pub(crate) in_archives: bool,
 }
 
 impl Default for SearchOptions {
@@ -203,6 +244,7 @@ impl Default for SearchOptions {
             include_hidden: true,
             follow_symlinks: false,
             one_filesystem: false,
+            in_archives: false,
         }
     }
 }
@@ -261,6 +303,14 @@ pub(crate) fn build_spec(
     if roots.is_empty() {
         return Err("Enter a folder to search in.".to_string());
     }
+    // It would be found only by chance (`duet_search::content`).
+    if fields.content.contains('\n') {
+        return Err(
+            "Files are searched line by line: the text to find can\u{2019}t have a line break \
+             in it."
+                .to_string(),
+        );
+    }
     let content = (!fields.content.is_empty()).then(|| ContentSpec {
         text: fields.content.clone(),
         regex: options.text_regex,
@@ -296,12 +346,12 @@ pub(crate) fn build_spec(
 }
 
 /// How a fed listing describes itself in the panel header and tab:
-/// `*.rs`, `/^img_\d+/`, `*.rs containing "todo"`.
+/// `*.rs`, `/^img_\d+/`, `*.rs containing "todo"`. Ready to show.
 pub(crate) fn listing_label(spec: &SearchSpec) -> String {
     let mut label = if spec.name_regex {
-        format!("/{}/", spec.name)
+        format!("/{}/", escape_for_display(&spec.name))
     } else {
-        spec.name.clone()
+        escape_for_display(&spec.name).into_owned()
     };
     if let Some(content) = &spec.content {
         let verb = if content.not_containing {
@@ -309,9 +359,117 @@ pub(crate) fn listing_label(spec: &SearchSpec) -> String {
         } else {
             "containing"
         };
-        label.push_str(&format!(" {verb} \u{201c}{}\u{201d}", content.text));
+        let text = escape_for_display(&content.text);
+        label.push_str(&format!(" {verb} \u{201c}{text}\u{201d}"));
     }
     label
+}
+
+/// [`listing_label`] for a panel fed with what a search found on disk:
+/// `found` results, less the `left_out` ones in archives. It has no other
+/// place to say that there are `more`. That comes first: a panel's header
+/// and a tab cut the end off.
+fn fed_label(label: &str, more: bool, found: usize, left_out: usize) -> String {
+    let (found, left) = (group_digits(found as u64), group_digits(left_out as u64));
+    match (more, left_out) {
+        (false, 0) => label.to_string(),
+        (true, 0) => format!("first {found} of {label}"),
+        (false, _) => format!("without {left} in archives: {label}"),
+        (true, _) => format!("first {found}, without {left} in archives: {label}"),
+    }
+}
+
+/// The notice for a panel fed without `count` results.
+fn left_out_text(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some(
+            "1 result is in an archive and was left out: a panel can\u{2019}t list results from \
+             archives yet."
+                .to_string(),
+        ),
+        n => Some(format!(
+            "{} results are in archives and were left out: a panel can\u{2019}t list results from \
+             archives yet.",
+            group_digits(n as u64)
+        )),
+    }
+}
+
+/// The list for a panel: the results on disk, named relative to `root`.
+fn model_of(results: &[SearchHit], root: &Path, sort: SortOptions) -> DirectoryModel {
+    let on_disk = results
+        .iter()
+        .filter_map(|hit| Some((relative_name(root, hit.on_disk()?), &hit.metadata)));
+    fed_model(on_disk, sort)
+}
+
+/// Where a result is: what acts on it goes by this, never by the path shown.
+fn target(hit: &SearchHit) -> PanelLocation {
+    place_of(hit.in_archive(), &hit.shown())
+}
+
+fn place_of(in_archive: Option<&VPath>, shown: &Path) -> PanelLocation {
+    match in_archive {
+        Some(at) => PanelLocation::Virtual(at.clone()),
+        None => PanelLocation::Local(shown.to_path_buf()),
+    }
+}
+
+/// What searching archives costs: `(the line, whether it warns)`.
+fn cost_text(by_content: bool) -> (&'static str, bool) {
+    if by_content {
+        (
+            "Archives: every file in them is unpacked and read, which can take much longer.",
+            true,
+        )
+    } else {
+        (
+            "Archives: only their lists of files are read (a compressed .tar is unpacked for \
+             that too).",
+            false,
+        )
+    }
+}
+
+/// Why an archive was not searched, or not all of it.
+fn skipped_text(archive: &SkippedArchive) -> String {
+    if let Some(refused) = &archive.cache_dir {
+        return cache_dir_text(refused, archive.partly);
+    }
+    let text = match (archive.reason, archive.partly) {
+        (ErrorKind::NeedsPassword | ErrorKind::BadPassword, false) => {
+            "Not searched: it is password-protected."
+        }
+        (ErrorKind::NeedsPassword | ErrorKind::BadPassword, true) => {
+            "Searched in part: files in it are password-protected."
+        }
+        (ErrorKind::Memory, false) => "Not searched: it takes more memory than a search may use.",
+        (ErrorKind::Memory, true) => {
+            "Searched in part: the rest takes more memory than a search may use."
+        }
+        (ErrorKind::Space, false) => {
+            "Not searched: there isn\u{2019}t enough free disk space for its temporary copy."
+        }
+        (ErrorKind::Space, true) => {
+            "Searched in part: there isn\u{2019}t enough free disk space for temporary copies."
+        }
+        (ErrorKind::Permission, false) => {
+            "Not searched: you don\u{2019}t have permission to read it."
+        }
+        (ErrorKind::Permission, true) => {
+            "Searched in part: you don\u{2019}t have permission to read all of it."
+        }
+        (ErrorKind::Retryable, false) => "Not searched: it changed meanwhile.",
+        (ErrorKind::Retryable, true) => "Searched in part: it changed meanwhile.",
+        (_, false) => {
+            return format!("Not searched: {}", escape_for_display(&archive.message));
+        }
+        (_, true) => {
+            return format!("Searched in part: {}", escape_for_display(&archive.message));
+        }
+    };
+    text.to_string()
 }
 
 /// The folder results are named relative to: the root itself, or the
@@ -338,6 +496,52 @@ enum Phase {
     Done { elapsed: Duration, cancelled: bool },
 }
 
+/// An archive being opened to view a result in it (F3). Dropping it cancels.
+struct Viewing {
+    /// The archive's name, ready to show.
+    name: String,
+    at: VPath,
+    ticket: OpenTicket,
+    task: tokio::task::AbortHandle,
+}
+
+impl Drop for Viewing {
+    fn drop(&mut self) {
+        self.ticket.cancel();
+        self.task.abort();
+    }
+}
+
+/// The same when the fault is not the archive's but that of the folder for
+/// Duet's temporary copies.
+fn cache_dir_text(refused: &CacheDirRefused, partly: bool) -> String {
+    let dir = refused.dir.to_string_lossy();
+    let dir = escape_for_display(&dir);
+    let why = match refused.problem {
+        CacheDirProblem::OthersCanChangeIt => format!(
+            "Duet keeps its temporary copies in \u{201c}{dir}\u{201d}, and other users can change \
+             that folder. Take their write permission away and search again."
+        ),
+        CacheDirProblem::BelongsToAnotherUser => format!(
+            "Duet keeps its temporary copies in \u{201c}{dir}\u{201d}, and that folder belongs to \
+             another user."
+        ),
+        CacheDirProblem::NotAFolder => format!(
+            "Duet keeps its temporary copies in \u{201c}{dir}\u{201d}, and that is a link or a \
+             file, not a folder."
+        ),
+        CacheDirProblem::NoAccess => format!(
+            "Duet keeps its temporary copies in \u{201c}{dir}\u{201d}, and you don\u{2019}t have \
+             permission to use that folder."
+        ),
+    };
+    if partly {
+        format!("Searched in part: {why}")
+    } else {
+        format!("Not searched: {why}")
+    }
+}
+
 /// Which of the dialog's focus stops has the focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
@@ -354,13 +558,38 @@ pub(crate) struct SearchDialogState {
     options: SearchOptions,
     /// The panel's folder: what relative *Search in* entries mean.
     base: PathBuf,
-    results: Vec<SearchHit>,
+    /// Shared with [`Self::feeding`], and let go of off the UI thread.
+    results: Arc<Vec<SearchHit>>,
+    /// How many of [`Self::results`] are in archives.
+    in_archives: usize,
+    /// The archives not searched, or not all of them; the first thousand.
+    skipped: Vec<SkippedArchive>,
+    /// Alt+S: [`Self::skipped`] is listed instead of [`Self::results`].
+    lists_skipped: bool,
+    /// Some of an archive in [`Self::skipped`] was searched.
+    any_partly: bool,
+    /// The search shown went into archives.
+    searched_archives: bool,
+    skipped_cursor: usize,
+    skipped_scroll: UniformListScrollHandle,
+    viewing: Option<Viewing>,
+    /// The list for the panel is being made (Alt+L). Dropping it gives up.
+    feeding: Option<gpui::Task<()>>,
+    /// Bumped per [`Self::viewing`].
+    viewing_seq: u64,
+    /// The core's, for reading archives.
+    runtime: tokio::runtime::Handle,
+    /// What a search may find at most, instead of the default.
+    #[cfg(test)]
+    pub(crate) limits: Option<duet_search::walk::HitLimits>,
     /// What [`Self::results`] are named relative to, for this search.
     results_root: PathBuf,
     /// The search the results came from, for the fed listing's label.
     results_label: String,
     cursor: usize,
     results_focus: FocusHandle,
+    /// The fields, in a window too low for all of the dialog.
+    form_scroll: gpui::ScrollHandle,
     scroll: UniformListScrollHandle,
     phase: Phase,
     progress: SearchProgress,
@@ -368,6 +597,11 @@ pub(crate) struct SearchDialogState {
     first_error: Option<String>,
     /// What is wrong with the fields, shown until the next start.
     form_error: Option<String>,
+    /// [`Self::form_error`] is an answer, not an error.
+    is_hint: bool,
+    /// Whether a field's refusal of a text and [`Self::form_error`] were
+    /// drawn the last time.
+    drawn_below: (bool, bool),
     handle: Option<SearchHandle>,
     /// Bumped per search; events from an older one are dropped.
     generation: u64,
@@ -386,6 +620,7 @@ impl SearchDialogState {
     pub(crate) fn new(
         memory: SearchMemory,
         base: PathBuf,
+        runtime: tokio::runtime::Handle,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -426,16 +661,32 @@ impl SearchDialogState {
             inputs,
             options: memory.options,
             base,
-            results: Vec::new(),
+            results: Arc::default(),
+            in_archives: 0,
+            skipped: Vec::new(),
+            lists_skipped: false,
+            any_partly: false,
+            searched_archives: false,
+            skipped_cursor: 0,
+            skipped_scroll: UniformListScrollHandle::new(),
+            viewing: None,
+            feeding: None,
+            viewing_seq: 0,
+            runtime,
+            #[cfg(test)]
+            limits: None,
             results_root: PathBuf::new(),
             results_label: String::new(),
             cursor: 0,
             results_focus: cx.focus_handle(),
+            form_scroll: gpui::ScrollHandle::new(),
             scroll: UniformListScrollHandle::new(),
             phase: Phase::Idle,
             progress: SearchProgress::default(),
             first_error: None,
             form_error: None,
+            is_hint: false,
+            drawn_below: (false, false),
             handle: None,
             generation: 0,
             started: None,
@@ -477,6 +728,13 @@ impl SearchDialogState {
         &self.results
     }
 
+    /// Test-only: as if a search below `root` had found `results`.
+    #[cfg(test)]
+    pub(crate) fn set_results(&mut self, root: &Path, results: Vec<SearchHit>) {
+        self.results_root = root.to_path_buf();
+        self.results = Arc::new(results);
+    }
+
     /// Test-only: puts the focus back in the name field, where Enter
     /// starts a search (a finished search leaves it in the list).
     #[cfg(test)]
@@ -487,6 +745,11 @@ impl SearchDialogState {
     #[cfg(test)]
     pub(crate) fn form_error(&self) -> Option<&str> {
         self.form_error.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refusal(&self) -> Option<SharedString> {
+        self.inputs.iter().find_map(NameField::refusal)
     }
 
     #[cfg(test)]
@@ -509,8 +772,11 @@ impl SearchDialogState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let InputEvent::PressEnter { .. } = event {
-            self.start(window, cx);
+        match event {
+            InputEvent::PressEnter { .. } => self.start(window, cx),
+            // What searching archives costs depends on the text field.
+            InputEvent::Change if self.options.in_archives => cx.notify(),
+            _ => {}
         }
     }
 
@@ -528,22 +794,49 @@ impl SearchDialogState {
             home.as_deref(),
             now,
         )
-        .and_then(|spec| spec.compile().map(|c| (spec, c)).map_err(|e| e.to_string()));
-        let (spec, compiled) = match spec {
+        .and_then(|spec| spec.compile().map(|c| (spec, c)).map_err(|e| e.to_string()))
+        // It may have what was typed in it.
+        .map_err(|message| escape_for_display(&message).into_owned());
+        let with_archives = spec.and_then(|(spec, compiled)| {
+            if !self.options.in_archives {
+                return Ok((spec, compiled));
+            }
+            let archives = Archives::current(&self.runtime, cx)
+                .for_search(self.runtime.clone())
+                .map_err(|err| {
+                    let why = escape_for_display(err.message()).into_owned();
+                    format!("Archives can\u{2019}t be searched: {why}")
+                })?;
+            Ok((spec, compiled.in_archives(archives)))
+        });
+        let (spec, compiled) = match with_archives {
             Ok(pair) => pair,
             Err(message) => {
-                self.form_error = Some(message);
-                cx.notify();
+                self.say(message, cx);
                 return;
             }
         };
 
-        self.handle = None; // cancels a running search
+        #[cfg(test)]
+        let compiled = match self.limits {
+            Some(limits) => compiled.with_limits(limits),
+            None => compiled,
+        };
+
+        // Cancels a running search, without waiting for it.
+        self.handle = None;
+        self.viewing = None;
+        self.feeding = None;
         self.generation += 1;
         let generation = self.generation;
         self.form_error = None;
         self.first_error = None;
-        self.results.clear();
+        self.free_lists();
+        self.in_archives = 0;
+        self.lists_skipped = false;
+        self.any_partly = false;
+        self.searched_archives = self.options.in_archives;
+        self.skipped_cursor = 0;
         self.results_root = common_root(&spec.roots);
         self.results_label = listing_label(&spec);
         self.cursor = 0;
@@ -587,12 +880,23 @@ impl SearchDialogState {
         }
         for event in events {
             match event {
-                SearchEvent::Hits(hits) => self.results.extend(hits),
+                SearchEvent::Hits(hits) => {
+                    let in_archives = hits.iter().filter(|hit| hit.in_archive().is_some());
+                    self.in_archives += in_archives.count();
+                    Arc::make_mut(&mut self.results).extend(hits);
+                }
                 SearchEvent::Progress(progress) => self.progress = progress,
                 SearchEvent::Error { path, message } => {
                     if self.first_error.is_none() {
-                        self.first_error = Some(format!("{}: {message}", path.display()));
+                        let path = path.to_string_lossy();
+                        let message = escape_for_display(&message);
+                        self.first_error =
+                            Some(format!("{}: {message}", escape_for_display(&path)));
                     }
+                }
+                SearchEvent::ArchiveSkipped(archive) => {
+                    self.any_partly |= archive.partly;
+                    self.skipped.push(archive);
                 }
                 SearchEvent::Finished {
                     progress,
@@ -612,8 +916,17 @@ impl SearchDialogState {
         true
     }
 
-    /// Escape: stops a running search, or closes the dialog.
+    /// Escape, one step at a time: gives up what F3 or Alt+L is at, goes
+    /// back to the results, stops a running search, closes the dialog.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.viewing.take().is_some() || self.feeding.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.lists_skipped {
+            self.toggle_skipped(window, cx);
+            return;
+        }
         if self.is_running() {
             self.stop(cx);
             return;
@@ -623,6 +936,17 @@ impl SearchDialogState {
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_search_dialog(memory, window, cx);
         });
+    }
+
+    /// Empties the lists. A million results take a tenth of a second to
+    /// free: not on the UI thread.
+    fn free_lists(&mut self) {
+        let results = std::mem::take(&mut self.results);
+        let skipped = std::mem::take(&mut self.skipped);
+        if !results.is_empty() || !skipped.is_empty() {
+            self.runtime
+                .spawn_blocking(move || drop((results, skipped)));
+        }
     }
 
     /// Cancels the running search; what has been found stays listed.
@@ -645,54 +969,330 @@ impl SearchDialogState {
     /// Alt+L: hands the results to the panel. See the module doc comment.
     pub(crate) fn feed_to_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.results.is_empty() {
-            self.form_error = Some("Nothing to feed to the panel yet.".to_string());
-            cx.notify();
+            self.say("Nothing to feed to the panel yet.".to_string(), cx);
+            return;
+        }
+        if self.feeding.is_some() {
+            return; // The key held down.
+        }
+        // (What is in an archive comes with T-6.1.11, step 3.)
+        let left_out = self.in_archives;
+        if left_out == self.results.len() {
+            let message = "All the results are in archives, and a panel can\u{2019}t list results \
+                           from archives yet. Enter on a result goes to it.";
+            self.say(message.to_string(), cx);
             return;
         }
         self.stop(cx);
-        let root = self.results_root.clone();
-        let entries: Vec<(String, duet_types::Metadata)> = self
-            .results
-            .iter()
-            .map(|hit| (relative_name(&root, &hit.path), hit.metadata.clone()))
-            .collect();
-        let label = self.results_label.clone();
+        self.viewing = None;
+        let Ok(sort) = self
+            .workspace
+            .read_with(cx, |workspace, cx| workspace.search_target_sort(cx))
+        else {
+            return;
+        };
+        if self.results.len() <= FEED_AT_ONCE {
+            let model = model_of(&self.results, &self.results_root, sort);
+            self.feed(model, window, cx);
+            return;
+        }
+        let (results, root) = (self.results.clone(), self.results_root.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        #[cfg(test)]
+        let runtime = self.runtime.clone();
+        self.runtime.spawn_blocking(move || {
+            #[cfg(test)]
+            runtime.block_on(crate::file_table::listing_gate::pass(&root));
+            // Given up, it is freed here.
+            let _ = tx.send(model_of(&results, &root, sort));
+        });
+        self.feeding = Some(cx.spawn_in(window, async move |this, cx| {
+            let Ok(model) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(task) = this.feeding.take() {
+                    task.detach(); // This one.
+                }
+                this.feed(model, window, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Closes the dialog and has the panel show `model`, unless something
+    /// came up over the dialog meanwhile.
+    fn feed(&mut self, model: DirectoryModel, window: &mut Window, cx: &mut Context<Self>) {
+        let on_top = self
+            .workspace
+            .read_with(cx, |workspace, _| workspace.search_dialog_is_on_top());
+        if !on_top.unwrap_or(false) {
+            let message = "The results were not given to the panel, because another dialog opened \
+                           first. Alt+L tries again.";
+            self.hint(message.to_string(), cx);
+            return;
+        }
+        let (root, left_out) = (self.results_root.clone(), self.in_archives);
+        let found = self.results.len();
+        let label = fed_label(&self.results_label, self.progress.more, found, left_out);
         let memory = self.memory(cx);
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
-            workspace.feed_search_results(memory, root, label, entries, window, cx);
+            workspace.feed_search_results(memory, root, label, model, window, cx);
+            if let Some(message) = left_out_text(left_out) {
+                workspace.push_pending_notice(NoticeLevel::Warning, message, cx);
+            }
         });
+    }
+
+    /// Where the entry under the list's cursor is, and whether it is a folder.
+    fn cursor_target(&self) -> Option<(PanelLocation, bool)> {
+        if self.lists_skipped {
+            let archive = self.skipped.get(self.skipped_cursor)?;
+            let place = place_of(archive.in_archive.as_ref(), &archive.path);
+            return Some((place, false));
+        }
+        let hit = self.results.get(self.cursor)?;
+        Some((target(hit), hit.metadata.kind == EntryKind::Directory))
     }
 
     /// Enter on a result: the panel goes to it. See the module doc comment.
     fn open_cursor_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(hit) = self.results.get(self.cursor) else {
+        let Some((found, _)) = self.cursor_target() else {
             return;
         };
-        let path = hit.path.clone();
+        self.viewing = None;
+        self.feeding = None;
         self.stop(cx);
         let memory = self.memory(cx);
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
-            workspace.go_to_search_result(memory, path, window, cx);
+            workspace.go_to_search_result(memory, &found, window, cx);
         });
     }
 
-    fn move_cursor(&mut self, delta: i64, cx: &mut Context<Self>) {
-        if self.results.is_empty() {
+    /// F3 on a result: the viewer shows it, for one in an archive once that
+    /// is open. A search goes on meanwhile; a list being made for the panel
+    /// is given up, as by Enter.
+    fn view_cursor_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((found, is_folder)) = self.cursor_target() else {
+            return;
+        };
+        let (Some(folder), Some(name)) = (found.parent(), found.file_name()) else {
+            return;
+        };
+        self.form_error = None;
+        if is_folder {
+            self.hint(folder_text(&name), cx);
             return;
         }
-        let last = self.results.len() as i64 - 1;
-        self.cursor = (self.cursor as i64 + delta).clamp(0, last) as usize;
-        self.scroll
-            .scroll_to_item(self.cursor, ScrollStrategy::Center);
+        match &found {
+            PanelLocation::Local(path) if path.to_str().is_none() => {
+                let name = escape_for_display(&name);
+                let message = format!(
+                    "The name of \u{201c}{name}\u{201d} is not valid text (UTF-8), so Duet \
+                     can\u{2019}t view it."
+                );
+                self.say(message, cx);
+            }
+            PanelLocation::Local(_) => {
+                self.viewing = None;
+                self.feeding = None;
+                cx.notify();
+                let place = ViewPlace {
+                    location: folder,
+                    archive: None,
+                };
+                self.show_viewer(place, name.into_owned(), window, cx);
+            }
+            PanelLocation::Virtual(at) => {
+                self.feeding = None;
+                cx.notify();
+                self.view_in_archive(at.clone(), folder, name.into_owned(), window, cx);
+            }
+        }
+    }
+
+    fn show_viewer(
+        &mut self,
+        place: ViewPlace,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let message = format!(
+            "\u{201c}{}\u{201d} was not shown, because another dialog opened first. F3 tries again.",
+            escape_for_display(&name)
+        );
+        let shown = self.workspace.clone().update(cx, |workspace, cx| {
+            workspace.view_search_result(place, name, window, cx)
+        });
+        if !shown.unwrap_or(false) {
+            self.hint(message, cx);
+        }
+    }
+
+    fn say(&mut self, message: String, cx: &mut Context<Self>) {
+        self.form_error = Some(message);
+        self.is_hint = false;
+        cx.notify();
+    }
+
+    /// Answers a key that has nothing to do here; no error.
+    fn hint(&mut self, message: String, cx: &mut Context<Self>) {
+        self.say(message, cx);
+        self.is_hint = true;
+    }
+
+    /// Opens the archive the file `at` is in, through the panels' own table,
+    /// and then the viewer on it. What went wrong is said in the dialog.
+    fn view_in_archive(
+        &mut self,
+        at: VPath,
+        folder: PanelLocation,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.viewing.as_ref().is_some_and(|v| v.at == at) {
+            return; // The key held down.
+        }
+        let archive = at
+            .mount()
+            .parent()
+            .and_then(|file| file.inner().file_name());
+        let archive = archive.unwrap_or_default().to_string();
+        let archives = Archives::current(&self.runtime, cx);
+        let ticket = OpenTicket::default();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        #[cfg(test)]
+        let gate = crate::location::container_on_disk(&at)
+            .map(|file| crate::file_table::listing_gate::opening(&file));
+        let task = self.runtime.spawn({
+            let (at, ticket) = (at.clone(), ticket.clone());
+            async move {
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    crate::file_table::listing_gate::pass(&gate).await;
+                }
+                let looked = async {
+                    let lease = archives.mount(at.mount(), &ticket).await?;
+                    let kind = match lease.fs().stat(&at, false).await {
+                        Ok(metadata) => Some(metadata.kind),
+                        Err(err) if err.kind() == ErrorKind::NotFound => None,
+                        Err(err) => return Err(err.into()),
+                    };
+                    Ok::<_, OpenError>((lease, kind))
+                };
+                let _ = tx.send(looked.await);
+            }
+        });
+        self.viewing_seq += 1;
+        let seq = self.viewing_seq;
+        self.viewing = Some(Viewing {
+            name: escape_for_display(&archive).into_owned(),
+            at,
+            ticket,
+            task: task.abort_handle(),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PROGRESS_EVERY).await;
+                let running = this.update(cx, |this, cx| {
+                    cx.notify();
+                    this.viewing.is_some() && this.viewing_seq == seq
+                });
+                if !running.unwrap_or(false) {
+                    return;
+                }
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = rx.await.unwrap_or(Err(OpenError::Cancelled));
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.viewing_seq != seq || this.viewing.take().is_none() {
+                    return; // Given up.
+                }
+                cx.notify();
+                match result {
+                    Ok((_, Some(EntryKind::Directory))) => this.hint(folder_text(&name), cx),
+                    Ok((lease, Some(_))) => {
+                        let place = ViewPlace {
+                            location: folder,
+                            archive: Some((lease, this.runtime.clone())),
+                        };
+                        this.show_viewer(place, name, window, cx);
+                    }
+                    Ok((_, None)) => {
+                        let (name, archive) =
+                            (escape_for_display(&name), escape_for_display(&archive));
+                        let message = format!(
+                            "\u{201c}{name}\u{201d} is no longer in \u{201c}{archive}\u{201d}."
+                        );
+                        this.say(message, cx);
+                    }
+                    Err(err) => {
+                        if let Some(message) = err.message(&archive) {
+                            this.say(message, cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Alt+S: lists the archives that were not searched, or the results
+    /// again.
+    fn toggle_skipped(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.lists_skipped && self.skipped.is_empty() {
+            let message = match (self.searched_archives, self.options.in_archives) {
+                (true, _) => "No archive was skipped or searched only in part.",
+                (false, false) => {
+                    "Archives were not searched. Turn on Search archives (Alt+A) and search again."
+                }
+                (false, true) => {
+                    "Archives were not searched yet. Enter in a field starts a search that \
+                     includes them."
+                }
+            };
+            self.hint(message.to_string(), cx);
+            return;
+        }
+        self.lists_skipped = !self.lists_skipped;
+        self.form_error = None;
+        self.focus_stop(Stop::Results, window, cx);
+    }
+
+    fn move_cursor(&mut self, delta: i64, cx: &mut Context<Self>) {
+        let (count, cursor, scroll) = if self.lists_skipped {
+            let count = self.skipped.len();
+            (count, &mut self.skipped_cursor, &self.skipped_scroll)
+        } else {
+            (self.results.len(), &mut self.cursor, &self.scroll)
+        };
+        if count == 0 {
+            return;
+        }
+        let last = count as i64 - 1;
+        *cursor = (*cursor as i64 + delta).clamp(0, last) as usize;
+        scroll.scroll_to_item(*cursor, ScrollStrategy::Center);
+        // It was about the entry the cursor was on.
+        self.form_error = None;
         cx.notify();
     }
 
     /// What PageUp/PageDown move by: one row short of what the result
     /// list showed when it was last laid out.
     fn page_rows(&self) -> i64 {
-        let height = self.scroll.0.borrow().base_handle.bounds().size.height;
+        let scroll = if self.lists_skipped {
+            &self.skipped_scroll
+        } else {
+            &self.scroll
+        };
+        let height = scroll.0.borrow().base_handle.bounds().size.height;
         ((height / px(ROW_HEIGHT)) as i64 - 1).max(1)
     }
 
@@ -706,9 +1306,16 @@ impl SearchDialogState {
             .map(Stop::Field)
     }
 
+    fn scroll_to_field(&self, ix: usize) {
+        // Its place among the children of the form.
+        let item = [1, 3, 4].get(ix).copied().unwrap_or(ix + 3);
+        self.form_scroll.scroll_to_item(item);
+    }
+
     fn focus_stop(&mut self, stop: Stop, window: &mut Window, cx: &mut Context<Self>) {
         match stop {
             Stop::Field(ix) => {
+                self.scroll_to_field(ix);
                 self.inputs[ix]
                     .state()
                     .update(cx, |state, cx| focus_at_end(state, window, cx));
@@ -743,17 +1350,39 @@ impl SearchDialogState {
         cx.notify();
     }
 
-    fn status_text(&self) -> String {
+    pub(crate) fn status_text(&self) -> String {
+        if self.feeding.is_some() {
+            return "Making the list for the panel\u{2026} (Esc cancels)".to_string();
+        }
+        if let Some(viewing) = &self.viewing {
+            let name = &viewing.name;
+            return match viewing.ticket.percent() {
+                Some(percent) => {
+                    format!("Opening \u{201c}{name}\u{201d}\u{2026} {percent}% (Esc cancels)")
+                }
+                None => format!("Opening \u{201c}{name}\u{201d}\u{2026} (Esc cancels)"),
+            };
+        }
         let p = &self.progress;
-        let found = match self.results.len() {
+        let mut found = match self.results.len() {
+            n if p.more => format!("the first {} found", group_digits(n as u64)),
             1 => "1 found".to_string(),
             n => format!("{} found", group_digits(n as u64)),
         };
-        let scanned = format!(
+        if self.in_archives > 0 {
+            let inside = group_digits(self.in_archives as u64);
+            found.push_str(&format!(" ({inside} in archives)"));
+        }
+        let mut scanned = format!(
             "{} folders, {} entries",
             group_digits(p.dirs),
             group_digits(p.entries)
         );
+        match p.archives {
+            0 => {}
+            1 => scanned.push_str(", 1 archive"),
+            n => scanned.push_str(&format!(", {} archives", group_digits(n))),
+        }
         let read = if p.bytes > 0 {
             let mut bytes = String::new();
             crate::file_table::write_byte_count(&mut bytes, p.bytes);
@@ -769,11 +1398,15 @@ impl SearchDialogState {
         match self.phase {
             Phase::Idle => "Enter starts the search.".to_string(),
             Phase::Running => {
-                let current = p
-                    .current
-                    .as_ref()
-                    .map(|c| format!(" \u{b7} {}", c.display()))
-                    .unwrap_or_default();
+                let mut current = match p.archives_waiting {
+                    0 => String::new(),
+                    1 => " \u{b7} 1 archive to go".to_string(),
+                    n => format!(" \u{b7} {} archives to go", group_digits(n)),
+                };
+                if let Some(at) = p.archive.as_ref().or(p.current.as_ref()) {
+                    let at = at.to_string_lossy();
+                    current.push_str(&format!(" \u{b7} {}", escape_for_display(&at)));
+                }
                 format!("Searching\u{2026} {found} \u{b7} {scanned}{read}{errors}{current}")
             }
             Phase::Done { elapsed, cancelled } => {
@@ -786,21 +1419,55 @@ impl SearchDialogState {
         }
     }
 
-    fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// The word on archives that were not searched; `None` if there are none.
+    pub(crate) fn skipped_line(&self) -> Option<String> {
+        let listed = self.skipped.len() as u64;
+        let all = self.progress.archives_skipped.max(listed);
+        // Of those that are only counted, nobody knows.
+        let none_partly = !self.any_partly && all == listed;
+        Some(match (self.lists_skipped, all) {
+            (_, 0) => return None,
+            (false, 1) if none_partly => "1 archive not searched (Alt+S shows it)".to_string(),
+            (false, n) if none_partly => {
+                format!(
+                    "{} archives not searched (Alt+S lists them)",
+                    group_digits(n)
+                )
+            }
+            (true, _) if none_partly => "Archives not searched (Alt+S: results)".to_string(),
+            (false, 1) => "1 archive not fully searched (Alt+S shows it)".to_string(),
+            (false, n) => format!(
+                "{} archives not fully searched (Alt+S lists them)",
+                group_digits(n)
+            ),
+            (true, n) if n > listed => format!(
+                "The first {} of {} archives not fully searched (Alt+S: results)",
+                group_digits(listed),
+                group_digits(n)
+            ),
+            (true, _) => "Archives not fully searched (Alt+S: results)".to_string(),
+        })
+    }
+
+    /// Why the archive under the cursor of their list was not searched.
+    pub(crate) fn cursor_reason(&self) -> Option<String> {
+        let archive = self.skipped.get(self.skipped_cursor)?;
+        self.lists_skipped.then(|| skipped_text(archive))
+    }
+
+    /// A row of the list, still without its cells.
+    fn blank_row(
+        &self,
+        ix: usize,
+        is_cursor: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let tokens = TokenPalette::current(cx);
-        let hit = &self.results[ix];
-        let mut name = relative_name(&self.results_root, &hit.path);
-        if hit.metadata.kind == EntryKind::Directory {
-            name.push('/');
-        }
-        let mut size = String::new();
-        write_size(&mut size, hit.metadata.kind, hit.metadata.size);
-        let mut date = String::new();
-        write_date(&mut date, hit.metadata.modified.map_or(0, |t| t.secs));
-        let is_cursor = ix == self.cursor;
         let list_focused = self.results_focus_is_focused;
         div()
             .id(("search-result", ix))
+            // As wide as the list, so that the columns line up.
+            .w_full()
             .h(px(ROW_HEIGHT))
             .px_2()
             .flex()
@@ -815,18 +1482,86 @@ impl SearchDialogState {
                 row.bg(tokens.color.selection_bg)
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.cursor = ix;
+                if this.lists_skipped {
+                    this.skipped_cursor = ix;
+                } else {
+                    this.cursor = ix;
+                }
                 window.focus(&this.results_focus);
                 if event.click_count() >= 2 {
                     this.open_cursor_result(window, cx);
                 }
                 cx.notify();
             }))
-            .child(div().flex_1().min_w_0().truncate().child(name))
-            .child(div().w(px(80.)).flex_none().text_right().child(size))
-            .child(div().w(px(110.)).flex_none().child(date))
+    }
+
+    fn render_skipped_row(&self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let archive = &self.skipped[ix];
+        let name = relative_name(&self.results_root, &archive.path);
+        let name = escape_for_display(&name).into_owned();
+        self.blank_row(ix, ix == self.skipped_cursor, cx)
+            .child(one_line(div().flex_1().min_w_0()).child(name))
+            .child(one_line(div().flex_1().min_w_0()).child(skipped_text(archive)))
             .into_any_element()
     }
+
+    fn render_row(&self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let hit = &self.results[ix];
+        let in_archive = hit.in_archive().is_some();
+        // As the panels show names, on disk and in archives.
+        let mut name = relative_name(&self.results_root, &hit.shown());
+        if let Cow::Owned(shown) = escape_for_display(&name) {
+            name = shown;
+        }
+        if hit.metadata.kind == EntryKind::Directory {
+            name.push('/');
+        }
+        let mut size = String::new();
+        write_size(&mut size, hit.metadata.kind, hit.metadata.size);
+        let mut date = String::new();
+        write_date(&mut date, hit.metadata.modified.map_or(0, |t| t.secs));
+        self.blank_row(ix, ix == self.cursor, cx)
+            .child(one_line(div().flex_1().min_w_0()).child(name))
+            // In words, not in colour. A column of its own once there is one.
+            .when(self.in_archives > 0, |row| {
+                row.child(div().w(px(64.)).flex_none().whitespace_nowrap().when(
+                    in_archive,
+                    |cell| {
+                        cell.debug_selector(|| "search-in-archive".into())
+                            .child("in archive")
+                    },
+                ))
+            })
+            .child(
+                div()
+                    .w(px(80.))
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_right()
+                    .child(size),
+            )
+            .child(
+                div()
+                    .debug_selector(move || format!("search-date-{ix}"))
+                    .w(px(110.))
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .child(date),
+            )
+            .into_any_element()
+    }
+}
+
+/// `cell` with its text on one line, cut with an ellipsis. (`truncate` cuts
+/// without one where a flex item is measured before it has its width.)
+fn one_line(cell: gpui::Div) -> gpui::Div {
+    cell.overflow_hidden().text_ellipsis().line_clamp(1)
+}
+
+/// F3 on a folder.
+fn folder_text(name: &str) -> String {
+    let name = escape_for_display(name);
+    format!("F3 views files, and \u{201c}{name}\u{201d} is a folder. Enter goes to it.")
 }
 
 /// `1234567` -> `1,234,567`.
@@ -840,6 +1575,12 @@ fn group_digits(n: u64) -> String {
         out.push(c);
     }
     out
+}
+
+impl Drop for SearchDialogState {
+    fn drop(&mut self) {
+        self.free_lists();
+    }
 }
 
 impl Focusable for SearchDialogState {
@@ -867,8 +1608,9 @@ fn switch(
         .child(SharedString::from(format!("{label}: {value} ({key})")))
 }
 
-fn field_row(label: &'static str, input: &NameField, cx: &App) -> impl IntoElement + use<> {
+fn field_row(label: &'static str, input: &NameField) -> impl IntoElement + use<> {
     div()
+        .w_full()
         .flex()
         .items_center()
         .gap_2()
@@ -879,21 +1621,27 @@ fn field_row(label: &'static str, input: &NameField, cx: &App) -> impl IntoEleme
                 .whitespace_nowrap()
                 .child(label),
         )
-        .child(div().flex_1().child(input.element(cx)))
+        .child(
+            div()
+                .debug_selector(|| label.into())
+                .flex_1()
+                .child(input.plain_element()),
+        )
 }
 
-fn small_field(
-    label: &'static str,
-    input: &NameField,
-    width: f32,
-    cx: &App,
-) -> impl IntoElement + use<> {
+fn small_field(label: &'static str, input: &NameField, width: f32) -> impl IntoElement + use<> {
     div()
+        .flex_none()
         .flex()
         .items_center()
         .gap_1()
         .child(div().flex_none().whitespace_nowrap().child(label))
-        .child(div().w(px(width)).child(input.element(cx)))
+        .child(
+            div()
+                .debug_selector(|| label.into())
+                .w(px(width))
+                .child(input.plain_element()),
+        )
 }
 
 impl Render for SearchDialogState {
@@ -904,103 +1652,133 @@ impl Render for SearchDialogState {
             window.focus(&self.results_focus);
         }
         self.results_focus_is_focused = self.results_focus.is_focused(window);
+        // Below the form, whole: the small fields have no room for it.
+        let refusal = self.inputs.iter().find_map(NameField::refusal);
+        // Such a line takes room from the form, which may have to scroll once
+        // it has its new height.
+        let below = (refusal.is_some(), self.form_error.is_some());
+        if std::mem::replace(&mut self.drawn_below, below) != below {
+            cx.defer_in(window, |this, window, cx| {
+                if let Some(Stop::Field(ix)) = this.current_stop(window, cx) {
+                    this.scroll_to_field(ix);
+                    cx.notify();
+                }
+            });
+        }
         let tokens = TokenPalette::current(cx);
         let o = self.options;
         let muted = tokens.color.statusbar_fg;
         let yes_no = |b: bool| if b { "yes" } else { "no" };
 
-        let name_switches = div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .text_size(px(11.))
-            .text_color(muted)
-            .child(
-                switch(
-                    "search-name-regex",
-                    "Name",
-                    if o.name_regex { "regex" } else { "mask" },
-                    "Alt+E",
-                    o.name_regex,
-                    tokens,
+        let name_switches =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .text_size(px(11.))
+                .text_color(muted)
+                .child(
+                    switch(
+                        "search-name-regex",
+                        "Name",
+                        if o.name_regex { "regex" } else { "mask" },
+                        "Alt+E",
+                        o.name_regex,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle(cx, |o| o.name_regex = !o.name_regex)
+                    })),
                 )
-                .on_click(
-                    cx.listener(|this, _, _, cx| this.toggle(cx, |o| o.name_regex = !o.name_regex)),
-                ),
-            )
-            .child(
-                switch(
-                    "search-case",
-                    "Case",
-                    if o.case_sensitive {
-                        "matched"
-                    } else {
-                        "ignored"
-                    },
-                    "Alt+V",
-                    o.case_sensitive,
-                    tokens,
+                .child(
+                    switch(
+                        "search-case",
+                        "Case",
+                        if o.case_sensitive {
+                            "matched"
+                        } else {
+                            "ignored"
+                        },
+                        "Alt+V",
+                        o.case_sensitive,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle(cx, |o| o.case_sensitive = !o.case_sensitive)
+                    })),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle(cx, |o| o.case_sensitive = !o.case_sensitive)
-                })),
-            )
-            .child(
-                switch(
-                    "search-kind",
-                    "Find",
-                    o.kind.label(),
-                    "Alt+K",
-                    o.kind != KindFilter::Any,
-                    tokens,
+                .child(
+                    switch(
+                        "search-kind",
+                        "Find",
+                        o.kind.label(),
+                        "Alt+K",
+                        o.kind != KindFilter::Any,
+                        tokens,
+                    )
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.toggle(cx, |o| o.kind = o.kind.next())),
+                    ),
                 )
-                .on_click(
-                    cx.listener(|this, _, _, cx| this.toggle(cx, |o| o.kind = o.kind.next())),
-                ),
-            )
-            .child(
-                switch(
-                    "search-hidden",
-                    "Hidden",
-                    if o.include_hidden {
-                        "included"
-                    } else {
-                        "skipped"
-                    },
-                    "Alt+H",
-                    !o.include_hidden,
-                    tokens,
+                .child(
+                    switch(
+                        "search-hidden",
+                        "Hidden",
+                        if o.include_hidden {
+                            "included"
+                        } else {
+                            "skipped"
+                        },
+                        "Alt+H",
+                        !o.include_hidden,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle(cx, |o| o.include_hidden = !o.include_hidden)
+                    })),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle(cx, |o| o.include_hidden = !o.include_hidden)
-                })),
-            )
-            .child(
-                switch(
-                    "search-symlinks",
-                    "Follow symlinks",
-                    yes_no(o.follow_symlinks),
-                    "Alt+Y",
-                    o.follow_symlinks,
-                    tokens,
+                .child(
+                    switch(
+                        "search-symlinks",
+                        "Follow symlinks",
+                        yes_no(o.follow_symlinks),
+                        "Alt+Y",
+                        o.follow_symlinks,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle(cx, |o| o.follow_symlinks = !o.follow_symlinks)
+                    })),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle(cx, |o| o.follow_symlinks = !o.follow_symlinks)
-                })),
-            )
-            .child(
-                switch(
-                    "search-onefs",
-                    "One filesystem",
-                    yes_no(o.one_filesystem),
-                    "Alt+M",
-                    o.one_filesystem,
-                    tokens,
+                .child(
+                    switch(
+                        "search-onefs",
+                        "One filesystem",
+                        yes_no(o.one_filesystem),
+                        "Alt+M",
+                        o.one_filesystem,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle(cx, |o| o.one_filesystem = !o.one_filesystem)
+                    })),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle(cx, |o| o.one_filesystem = !o.one_filesystem)
-                })),
-            );
+                .child(
+                    switch(
+                        "search-archives",
+                        "Search archives",
+                        yes_no(o.in_archives),
+                        "Alt+A",
+                        o.in_archives,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle(cx, |o| o.in_archives = !o.in_archives)
+                    })),
+                );
+        // (Not above the list of what was left out: the room is needed.)
+        let cost = (o.in_archives && !self.lists_skipped)
+            .then(|| cost_text(!self.inputs[2].value(cx).is_empty()));
 
         let text_switches =
             div()
@@ -1075,37 +1853,34 @@ impl Render for SearchDialogState {
                     })),
                 );
 
-        let filters = div()
+        let levels = div()
+            .flex_none()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap_3()
-            .child(small_field("Size from", &self.inputs[3], 80., cx))
-            .child(small_field("to", &self.inputs[4], 80., cx))
-            .child(small_field("Modified after", &self.inputs[5], 150., cx))
-            .child(small_field("before", &self.inputs[6], 150., cx))
+            .gap_1()
+            .child(small_field("Subfolder levels", &self.inputs[7], 44.))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(small_field("Subfolder levels", &self.inputs[7], 44., cx))
-                    .child(
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .text_size(px(11.))
-                            .text_color(muted)
-                            .child("(empty: all, 0: none)"),
-                    ),
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_size(px(11.))
+                    .text_color(muted)
+                    .child("(empty: all, 0: none)"),
             );
 
-        let count = self.results.len();
+        let is_low = window.viewport_size().height < px(LOW_WINDOW);
+        let lists_skipped = self.lists_skipped;
+        let (count, scroll) = if lists_skipped {
+            (self.skipped.len(), &self.skipped_scroll)
+        } else {
+            (self.results.len(), &self.scroll)
+        };
         let results = div()
             .id("search-results")
             .key_context("SearchResults")
             .track_focus(&self.results_focus)
             .flex_1()
+            .debug_selector(|| "search-results".into())
             .min_h(px(ROW_HEIGHT * MIN_RESULT_ROWS + 2.))
             .border_1()
             .border_color(if self.results_focus_is_focused {
@@ -1126,14 +1901,25 @@ impl Render for SearchDialogState {
                     .into_any_element()
             } else {
                 uniform_list(
-                    "search-results-list",
+                    if lists_skipped {
+                        "search-skipped-list"
+                    } else {
+                        "search-results-list"
+                    },
                     count,
-                    cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
-                        range.map(|ix| this.render_row(ix, cx)).collect::<Vec<_>>()
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        let row = |ix| {
+                            if lists_skipped {
+                                this.render_skipped_row(ix, cx)
+                            } else {
+                                this.render_row(ix, cx)
+                            }
+                        };
+                        range.map(row).collect::<Vec<_>>()
                     }),
                 )
                 .size_full()
-                .track_scroll(self.scroll.clone())
+                .track_scroll(scroll.clone())
                 .into_any_element()
             })
             .on_action(cx.listener(|this, _: &SearchResultsUp, _, cx| this.move_cursor(-1, cx)))
@@ -1154,6 +1940,9 @@ impl Render for SearchDialogState {
             )
             .on_action(cx.listener(|this, _: &SearchResultsOpen, window, cx| {
                 this.open_cursor_result(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SearchResultsView, window, cx| {
+                this.view_cursor_result(window, cx)
             }))
             .on_action(
                 cx.listener(|this, _: &SearchResultsEscape, window, cx| this.escape(window, cx)),
@@ -1177,38 +1966,121 @@ impl Render for SearchDialogState {
             .min_h(px(0.))
             .flex()
             .flex_col()
-            .gap_2()
-            .p_3()
-            .child(div().font_weight(FontWeight::BOLD).child("Find files"))
-            .child(field_row("Search for:", &self.inputs[0], cx))
-            .child(name_switches)
-            .child(field_row("Search in:", &self.inputs[1], cx))
-            .child(field_row("Containing:", &self.inputs[2], cx))
-            .child(text_switches)
-            .child(filters)
+            .overflow_hidden()
+            .map(|dialog| {
+                if is_low {
+                    dialog.gap_1().p_2()
+                } else {
+                    dialog.gap_2().p_3()
+                }
+            })
+            .child(
+                // The list gives way first, down to a few rows; then this
+                // scrolls. What is below stays in sight. Every field is in a
+                // child of its own, for `focus_stop` to scroll to.
+                div()
+                    .id("search-form")
+                    .debug_selector(|| "search-form".into())
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .content_start()
+                    .gap_x_3()
+                    .map(|form| {
+                        if is_low {
+                            form.gap_y_1()
+                        } else {
+                            form.gap_y_2()
+                        }
+                    })
+                    .overflow_y_scroll()
+                    .track_scroll(&self.form_scroll)
+                    .child(
+                        div()
+                            .w_full()
+                            .font_weight(FontWeight::BOLD)
+                            .child("Find files"),
+                    )
+                    .child(field_row("Search for:", &self.inputs[0]))
+                    .child(name_switches.w_full())
+                    .child(field_row("Search in:", &self.inputs[1]))
+                    .child(field_row("Containing:", &self.inputs[2]))
+                    .child(text_switches.w_full())
+                    .child(small_field("Size from", &self.inputs[3], 80.))
+                    .child(small_field("to", &self.inputs[4], 80.))
+                    .child(small_field("Modified after", &self.inputs[5], 150.))
+                    .child(small_field("before", &self.inputs[6], 150.))
+                    .child(levels),
+            )
+            .when_some(cost, |this, (text, warns)| {
+                let color = if warns {
+                    tokens.color.warning_fg
+                } else {
+                    muted
+                };
+                this.child(
+                    div()
+                        .debug_selector(|| "search-archive-cost".into())
+                        .flex_none()
+                        .text_size(px(11.))
+                        .text_color(color)
+                        .child(text),
+                )
+            })
+            .when_some(refusal, |this, why| {
+                this.child(
+                    div()
+                        .debug_selector(|| "search-refusal".into())
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(tokens.color.error)
+                        .child(why),
+                )
+            })
             .when_some(self.form_error.clone(), |this, error| {
                 this.child(
                     div()
                         .text_size(px(12.))
-                        .text_color(tokens.color.error)
+                        .text_color(if self.is_hint {
+                            muted
+                        } else {
+                            tokens.color.error
+                        })
                         .child(SharedString::from(error)),
                 )
             })
             .child(
                 div()
                     .flex_none()
+                    .flex()
+                    .gap_3()
                     .text_size(px(11.))
-                    .text_color(status_color)
-                    .truncate()
-                    .child(SharedString::from(self.status_text())),
+                    .child(
+                        one_line(div().flex_1().min_w_0())
+                            .text_color(status_color)
+                            .child(SharedString::from(self.status_text())),
+                    )
+                    .when_some(self.skipped_line(), |this, line| {
+                        this.child(
+                            div()
+                                .id("search-skipped-line")
+                                .debug_selector(|| "search-skipped-line".into())
+                                .flex_none()
+                                .cursor_pointer()
+                                .text_color(tokens.color.warning_fg)
+                                .child(SharedString::from(line))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_skipped(window, cx)
+                                })),
+                        )
+                    }),
             )
             .when_some(self.first_error.clone(), |this, error| {
                 this.child(
-                    div()
-                        .flex_none()
+                    one_line(div().flex_none())
                         .text_size(px(11.))
-                        .text_color(tokens.color.warning)
-                        .truncate()
+                        .text_color(tokens.color.warning_fg)
                         .child(SharedString::from(error)),
                 )
             })
@@ -1219,15 +2091,21 @@ impl Render for SearchDialogState {
                     .flex_none()
                     .text_size(px(11.))
                     .text_color(muted)
-                    .child(
-                        "Enter: search \u{b7} Esc: stop / close \u{b7} Tab: next field, then results \u{b7} \
-                         Enter on a result: go to it \u{b7} Alt+L: feed to panel",
-                    ),
+                    .child(match self.cursor_reason() {
+                        // Whole, where the row may cut it.
+                        Some(reason) => reason.into(),
+                        None => SharedString::from(
+                            "Enter: search, or go to a result \u{b7} F3: view it \u{b7} \
+                             Esc: stop / close \u{b7} Tab: next field \u{b7} Alt+L: feed to panel",
+                        ),
+                    }),
             )
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
-            .on_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                this.cycle_focus(true, window, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &IndentInline, window, cx| {
+                    this.cycle_focus(true, window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &OutdentInline, window, cx| {
                 this.cycle_focus(false, window, cx)
             }))
@@ -1264,9 +2142,17 @@ impl Render for SearchDialogState {
             .on_action(cx.listener(|this, _: &SearchToggleOneFilesystem, _, cx| {
                 this.toggle(cx, |o| o.one_filesystem = !o.one_filesystem)
             }))
-            .on_action(cx.listener(|this, _: &SearchFeedToPanel, window, cx| {
-                this.feed_to_panel(window, cx)
+            .on_action(cx.listener(|this, _: &SearchToggleArchives, _, cx| {
+                this.toggle(cx, |o| o.in_archives = !o.in_archives)
             }))
+            .on_action(cx.listener(|this, _: &SearchToggleSkipped, window, cx| {
+                this.toggle_skipped(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &SearchFeedToPanel, window, cx| {
+                    this.feed_to_panel(window, cx)
+                }),
+            )
     }
 }
 
@@ -1344,6 +2230,12 @@ mod tests {
         let o = SearchOptions::default();
         let spec = build_spec(&fields("*.rs", "/x"), &o, Path::new("/"), None, 0).unwrap();
         assert_eq!(listing_label(&spec), "*.rs");
+        assert_eq!(fed_label("*.rs", false, 1234, 0), "*.rs");
+        assert_eq!(fed_label("*.rs", true, 1234, 0), "first 1,234 of *.rs");
+        let without = "without 12 in archives: *.rs";
+        assert_eq!(fed_label("*.rs", false, 1234, 12), without);
+        let both = "first 1,234, without 12 in archives: *.rs";
+        assert_eq!(fed_label("*.rs", true, 1234, 12), both);
         let spec = build_spec(
             &SearchFields {
                 content: "todo".into(),
@@ -1374,6 +2266,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(listing_label(&spec), r"/^a\d/");
+        let odd = SearchFields {
+            content: "p\rq".into(),
+            ..fields("\"a\nb\u{fdd0}\"", "/x")
+        };
+        let spec = build_spec(&odd, &o, Path::new("/"), None, 0).unwrap();
+        assert_eq!(spec.name, "\"a\nb\u{fdd0}\"");
+        assert_eq!(
+            listing_label(&spec),
+            "\"a[U+000A]b[U+FDD0]\" containing \u{201c}p[U+000D]q\u{201d}"
+        );
+        let two_lines = SearchFields {
+            content: "p\nq".into(),
+            ..fields("*", "/x")
+        };
+        assert!(build_spec(&two_lines, &o, Path::new("/"), None, 0).is_err());
+    }
+
+    #[test]
+    fn every_reason_for_leaving_an_archive_out_has_a_sentence() {
+        let archive = |reason, partly| SkippedArchive {
+            path: "/a.zip".into(),
+            in_archive: None,
+            reason,
+            message: "its list is\ndamaged".into(),
+            cache_dir: None,
+            partly,
+        };
+        for reason in [
+            ErrorKind::NeedsPassword,
+            ErrorKind::Memory,
+            ErrorKind::Space,
+            ErrorKind::Permission,
+            ErrorKind::Retryable,
+        ] {
+            assert!(skipped_text(&archive(reason, false)).starts_with("Not searched: "));
+            assert!(skipped_text(&archive(reason, true)).starts_with("Searched in part: "));
+        }
+        assert_eq!(
+            skipped_text(&archive(ErrorKind::Fatal, true)),
+            "Searched in part: its list is[U+000A]damaged"
+        );
+        // Not the archive's permissions.
+        let mut refused = archive(ErrorKind::Permission, false);
+        refused.cache_dir = Some(CacheDirRefused {
+            dir: "/home/u/.cache/duet".into(),
+            problem: CacheDirProblem::OthersCanChangeIt,
+        });
+        let text = skipped_text(&refused);
+        assert!(text.contains("temporary copies in \u{201c}/home/u/.cache/duet\u{201d}"));
+        assert!(!text.contains("read it"), "{text}");
     }
 
     #[test]

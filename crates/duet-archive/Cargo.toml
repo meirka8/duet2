@@ -21,7 +21,7 @@ tar-zstd = ["dep:zstd"]
 # 7z (T-6.1.5).
 sevenz = ["dep:sevenz-rust2"]
 # RAR headers, and the sandbox for the programs that unpack it (T-6.1.5).
-rar = ["dep:landlock", "dep:seccompiler", "dep:rustix", "dep:libc"]
+rar = ["dep:blake2s_simd", "dep:landlock", "dep:seccompiler", "dep:rustix", "dep:libc"]
 # Cabinets (T-6.1.6).
 cab = ["dep:lzxd", "dep:miniz_oxide"]
 
@@ -71,6 +71,10 @@ zstd = { version = "0.14", optional = true, default-features = false }
 # so every new version is read before it is taken: is `src/sevenz/table.rs`
 # still needed, and `COMPRESSING` in `src/sevenz/block.rs` complete?
 sevenz-rust2 = { version = "=0.30.0", optional = true, default-features = false, features = ["aes256", "bzip2", "ppmd", "zstd"] }
+# BLAKE2sp, the checksum RAR 5 can write instead of a CRC-32: the hash's own
+# authors' crate, and the only one here with the "p" form. Pinned: the copy
+# of every such member stands or falls with it.
+blake2s_simd = { version = "=1.0.5", optional = true }
 # Cabinets (T-6.1.6); their headers are read by hand (`src/cab.rs`). LZX is
 # the only decoder there is in Rust: no `unsafe`, no dependencies, vendored
 # with three mistakes corrected (`vendor/README.md`). MSZIP blocks refer back
@@ -126,6 +130,10 @@ required-features = ["rar"]
 
 [[test]]
 name = "rar"
+required-features = ["rar"]
+
+[[test]]
+name = "rar_unpack"
 required-features = ["rar"]
 
 [[test]]

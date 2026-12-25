@@ -119,7 +119,7 @@ pub(crate) fn scroll_hint_window(window_start: usize, selected: usize, visible: 
 
 use crate::archives::OpenError;
 use crate::dialog_job::focus_at_end;
-use crate::location::PanelLocation;
+use crate::location::{PanelLocation, escape_for_display};
 use crate::workspace::{NoticeLevel, PanelSide, Workspace, not_a_folder};
 
 /// Breadcrumb click handler: called with the clicked segment's target.
@@ -659,7 +659,7 @@ impl Render for PathBarState {
                 row = row.child(SharedString::from(format!("+{before} …")));
             }
             for (ix, name) in self.candidates[start..end].iter().enumerate() {
-                let mut item = div().child(SharedString::from(name.clone()));
+                let mut item = div().child(SharedString::new(escape_for_display(name)));
                 if Some(start + ix) == self.selected {
                     item = item
                         .font_weight(FontWeight::BOLD)

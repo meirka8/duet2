@@ -406,6 +406,40 @@ fn a_completion_the_path_bar_cannot_hold_is_told(cx: &mut TestAppContext) {
     });
 }
 
+/// Several folders to search, one with a line break at the end of its name;
+/// what is found keeps its name in the panel, and the tab is named in one line.
+#[gpui::test]
+fn a_search_in_several_folders_feeds_the_names_as_they_are(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["a\n", "a", "other"] {
+            std::fs::create_dir(root.path().join(dir)).unwrap();
+            std::fs::write(root.path().join(dir).join("x\ny\u{fdd0}"), b"p\rq").unwrap();
+        }
+        focus_left_panel_at(&workspace, vcx, root.path());
+        let dialog = open_search_dialog_state(&workspace, vcx);
+        dialog.update_in(vcx, |dialog, window, cx| {
+            let dir = root.path().to_str().unwrap();
+            dialog.set_field(1, &format!("{dir}/a\n;{dir}/other"), window, cx);
+        });
+        run_search(vcx, &dialog, "x*", "p\rq");
+        draw(vcx);
+        vcx.dispatch_action(crate::search_dialog::SearchFeedToPanel);
+        wait_until(vcx, |vcx| {
+            workspace.read_with(vcx, |ws, _| ws.search_dialog.is_none())
+        });
+        draw(vcx);
+        let left = left_active_table(&workspace, vcx);
+        let mut names = table_names(vcx, &left);
+        names.sort();
+        assert_eq!(names, ["a\n/x\ny\u{fdd0}", "other/x\ny\u{fdd0}"]);
+        left.read_with(vcx, |table, _| {
+            let label = &table.fed_listing().unwrap().label;
+            assert_eq!(label, "x* containing \u{201c}p[U+000D]q\u{201d}");
+        });
+    });
+}
+
 /// Every kind of line break pasted into a new name; those around the text
 /// are not part of it.
 #[gpui::test]

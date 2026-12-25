@@ -20,7 +20,7 @@ use std::sync::Arc;
 use duet_types::{EntryKind, Result, Timestamp, VfsError};
 use duet_vfs::mount::{BlockingSource, CancelToken, Cancelled};
 
-use crate::index::{IndexBuilder, MemberMeta, RawKind, RawMember};
+use crate::index::{CHARGE_STEP, IndexBuilder, MemberMeta, RawKind, RawMember};
 use crate::limits::{ArchiveLimits, ratio_exceeded};
 use crate::member::{RejectReason, display_raw};
 use crate::raw;
@@ -100,8 +100,6 @@ struct Links {
 /// What a name that waits takes besides its bytes, and a file with links.
 const WAITING: u64 = size_of::<(Vec<u8>, u64, MemberMeta)>() as u64 * 3 / 2 + 16;
 const LINKS: u64 = size_of::<((u64, u32), Links)>() as u64 * 2;
-/// They are charged in steps of this many bytes.
-const CHARGE_STEP: u64 = 1 << 20;
 
 const HEADER: usize = 110;
 const TRAILER: &[u8] = b"TRAILER!!!";
