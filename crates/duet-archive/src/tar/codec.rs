@@ -216,6 +216,7 @@ impl SeekShared {
 
     /// For a stream whose index is known without reading it: it can only be
     /// decoded from its start.
+    #[cfg(feature = "cab")]
     pub(crate) fn solid(window: Window, codec: Codec, total_out: u64) -> Self {
         let shared = Self::within(window);
         shared.set(Recorder::default().finish(codec, total_out));

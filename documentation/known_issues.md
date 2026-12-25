@@ -2245,6 +2245,9 @@ listings add at planning; forward `confined` through the test wrappers.
   compressed. Who signed a package is not checked. Nor is a digest of the
   files in an algorithm other than SHA-256, and two damages at once (the tag
   of a digest and what it is for) can go unnoticed.
+- **Very old RPM packages** (rpm 3, early rpm 4) with a `Prefix:` may be
+  refused ("... is missing"), if the names in their two lists of files
+  differ by it. Not confirmed: there was no such package to try.
 - **Discs with only a UDF file system do not open** (most DVD and Blu-ray
   images, Windows installation images). The message says so. Where a disc
   has both file systems, the ISO 9660 one is shown, even if it holds fewer

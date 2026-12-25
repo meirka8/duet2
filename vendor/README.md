@@ -15,8 +15,8 @@ those packages from here instead of the registry.
 
 Everything not needed to *build* was dropped from the copies (gpui's
 `examples/`, `docs/`, `tests/` and their `[[example]]`/`[[test]]` targets;
-blade-graphics's `etc/`; lzxd's `.github/`; the registry `Cargo.lock`s). The sources are
-otherwise untouched, and every patched hunk is marked `DUET PATCH`.
+blade-graphics's `etc/`; lzxd's `.github/`, `.gitignore`, `.cargo-ok` and
+`Cargo.toml.orig`; the registry `Cargo.lock`s). The sources are otherwise untouched, and every patched hunk is marked `DUET PATCH`.
 
 ## Why (gpui, blade-graphics)
 

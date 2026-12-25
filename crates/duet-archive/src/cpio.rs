@@ -47,8 +47,12 @@ pub(crate) fn longest_name(limits: &ArchiveLimits) -> usize {
     4 * limits.max_path_len
 }
 
-/// A name as both the stream and the header can have it: `./usr`, `/usr`.
+/// A name as both the stream and the header can have it: `./usr`, `/usr`;
+/// `.`, `./` and `/` for the root.
 fn bare(name: &[u8]) -> &[u8] {
+    if name == b"." {
+        return b"";
+    }
     let name = name
         .strip_prefix(b".")
         .filter(|n| n.starts_with(b"/"))

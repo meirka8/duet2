@@ -214,8 +214,10 @@ async fn packages_made_by_rpmbuild() {
          %description\na test\n%install\nmkdir -p %{buildroot}/usr/share/demo\n\
          cp %{_sourcedir}/data '%{buildroot}/usr/share/demo/big file'\n\
          ln '%{buildroot}/usr/share/demo/big file' %{buildroot}/usr/share/demo/again\n\
+         ln '%{buildroot}/usr/share/demo/big file' %{buildroot}/usr/share/demo/zz\n\
          ln -s /usr/share/demo/again %{buildroot}/usr/link\n\
-         %files\n/usr/share/demo\n/usr/link\n%ghost /usr/share/demo/ghost\n",
+         %files\n/usr/share/demo\n/usr/link\n%ghost /usr/share/demo/ghost\n\
+         %ghost /usr/share/demo/zz\n",
     )
     .unwrap();
     let d = dir.path().display();
@@ -268,8 +270,11 @@ async fn packages_made_by_rpmbuild() {
             for bad in damaged {
                 fatal(&bad, "its header is damaged").await;
             }
-            let ghost = below(&root, "usr/share/demo/ghost");
-            assert!(k.world.vfs.stat(&ghost, false).await.is_err());
+            // The second is the last link of the file that is there.
+            for ghost in ["ghost", "zz"] {
+                let p = below(&root, &format!("usr/share/demo/{ghost}"));
+                assert!(k.world.vfs.stat(&p, false).await.is_err(), "{ghost}");
+            }
         }
     }
 }
@@ -637,21 +642,31 @@ async fn files_that_are_missing_are_noticed() {
     });
     fatal(&both(&empty)[0], "is missing").await;
 
-    // One that is not to be there (a "ghost"), in both forms.
-    let mut tags = [old_file_tags(&files), file_tags(&files)];
-    let payloads = [cpio(&files[..2]), stripped(&files[..2])];
-    for (tags, payload) in tags.iter_mut().zip(payloads) {
+    // One that is not to be there (a "ghost"), in both forms: the last link
+    // of a file, whose data comes with the one before.
+    let files = [
+        F::hard("./usr/a", 7, b""),
+        F::hard("./usr/b", 7, b"twelve bytes"),
+        F::hard("./usr/c", 7, b""),
+    ];
+    let forms = [
+        (old_file_tags(&files), cpio(&files[..2])),
+        (file_tags(&files), stripped(&files[..2])),
+    ];
+    for (mut tags, payload) in forms {
         tags[3] = ints(1037, [0, 0, 1 << 6]);
-        if tags[0].0 == 1028 {
-            tags[0] = ints(1028, [0, 5, 0]);
-        } else {
-            // The one that is left has the data.
-            continue;
+        let (k, root) = open(&package(&tags, &payload)).await;
+        for name in ["usr/a", "usr/b"] {
+            assert_eq!(read(&k, &below(&root, name)).await, b"twelve bytes");
         }
-        parse(&package(tags, &payload)).await;
     }
 
     // Names as other programs write them, and without what rpm has.
+    let files = [
+        F::hard("./usr/a", 7, b""),
+        F::file("./usr/other", b"other"),
+        F::hard("./usr/b", 7, b"twelve bytes"),
+    ];
     let mut plain = files.clone();
     plain[1].name = "/usr/other".to_owned();
     plain[2].name = "usr/b".to_owned();
@@ -673,12 +688,58 @@ async fn a_stripped_payload_has_each_file_once() {
     fatal(&small, "comes twice").await;
 
     let same = [F::file("./a", b"1"), F::file("./a", b"2")];
-    let i = parse(&rpm_stripped(&same, Comp::Plain)).await;
-    assert_eq!((names(&i).len(), i.rejected_total()), (1, 1));
+    for bytes in [rpm(&same, Comp::Plain), rpm_stripped(&same, Comp::Plain)] {
+        let i = parse(&bytes).await;
+        assert_eq!((names(&i).len(), i.rejected_total()), (1, 1));
+    }
     // A file that is not to be there does no harm if it is, once.
     let mut tags = file_tags(&same[..1]);
     tags[3] = ints(1037, [1 << 6]);
     parse(&package(&tags, &stripped(&same[..1]))).await;
+}
+
+/// A link's target of a size no memory has.
+#[tokio::test]
+async fn a_link_with_a_huge_target() {
+    let files = [F::link("./l", "a")];
+    let mut tags = file_tags(&files);
+    tags[0].3 = (1u64 << 62).to_be_bytes().to_vec();
+    fatal(&package(&tags, &stripped(&files)), "inside a file").await;
+}
+
+/// The package's root can be a file of its own, however it is written.
+#[tokio::test]
+async fn the_root_as_a_folder_of_the_package() {
+    let list = old_file_tags(&[F::dir("./"), F::file("./a", b"a")]);
+    for root in [".", "./", "/"] {
+        let payload = cpio(&[F::dir(root), F::file("./a", b"a")]);
+        assert_eq!(names(&*parse(&package(&list, &payload)).await), ["a"]);
+    }
+}
+
+/// What names take is counted in full in the header, and only while they
+/// wait for their file in the payload.
+#[tokio::test]
+async fn long_folder_names_count() {
+    let limits = ArchiveLimits {
+        max_name_bytes: 1000,
+        ..ArchiveLimits::DEFAULT
+    };
+    let folder = "d".repeat(200);
+    // The index has the folder's name once.
+    let files: Vec<F> = (0..15)
+        .map(|i| {
+            let data: &[u8] = if i % 3 == 2 { b"data" } else { b"" };
+            F::hard(&format!("./{folder}/{i:02}"), 1 + i / 3, data)
+        })
+        .collect();
+    let i = parse_with(&rpm_unlisted(&files, Comp::Plain), limits).await;
+    assert_eq!(i.unwrap().rejected_total(), 0);
+    for bytes in [rpm(&files, Comp::Plain), rpm_stripped(&files, Comp::Plain)] {
+        let e = parse_with(&bytes, limits).await.unwrap_err();
+        assert!(e.message().contains("list of files is damaged"), "{e}");
+        parse(&bytes).await;
+    }
 }
 
 /// Lists of names that would take a lot of memory or time.
