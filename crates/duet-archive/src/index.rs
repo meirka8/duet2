@@ -683,8 +683,8 @@ pub struct IndexBuilder<L> {
     folder: Option<(Box<str>, NodeId)>,
 }
 
-/// Nodes are charged in steps of this many bytes.
-const CHARGE_STEP: u64 = 1 << 20;
+/// Memory is charged in steps of this many bytes.
+pub(crate) const CHARGE_STEP: u64 = 1 << 20;
 
 impl<L> IndexBuilder<L> {
     /// A builder for an archive of `container_size` bytes whose names are
@@ -760,6 +760,25 @@ impl<L> IndexBuilder<L> {
         self.settle()
     }
 
+    /// Adds to what [`Self::hold`] charged; settled in steps of
+    /// [`CHARGE_STEP`].
+    pub(crate) fn hold_more(&mut self, bytes: u64) -> Result<()> {
+        self.held = self.held.saturating_add(bytes);
+        self.settle_if_due()
+    }
+
+    /// Takes back some of it, once it is freed.
+    pub(crate) fn hold_less(&mut self, bytes: u64) {
+        self.held = self.held.saturating_sub(bytes);
+    }
+
+    fn settle_if_due(&mut self) -> Result<()> {
+        if self.held.saturating_add(self.grown) >= self.charge.bytes() + CHARGE_STEP {
+            self.settle()?;
+        }
+        Ok(())
+    }
+
     fn settle(&mut self) -> Result<()> {
         let all = self.held.saturating_add(self.grown);
         self.charge.set(all).map_err(no_memory)
@@ -770,10 +789,7 @@ impl<L> IndexBuilder<L> {
         // The node, in a vector that doubles; its map entry; its text.
         let node = size_of::<Node<L>>() * 3 / 2 + 64 + text;
         self.grown += node as u64;
-        if self.held + self.grown >= self.charge.bytes() + CHARGE_STEP {
-            self.settle()?;
-        }
-        Ok(())
+        self.settle_if_due()
     }
 
     /// Charges `bytes` of stored text (a name, a link target) against
@@ -1503,6 +1519,34 @@ mod tests {
         assert!(took.as_secs() < 30, "took {took:?}");
         // 40 hops: one more link in front is a loop.
         assert!(idx.lookup(&p("/l0"), true).is_ok());
+    }
+
+    #[test]
+    fn what_a_format_keeps_is_charged_as_it_grows() {
+        let mut b = builder();
+        b.hold_more(1000).unwrap();
+        assert_eq!(b.charge.bytes(), 0);
+        b.hold_more(CHARGE_STEP).unwrap();
+        assert_eq!(b.charge.bytes(), CHARGE_STEP + 1000);
+        b.hold_less(CHARGE_STEP);
+        b.hold_more(CHARGE_STEP * 2).unwrap();
+        assert_eq!(b.charge.bytes(), CHARGE_STEP * 2 + 1000);
+        // More than there is beside another large one.
+        let mut other = builder();
+        other.hold_more(70 << 20).unwrap();
+        let e = b.hold_more(900 << 20).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Memory);
+
+        // What is remembered for hard links, before it is.
+        let mut b = builder();
+        let mut links = crate::links::Links::new(NameOptions::UNIX, ArchiveLimits::DEFAULT);
+        for i in 0..100_000 {
+            links
+                .remember(format!("{i}").as_bytes(), [0u8; 40], &mut b)
+                .unwrap();
+        }
+        let charged = b.charge.bytes();
+        assert!((6 << 20..30 << 20).contains(&charged), "{charged}");
     }
 
     #[test]

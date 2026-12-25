@@ -43,7 +43,7 @@ mod confine;
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, PipeWriter, Read};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -342,11 +342,11 @@ pub fn start(
     limits: Limits,
 ) -> Result<Output, StartError> {
     // Messages are text by the archive, of any length. Nobody reads them.
-    start_heard(tool, args, archive, size, limits, Stdio::null())
+    start_heard(tool, args, archive, size, limits, None)
 }
 
-/// [`start`] with the program's standard error going to `messages`, a pipe:
-/// for tests, to say why a program did not do what it should. It is as
+/// [`start`] with the program's standard error going to `messages`: for
+/// tests, to say why a program did not do what it should. It is as
 /// confined as ever, with one more pipe to write to.
 #[doc(hidden)]
 pub fn start_heard(
@@ -355,7 +355,7 @@ pub fn start_heard(
     archive: &File,
     size: u64,
     limits: Limits,
-    messages: Stdio,
+    messages: Option<PipeWriter>,
 ) -> Result<Output, StartError> {
     assert_not_ui_thread();
     if !archive.metadata()?.is_file() {
@@ -389,7 +389,7 @@ pub fn start_heard(
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(messages);
+        .stderr(messages.map_or_else(Stdio::null, Stdio::from));
     // SAFETY: between fork and exec only calls that are safe in a child of
     // a program with several threads are allowed. `enter` makes system
     // calls on values made before the fork, and neither allocates nor locks.

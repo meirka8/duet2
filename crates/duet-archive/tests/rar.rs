@@ -24,6 +24,7 @@ fn read_with(bytes: &[u8], limits: ArchiveLimits) -> Result<Headers, Box<VfsErro
         bytes.len() as u64,
         &limits,
         &|| Ok(()),
+        &mut |_| Ok(()),
     )
 }
 
@@ -325,11 +326,13 @@ fn ask_tool(tool: &Tool, args: &[Arg], file: &File) -> Answer {
         ..Limits::default()
     };
     let (heard, says) = std::io::pipe().unwrap();
-    let mut o = start_heard(tool, args, file, PLENTY, limits, says.into()).unwrap();
-    // Until it ends, or says more than anybody wants to know.
+    let mut o = start_heard(tool, args, file, PLENTY, limits, Some(says)).unwrap();
+    // Until it ends; what is kept is the start.
     let hearing = std::thread::spawn(move || {
         let mut said = Vec::new();
-        heard.take(8 << 10).read_to_end(&mut said).unwrap();
+        (&heard).take(8 << 10).read_to_end(&mut said).unwrap();
+        // Read on: a program that cannot get rid of its messages stops.
+        std::io::copy(&mut &heard, &mut std::io::sink()).unwrap();
         said
     });
     // For one that is slow, but not so slow that the driver ends it.
@@ -581,7 +584,14 @@ fn few_reads_are_enough() {
     let reads = |bytes: &[u8]| {
         let mut input = Counting(Cursor::new(bytes), 0);
         let all = ArchiveLimits::DEFAULT;
-        let h = rar::read(&mut input, bytes.len() as u64, &all, &|| Ok(())).unwrap();
+        let h = rar::read(
+            &mut input,
+            bytes.len() as u64,
+            &all,
+            &|| Ok(()),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
         (h.members.len(), input.1)
     };
     let names: Vec<_> = (0..500).map(|i| format!("file {i}")).collect();
@@ -880,6 +890,7 @@ fn reading_can_be_cancelled() {
         size,
         &ArchiveLimits::DEFAULT,
         &stop,
+        &mut |_| Ok(()),
     );
     assert_eq!(e.unwrap_err().kind(), ErrorKind::Retryable);
 }
@@ -911,6 +922,12 @@ static PROGRAM: extern "C" fn() = {
     extern "C" fn before_main() {
         match std::env::args().nth(1).as_deref() {
             Some("do:flood") => while std::io::stdout().write_all(b"y\n").is_ok() {},
+            Some("do:chatter") => {
+                for _ in 0..100_000 {
+                    eprintln!("still at it");
+                }
+                print!("done");
+            }
             Some("do:complain") => {
                 eprintln!("no such thing");
                 std::process::exit(3);
@@ -939,4 +956,47 @@ fn an_endless_answer_ends() {
     d.printed(&a, b"");
     assert!(!a.ok() && d.0[0].contains("exit status: 3"), "{}", d.0[0]);
     assert!(d.0[0].contains("stderr: no such thing"), "{}", d.0[0]);
+
+    // More messages than are kept, and than a pipe holds.
+    let a = ask_tool(&tool, &[text("do:chatter")], &file);
+    assert!(a.ok(), "{:?}", a.end);
+    assert_eq!((a.out, a.said.len()), (b"done".to_vec(), 8 << 10));
+}
+
+/// The members are paid for before they are kept, and not all at the end.
+#[test]
+fn the_memory_for_the_members_is_asked_for() {
+    let name = "n".repeat(500);
+    let blocks: Vec<_> = (0..20_000)
+        .map(|i| Block5::file(&format!("{name}{i}"), b""))
+        .collect();
+    let bytes = rar5(&blocks);
+    let read = |most: u64| {
+        let mut asked = Vec::new();
+        let h = rar::read(
+            &mut Cursor::new(&bytes),
+            bytes.len() as u64,
+            &ArchiveLimits::DEFAULT,
+            &|| Ok(()),
+            &mut |n| {
+                asked.push(n);
+                if n <= most {
+                    return Ok(());
+                }
+                Err(Box::new(VfsError::new(ErrorKind::Memory, "no more")))
+            },
+        );
+        (h, asked)
+    };
+    let (h, asked) = read(u64::MAX);
+    let h = h.unwrap();
+    let kept: usize = h.members.iter().map(|m| m.name.capacity()).sum();
+    let kept = (kept + h.members.capacity() * size_of::<Member>()) as u64;
+    let last = *asked.last().unwrap();
+    assert!(last <= kept && last + (1 << 20) > kept, "{last} of {kept}");
+    assert!(asked.len() > 10, "{asked:?}");
+
+    let (h, asked) = read(5 << 20);
+    assert_eq!(h.unwrap_err().kind(), ErrorKind::Memory);
+    assert!(asked.iter().filter(|&&n| n > 5 << 20).count() == 1);
 }

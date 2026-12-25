@@ -600,3 +600,87 @@ fn nobody_is_offered_rar_yet() {
     assert_eq!(with.detect(&bytes, Some("a")), Some("rar"));
     assert_eq!(with.detect(b"", Some("A.RAR")), Some("rar"));
 }
+
+/// With a record of its BLAKE2sp.
+fn blake(b: Block5, sum: [u8; 32]) -> Block5 {
+    let mut hash = numbers(&[0]);
+    hash.extend(sum);
+    b.record(2, &hash)
+}
+
+/// The BLAKE2sp of nothing and of `data`, by Python's `hashlib`.
+const OF_NOTHING: &str = "dd0e891776933f43c7d032b08a917e25741f8aa9a12c12e1cac8801500f2ca4f";
+const OF_DATA: &str = "fd3ba98f134ab71e08052c5c8804e4f6064e62bb1382daf89afca6a8a143f056";
+
+fn hex(s: &str) -> [u8; 32] {
+    std::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+}
+
+#[tokio::test]
+async fn an_empty_file_may_have_the_blake2_of_nothing() {
+    let empty = |name| Block5::packed(name, PACKED, 0, b"");
+    let o = open(&rar5(&[
+        blake(empty("right").no_crc(), hex(OF_NOTHING)),
+        blake(empty("both"), hex(OF_NOTHING)),
+        blake(empty("wrong").no_crc(), [9; 32]),
+        blake(empty("wrong-beside-crc"), [9; 32]),
+    ]))
+    .await;
+    assert_eq!(o.read("right").await.unwrap(), b"");
+    assert_eq!(o.read("both").await.unwrap(), b"");
+    assert!(o.why_not("wrong").await.contains("compressed"));
+    assert!(o.why_not("wrong-beside-crc").await.contains("compressed"));
+}
+
+#[tokio::test]
+async fn a_hard_link_with_the_blake2_of_something_else() {
+    let same = |name| Block5::link(name, 4, "f");
+    let mut key = numbers(&[0, 2]);
+    key.push(15);
+    key.extend([1; 32]);
+    let o = open(&rar5(&[
+        blake(Block5::file("f", b"data"), hex(OF_DATA)),
+        same("none"),
+        blake(same("zero"), [0; 32]),
+        blake(same("right"), hex(OF_DATA)),
+        blake(same("wrong"), [9; 32]),
+        // Of an encrypted one it may be keyed.
+        blake(Block5::file("secret", b"data").record(1, &key), [8; 32]),
+        blake(Block5::link("secret-same", 4, "secret"), [9; 32]),
+    ]))
+    .await;
+    assert_eq!(o.tab.hidden_members(), 1);
+    for name in ["none", "zero", "right"] {
+        assert_eq!(o.read(name).await.unwrap(), b"data", "{name}");
+    }
+    let e = o.w.vfs.stat(&o.at("wrong"), false).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NotFound);
+    assert!(o.why_not("secret-same").await.contains("encrypted"));
+}
+
+/// Folders and links have none that anybody would see.
+#[tokio::test]
+async fn data_that_would_be_dropped_is_not() {
+    let with_data = |mut b: Block5| {
+        b.data = b"more".to_vec();
+        b.claims = Some(4);
+        b
+    };
+    let o = open(&rar5(&[
+        Block5::file("f", b"data"),
+        with_data(Block5::dir("dir")),
+        with_data(Block5::link("soft", 1, "f")),
+        with_data(Block5::link("hard", 4, "f")),
+        with_data(Block5::link("copy", 5, "f")),
+    ]))
+    .await;
+    assert_eq!(o.tab.hidden_members(), 4);
+    let mut dir = Block4::dir("dir");
+    dir.fields[..4].copy_from_slice(&4u32.to_le_bytes());
+    dir.data = b"more".to_vec();
+    let fifo = Block4::entry(0, 0o010_600, b"fifo", &[], b"more", None);
+    let o = open(&rar4(&[dir, fifo, Block4::link("link", "f")])).await;
+    assert_eq!(o.tab.hidden_members(), 2);
+    let l = o.w.vfs.stat(&o.at("link"), false).await.unwrap();
+    assert_eq!(l.symlink_target.as_deref(), Some("f"));
+}

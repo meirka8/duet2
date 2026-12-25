@@ -32,6 +32,7 @@ use std::io::{Read, Seek, SeekFrom};
 use duet_types::{ErrorKind, Result, Timestamp, VfsError};
 use duet_vfs::mount::BlockingSource;
 
+use crate::index::CHARGE_STEP;
 use crate::limits::{ArchiveLimits, ratio_exceeded};
 pub use format::{EXTENSIONS, RarData, RarFormat};
 
@@ -179,12 +180,14 @@ fn cut() -> Box<VfsError> {
 
 /// Reads the headers of the archive of `size` bytes in `input`. Blocking,
 /// at most two small reads per block, fewer where files are small.
-/// `cancelled` is asked every so often.
+/// `cancelled` is asked every so often. `hold` is told how many bytes the
+/// members take in all, before they do, and may refuse.
 pub fn read<R: Read + Seek>(
     input: &mut R,
     size: u64,
     limits: &ArchiveLimits,
     cancelled: &dyn Fn() -> Result<()>,
+    hold: &mut dyn FnMut(u64) -> Result<()>,
 ) -> Result<Headers> {
     let mut chain = Chain {
         input,
@@ -193,6 +196,9 @@ pub fn read<R: Read + Seek>(
         size,
         limits,
         cancelled,
+        hold,
+        held: 0,
+        text: 0,
         blocks: 0,
         names: 0,
         run: (0, 0),
@@ -226,6 +232,11 @@ struct Chain<'a, R> {
     size: u64,
     limits: &'a ArchiveLimits,
     cancelled: &'a dyn Fn() -> Result<()>,
+    hold: &'a mut dyn FnMut(u64) -> Result<()>,
+    /// What it was told last.
+    held: u64,
+    /// Bytes the names and link targets take.
+    text: u64,
     blocks: u64,
     names: u64,
     /// The declared sizes of the packed members that build on each other,
@@ -314,15 +325,29 @@ impl<R: Read + Seek> Chain<'_, R> {
             }
         }
         let target = match &m.kind {
-            Kind::Symlink(Some(t)) | Kind::SameAs(t) => t.len(),
-            _ => 0,
+            Kind::Symlink(Some(t)) | Kind::SameAs(t) => (t.len(), t.capacity()),
+            _ => (0, 0),
         };
-        self.names += (m.name.len() + target) as u64;
+        self.names += (m.name.len() + target.0) as u64;
         if self.names > self.limits.max_name_bytes {
             return Err(refused(format!(
                 "its names take more than {} MiB",
                 self.limits.max_name_bytes >> 20
             )));
+        }
+        self.text += (m.name.capacity() + target.1) as u64;
+        let table = |n: usize| (n * size_of::<Member>()) as u64;
+        let had = members.capacity();
+        if members.len() == had {
+            // While it moves there are two.
+            let more = had.max(64);
+            (self.hold)(table(had) + table(had + more) + self.text)?;
+            members.reserve_exact(more);
+            self.held = table(members.capacity()) + self.text;
+            (self.hold)(self.held)?;
+        } else if table(had) + self.text >= self.held + CHARGE_STEP {
+            self.held = table(had) + self.text;
+            (self.hold)(self.held)?;
         }
         members.push(m);
         Ok(())

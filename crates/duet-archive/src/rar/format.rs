@@ -36,7 +36,7 @@ pub struct RarFormat;
 pub struct RarData {
     at: u64,
     crc: Option<u32>,
-    /// It has no data, and no checksum of any.
+    /// It has no data, and no checksum but that of none.
     empty: bool,
     state: State,
 }
@@ -57,12 +57,28 @@ enum State {
     Encrypted,
 }
 
+/// The BLAKE2sp of no bytes.
+const BLAKE2_OF_NOTHING: [u8; 32] = [
+    0xdd, 0x0e, 0x89, 0x17, 0x76, 0x93, 0x3f, 0x43, 0xc7, 0xd0, 0x32, 0xb0, 0x8a, 0x91, 0x7e, 0x25,
+    0x74, 0x1f, 0x8a, 0xa9, 0xa1, 0x2c, 0x12, 0xe1, 0xca, 0xc8, 0x80, 0x15, 0x00, 0xf2, 0xca, 0x4f,
+];
+
+/// A file so far, for later members that are the same one.
+#[derive(Debug, Clone, Copy)]
+struct Earlier {
+    size: u64,
+    data: RarData,
+    blake2: Option<[u8; 32]>,
+}
+
 impl RarData {
     fn of(m: &Member) -> RarData {
         RarData {
             at: m.data_at,
             crc: m.crc,
-            empty: m.packed == 0 && m.crc.unwrap_or(0) == 0,
+            empty: m.packed == 0
+                && m.crc.unwrap_or(0) == 0
+                && m.blake2.is_none_or(|b| b == BLAKE2_OF_NOTHING),
             state: State::of(m),
         }
     }
@@ -84,20 +100,21 @@ impl State {
     }
 }
 
-/// Whether what `m` says about itself cannot be true of the file (its size
-/// and data) that it is said to be another name of.
+/// Whether what `m` says about itself cannot be true of the file that it is
+/// said to be another name of.
 ///
 /// A size or checksum of 0 counts as not given: such a member has no data of
 /// its own. (Unverified: no description says what RAR writes there.)
-fn contradicts(m: &Member, size: u64, data: &RarData) -> bool {
+fn contradicts(m: &Member, file: &Earlier) -> bool {
     let differs = |said: u64, is: u64| said != 0 && said != is;
     // With a password they may be keyed.
-    let comparable = m.encryption.is_none() && data.state != State::Encrypted;
-    m.size.is_some_and(|said| differs(said, size))
+    let comparable = m.encryption.is_none() && file.data.state != State::Encrypted;
+    let crcs = m.crc.zip(file.data.crc);
+    let blake2s = m.blake2.zip(file.blake2);
+    m.size.is_some_and(|said| differs(said, file.size))
         || comparable
-            && m.crc
-                .zip(data.crc)
-                .is_some_and(|(said, is)| differs(said.into(), is.into()))
+            && (crcs.is_some_and(|(said, is)| differs(said.into(), is.into()))
+                || blake2s.is_some_and(|(said, is)| said != [0; 32] && said != is))
 }
 
 fn special(mode: Option<u32>) -> Option<EntryKind> {
@@ -191,10 +208,14 @@ impl ArchiveFormat for RarFormat {
     ) -> Result<()> {
         let limits = *out.limits();
         let cancelled = || src.options.cancel.check();
-        let headers = super::read(input, src.size, &limits, &cancelled)?;
+        let headers = super::read(input, src.size, &limits, &cancelled, &mut |n| out.hold(n))?;
         check(&headers)?;
-        // The files so far, for later members that are the same file.
-        let mut files: Links<(u64, RarData)> = Links::new(*out.name_options(), limits);
+        let mut files: Links<Earlier> = Links::new(*out.name_options(), limits);
+        // Most archives have none, and need not remember their files.
+        let any_same = headers
+            .members
+            .iter()
+            .any(|m| matches!(m.kind, Kind::SameAs(_)));
         for (i, m) in headers.members.iter().enumerate() {
             if i % 1024 == 0 {
                 cancelled()?;
@@ -202,6 +223,15 @@ impl ArchiveFormat for RarFormat {
             // The index would make an empty directory of it, without a word.
             if m.kind != Kind::Dir && m.name.ends_with(b"/") {
                 out.reject(&m.name, RejectReason::NamedAsDirectory)?;
+                continue;
+            }
+            // It would be dropped without a word. (Unverified: that RAR never
+            // writes any. The descriptions name none.)
+            if m.packed > 0 && !matches!(m.kind, Kind::File | Kind::Symlink(None)) {
+                out.reject(
+                    &m.name,
+                    RejectReason::Other("it is a folder or link and has data of its own"),
+                )?;
                 continue;
             }
             let kind = match &m.kind {
@@ -216,7 +246,10 @@ impl ArchiveFormat for RarFormat {
                             continue;
                         }
                     };
-                    files.remember(&m.name, (size, data));
+                    if any_same {
+                        let blake2 = m.blake2;
+                        files.remember(&m.name, Earlier { size, data, blake2 }, out)?;
+                    }
                     RawKind::File {
                         size,
                         // Judged by the header reader, which knows what is
@@ -227,18 +260,18 @@ impl ArchiveFormat for RarFormat {
                 }
                 Kind::SameAs(of) => {
                     let found = files.find(of).copied();
-                    let Some((size, data)) = found.filter(|(s, d)| !contradicts(m, *s, d)) else {
+                    let Some(file) = found.filter(|f| !contradicts(m, f)) else {
                         // To a later member, to none, or to one it says it
                         // is not: nobody can say to what.
                         out.reject(&m.name, RejectReason::BadLinkTarget)?;
                         continue;
                     };
-                    files.remember(&m.name, (size, data));
+                    files.remember(&m.name, file, out)?;
                     RawKind::File {
-                        size,
+                        size: file.size,
                         // Counted where the data is.
                         compressed: None,
-                        data,
+                        data: file.data,
                     }
                 }
                 Kind::Dir => RawKind::Dir,
