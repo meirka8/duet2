@@ -8301,6 +8301,7 @@ mod tests {
 
     mod command_lines;
     mod fast_keys;
+    mod line_breaks;
     mod path_bar_leaves;
     mod stale_rows;
 

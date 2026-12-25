@@ -75,15 +75,15 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use duet_widgets::input::{
-    Escape, IndentInline, Input, InputEvent, InputState, OutdentInline, Position, SelectAll,
+    Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline, SelectAll,
 };
 use duet_widgets::layout::{h_flex, v_flex};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, WeakEntity, Window, div, px,
+    App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity,
+    Window, div, px,
 };
 
 /// How many candidate names the hint line shows at once -- see the
@@ -118,6 +118,7 @@ pub(crate) fn scroll_hint_window(window_start: usize, selected: usize, visible: 
 }
 
 use crate::archives::OpenError;
+use crate::dialog_job::focus_at_end;
 use crate::location::PanelLocation;
 use crate::workspace::{NoticeLevel, PanelSide, Workspace, not_a_folder};
 
@@ -184,7 +185,8 @@ pub(crate) fn elide_segments(segments: &[Segment], char_budget: usize) -> Vec<Se
 /// the kernel when the panel lists the result, exactly as for any other
 /// navigation). Returns `None` for an empty entry.
 pub(crate) fn expand_path(typed: &str, current: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    let typed = typed.trim();
+    // Not a line break, which can be the end of a name.
+    let typed = typed.trim_matches([' ', '\t']);
     if typed.is_empty() {
         return None;
     }
@@ -287,7 +289,7 @@ pub(crate) struct PathBarState {
     /// Where the panel was when the bar opened: what relative entries
     /// resolve against, and what `Esc` leaves untouched.
     current: PanelLocation,
-    input: Entity<InputState>,
+    input: NameField,
     /// Ambiguous-Tab hint: the directory names the last completion attempt
     /// found. Cleared on every edit.
     candidates: Vec<String>,
@@ -327,14 +329,11 @@ impl PathBarState {
         cx: &mut Context<Self>,
     ) -> Self {
         let initial = current.path_text();
-        let input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("Type a directory path");
-            state.set_value(initial.clone(), window, cx);
-            state.set_cursor_position(Position::new(0, u32::MAX), window, cx);
-            state
-        });
-        input.update(cx, |state, cx| state.focus(window, cx));
-        let subscription = cx.subscribe_in(&input, window, Self::on_input_event);
+        let input = NameField::new(&initial, "Type a directory path", window, cx);
+        input
+            .state()
+            .update(cx, |state, cx| focus_at_end(state, window, cx));
+        let subscription = cx.subscribe_in(input.state(), window, Self::on_input_event);
         Self {
             side,
             current,
@@ -369,13 +368,23 @@ impl PathBarState {
     /// Ctrl+L on an open bar: the keyboard, and the text selected so that
     /// typing replaces it.
     pub(crate) fn focus_and_select(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.input.update(cx, |state, cx| state.focus(window, cx));
+        self.input
+            .state()
+            .update(cx, |state, cx| state.focus(window, cx));
         // The widget selects by its action only.
         window.dispatch_action(Box::new(SelectAll), cx);
     }
 
     pub(crate) fn value(&self, cx: &App) -> String {
-        self.input.read(cx).value().to_string()
+        self.input.value(cx)
+    }
+
+    /// Writes `value` into the field, the cursor after it.
+    fn write(&self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.set_value(value, window, cx);
+        self.input
+            .state()
+            .update(cx, |state, cx| focus_at_end(state, window, cx));
     }
 
     #[cfg(test)]
@@ -401,7 +410,11 @@ impl PathBarState {
     /// Whether keyboard focus is currently inside the bar's own input.
     pub(crate) fn is_focused(&self, window: &Window, cx: &App) -> bool {
         use gpui::Focusable as _;
-        self.input.read(cx).focus_handle(cx).is_focused(window)
+        self.input
+            .state()
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
     }
 
     /// Test seam: replaces the field's text as if typed.
@@ -412,10 +425,7 @@ impl PathBarState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.input.update(cx, |state, cx| {
-            state.set_value(value.to_string(), window, cx);
-            state.set_cursor_position(Position::new(0, u32::MAX), window, cx);
-        });
+        self.write(value, window, cx);
     }
 
     fn on_input_event(
@@ -472,10 +482,7 @@ impl PathBarState {
             value.push('/');
         }
         self.programmatic_value = Some(value.clone());
-        self.input.update(cx, |state, cx| {
-            state.set_value(value, window, cx);
-            state.set_cursor_position(Position::new(0, u32::MAX), window, cx);
-        });
+        self.write(&value, window, cx);
         cx.notify();
     }
 
@@ -604,10 +611,7 @@ impl PathBarState {
                 let (completed, candidates) = completion_for(&parent, &prefix, &names);
                 if let Some(value) = completed {
                     this.programmatic_value = Some(value.clone());
-                    this.input.update(cx, |state, cx| {
-                        state.set_value(value.clone(), window, cx);
-                        state.set_cursor_position(Position::new(0, u32::MAX), window, cx);
-                    });
+                    this.write(&value, window, cx);
                 }
                 this.clear_candidates();
                 if !candidates.is_empty() {
@@ -668,7 +672,7 @@ impl Render for PathBarState {
                     .w_full()
                     .gap_1()
                     .items_center()
-                    .child(Input::new(&self.input)),
+                    .child(self.input.element()),
             )
             .when_some(hint, |this, hint| this.child(hint))
             .when_some(error, |this, error| {

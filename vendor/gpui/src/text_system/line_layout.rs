@@ -389,6 +389,34 @@ impl WrappedLineLayout {
     }
 }
 
+/// DUET PATCH (line breaks): whether a new paragraph begins after `c` (class B
+/// of the bidirectional algorithm), or a new line (U+2028).
+pub(crate) fn is_line_break(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// DUET PATCH (line breaks): `text` with a blank of as many bytes for every
+/// line break. The platform shapes one line, and cosmic-text panics if two of
+/// them run in different directions.
+fn on_one_line(text: &SharedString) -> SharedString {
+    if !text.contains(is_line_break) {
+        return text.clone();
+    }
+    let mut line = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c.len_utf8() {
+            _ if !is_line_break(c) => line.push(c),
+            1 => line.push(' '),
+            2 => line.push('\u{a0}'),
+            _ => line.push('\u{2002}'),
+        }
+    }
+    line.into()
+}
+
 pub(crate) struct LineLayoutCache {
     previous_frame: Mutex<FrameCache>,
     current_frame: RwLock<FrameCache>,
@@ -561,9 +589,10 @@ impl LineLayoutCache {
             layout
         } else {
             let text = SharedString::from(text);
-            let mut layout = self
-                .platform_text_system
-                .layout_line(&text, font_size, runs);
+            // DUET PATCH (line breaks): see `on_one_line`.
+            let mut layout =
+                self.platform_text_system
+                    .layout_line(&on_one_line(&text), font_size, runs);
 
             if let Some(force_width) = force_width {
                 let mut glyph_pos = 0;

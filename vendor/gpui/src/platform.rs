@@ -677,6 +677,12 @@ impl PlatformTextSystem for NoopTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, _runs: &[FontRun]) -> LineLayout {
+        // DUET PATCH (line breaks): so that a test notices what would panic in
+        // cosmic-text. One character alone is measured by `LineWrapper`.
+        assert!(
+            text.chars().nth(1).is_none() || !text.contains(crate::is_line_break),
+            "more than one line to lay out: {text:?}"
+        );
         let mut position = px(0.);
         let metrics = self.font_metrics(FontId(0));
         let em_width = font_size

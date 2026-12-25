@@ -92,14 +92,14 @@ use duet_search::{
     SearchProgress, SearchSink, SearchSpec, parse_roots, parse_size, parse_time, relative_name,
 };
 use duet_types::EntryKind;
-use duet_widgets::input::{Escape, IndentInline, Input, InputEvent, InputState, OutdentInline};
+use duet_widgets::input::{Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, ScrollStrategy,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    UniformListScrollHandle, WeakEntity, Window, actions, div, px, uniform_list,
+    App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement as _,
+    IntoElement, KeyBinding, ParentElement as _, Render, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle,
+    WeakEntity, Window, actions, div, px, uniform_list,
 };
 
 use crate::dialog_job::focus_at_end;
@@ -252,7 +252,12 @@ pub(crate) fn build_spec(
     home: Option<&Path>,
     now: i64,
 ) -> Result<SearchSpec, String> {
-    let roots = parse_roots(&fields.roots, base, home);
+    // The panel's own folder as it is, whatever is in its name.
+    let roots = if Path::new(&fields.roots) == base {
+        vec![base.to_path_buf()]
+    } else {
+        parse_roots(&fields.roots, base, home)
+    };
     if roots.is_empty() {
         return Err("Enter a folder to search in.".to_string());
     }
@@ -345,7 +350,7 @@ enum Stop {
 pub(crate) struct SearchDialogState {
     /// Tab order: name, roots, content, size from, size to, after,
     /// before, depth.
-    inputs: [Entity<InputState>; 8],
+    inputs: [NameField; 8],
     options: SearchOptions,
     /// The panel's folder: what relative *Search in* entries mean.
     base: PathBuf,
@@ -393,11 +398,7 @@ impl SearchDialogState {
                     placeholder: &'static str,
                     window: &mut Window,
                     cx: &mut Context<Self>| {
-            cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(value)
-                    .placeholder(placeholder)
-            })
+            NameField::new(&value, placeholder, window, cx)
         };
         let inputs = [
             make(fields.name, "*.txt *.md  |  *.bak .git/", window, cx),
@@ -416,9 +417,11 @@ impl SearchDialogState {
         ];
         let _subscriptions = inputs
             .iter()
-            .map(|input| cx.subscribe_in(input, window, Self::on_input_event))
+            .map(|input| cx.subscribe_in(input.state(), window, Self::on_input_event))
             .collect();
-        inputs[0].update(cx, |state, cx| focus_at_end(state, window, cx));
+        inputs[0]
+            .state()
+            .update(cx, |state, cx| focus_at_end(state, window, cx));
         Self {
             inputs,
             options: memory.options,
@@ -444,7 +447,7 @@ impl SearchDialogState {
     }
 
     fn fields(&self, cx: &App) -> SearchFields {
-        let value = |ix: usize| self.inputs[ix].read(cx).value().to_string();
+        let value = |ix: usize| self.inputs[ix].value(cx);
         SearchFields {
             name: value(0),
             roots: value(1),
@@ -496,9 +499,7 @@ impl SearchDialogState {
     /// simulate keystrokes into a focused input).
     #[cfg(test)]
     pub(crate) fn set_field(&self, ix: usize, value: &str, window: &mut Window, cx: &mut App) {
-        self.inputs[ix].update(cx, |state, cx| {
-            state.set_value(value.to_string(), window, cx)
-        });
+        self.inputs[ix].set_value(value, window, cx);
     }
 
     fn on_input_event(
@@ -701,14 +702,16 @@ impl SearchDialogState {
         }
         self.inputs
             .iter()
-            .position(|input| input.read(cx).focus_handle(cx).is_focused(window))
+            .position(|input| input.state().read(cx).focus_handle(cx).is_focused(window))
             .map(Stop::Field)
     }
 
     fn focus_stop(&mut self, stop: Stop, window: &mut Window, cx: &mut Context<Self>) {
         match stop {
             Stop::Field(ix) => {
-                self.inputs[ix].update(cx, |state, cx| focus_at_end(state, window, cx));
+                self.inputs[ix]
+                    .state()
+                    .update(cx, |state, cx| focus_at_end(state, window, cx));
             }
             Stop::Results => window.focus(&self.results_focus),
         }
@@ -864,7 +867,7 @@ fn switch(
         .child(SharedString::from(format!("{label}: {value} ({key})")))
 }
 
-fn field_row(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
+fn field_row(label: &'static str, input: &NameField) -> impl IntoElement {
     div()
         .flex()
         .items_center()
@@ -876,16 +879,16 @@ fn field_row(label: &'static str, input: &Entity<InputState>) -> impl IntoElemen
                 .whitespace_nowrap()
                 .child(label),
         )
-        .child(div().flex_1().child(Input::new(input)))
+        .child(div().flex_1().child(input.element()))
 }
 
-fn small_field(label: &'static str, input: &Entity<InputState>, width: f32) -> impl IntoElement {
+fn small_field(label: &'static str, input: &NameField, width: f32) -> impl IntoElement {
     div()
         .flex()
         .items_center()
         .gap_1()
         .child(div().flex_none().whitespace_nowrap().child(label))
-        .child(div().w(px(width)).child(Input::new(input)))
+        .child(div().w(px(width)).child(input.element()))
 }
 
 impl Render for SearchDialogState {

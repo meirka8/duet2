@@ -9,7 +9,7 @@ those packages from here instead of the registry.
 
 | Directory | Upstream | Patch |
 |---|---|---|
-| `gpui/` | `gpui 0.2.2` (crates.io) | `src/platform/blade/blade_renderer.rs`: `BladeRenderer::draw` recreates the swapchain and re-acquires when the acquired frame is out of date; plus the two patches described at the end of this file |
+| `gpui/` | `gpui 0.2.2` (crates.io) | `src/platform/blade/blade_renderer.rs`: `BladeRenderer::draw` recreates the swapchain and re-acquires when the acquired frame is out of date; plus the three patches described at the end of this file |
 | `blade-graphics/` | `blade-graphics 0.7.1` (crates.io) | `src/vulkan/mod.rs`: `Frame::is_out_of_date()` accessor (the field it reads is private upstream) |
 | `lzxd/` | `lzxd 0.2.7` (crates.io) | `src/lib.rs`: three mistakes in reading LZX, see the end of this file |
 
@@ -62,7 +62,7 @@ frame from `acquire_frame`.
    directory here and its `[patch.crates-io]` line; if not, copy the new
    source over the directory, re-apply the `DUET PATCH` hunks, and trim the
    same non-build files.
-   `gpui/` can only go when the two patches at the end of this file are
+   `gpui/` can only go when the three patches at the end of this file are
    upstream or no longer needed as well; until then drop just the
    `blade_renderer.rs` hunk.
 3. Rebuild, then run the verification recipe below against the real
@@ -184,3 +184,25 @@ window and switch the desktop between light and dark a few times. Without
 the hunks the process ends within a few switches; a normal build proves
 nothing here. Grep for `DUET PATCH (appearance re-entrancy)` to find them.
 Not filed upstream yet.
+
+## Patch: a line break in one line of text (`DUET PATCH (line breaks)` hunks)
+
+A file name may contain a line break. Text shaped as one line with a
+character that begins a paragraph (`\n`, `\r`, U+001C to U+001E, U+0085,
+U+2028, U+2029) ended Duet: in a debug build at an assertion in
+`WindowTextSystem::shape_line` (`\n` only, which `gpui-component`'s `Input`
+runs into), in every build at one in cosmic-text
+(`ShapeLine::build`, `assert_eq!(line_rtl, rtl)`) when the parts before and
+after it run in different directions.
+
+- `text_system/line_layout.rs`, `LineLayoutCache::layout_line`: the platform
+  gets the text with a blank of as many bytes for each of them, so every
+  index stays right. All text but single characters goes through here.
+- `text_system.rs`, `shape_line`: the assertion is gone.
+- `platform.rs`, `NoopTextSystem::layout_line` (the tests' text system):
+  asserts that no such character arrives, as the tests don't run
+  cosmic-text.
+
+Covered by `duet-ui`'s `workspace::tests::line_breaks` and
+`duet_widgets::input::tests::a_line_break_does_not_stop_the_drawing`. Not
+filed upstream yet.

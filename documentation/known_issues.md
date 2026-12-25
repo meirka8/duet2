@@ -2581,3 +2581,16 @@ When the shown folder is deleted, the panel moves to the nearest folder that
 exists, with the cursor on `..`. If that folder has an entry with the deleted
 folder's name (for example a file replaced it), the cursor goes onto that
 entry, so a file key pressed at that moment acts on it.
+
+## Names with a line break in them
+
+In a field for a name or a path (F5, F6, Shift+F6, F7, the link, search and
+conflict dialogs, the path bar) a sign stands for a line break, `␤` or another
+if the text has that one itself. The name is used with its line break, and a
+text copied from the field has it too. Of a pasted text the line breaks
+around it are dropped and the others kept, with a sign; before, `a`, line
+break, `b` became `ab`.
+
+The other fields (the mask dialog, the attributes dialog, the viewer's Find
+and Go to) drop a pasted `\n`, and show the rarer line breaks as a blank. The
+command line refuses several lines.
