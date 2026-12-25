@@ -742,6 +742,50 @@ async fn long_folder_names_count() {
     }
 }
 
+/// The header's list and links that wait for their file count as memory of
+/// all open archives, before it is taken.
+#[tokio::test]
+async fn lists_and_waiting_links_count_as_memory() {
+    let files: Vec<F> = (0..60_000).map(|i| F::file(&i.to_string(), b"")).collect();
+    // Without the payload it belongs to: nothing else is counted.
+    let list = package(&old_file_tags(&files), &cpio(&[]));
+    // Counted before it is read: what is wrong with this comes later.
+    let mut tags = old_file_tags(&files);
+    tags.retain(|t| t.0 != 1116);
+    let damaged = package(&tags, &cpio(&[]));
+    let folder = "d".repeat(4000);
+    let few: Vec<F> = (0..3000)
+        .map(|i| F::file(&format!("./{folder}/{i}"), b""))
+        .collect();
+    let long = package(&old_file_tags(&few), &cpio(&[]));
+    let links: Vec<F> = (0..60_000)
+        .map(|i| F::hard(&i.to_string(), 1, b""))
+        .collect();
+    let mut waiting = cpio(&links);
+    waiting.truncate(waiting.len() - 100);
+    let waiting = package(&[], &waiting);
+    let single: Vec<F> = (0..60_000).map(|i| F::hard("a", i + 1, b"")).collect();
+    let mut single = cpio(&single);
+    single.truncate(single.len() - 100);
+    let single = package(&[], &single);
+    let all = [
+        (list, "is missing"),
+        (damaged, "list of files is damaged"),
+        (long, "is missing"),
+        (waiting, "ends here"),
+        (single, "ends here"),
+    ];
+    for (bytes, why) in &all {
+        fatal(bytes, why).await;
+    }
+    let _others = no_room_for_lists();
+    for (i, (bytes, _)) in all.iter().enumerate() {
+        let e = parse_with(bytes, ArchiveLimits::DEFAULT).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Memory, "{i}: {e}");
+    }
+    parse(&rpm(&[F::file("./f", b"x")], Comp::Xz)).await;
+}
+
 /// Lists of names that would take a lot of memory or time.
 #[tokio::test]
 async fn huge_lists_of_names_are_refused_early() {

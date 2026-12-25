@@ -153,6 +153,8 @@ pub struct Live {
     pub fault: Option<(u64, Option<io::ErrorKind>)>,
     /// Reads from this container offset on do not come back.
     pub stall: Option<u64>,
+    /// Bytes given out so far.
+    pub given: u64,
 }
 
 /// A `MemFs` whose readers see changes made after they were opened, while
@@ -178,7 +180,7 @@ impl AsyncRead for LiveReader {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let live = self.live.clone();
-        let live = live.lock().unwrap();
+        let mut live = live.lock().unwrap();
         if live.stall.is_some_and(|at| self.pos >= at) {
             self.busy = true;
             return Poll::Pending;
@@ -201,6 +203,7 @@ impl AsyncRead for LiveReader {
         let n = buf.remaining().min(end as usize - from);
         buf.put_slice(&live.bytes[from..from + n]);
         self.pos += n as u64;
+        live.given += n as u64;
         Poll::Ready(Ok(()))
     }
 }
@@ -232,6 +235,7 @@ pub async fn opened_live(bytes: &[u8]) -> (Opened, Arc<Mutex<Live>>, duet_vfs::M
         bytes: bytes.to_vec(),
         fault: None,
         stall: None,
+        given: 0,
     }));
     o.w.table.register_root(
         sftp_root(),

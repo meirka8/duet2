@@ -24,6 +24,7 @@ use crate::index::{IndexBuilder, MemberMeta, RawKind, RawMember};
 use crate::limits::{ArchiveLimits, ratio_exceeded};
 use crate::member::{RejectReason, display_raw};
 use crate::raw;
+use crate::solid::budget::NoMemory;
 use crate::tar::{SeekShared, TarData, TarInput};
 
 /// A file as a package's header describes it.
@@ -83,6 +84,8 @@ pub(crate) struct Walk<'a> {
     /// The files of the package's header, which are all the entries of a
     /// stripped stream say. Empty if it has no such list.
     pub listed: &'a [Listed],
+    /// The memory charged for that ([`IndexBuilder::hold`]).
+    pub held: u64,
     pub pos: u64,
 }
 
@@ -94,6 +97,12 @@ struct Links {
     data: Option<(u64, TarData)>,
 }
 
+/// What a name that waits takes besides its bytes, and a file with links.
+const WAITING: u64 = size_of::<(Vec<u8>, u64, MemberMeta)>() as u64 * 3 / 2 + 16;
+const LINKS: u64 = size_of::<((u64, u32), Links)>() as u64 * 2;
+/// They are charged in steps of this many bytes.
+const CHARGE_STEP: u64 = 1 << 20;
+
 const HEADER: usize = 110;
 const TRAILER: &[u8] = b"TRAILER!!!";
 
@@ -101,12 +110,19 @@ fn corrupt(at: u64, why: impl std::fmt::Display) -> Box<VfsError> {
     raw::corrupt("cpio stream", at, why)
 }
 
+fn io_fatal(at: u64, e: io::Error) -> Box<VfsError> {
+    if e.get_ref().is_some_and(|e| e.is::<Cancelled>()) {
+        return BlockingSource::io_error(e);
+    }
+    if NoMemory::is(&e) {
+        return Box::new(VfsError::from_io(e));
+    }
+    corrupt(at, e)
+}
+
 impl Walk<'_> {
     fn failed(&self, e: io::Error) -> Box<VfsError> {
-        if e.get_ref().is_some_and(|e| e.is::<Cancelled>()) {
-            return BlockingSource::io_error(e);
-        }
-        corrupt(self.pos, e)
+        io_fatal(self.pos, e)
     }
 
     /// Fills `buf`.
@@ -165,6 +181,7 @@ impl Walk<'_> {
         }
         // Names without data so far.
         let (mut waiting, mut waiting_bytes) = (0u64, 0u64);
+        let mut charged = self.held;
         while let Some(e) = self.entry()? {
             let at = self.pos;
             // A few bytes can name a file with a long name: once is enough.
@@ -212,6 +229,12 @@ impl Walk<'_> {
                         self.finish_entry(e.size)?;
                         continue;
                     };
+                    let all = files.len() as u64 + 1;
+                    let need = self.held + waiting_bytes + waiting * WAITING + all * LINKS;
+                    if need >= charged + CHARGE_STEP {
+                        self.out.hold(need)?;
+                        charged = need;
+                    }
                     let links = files.entry(inode).or_default();
                     if e.size > 0 {
                         links.data = Some((e.size, data));
@@ -358,4 +381,20 @@ fn hex(digits: &[u8]) -> Option<u32> {
     digits
         .iter()
         .try_fold(0u32, |n, &c| Some(n << 4 | (c as char).to_digit(16)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use duet_types::ErrorKind;
+
+    use super::*;
+
+    #[test]
+    fn a_lack_of_memory_keeps_its_kind() {
+        let none = NoMemory("close one".into());
+        let e = io_fatal(7, io::Error::new(io::ErrorKind::OutOfMemory, none));
+        assert_eq!((e.kind(), e.message()), (ErrorKind::Memory, "close one"));
+        let e = io_fatal(7, io::Error::new(io::ErrorKind::InvalidData, "bad"));
+        assert_eq!(e.kind(), ErrorKind::Fatal);
+    }
 }

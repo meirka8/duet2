@@ -445,6 +445,20 @@ impl ReadOnlyBackend for ArBackend {
     }
 }
 
+/// Other open archives whose lists of files leave room for small ones only.
+pub fn no_room_for_lists() -> Vec<duet_archive::IndexBuilder<()>> {
+    let full = || {
+        let mut b = duet_archive::IndexBuilder::new(
+            duet_archive::ArchiveLimits::DEFAULT,
+            duet_archive::member::NameOptions::UNIX,
+            1,
+        );
+        b.hold(64 << 20).unwrap();
+        b
+    };
+    vec![full(), full(), full()]
+}
+
 /// Whether a test that needs `program` can run. `DUET_REQUIRE_IMAGE_TOOLS`
 /// (set in CI) makes a missing one a failure.
 pub fn have_tool(program: &str) -> bool {

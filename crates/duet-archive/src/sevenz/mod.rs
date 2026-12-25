@@ -33,10 +33,12 @@
 //! least unpacking, up to [`PASSWORD_TRIAL`] bytes: a mismatch there is
 //! `BadPassword`. Without such a file the verdict comes with the checksum
 //! at the end, as [`WrongPasswordOrDamaged`](crate::zip::WrongPasswordOrDamaged),
-//! and the password is dropped. Nothing is tried while listing. An archive
-//! whose *names* are encrypted needs its password to be mounted
-//! (`NeedsPassword`, with the path of the mount to set it for); its index
-//! is confidential and not kept after the mount.
+//! and the password is dropped. An encrypted file without a checksum is
+//! only read once another one in its block has proven the password, and
+//! refused where that is not to be had: it could be noise. Nothing is tried
+//! while listing. An archive whose *names* are encrypted needs its password
+//! to be mounted (`NeedsPassword`, with the path of the mount to set it
+//! for); its index is confidential and not kept after the mount.
 //!
 //! # Hostile input
 //!
@@ -44,10 +46,22 @@
 //! [`header_limit`]; more members, names, bytes or expansion than
 //! [`ArchiveLimits`] (each block's ratio is checked by itself too); sizes
 //! that disagree; data past the end of the file. A block that takes more
-//! than [`MAX_BLOCK_MEMORY`] to decode, or a method Duet has no decoder for
-//! (Deflate, Deflate64, Brotli, LZ4), is refused when a file in it is
-//! opened. Decoder memory is charged to a budget per mount before it is
-//! allocated.
+//! than [`MAX_BLOCK_MEMORY`] to decode, more than [`MAX_CODERS`] methods in
+//! a row, data compressed twice, several keys made from one password, or a
+//! method Duet has no decoder for (Deflate, Deflate64, Brotli, LZ4), is
+//! refused when a file in it is opened, and the same holds for the packed
+//! table of contents. Memory is charged before it is allocated: a decoder's
+//! to the mount's budget and the program's, the parsed headers' to the
+//! program's (`solid/budget.rs`).
+//!
+//! An open that nobody waits for ends within 64 KiB of unpacked data: Duet
+//! unpacks the packed table and the links itself, since the parser would
+//! only notice at its next read of the file. A read nobody waits for ends
+//! the same way, or, while its decoder gives nothing out, after some 1 MiB
+//! of the file ([`worker`]). Two things run to their end:
+//! making a key from the password (under a second at the highest work
+//! factor), and parsing a table once it is unpacked, which a look at large
+//! ones beforehand keeps short ([`table`]).
 //!
 //! Not supported: split archives (`.7z.001`), self-extracting ones, and
 //! archives with a name that is not valid UTF-16 (refused as a whole by the
@@ -58,6 +72,7 @@ mod parse;
 mod password;
 mod source;
 mod stream;
+mod table;
 mod worker;
 
 use std::io::Cursor;
@@ -71,7 +86,7 @@ use duet_vfs::mount::{BlockingSource, MountSource};
 use sevenz_rust2::Archive;
 use tokio::runtime::Handle;
 
-pub use block::MAX_BLOCK_MEMORY;
+pub use block::{MAX_BLOCK_MEMORY, MAX_CODERS};
 pub use parse::{LINK_BUDGET, header_limit};
 pub use password::PASSWORD_TRIAL;
 pub use worker::{MIN_CHARGE, POOL_SIZE};
@@ -87,7 +102,7 @@ use crate::solid::spill::{MemberSpills, SpillConfig};
 use crate::zip::crypto::Body;
 use crate::zip::stream::StoredMember;
 use block::BlockInfo;
-use parse::{Kind, data_end, kind_of, lay_out, read_archive, read_links, timestamp};
+use parse::{Kind, Opening, kind_of, lay_out, locate, read_archive, read_links, timestamp};
 use source::{ContainerError, Windowed};
 use stream::{Ctx, Key, MemberStream, Shared};
 use worker::Pool;
@@ -195,7 +210,7 @@ impl SevenZState {
     fn new(decoder_memory: u64, spills: MemberSpills) -> Self {
         let shared = Arc::new(Shared {
             pool: Pool::default(),
-            budget: Arc::new(MemBudget::new(decoder_memory)),
+            budget: MemBudget::new(decoder_memory),
             spills,
             counters: Arc::default(),
             damaged: Mutex::default(),
@@ -203,7 +218,7 @@ impl SevenZState {
         let weak = Arc::downgrade(&shared);
         shared
             .budget
-            .set_reclaimer(move || weak.upgrade().is_some_and(|s| s.pool.evict_one()));
+            .set_reclaimer(move |which| weak.upgrade().is_some_and(|s| s.pool.evict_one(which)));
         SevenZState {
             shared,
             key: Arc::default(),
@@ -233,6 +248,12 @@ impl SevenZState {
 
     pub fn decoder_memory(&self) -> &MemBudget {
         &self.shared.budget
+    }
+
+    /// Test hook: what the budget does when it needs room.
+    #[doc(hidden)]
+    pub fn evict_one(&self, which: &dyn Fn(u64) -> bool) -> bool {
+        self.shared.pool.evict_one(which)
     }
 
     /// Member spill files held.
@@ -292,12 +313,21 @@ impl ArchiveFormat for SevenZFormat {
     ) -> Result<()> {
         let limits = *out.limits();
         let failed = ContainerError::default();
+        let cancelled = input.cancel_probe();
         let mut input = Windowed::new(input, src.size, failed.clone());
-        let data_end = data_end(&mut input, src).map_err(|e| match failed.take() {
+        let contents = locate(&mut input, src).map_err(|e| match failed.take() {
             Some(e) => BlockingSource::io_error(e),
             None => e,
         })?;
-        let (mut archive, names_encrypted) = read_archive(&mut input, &failed, src, &limits)?;
+        let mut open = Opening {
+            src,
+            input: &mut input,
+            failed: &failed,
+            limits,
+            budget: MemBudget::new(self.decoder_memory),
+            cancelled: &cancelled,
+        };
+        let (mut archive, names_encrypted) = read_archive(&mut open, &contents, out)?;
         if names_encrypted {
             out.mark_confidential();
         }
@@ -306,11 +336,11 @@ impl ArchiveFormat for SevenZFormat {
         {
             return Err(limits.over_members());
         }
-        let mut info = lay_out(&mut archive, names_encrypted, data_end, &limits)?;
+        let mut info = lay_out(&mut archive, names_encrypted, contents.at, &limits)?;
         let links: Vec<usize> = (0..info.files.len())
             .filter(|&i| kind_of(&info.archive.files[i]).0 == Kind::Link)
             .collect();
-        let mut targets = read_links(&info, &links, &mut input, &failed, limits.max_path_len)?;
+        let mut targets = read_links(&mut open, &info, &links)?;
         let names: Vec<String> = info
             .archive
             .files
@@ -319,8 +349,8 @@ impl ArchiveFormat for SevenZFormat {
             .collect();
         let info = Arc::new(info);
         for (i, name) in names.into_iter().enumerate() {
-            if i % 1024 == 0 {
-                src.options.cancel.check()?;
+            if i % 1024 == 0 && cancelled() {
+                return Err(BlockingSource::cancelled_error());
             }
             let e = &info.archive.files[i];
             if e.is_anti_item {
@@ -429,11 +459,18 @@ impl ArchiveFormat for SevenZFormat {
         let (Some(index), Some(block)) = (file.block, member.data.block()) else {
             return Ok(Box::new(Cursor::new(Vec::new())));
         };
+        let index = index as usize;
         if file.size == 0 {
             return Ok(Box::new(Cursor::new(Vec::new())));
         }
         // What no password can help with is said before asking for one.
         block.check()?;
+        if block.encrypted && file.crc.is_none() && Self::own_trial(info, index).is_none() {
+            return Err(fatal(
+                "the archive has no checksum for this file, so Duet can\u{2019}t tell whether a \
+                 password is right or its contents are noise",
+            ));
+        }
         if let Some(at) = block.stored_at {
             if block.packed != block.unpacked {
                 return Err(fatal("the archive is damaged: sizes disagree"));
@@ -443,9 +480,8 @@ impl ArchiveFormat for SevenZFormat {
                 .map_err(|e| Box::new(VfsError::from_io(e)))?;
             return Ok(Box::new(StoredMember::new(Body::Plain(raw), file.crc)));
         }
-        let index = index as usize;
         let key = if block.encrypted {
-            Some(Self::unlock(src, state, info, index).await?)
+            Some(Self::unlock(src, state, info, index, file.crc.is_none()).await?)
         } else {
             None
         };

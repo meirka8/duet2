@@ -63,12 +63,18 @@ jobs:
       # reporting -- see .config/nextest.toml. It cannot run doctests, so
       # those still go through `cargo test --doc`.
       - uses: taiki-e/install-action@nextest
+      # T-6.1.5: the RAR header reader is compared with what these programs
+      # read; without them the comparisons skip, which
+      # DUET_REQUIRE_RAR_TOOLS below turns into a failure. Tests only.
+      - name: Install unpacking programs to compare with
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends unrar libarchive-tools 7zip
       # T-6.1.6: images and packages made by these are compared with what
-      # Duet reads (cabextract and bsdtar read what the tests made);
-      # without them the tests skip, which DUET_REQUIRE_IMAGE_TOOLS below
-      # turns into a failure. (dpkg-deb is there.) Tests only.
+      # Duet reads (cabextract, and bsdtar from the step above, read what the
+      # tests made); without them the tests skip, which
+      # DUET_REQUIRE_IMAGE_TOOLS below turns into a failure. (dpkg-deb is
+      # there.) Tests only.
       - name: Install programs that make disc images and packages
-        run: sudo apt-get install -y --no-install-recommends genisoimage xorriso rpm cabextract libarchive-tools
+        run: sudo apt-get install -y --no-install-recommends genisoimage xorriso rpm cabextract
       # The data-safety suite's ENOSPC cases (T-10.2.1) fill a size-limited
       # tmpfs mounted in a private user+mount namespace. Ubuntu 24.04
       # restricts unprivileged user namespaces through AppArmor; lift that
@@ -79,10 +85,19 @@ jobs:
       # FR-OPS-05: the POSIX ACL and user-xattr tests skip on a machine
       # whose tmpfs cannot store them; here they must run (GitHub's
       # kernels can).
-      - run: cargo nextest run --workspace
+      - id: tests
+        run: cargo nextest run --workspace
         env:
           DUET_REQUIRE_XATTRS: "1"
+          DUET_REQUIRE_RAR_TOOLS: "1"
           DUET_REQUIRE_IMAGE_TOOLS: "1"
+      # The unpacking programs run in a sandbox whose list of system calls
+      # was made with other versions than these. When a comparison fails,
+      # show which calls they were refused. (Only watched, not let out.)
+      - name: What the unpacking programs were refused
+        if: failure() && steps.tests.outcome == 'failure'
+        timeout-minutes: 10
+        run: scripts/trace-unpackers.sh
       - run: cargo test --workspace --doc
 
   data-safety-privileged:

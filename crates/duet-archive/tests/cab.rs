@@ -15,11 +15,14 @@ use cab_util::*;
 use common::*;
 use duet_archive::cab::CabFormat;
 use duet_archive::tar::{TarData, TarState};
-use duet_archive::{ArchiveFormat, ArchiveIndex, ArchiveLimits, ArchiveProvider, Formats};
+use duet_archive::{
+    ArchiveFormat, ArchiveIndex, ArchiveLimits, ArchiveProvider, Formats, IndexBuilder,
+};
 use duet_types::{Caps, ErrorKind, UnixPathBuf, VPath};
 use duet_vfs::TypedProvider;
 use duet_vfs::conformance::{Features, Mounted, ReadOnlyBackend, Tree, TreeEntry};
 use duet_vfs::memfs::MemFs;
+use duet_vfs::mount::BlockingSource;
 use duet_vfs::mount::{MountSource, ScratchSpace};
 use tar_util::pattern;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -803,6 +806,45 @@ async fn the_largest_table_is_listed() {
     let memory = format.locator_bytes(&i);
     assert!(memory < 64 << 20, "{memory} bytes");
     assert_eq!(read(&bytes, "f65534").await.unwrap(), b"x");
+}
+
+/// Folders without a file take memory, too, and are counted before it is
+/// taken.
+#[tokio::test]
+async fn folders_count_as_memory() {
+    let folders: Vec<Fo> = (0..60_000).map(|_| Fo::new(Method::Stored, &[])).collect();
+    let bytes = cab(&folders, false);
+    parse(&bytes).await;
+    let _others = no_room_for_lists();
+    let e = parse_with(&bytes, ArchiveLimits::DEFAULT)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Memory, "{e}");
+    // An ordinary one opens nevertheless.
+    parse(&cab(&[Fo::new(Method::Stored, &[("f", b"x")])], false)).await;
+}
+
+/// What a folder is counted with is what the index says it holds.
+#[tokio::test]
+async fn folders_are_counted_right() {
+    let names: Vec<String> = (0..5000).map(|i| i.to_string()).collect();
+    let folders: Vec<Fo> = names
+        .iter()
+        .map(|n| Fo::new(Method::Stored, &[(n, b"x")]))
+        .collect();
+    let mem = MemFs::new();
+    mem.put("/t.cab", &cab(&folders, false));
+    let src = source(mem, "/t.cab", "cab");
+    let (counted, held) = BlockingSource::run(&src.clone(), move |input| {
+        let format = CabFormat::default();
+        let mut out = IndexBuilder::new(ArchiveLimits::DEFAULT, format.name_options(), src.size);
+        format.parse_blocking(&src, input, &mut out)?;
+        let counted = out.held();
+        Ok((counted, format.locator_bytes(&out.finish()?)))
+    })
+    .await
+    .unwrap();
+    assert!(counted >= held && counted < held * 2, "{counted} {held}");
 }
 
 #[tokio::test]

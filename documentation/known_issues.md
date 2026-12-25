@@ -2313,14 +2313,34 @@ second half; writing 7z is B13.
   there the two differ. Measured in name order on one block: 200 files of
   8 types unpack it 4.5 times, 800 files of 20 types 26.7 times. Copying
   out of archives (T-6.1.10, Phase 6 plan B10) has to sort by it.
-- **A hostile archive can waste time and memory** (safety audit,
-  2026-12-25; nothing is lost and nothing wrong is shown). A small archive
-  whose header passes through dozens of filters kept one processor core busy
-  for 39 s, and leaving the archive does not stop that. With a password
-  entered, many encryption layers cost about half a second each. The memory
-  limits count per open archive: four hostile ones together took 4 GB. To
-  come: a cap on filters per block, cancel while a header is read, and one
-  limit for the whole program.
+- **What a hostile archive can still cost** (after the safety audit of
+  2026-12-25). Leaving an archive while it opens stops the work within
+  64 KiB of unpacked data, except for two things that run to their end:
+  making a key from the password (under a second), and parsing a table of
+  contents that is already unpacked (about a second for a million files).
+  A file nobody reads any more stops as soon, or after another 1 MiB of the
+  archive when nothing comes out of it. A block or table of contents that
+  passes through more than 8 methods, needs more than one key made from the
+  password, or is compressed twice, is refused; 7-Zip's own archives need 8
+  and 1 at most (an encrypted executable), and compress twice only when told
+  to by hand (`-m0=lzma2 -m1=bzip2`).
+- **All open archives share one memory limit.** Unpacking may take 768 MiB
+  for ordinary archives and 1152 MiB for ones that need more than 288 MiB
+  each, or a single larger one; lists of files 192 MiB, and 832 MiB for
+  lists over 64 MiB each (some 200,000 files). The two kinds do not take
+  from each other, so a huge archive in one panel leaves an ordinary one in
+  the other readable. A second huge one may have to wait up to 10 s for the
+  first to finish, and then says so (a copy waits that long once per file,
+  reports the file as not copied and goes on); a list of files that does not
+  fit is refused at once, with the advice to close another archive, except
+  one of up to 8 MiB (some 30,000 files), which always opens. That can also
+  happen with harmless archives of a million files each: the third did not
+  open in a test. Lists kept for closed archives (up to 256 MiB) are not
+  counted. The limits are the same whatever memory the computer has.
+- **An encrypted file without a checksum does not open** unless another file
+  in its block has one and is reached within 16 MiB: Duet could not tell
+  its contents from the noise a wrong password gives. 7-Zip always writes
+  checksums.
 - **How soon a wrong password shows.** 7z has no quick check. A new
   password is tried on the file that takes the least unpacking, up to
   16 MiB, before the first file is read. If there is none, the verdict
@@ -2336,6 +2356,42 @@ second half; writing 7z is B13.
 - **A name that is not valid UTF-16 refuses the whole archive.** Windows
   allows such names; they are very rare.
 - **Times are exact, owners are not stored** (a limit of the format).
+
+## T-6.1.5 (read): the sandbox for RAR unpacking programs
+
+**Found during:** T-6.1.5 read part, RAR half (branch
+`feature/phase-6-rar-read`, 2026-12-25; safety audit of the same day). RAR
+is not registered yet, so none of this reaches a user so far.
+
+- **A program taken over by an archive can still look around.** It reads the
+  contents of no file but the archive, itself and the system's libraries, but
+  it can tell which paths exist, sizes and times of files and which processes
+  run: Landlock does not cover that, and `unrar` and `7z` do not work without
+  `stat`. It has no way to send this anywhere except into the file it
+  unpacks, which it could also falsify as far as the checksum lets it.
+  Looking up a path below a network mount reaches that server.
+- **Kernels other than 6.18 are untested.** Landlock is there from 5.13 on.
+  Before 6.2 (truncating), 6.7 (TCP) and 6.12 (signals, abstract sockets)
+  the list of system calls is the only thing in the way; the tests show that
+  it refuses these calls, not how such a kernel behaves.
+- **Threads are not available to the programs,** because one could be used to
+  outlive Duet. `unrar` has to be told (`-mt1`). Only archives with stored
+  members were tried; compressed ones have to be before RAR is registered.
+- **Where core dumps are disabled with a hard limit of 0,** the kernel still
+  offers a crashed program's dump to a handler such as `systemd-coredump`.
+  Duet has the kernel leave all memory out of it; processor registers stay in.
+  Elsewhere Duet sets a limit (1) that keeps the kernel from offering a dump.
+- **At most four such programs run at once,** each with up to 1 GiB of memory
+  by default. A fifth waits five seconds and then says so.
+- **Members whose dictionary is over 1 GiB do not open** (RAR 5 can write up
+  to 4 GiB, RAR 7 more).
+- **A stored member with neither a CRC-32 nor a BLAKE2 checksum is read
+  unchecked:** there is nothing to notice damage by. (RAR 5 allows it.) A
+  compressed one without either does not open.
+- **What RAR writes as the size and checksum of a hard link is not known
+  here.** Duet takes 0 as "not given" and leaves a link out whose size or
+  CRC-32 is not that of its file. If RAR writes something else there, such
+  links are missing from the listing (counted with the hidden members).
 
 ## T-6.1.4: what the tar family does not do yet
 

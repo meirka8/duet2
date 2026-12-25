@@ -152,6 +152,8 @@ mod format {
             reserved = (i64::from(b[2]), b[3]);
             r.seek_relative(i64::from(le16(&b, 0))).map_err(io_error)?;
         }
+        // A folder takes eight bytes there, and more here.
+        out.hold(u64::from(le16(&h, 26)) * (SeekShared::SOLID_BYTES + 32))?;
         let mut folders = Vec::new();
         for i in 1..=le16(&h, 26) {
             let b: [u8; 8] = read(&mut r)?;
@@ -315,6 +317,7 @@ mod unpack {
 
     use super::*;
     use crate::solid::budget::{Charge, MemBudget};
+    use crate::solid::source::Caller;
     use crate::tar::{Decode, InBuf, corrupt};
 
     enum State {
@@ -359,6 +362,7 @@ mod unpack {
             input: InBuf<R>,
             folder: Folder,
             budget: Option<Arc<MemBudget>>,
+            caller: Caller,
         ) -> io::Result<Self> {
             let window = match folder.method() {
                 Method::Lzx(window) => 1u64 << window,
@@ -366,7 +370,9 @@ mod unpack {
             };
             // Before it is allocated.
             let memory = window + 128 * 1024;
-            let charge = budget.map(|b| b.charge(memory, None)).transpose()?;
+            let charge = budget
+                .map(|b| b.charge(memory, Some(&|| caller.gone())))
+                .transpose()?;
             let state = match folder.method() {
                 Method::Stored => State::Stored,
                 Method::MsZip => State::MsZip(Box::default(), vec![0; 2 * BLOCK], 0),
@@ -505,6 +511,25 @@ mod unpack {
         fn a_panic_of_the_decoder_is_an_error() {
             let e = guarded(|| panic!("a mistake in the decoder")).unwrap_err();
             assert_eq!(e, "the LZX data makes no sense");
+        }
+
+        /// A reader that is gone does not wait for memory.
+        #[test]
+        fn nobody_waits_for_a_reader_that_is_gone() {
+            let budget = MemBudget::new(1);
+            let _held = budget.charge(1, None).unwrap();
+            let caller = Caller::default();
+            caller.set(&Arc::new(std::sync::atomic::AtomicBool::new(true)));
+            let folder = Folder {
+                method: 15 << 8 | 3,
+                blocks: 1,
+                reserved: 0,
+            };
+            let input = InBuf::new(io::empty(), 0);
+            let Err(e) = Unpack::new(input, folder, Some(budget), caller) else {
+                panic!("it has no memory");
+            };
+            assert!(e.to_string().contains("abandoned"), "{e}");
         }
     }
 }

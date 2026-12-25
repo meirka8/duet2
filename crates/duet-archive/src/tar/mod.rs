@@ -77,14 +77,15 @@ use duet_vfs::AsyncReadSeek;
 use duet_vfs::mount::{BlockingSource, MountSource};
 use tokio::runtime::Handle;
 
+pub(crate) use codec::{Awaited, Decode, Window, Windowed};
 pub use codec::{Checkpoint, Codec, Restart, SeekIndex, SeekShared};
-pub(crate) use codec::{Decode, Window, Windowed};
 #[cfg(feature = "cab")]
 pub(crate) use codec::{InBuf, corrupt};
 pub use header::{Chunk, MAX_SPARSE_ENTRIES};
 pub use parse::{MAX_EXTENSIONS, MAX_PAX, MAX_SPARSE_TOTAL};
 pub use stream::{POOL_MAX_MEMORY, POOL_SIZE};
 
+use crate::solid::budget::NoMemory;
 pub use crate::solid::budget::{MOUNT_DECODER_MEMORY, MemBudget};
 pub use crate::solid::spill::{RING_START, SpillConfig, TailRing};
 
@@ -145,9 +146,9 @@ impl Default for TarState {
 impl TarState {
     fn new(decoder_memory: u64, spills: MemberSpills) -> Self {
         let pool = Arc::new(Pool::default());
-        let budget = Arc::new(MemBudget::new(decoder_memory));
+        let budget = MemBudget::new(decoder_memory);
         let weak = Arc::downgrade(&pool);
-        budget.set_reclaimer(move || weak.upgrade().is_some_and(|p| p.evict_one()));
+        budget.set_reclaimer(move |which| weak.upgrade().is_some_and(|p| p.evict_one(which)));
         TarState {
             pool,
             budget,
@@ -178,6 +179,12 @@ impl TarState {
     /// Member spill files held.
     pub fn spill_files(&self) -> usize {
         self.spills.files()
+    }
+
+    /// Test hook: what the budget does when it needs room.
+    #[doc(hidden)]
+    pub fn evict_one(&self, which: &dyn Fn(u64) -> bool) -> bool {
+        self.pool.evict_one(which)
     }
 
     /// Test hook: makes member spill writes fail (as a full disk).
@@ -320,6 +327,9 @@ fn codec_error(codec: Codec, e: io::Error) -> Box<VfsError> {
     {
         return BlockingSource::io_error(e);
     }
+    if NoMemory::is(&e) {
+        return Box::new(VfsError::from_io(e));
+    }
     Box::new(VfsError::new(
         ErrorKind::Fatal,
         format!("cannot read the {} stream: {e}", codec.name()),
@@ -336,7 +346,7 @@ impl TarFormat {
     pub(crate) fn index(
         &self,
         src: &MountSource,
-        input: &mut (impl Read + Seek + Send),
+        input: &mut (impl Read + Seek + Send + Awaited),
         size: u64,
         out: &mut IndexBuilder<TarData>,
         shared: &Arc<SeekShared>,
@@ -359,7 +369,7 @@ impl TarFormat {
     pub(crate) fn index_with(
         &self,
         src: &MountSource,
-        input: &mut (impl Read + Seek + Send),
+        input: &mut (impl Read + Seek + Send + Awaited),
         size: u64,
         shared: &SeekShared,
         walk: &mut Walker<'_>,
@@ -388,11 +398,14 @@ impl TarFormat {
         &self,
         codec: Codec,
         src: &MountSource,
-        input: &mut (impl Read + Send),
+        input: &mut (impl Read + Send + Awaited),
         shared: &SeekShared,
         walk: &mut Walker<'_>,
     ) -> Result<()> {
         let mut rec = Recorder::default();
+        // Reading the list takes the same dictionaries as reading members.
+        let budget = MemBudget::new(self.decoder_memory);
+        budget.set_cancelled(input.abandoned());
         let ring = match &src.options.scratch {
             // Nothing a password protects goes to the disk.
             Some(space) if self.spill.tail > 0 && !src.confidential => Some(RingWriter::new(
@@ -403,8 +416,8 @@ impl TarFormat {
             _ => None,
         };
         let (total, ring) = {
-            let dec =
-                codec::indexer(codec, &mut *input, &mut rec).map_err(|e| codec_error(codec, e))?;
+            let dec = codec::indexer(codec, &mut *input, &mut rec, Some(budget))
+                .map_err(|e| codec_error(codec, e))?;
             let mut di = DecodedInput {
                 dec,
                 scratch: Vec::new(),
@@ -578,4 +591,28 @@ pub fn seek_index_of(index: &ArchiveIndex<TarData>) -> Option<Arc<SeekShared>> {
     (0..index.node_count())
         .filter_map(|i| u32::try_from(i).ok())
         .find_map(|id| index.file(id).map(|f| f.data.seek.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lack_of_memory_keeps_its_kind() {
+        let e = || io::Error::new(io::ErrorKind::OutOfMemory, NoMemory("close one".into()));
+        let damage = || io::Error::new(io::ErrorKind::InvalidData, "bad");
+        for (none, bad) in [
+            (
+                codec_error(Codec::Plain, e()),
+                codec_error(Codec::Plain, damage()),
+            ),
+            (parse::io_fatal(7, e()), parse::io_fatal(7, damage())),
+        ] {
+            assert_eq!(
+                (none.kind(), none.message()),
+                (ErrorKind::Memory, "close one")
+            );
+            assert_eq!(bad.kind(), ErrorKind::Fatal);
+        }
+    }
 }
