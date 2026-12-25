@@ -85,9 +85,10 @@ Same-filesystem move via `renameat2(RENAME_NOREPLACE)`; where the filesystem ref
 | 3a | On a filesystem that refuses `renameat2`'s flags (ntfs-3g and most FUSE drivers, NFS), where a file is renamed by linking it to the new name, renaming the old one to a private name (`.duet-partial-<rand>-<name>.renamed`) and removing that: after the link | `Intent`, no `Completion` | The one exception to #3: the entry has **both** names, whole under each, one inode. Never neither. A resume and a discard both leave the two names, and the resumed job reports the item as skipped ("something else is there now"): two hard links from before the job look exactly the same, so removing one would be a guess. If the interrupted rename was to an alternate name (`AutoRename`), the resume may finish it under a further one, and the file then has three names. Folders, and files where there are no hard links, are renamed by one plain `renameat` and are covered by #3. | `rename_sigkill_between_link_and_unlink_entry_is_whole_under_both_names` |
 | 3b | The same, after the old name was renamed to the private one | `Intent`, no `Completion` | The entry is at `dest`, and the private name is a second link to it. Resume and discard remove the private name if it is certainly a second name (same device and inode, more than one link, same size and time); a resume then finds the step done, also when a newer file has been saved at the old name since. | `rename_sigkill_with_old_name_set_aside_resume_finds_it_done_and_cleans_up` |
 | 3c | The same, where another program had saved over the old name between the link and the renaming | `Intent`, no `Completion` | The private name holds what that program saved. Resume and discard never rename it back nor remove it: its name does not prove that it is Duet's, nor that nobody wants it. It stays where it is and is reported by name, by the resumed job or after the discard, also when the old name is taken again. | `rename_sigkill_with_another_programs_file_set_aside_it_is_left_and_reported` |
-| 3d | The same, after that file was given the old name back and before its private name was removed (or a newer file was saved at the old name after 3b) | `Intent`, no `Completion` | `dest` holds the moved entry, `source` the other program's file, and the private name is a second link to one of the two. Resume and discard remove only the private name; a resume finds the step done. | `rename_sigkill_after_the_old_name_was_given_back_only_the_private_name_goes` |
-| 3e | While finding out whether links to one file have one inode number there (two empty scratch files, `.duet-partial-<rand>-duet-link-numbers`; only where the link of 3a shows another number than its file, as on sshfs) | `Intent`, no `Completion` | As 3a, plus the scratch files, which resume and discard remove. | `rename_sigkill_while_looking_at_link_numbers_leaves_no_scratch_file` |
+| 3d | The same, after that file was given the old name back and before its private name was removed (or a newer file was saved at the old name after 3b) | `Intent`, no `Completion` | `dest` holds the moved entry, `source` the other program's file, and the private name is a second link to one of the two. Resume and discard remove only the private name. If it was a link to `dest`, the resume finds the step done; a link to `source` can have been there before the job, so the step is judged as if it were not there: something else is at `dest`, which is reported and left. | `rename_sigkill_after_the_old_name_was_given_back_only_the_private_name_goes` |
+| 3e | While finding out whether an inode number says which file is which there (three empty scratch files, `.duet-partial-<rand>-duet-link-numbers`), once per mount before the first link | `Intent`, no `Completion` | As #2, plus the scratch files, which resume and discard remove. | `rename_sigkill_while_looking_at_inode_numbers_leaves_no_scratch_file` |
 | 3f | Any of these, or #2, where the folder of `source` cannot be listed when the job is resumed or discarded | `Intent`, no `Completion` | Nothing can be found out about private files there. That does not stop the resume or the discard; the journal does not come back at every start. | `rename_sigkill_in_a_folder_that_cannot_be_listed_is_settled` |
+| 3g | #2, beside a file with a private name that is a hard link to `source` from before the job | `Intent`, no `Completion` | Resume and discard remove that name (`source` is another one of the same file). It does not make the rename done: the resume renames, or reports what is at `dest`. | `rename_sigkill_before_the_rename_beside_a_planted_link_is_not_called_done` |
 | 4 | After `renameat2` returns, before `Completion` fsync'd | `Intent`, no `Completion`, but the entry is already at `dest` | Recovery `stat()`s `source` (absent) and `dest` (present) and infers success rather than re-attempting a rename that would now fail `ENOENT` on `source`. | `rename_sigkill_after_renameat2_before_completion_record_recovery_infers_success` |
 | 5 | After `Completion` fsync'd | `Intent` + `Completion { Succeeded }` | Fully durable. | `rename_sigkill_after_completion_record_step_is_stable` |
 
@@ -162,7 +163,7 @@ Added after T-2.3.1 (T-5.2.7). `symlinkat` of `link_path` storing `target` verba
 
 ## `WriteTrashInfo`
 
-Added after T-2.3.1 (T-5.3.1). Writes a freedesktop `.trashinfo` sidecar through `FileSystem::open_write` (staged sibling, fsync, rename-no-replace). Always followed by a `Rename` gated on it -- the content moves into the trash only once its sidecar is durable, because an orphaned sidecar is harmless and an orphaned trashed file with no sidecar cannot be restored. When the move comes to nothing (not allowed, name taken) the executor removes the sidecar it wrote for it, before the `Rename`'s `Completion`; redoing such a move therefore redoes the sidecar as well, and writing one that is still there does nothing.
+Added after T-2.3.1 (T-5.3.1). Writes a freedesktop `.trashinfo` sidecar through `FileSystem::open_write` (staged sibling, fsync, rename-no-replace). Always followed by a `Rename` gated on it -- the content moves into the trash only once its sidecar is durable, because an orphaned sidecar is harmless and an orphaned trashed file with no sidecar cannot be restored. When the move comes to nothing (not allowed, name taken) the executor removes the sidecar if this run created it and no file has got the entry's name in the trash since (another job that trashed the same path in the same second may have used it), before the `Rename`'s `Completion`; redoing such a move therefore redoes the sidecar as well, and writing one that is still there does nothing.
 
 | # | Interruption point | Journal state observed | Invariant | Verifying test (T-10.2.1) |
 |---|---|---|---|---|
@@ -241,7 +242,7 @@ The fixture for the three rows: `src/a.bin` (mode 0600) copied with "auto-rename
 | `CopyFile` | 14 (7 + the batched-durability states 4a, 4b, 6a + the publish-by-link state 5a + the overwrite-by-exchange states 5b, 5c, 5d) |
 | `Reflink` | 7 |
 | `CreateDir` | 5 |
-| `Rename` | 11 (5 + the rename-by-link states 3a to 3f) |
+| `Rename` | 12 (5 + the rename-by-link states 3a to 3g) |
 | `Link` | 5 |
 | `SetMeta` | 6 (5 + the read-only-with-xattr mid-apply split 3b) |
 | `Remove` | 6 (5 + the `Recursive`-only mid-removal split into 3a/3b) |
@@ -252,9 +253,9 @@ The fixture for the three rows: `src/a.bin` (mode 0600) copied with "auto-rename
 | Device guard (not a step kind) | 2 |
 | Items with the same name (not a step kind) | 3 |
 | Alternate names (`Landed` record) | 3 |
-| **Total rows** | **79** |
+| **Total rows** | **80** |
 
-Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). The two device-guard rows came with the drive-menu audit (2026-12-23), the three same-name rows and the three `Landed` rows with the fix for items of the same name from a flat list (2026-12-24). `CopyFile` 5a and `Rename` 3a to 3f came with the fix for filesystems without rename flags (2026-12-24). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
+Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). The two device-guard rows came with the drive-menu audit (2026-12-23), the three same-name rows and the three `Landed` rows with the fix for items of the same name from a flat list (2026-12-24). `CopyFile` 5a and `Rename` 3a to 3g came with the fix for filesystems without rename flags (2026-12-24). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
 
 ## Batching (2026-09-06): what changed in the mechanism and why every row above still holds
 
@@ -352,6 +353,13 @@ what the parent inspects is what the kernel kept.
 | After `Completion` fsync'd | `journal.completion.after_fsync@<step>` |
 | The device guard stops the job | `guard.stopped` |
 | Before `JobFinished` is written | `journal.job_finished.before_write` |
+
+**A power cut** is not a row here: these states are what a killed process
+leaves, and the kernel still writes them out. A `Rename` is not flushed, so a
+move within a drive is reported done before it is on the disk. A filesystem
+with a journal then has the entry under the old name or the new one after a cut;
+one without (ntfs-3g) can have it under neither, whichever way it was
+renamed (`documentation/known_issues.md`).
 
 **The "mid-`<syscall>`" rows** describe a state user space cannot reach.
 Their tests kill a child at an arbitrary instant while it runs 3000
