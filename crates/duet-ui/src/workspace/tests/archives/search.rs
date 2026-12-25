@@ -1098,3 +1098,61 @@ fn the_columns_of_the_results_line_up(cx: &mut TestAppContext) {
         }
     });
 }
+
+/// Enter on a result whose name is not valid UTF-8, beside the file that is
+/// really called what it is listed as: the cursor is on the one that was
+/// found, and F8 reaches no other. When several are listed alike, on none.
+#[gpui::test]
+fn enter_on_a_name_that_is_not_utf8_reaches_no_look_alike(cx: &mut TestAppContext) {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    let (broken, real) = (OsStr::from_bytes(b"a\xffb"), OsStr::new("a\u{FFFD}b"));
+    let twin = OsStr::from_bytes(b"a\xfeb");
+    with_workspace(cx, |workspace, vcx| {
+        for names in [
+            vec![broken, real],
+            vec![real, broken],
+            vec![real, broken, twin],
+        ] {
+            for wanted in [broken, real] {
+                let dir = tempfile::tempdir().unwrap();
+                for name in &names {
+                    std::fs::write(dir.path().join(name), name.as_bytes()).unwrap();
+                }
+                let (table, dialog) = dialog_at(&workspace, vcx, dir.path());
+                search(vcx, &dialog, "a*", "");
+                wait_until(vcx, |vcx| list_has_focus(vcx, &dialog));
+                let row = dialog.read_with(vcx, |d, _| {
+                    let path = dir.path().join(wanted);
+                    d.results().iter().position(|hit| hit.shown() == path)
+                });
+                vcx.simulate_keystrokes("home");
+                for _ in 0..row.unwrap() {
+                    vcx.simulate_keystrokes("down");
+                }
+                vcx.simulate_keystrokes("enter");
+                wait_until(vcx, |vcx| !dialog_is_open(&workspace, vcx));
+                wait_until(vcx, |vcx| table_names(vcx, &table).len() == names.len());
+                vcx.run_until_parked();
+                let at = table.read_with(vcx, |t, cx| t.cursor_key(cx));
+                if wanted == broken && names.len() == 3 {
+                    assert_eq!(at, None);
+                    let said = last_notice(vcx, &table);
+                    assert!(said.contains("tell which one was found"), "{said}");
+                } else {
+                    assert_eq!(at, Some(crate::entry_key::os_key(wanted)));
+                }
+                vcx.dispatch_action(DeletePermanentDialog);
+                if wanted == real {
+                    let _ = open_delete_dialog_state(&workspace, vcx);
+                    vcx.simulate_keystrokes("escape");
+                } else {
+                    vcx.run_until_parked();
+                    std::thread::sleep(Duration::from_millis(50));
+                    vcx.run_until_parked();
+                    assert!(workspace.read_with(vcx, |ws, _| ws.delete_dialog.is_none()));
+                }
+            }
+        }
+    });
+}

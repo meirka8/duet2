@@ -15,12 +15,14 @@
 //! [`FileTableDelegate::keep_place`] and [`FileTableDelegate::put_back`],
 //! for a folder, for search results and for a branch view alike.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use duet_index::DirectoryModel;
 use duet_types::{EntryId, EntryKind, FileKey};
 
 use super::FileTableDelegate;
+use crate::entry_key::{entry_key, key_of, listed_name};
 use crate::location::name_for_title;
 use crate::own_removals::OwnRemovals;
 
@@ -36,10 +38,18 @@ pub(crate) struct TargetFile {
     pub(crate) lossy: bool,
 }
 
+impl TargetFile {
+    /// What it is found again by ([`crate::entry_key`]).
+    pub(crate) fn key(&self) -> Cow<'_, str> {
+        entry_key(&self.name, self.lossy)
+    }
+}
+
 /// Which file an entry is, where the listing says.
 type Id = Option<FileKey>;
 
-/// An entry near the cursor's, and which file it was.
+/// The key ([`crate::entry_key`]) of an entry near the cursor's, and which
+/// file it was.
 type Near = (String, Id);
 
 /// Whether these are two files. Not if one is unknown.
@@ -78,6 +88,11 @@ impl FileTargets {
         self.files.iter().map(|file| file.name.clone()).collect()
     }
 
+    /// What they are found again by ([`crate::entry_key`]).
+    pub(crate) fn keys(&self) -> HashSet<String> {
+        self.files.iter().map(|f| f.key().into_owned()).collect()
+    }
+
     /// Whether these are the files the user chose. If not, [`Self::why`].
     pub(crate) fn are_the_users_choice(&self) -> bool {
         self.replaced.is_empty() && !matches!(self.chosen, Chosen::ByItself { .. })
@@ -91,7 +106,7 @@ impl FileTargets {
             [] => {}
             [only] => why.push(format!(
                 "\u{201c}{}\u{201d} was replaced since it was marked.",
-                name_for_title(only).0
+                name_for_title(listed_name(only)).0
             )),
             many => why.push(format!(
                 "{} of the marked items were replaced since they were marked.",
@@ -106,7 +121,7 @@ impl FileTargets {
             .first()
             .is_some_and(|file| file.kind == EntryKind::Directory);
         if let Some(Moved { from, how, .. }) = moved {
-            let name = name_for_title(from).0;
+            let name = name_for_title(listed_name(from)).0;
             why.push(match (how, folder) {
                 (How::Replaced, _) => {
                     format!("\u{201c}{name}\u{201d} was replaced since the cursor was put on it.")
@@ -130,7 +145,7 @@ impl FileTargets {
                 LostMarks::Gone(name) => format!(
                     "\u{201c}{}\u{201d} was marked but is gone, so this is about the item under \
                  the cursor.",
-                    name_for_title(name).0
+                    name_for_title(listed_name(name)).0
                 ),
                 LostMarks::AllGone => "The marked items are gone, so this is about the item under \
                                    the cursor."
@@ -340,8 +355,8 @@ impl FileTableDelegate {
             return FileTargets {
                 replaced: files
                     .iter()
-                    .filter(|file| replaced.contains(&file.name))
-                    .map(|file| file.name.clone())
+                    .filter(|file| replaced.contains(file.key().as_ref()))
+                    .map(|file| file.key().into_owned())
                     .collect(),
                 files,
                 chosen: Chosen::Marks,
@@ -425,7 +440,7 @@ impl FileTableDelegate {
     /// it the same one still?
     pub(super) fn check_cursor(&mut self, id: Id) {
         if differ(id, self.cursor_id())
-            && let Some(name) = self.cursor_entry_name()
+            && let Some(name) = self.cursor_key()
         {
             self.unchosen.moved.get_or_insert(Moved {
                 from: name,
@@ -440,7 +455,7 @@ impl FileTableDelegate {
     pub(super) fn restore_unchosen(&mut self, name: Option<String>, unchosen: Unchosen) {
         self.unchosen = unchosen;
         self.unchosen.replaced.clear();
-        let now = self.cursor_entry_name();
+        let now = self.cursor_key();
         if let Some(name) = name.filter(|name| now.as_ref() != Some(name)) {
             self.cursor_moved_from(name);
         } else {
@@ -475,9 +490,9 @@ impl FileTableDelegate {
     /// The user is about to have what [`Self::file_targets`] says deleted or
     /// moved away: see [`Expected`].
     pub(crate) fn expect_next(&mut self) {
-        let targets: HashSet<String> = self.file_targets().names().into_iter().collect();
+        let targets: HashSet<String> = self.file_targets().keys();
         let on_one = self
-            .cursor_entry_name()
+            .cursor_key()
             .is_some_and(|name| targets.contains(&name));
         self.expected = on_one.then(|| {
             let (after, before) = self.neighbours(|name| targets.contains(name));
@@ -506,9 +521,9 @@ impl FileTableDelegate {
         let order = self.model.order();
         let near = |rows: &mut dyn Iterator<Item = &u32>| -> Vec<Near> {
             rows.map(|&ix| EntryId::new(ix))
-                .filter(|&id| !without(entries.name(id)))
+                .filter(|&id| !without(&key_of(entries, id)))
                 .take(NEIGHBOURS)
-                .map(|id| (entries.name(id).to_string(), entries.identity(id)))
+                .map(|id| (key_of(entries, id).into_owned(), entries.identity(id)))
                 .collect()
         };
         let row = self.cursor_row.filter(|_| !self.cursor_on_parent);
@@ -540,16 +555,18 @@ impl FileTableDelegate {
         named: impl Iterator<Item = (&'a str, &'a duet_types::Metadata)>,
         keep_marks: bool,
     ) -> bool {
-        let cursor = self.cursor_entry_name();
+        let cursor = self.cursor_key();
         let mut cursor_there = cursor.is_none();
         let entries = self.model.entries();
-        let marks: HashMap<&str, Id> = (self.model.selection().iter())
+        let marks: HashMap<Cow<'_, str>, Id> = (self.model.selection().iter())
             .map(EntryId::new)
-            .map(|id| (entries.name(id), entries.identity(id)))
+            .map(|id| (key_of(entries, id), entries.identity(id)))
             .collect();
         let lost = self.unchosen.moved.as_ref();
         let mut left = 0;
         for (name, now) in named {
+            let key = entry_key(name, now.name_is_lossy);
+            let name = key.as_ref();
             let now = || now.identity().map(|file| file.key());
             if cursor.as_deref() == Some(name) {
                 cursor_there = true;
@@ -575,12 +592,12 @@ impl FileTableDelegate {
     /// another listing of the folder has replaced this one. `own`: what the
     /// user's jobs removed since this one was read, as far as known by now.
     pub(super) fn keep_place(&self, own: &OwnRemovals) -> Place {
-        let name = self.cursor_entry_name();
+        let name = self.cursor_key();
         let (after, before) = self.neighbours(|name| own.has(name));
         let entries = self.model.entries();
         let mark_ids = self.model.selection().iter().filter_map(|ix| {
             let id = EntryId::new(ix);
-            Some((entries.name(id).to_string(), entries.identity(id)?))
+            Some((key_of(entries, id).into_owned(), entries.identity(id)?))
         });
         let renamed = name
             .as_deref()
@@ -711,9 +728,9 @@ impl FileTableDelegate {
         }
         let entries = self.model.entries();
         for id in self.model.selection().iter().map(EntryId::new) {
-            let name = entries.name(id);
-            if own.wrote(name, entries.identity(id)) {
-                self.unchosen.replaced.remove(name);
+            let name = key_of(entries, id);
+            if own.wrote(&name, entries.identity(id)) {
+                self.unchosen.replaced.remove(name.as_ref());
             }
         }
     }
@@ -727,12 +744,13 @@ impl FileTableDelegate {
         let marked = self.model.selection().iter().map(EntryId::new);
         marked
             .filter(|&id| {
-                let name = entries.name(id);
+                let name = key_of(entries, id);
+                let name = name.as_ref();
                 place.unchosen.replaced.contains(name)
                     || differ(place.mark_ids.get(name).copied(), entries.identity(id))
                         && !own.wrote(name, entries.identity(id))
             })
-            .map(|id| entries.name(id).to_string())
+            .map(|id| key_of(entries, id).into_owned())
             .collect()
     }
 
@@ -776,7 +794,7 @@ impl FileTableDelegate {
         let mut cleared = false;
         for &ix in self.model.full_order() {
             let id = EntryId::new(ix);
-            if marks.remove(entries.name(id)) {
+            if marks.remove(key_of(entries, id).as_ref()) {
                 // Still marked: the quick filter hides it.
                 cleared |= !self.model.is_selected(id);
             }
