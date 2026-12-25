@@ -20,6 +20,7 @@
 //! archive opens whatever the others hold.
 
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -130,6 +131,9 @@ pub struct Process {
     large_from: u64,
     /// A charge up to this is let in even if its lane is full.
     always: u64,
+    /// Goes up whenever something happens that a waiting charge may hope
+    /// for: see [`MemBudget::charge_patiently`].
+    moves: AtomicU64,
     /// The mounts' budgets, whose idle decoders can be ended.
     mounts: Mutex<Vec<Weak<MemBudget>>>,
 }
@@ -150,6 +154,7 @@ impl Process {
             large: Gate::new(large),
             large_from,
             always,
+            moves: AtomicU64::new(0),
             mounts: Mutex::default(),
         }
     }
@@ -199,6 +204,8 @@ enum Full {
 /// error (`ErrorKind::Memory`) rather than hang.
 pub struct MemBudget {
     gate: Gate,
+    /// Like the program's, for this mount alone.
+    moves: AtomicU64,
     process: Arc<Process>,
     reclaim: OnceLock<Reclaim>,
     cancelled: OnceLock<Check>,
@@ -222,6 +229,7 @@ impl MemBudget {
     fn within(limit: u64, process: Arc<Process>) -> Arc<Self> {
         let budget = Arc::new(MemBudget {
             gate: Gate::new(limit),
+            moves: AtomicU64::new(0),
             process,
             reclaim: OnceLock::new(),
             cancelled: OnceLock::new(),
@@ -274,12 +282,49 @@ impl MemBudget {
         self.charge_until(n, Instant::now() + CHARGE_WAIT, cancelled)
     }
 
+    /// [`Self::charge`] that gives up only once nothing has moved for
+    /// `patience` where there is no room: no charge given back, and no
+    /// [`Self::moved`]. For charges so large that few fit, whose holders
+    /// say that they get on.
+    pub fn charge_patiently(
+        self: &Arc<Self>,
+        n: u64,
+        patience: Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<Charge> {
+        let until = Instant::now() + patience;
+        self.charge_with(n, until, Some(patience), Some(cancelled))
+    }
+
+    /// Somebody who holds a charge got on.
+    pub fn moved(&self) {
+        self.moves.fetch_add(1, Ordering::Relaxed);
+        self.process.moves.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Changes when anybody in the program got on.
+    pub fn moves(&self) -> u64 {
+        self.process.moves.load(Ordering::Relaxed)
+    }
+
     fn charge_until(
         self: &Arc<Self>,
         n: u64,
         until: Instant,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> io::Result<Charge> {
+        self.charge_with(n, until, None, cancelled)
+    }
+
+    /// `patience`: that much longer whenever something moves.
+    fn charge_with(
+        self: &Arc<Self>,
+        n: u64,
+        mut until: Instant,
+        patience: Option<Duration>,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> io::Result<Charge> {
+        let mut seen = None;
         let cancelled =
             || cancelled.is_some_and(|c| c()) || self.cancelled.get().is_some_and(|c| c());
         let lane = self.process.lane(n);
@@ -295,6 +340,15 @@ impl MemBudget {
             };
             if freed {
                 continue;
+            }
+            if let Some(patience) = patience {
+                let now = match full {
+                    Full::Mount(_) => (true, self.moves.load(Ordering::Relaxed)),
+                    Full::Program(_) => (false, self.moves()),
+                };
+                if seen != Some(now) {
+                    (seen, until) = (Some(now), Instant::now() + patience);
+                }
             }
             if Instant::now() >= until {
                 return Err(self.failure(n, &full).io());
@@ -355,10 +409,15 @@ impl Charge {
     pub fn bytes(&self) -> u64 {
         self.n
     }
+
+    pub fn budget(&self) -> &MemBudget {
+        &self.budget
+    }
 }
 
 impl Drop for Charge {
     fn drop(&mut self) {
+        self.budget.moved();
         self.budget.process.lane(self.n).leave(self.n);
         self.budget.gate.leave(self.n);
     }
@@ -510,6 +569,33 @@ mod tests {
         assert!(e.message().contains("Close another archive"), "{e}");
         let e = late(&a, 15).unwrap_err();
         assert!(e.to_string().contains("40 of the 50 MiB"), "{e}");
+    }
+
+    /// The time limit starts again with every move, and only then.
+    #[test]
+    fn a_patient_charge_waits_while_others_get_on() {
+        let p = process();
+        let b = MemBudget::within(50 * MIB, p.clone());
+        let elsewhere = MemBudget::within(50 * MIB, p.clone());
+        let _busy = now(&b, 40).unwrap();
+        let patience = Duration::from_millis(120);
+        // How often it asks; each time it waits for up to 50 ms.
+        let asked = |who: &Arc<MemBudget>, moves: u64| {
+            let n = AtomicU64::new(0);
+            let e = b.charge_patiently(20 * MIB, patience, &|| {
+                if n.fetch_add(1, Ordering::Relaxed) < moves {
+                    who.moved();
+                }
+                false
+            });
+            assert!(NoMemory::is(&e.unwrap_err()));
+            n.into_inner()
+        };
+        assert!(asked(&b, 20) > 20);
+        // Those of other mounts do not make room in this one.
+        assert!(asked(&elsewhere, 1000) < 20);
+        // It ends at once when nobody wants it.
+        assert!(b.charge_patiently(20 * MIB, patience, &|| true).is_err());
     }
 
     /// A pool of idle decoders of these sizes.

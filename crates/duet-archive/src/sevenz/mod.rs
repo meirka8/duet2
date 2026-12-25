@@ -99,12 +99,13 @@ use crate::member::{NameEncoding, NameOptions, RejectReason};
 use crate::registry::has_extension;
 use crate::solid::budget::{MOUNT_DECODER_MEMORY, MemBudget};
 use crate::solid::spill::{MemberSpills, SpillConfig};
+use crate::solid::stream::MemberStream;
 use crate::zip::crypto::Body;
 use crate::zip::stream::StoredMember;
 use block::BlockInfo;
 use parse::{Kind, Opening, kind_of, lay_out, locate, read_archive, read_links, timestamp};
 use source::{ContainerError, Windowed};
-use stream::{Ctx, Key, MemberStream, Shared};
+use stream::{Ctx, Key, Member, Shared};
 use worker::Pool;
 
 /// File name extensions of the format.
@@ -492,11 +493,11 @@ impl ArchiveFormat for SevenZFormat {
             handle: Handle::current(),
             key,
         });
-        Ok(Box::new(MemberStream::new(
+        Ok(Box::new(MemberStream::new(Member {
             ctx,
-            member.data.file as usize,
-            index,
-        )))
+            file: member.data.file as usize,
+            block: index,
+        })))
     }
 
     fn locality(&self, data: &SevenZData) -> Option<u64> {

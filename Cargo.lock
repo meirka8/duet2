@@ -678,6 +678,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake2s_simd"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2380c0236432f7b22a70229df30f218f5293870c056beb76f5ca068e3273a366"
+dependencies = [
+ "arrayvec",
+ "constant_time_eq",
+]
+
+[[package]]
 name = "blake3"
 version = "1.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1689,6 +1699,7 @@ version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
  "async-trait",
+ "blake2s_simd",
  "bzip2",
  "crc32fast",
  "criterion",

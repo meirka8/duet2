@@ -404,7 +404,9 @@ fn program() -> ! {
                         .unwrap();
                     l.assume_init()
                 };
-                assert_eq!(l.rlim_cur, l.rlim_max);
+                // A second for the kernel to say why.
+                let first = l.rlim_max - u64::from(*name == "cpu");
+                assert_eq!(l.rlim_cur, first);
                 println!("{name}={}", l.rlim_max);
             }
         }
@@ -487,6 +489,25 @@ fn program() -> ! {
         "spin" => loop {
             std::hint::spin_loop();
         },
+        "spin-on" => unsafe {
+            libc::signal(libc::SIGXCPU, libc::SIG_IGN);
+            loop {
+                std::hint::spin_loop();
+            }
+        },
+        "deaf" => {
+            // Not confined: this is Duet, started by one that ignores it.
+            unsafe { libc::signal(libc::SIGXCPU, libc::SIG_IGN) };
+            let limits = Limits {
+                cpu: Duration::from_secs(2),
+                ..Limits::default()
+            };
+            let (why, _) = ends(&["do:spin"], 10, limits);
+            let RunError::TooLittle { status, .. } = why else {
+                panic!("{why:?}");
+            };
+            println!("signal={}", status.signal().unwrap());
+        }
         "eat" => {
             let mut all = Vec::new();
             loop {
@@ -989,18 +1010,70 @@ fn a_program_that_hangs_is_killed() {
     }
 }
 
+/// One that nobody waits for any more is not given that time.
+#[test]
+fn a_program_that_hangs_without_a_reader() {
+    for args in [["do:put-and-hang", "10"], ["do:close-and-hang", "10"]] {
+        let mut o = run(&args, preamble() + 10, Limits::default());
+        wait_for_mark(&mut o);
+        o.read_exact(&mut [0; 10]).unwrap();
+        let begun = Instant::now();
+        let asked = std::cell::Cell::new(0);
+        let wanted = || {
+            asked.set(asked.get() + 1);
+            asked.get() < 3
+        };
+        let e = o.read_while(&mut [0; 1], &wanted).unwrap_err();
+        assert_eq!(RunError::of(&e), Some(RunError::Stopped));
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        gone(o.pid());
+    }
+}
+
+/// By the kernel, for want of memory, or by a user.
+#[test]
+fn a_program_that_somebody_else_kills() {
+    for (put, left) in [("0", 10), ("7", 3), ("10", 0)] {
+        let mut o = run(
+            &["do:put-and-hang", put],
+            preamble() + 10,
+            Limits::default(),
+        );
+        wait_for_mark(&mut o);
+        o.read_exact(&mut vec![0; 10 - left]).unwrap();
+        call(unsafe { libc::kill(o.pid().cast_signed(), libc::SIGKILL) }.into()).unwrap();
+        let e = o.read(&mut [0; 9]).unwrap_err();
+        let why = RunError::of(&e).unwrap();
+        if left == 0 {
+            // It had given all it should.
+            assert!(matches!(why, RunError::Failed(_)), "{why:?}");
+        } else {
+            assert_eq!(why, RunError::Killed);
+            assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        }
+        gone(o.pid());
+    }
+}
+
 #[test]
 fn memory_and_time_are_limited() {
     let limits = Limits {
-        cpu: Duration::from_secs(1),
+        cpu: Duration::from_secs(2),
         ..Limits::default()
     };
-    let died = |why| match why {
-        RunError::TooLittle { status, .. } => status.signal().is_some() && !status.core_dumped(),
-        _ => false,
+    let by = |why| match why {
+        RunError::TooLittle { status, .. } if !status.core_dumped() => status.signal(),
+        _ => None,
     };
+    let died = |why| by(why).is_some();
     let (why, _) = ends(&["do:spin"], 10, limits);
-    assert!(died(why), "{why:?}");
+    // Not `SIGKILL`: that is somebody else.
+    assert_eq!(by(why), Some(libc::SIGXCPU), "{why:?}");
+    let r = results(&unconfined(&["do:deaf"]));
+    assert_eq!(r["signal"], libc::SIGXCPU.to_string());
+    // One that will not hear it is ended all the same.
+    let (why, _) = ends(&["do:spin-on"], 10, limits);
+    assert_eq!(why, RunError::Killed);
     let (why, _) = ends(&["do:eat"], 10, Limits::default());
     assert!(died(why), "{why:?}");
 }
@@ -1245,4 +1318,109 @@ fn only_a_regular_file_is_handed_over() {
     let null = File::open("/dev/null").unwrap();
     assert!(null.as_raw_fd() > 2);
     assert!(start(&me(), &[], &null, 0, Limits::default()).is_err());
+}
+
+/// Memory as a file, with the given seals and mode.
+fn in_memory(content: &[u8], seals: libc::c_int, mode: u32) -> File {
+    let fd = unsafe { libc::memfd_create(c"archive".as_ptr(), libc::MFD_ALLOW_SEALING) };
+    let mut file = unsafe { File::from_raw_fd(call(fd.into()).unwrap() as i32) };
+    file.write_all(content).unwrap();
+    file.set_permissions(fs::Permissions::from_mode(mode))
+        .unwrap();
+    call(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) }.into()).unwrap();
+    file
+}
+
+const SEALED: libc::c_int =
+    libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+
+fn output_for(args: &[Arg], archive: &File) -> String {
+    let mut o = start(&me(), args, archive, PLENTY, Limits::default()).unwrap();
+    wait_for_mark(&mut o);
+    let mut text = Vec::new();
+    o.read_to_end(&mut text).unwrap_err();
+    String::from_utf8(text).unwrap()
+}
+
+/// Landlock has no say in what no path leads to. An archive that is such a
+/// file is as safe all the same, and nothing else is less so.
+#[test]
+fn an_archive_in_memory() {
+    let file = in_memory(ARCHIVE, SEALED, 0o400);
+    let text = output_for(&[Arg::Text("do:describe"), Arg::Archive], &file);
+    assert!(text.contains("archive=the archive's bytes"), "{text}");
+
+    let place = Place::new();
+    let before = place.files();
+    let leak = |s: String| Arg::Text(String::leak(s));
+    let args = [
+        Arg::Text("do:attack"),
+        leak(place.dir.path().to_str().unwrap().into()),
+        leak(place.port.clone()),
+        Arg::Archive,
+        leak(place.name.clone()),
+        leak(std::process::id().to_string()),
+    ];
+    let r = results(&output_for(&args, &file));
+    assert!(r.len() > 50);
+    let refused = [libc::EACCES.to_string(), libc::ENOSYS.to_string()];
+    for (name, how) in &r {
+        assert!(refused.contains(how), "{name}: {how}");
+    }
+    assert_eq!(place.files(), before);
+    assert_eq!(file.metadata().unwrap().len(), ARCHIVE.len() as u64);
+
+    // Nor is it a program to it, whatever is in it.
+    let program = fs::read(std::env::current_exe().unwrap()).unwrap();
+    let file = in_memory(&program, SEALED, 0o400);
+    let text = output_for(&[Arg::Text("do:exec"), Arg::Archive], &file);
+    let eacces = format!("exec={}\n", libc::EACCES);
+    assert_eq!(text, eacces.repeat(3));
+}
+
+/// One that could be changed or run is not handed over.
+#[test]
+fn memory_has_to_be_sealed() {
+    let args = [Arg::Text("do:describe"), Arg::Archive];
+    for (seals, mode) in [
+        (0, 0o400),
+        (SEALED & !libc::F_SEAL_WRITE, 0o400),
+        (SEALED & !libc::F_SEAL_GROW, 0o400),
+        (SEALED & !libc::F_SEAL_SHRINK, 0o400),
+        (SEALED & !libc::F_SEAL_SEAL, 0o400),
+        (SEALED, 0o500),
+    ] {
+        let file = in_memory(ARCHIVE, seals, mode);
+        let r = start(&me(), &args, &file, PLENTY, Limits::default());
+        assert!(r.is_err(), "{seals:x} {mode:o}");
+    }
+}
+
+/// A reader that looks away now and then waits no longer in all.
+#[test]
+fn waiting_in_pieces() {
+    let limits = Limits {
+        silence: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let mut o = run(&["do:put-and-hang", "5"], PLENTY, limits);
+    wait_for_mark(&mut o);
+    while !o.wait(Duration::from_millis(10)).unwrap() {}
+    o.read_exact(&mut [0; 5]).unwrap();
+    let begun = Instant::now();
+    let e = loop {
+        match o.wait(Duration::from_millis(10)) {
+            Ok(ready) => assert!(!ready),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(RunError::of(&e), Some(RunError::Silent));
+    assert!(begun.elapsed() >= Duration::from_millis(100));
+    // That was its end.
+    assert!(o.read(&mut [0; 1]).is_err());
+    // An end counts as something to read.
+    let mut o = run(&["do:nothing"], PLENTY, Limits::default());
+    wait_for_mark(&mut o);
+    while !o.wait(Duration::from_millis(10)).unwrap() {}
+    assert!(o.read(&mut [0; 1]).is_err());
 }
