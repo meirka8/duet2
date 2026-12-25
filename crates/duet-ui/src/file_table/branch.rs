@@ -92,6 +92,11 @@ pub(super) struct Skips {
     undecodable: u64,
 }
 
+/// What `entry` is found again by.
+fn key(entry: &WalkEntry) -> std::borrow::Cow<'_, str> {
+    crate::entry_key::entry_key(&entry.path, entry.metadata.name_is_lossy)
+}
+
 impl Skips {
     fn count(&mut self, reason: SkipReason) {
         match reason {
@@ -218,8 +223,8 @@ impl FileTable {
                 .state
                 .read(cx)
                 .delegate()
-                .cursor_entry_name()
-                .and_then(|name| name.split('/').next().map(str::to_string));
+                .cursor_key()
+                .map(|key| crate::entry_key::top_of(&key));
             let dir = self.location.clone();
             self.navigate_in_place(dir, super::History::Keep, NextCursor::named(back), cx);
             return;
@@ -551,7 +556,7 @@ impl FileTable {
             // A reread's selection, as its entries come back.
             if !restore_selected.is_empty() {
                 for (i, entry) in entries.iter().enumerate() {
-                    if restore_selected.contains(&entry.path) {
+                    if restore_selected.contains(key(entry).as_ref()) {
                         delegate.model_mut().select(EntryId::new(start + i as u32));
                     }
                 }
@@ -559,10 +564,10 @@ impl FileTable {
             // A reread's cursor entry, when it comes back -- or, once the
             // walk is over without it, its nearest surviving neighbour.
             let mut placed = None;
-            let listed = |name: &str| entries.iter().any(|e| e.path == name);
+            let listed = |name: &str| entries.iter().any(|e| key(e) == name);
             if delegate.put_cursor_back_if(listed, own) {
                 // Back where the user had left it.
-                placed = delegate.cursor_entry_name();
+                placed = delegate.cursor_key();
             } else if let Some(name) = restore_cursor.as_deref().filter(|name| listed(name))
                 && delegate.put_cursor_on(name)
             {
@@ -576,7 +581,7 @@ impl FileTable {
                 }
                 if place.name.is_some() {
                     delegate.put_back(place, own);
-                    placed = delegate.cursor_entry_name();
+                    placed = delegate.cursor_key();
                 } else {
                     delegate.settle_marks(place, own);
                 }
@@ -632,7 +637,7 @@ impl FileTable {
         if !restore_selected.is_empty() {
             let mut rest = restore_selected;
             for entry in &entries {
-                rest.remove(&entry.path);
+                rest.remove(key(entry).as_ref());
             }
             branch.restore_selected = rest;
         }

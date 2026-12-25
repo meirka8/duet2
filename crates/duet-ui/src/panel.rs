@@ -21,9 +21,10 @@ use std::rc::Rc;
 use duet_config::{SessionPanel, SessionSortColumn, SessionTab};
 use duet_index::SortColumn;
 use duet_widgets::{
-    layout::{h_flex, v_flex},
+    layout::{WindowExt as _, h_flex, v_flex},
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     theme::TokenPalette,
+    toast,
 };
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
@@ -32,9 +33,10 @@ use gpui::{
 };
 
 use crate::columns::ColumnLayoutStore;
+use crate::entry_key::{is_lossy, listed_name};
 use crate::file_table::{
     FedKind, FileTable, FileTableEvent, FileTableSettings, LockedNavigationHandler, TabRestore,
-    Unchosen,
+    Unchosen, refused_name,
 };
 use crate::live_refresh::PanelWatch;
 use crate::location::PanelLocation;
@@ -212,7 +214,7 @@ impl TabEntry {
             Some(base) if self.away_from_base(cx) => (base.clone(), None, Unchosen::default()),
             _ => (
                 table.location().clone(),
-                table.cursor_entry_name(cx),
+                table.cursor_key(cx),
                 table.unchosen(cx),
             ),
         }
@@ -438,19 +440,29 @@ impl Panel {
         table.update(cx, |table, cx| {
             table.set_new_tab_handler(
                 Some(Rc::new(
-                    move |name: String, window: &mut Window, app: &mut App| {
+                    move |key: String, window: &mut Window, app: &mut App| {
                         let weak_table = weak_table.clone();
                         let weak_panel = weak_panel.clone();
                         window
                             .spawn(app, async move |cx| {
-                                // The name is from the row as it was
+                                // The key is from the row as it was
                                 // painted: the panel may have left that
                                 // folder since.
                                 let Ok(Some(location)) = weak_table.update(cx, |table, cx| {
                                     let listed =
-                                        table.state().read(cx).delegate().has_directory(&name);
-                                    listed.then(|| table.location().join(&name)).flatten()
+                                        table.state().read(cx).delegate().has_directory(&key);
+                                    listed.then(|| table.location().join(listed_name(&key)))
                                 }) else {
+                                    return;
+                                };
+                                if is_lossy(&key) {
+                                    let _ = cx.update(|window, cx| {
+                                        let message = refused_name(listed_name(&key));
+                                        window.push_notification(toast::warning(message), cx);
+                                    });
+                                    return;
+                                }
+                                let Some(location) = location else {
                                     return;
                                 };
                                 let _ =
@@ -679,7 +691,7 @@ impl Panel {
         let location = active.table.read(cx).location().clone();
         let lock = active.lock.clone();
         let restore = TabRestore {
-            cursor_name: active.table.read(cx).cursor_entry_name(cx),
+            cursor_name: active.table.read(cx).cursor_key(cx),
             unchosen: active.table.read(cx).unchosen(cx),
             found: false,
             sort: active.table.read(cx).sort_state(cx),

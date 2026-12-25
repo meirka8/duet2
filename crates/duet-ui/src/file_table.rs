@@ -81,6 +81,7 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 use crate::archives::ArchiveStamp;
 use crate::clipboard::CutMarks;
 use crate::columns::{ColumnKind, ColumnLayout, ColumnLayoutStore, write_mode};
+use crate::entry_key::{entry_key, is_lossy, key_of, listed_name, top_of};
 use crate::icons::{ICON_PX, IconCache, IconId, IconTables};
 use crate::launcher::{self, LaunchSettings, OpenTarget};
 use crate::live_refresh::{
@@ -1040,7 +1041,10 @@ impl FileTableDelegate {
         let row = match &next {
             NextCursor::First => Some(0),
             NextCursor::Named(names) => names.iter().find_map(|name| self.model_row_of(name)),
-            NextCursor::Found(name) => self.model_row_of(name),
+            NextCursor::Found(name) => {
+                let known = !self.is_ambiguous(name);
+                known.then(|| self.model_row_of(name)).flatten()
+            }
             NextCursor::Restored(name, _) => name
                 .as_deref()
                 .and_then(|name| self.model_row_of(name))
@@ -1067,9 +1071,7 @@ impl FileTableDelegate {
     /// time moved (`changed` is `None` when the watcher could not say what
     /// changed, or for F2). Everything is read from the delegate now, not
     /// when the reread started, so a key pressed while the directory was
-    /// being read is not undone. Names are compared as the listing stores
-    /// them (lossy UTF-8), so two names that differ only in invalid bytes
-    /// are one name here.
+    /// being read is not undone. Entries are matched by [`crate::entry_key`].
     pub(crate) fn apply_live_listing(
         &mut self,
         entries: Vec<DirEntry>,
@@ -1094,7 +1096,7 @@ impl FileTableDelegate {
         let anchor_name = self
             .range_anchor
             .and_then(|row| self.model.order().get(row).copied())
-            .map(|ix| self.model.entries().name(EntryId::new(ix)).to_string());
+            .map(|ix| key_of(self.model.entries(), EntryId::new(ix)).into_owned());
         let old = self.model.entries();
         // name -> (bytes, mtime, partial)
         let sizes: HashMap<String, (u64, i64, bool)> = self
@@ -1102,7 +1104,7 @@ impl FileTableDelegate {
             .dir_sizes()
             .map(|(id, bytes)| {
                 (
-                    old.name(id).to_string(),
+                    key_of(old, id).into_owned(),
                     (
                         bytes,
                         old.mtime_secs(id),
@@ -1114,7 +1116,7 @@ impl FileTableDelegate {
         let mut walks: HashMap<String, PendingDirSize> = self
             .dir_size_pending
             .drain()
-            .map(|(ix, walk)| (old.name(EntryId::new(ix)).to_string(), walk))
+            .map(|(ix, walk)| (key_of(old, EntryId::new(ix)).into_owned(), walk))
             .collect();
 
         let mut model = DirectoryModel::new();
@@ -1123,18 +1125,20 @@ impl FileTableDelegate {
         let mut pending = HashMap::new();
         for entry in entries {
             let id = model.entries_mut().push(&entry.name, &entry.metadata);
-            if selected.contains(&entry.name) {
+            let key = entry_key(&entry.name, entry.metadata.name_is_lossy);
+            let key = key.as_ref();
+            if selected.contains(key) {
                 keep.push(id);
             }
             if model.entries().kind(id) != EntryKind::Directory {
                 continue;
             }
-            if let Some(walk) = walks.remove(&entry.name) {
+            if let Some(walk) = walks.remove(key) {
                 pending.insert(id.index(), walk);
             }
-            if let Some(&(bytes, mtime, was_partial)) = sizes.get(&entry.name)
+            if let Some(&(bytes, mtime, was_partial)) = sizes.get(key)
                 && mtime == model.entries().mtime_secs(id)
-                && !changed.is_some_and(|changed| changed.contains(&entry.name))
+                && !changed.is_some_and(|changed| changed.contains(key))
             {
                 model.set_dir_size(id, bytes);
                 if was_partial {
@@ -1247,32 +1251,51 @@ impl FileTableDelegate {
         touch
     }
 
-    /// The row in `model.order()` of the entry named `name`.
-    fn model_row_of(&self, name: &str) -> Option<usize> {
+    /// The row in `model.order()` of the entry `key` ([`crate::entry_key`];
+    /// a name that is valid is its own).
+    fn model_row_of(&self, key: &str) -> Option<usize> {
+        self.model_rows_of(key).next()
+    }
+
+    fn model_rows_of(&self, key: &str) -> impl Iterator<Item = usize> {
         let entries = self.model.entries();
-        self.model
-            .order()
-            .iter()
-            .position(|&ix| entries.name(EntryId::new(ix)) == name)
+        let (name, lossy) = (listed_name(key), is_lossy(key));
+        let rows = self.model.order().iter().enumerate();
+        rows.filter_map(move |(row, &ix)| {
+            let id = EntryId::new(ix);
+            (entries.name(id) == name && entries.flags(id).name_lossy() == lossy).then_some(row)
+        })
+    }
+
+    /// Whether several entries have the key of a name that is not valid.
+    fn is_ambiguous(&self, key: &str) -> bool {
+        is_lossy(key) && self.model_rows_of(key).nth(1).is_some()
     }
 
     /// The name of the entry at display row `row` (`None` for "..").
+    #[cfg(test)]
     pub(crate) fn display_row_name(&self, row: usize) -> Option<String> {
         let ix = *self.model.order().get(self.model_row(row)?)?;
         Some(self.model.entries().name(EntryId::new(ix)).to_string())
     }
 
-    /// Whether the listing has a directory named `name`.
-    pub(crate) fn has_directory(&self, name: &str) -> bool {
-        self.model_row_of(name).is_some_and(|row| {
+    /// The key of the entry at display row `row`.
+    fn display_row_key(&self, row: usize) -> Option<String> {
+        let ix = *self.model.order().get(self.model_row(row)?)?;
+        Some(key_of(self.model.entries(), EntryId::new(ix)).into_owned())
+    }
+
+    /// Whether the listing has a directory with that key.
+    pub(crate) fn has_directory(&self, key: &str) -> bool {
+        self.model_row_of(key).is_some_and(|row| {
             let id = EntryId::new(self.model.order()[row]);
             self.model.entries().kind(id) == EntryKind::Directory
         })
     }
 
-    /// The display row of the entry named `name`.
-    pub(crate) fn display_row_of(&self, name: &str) -> Option<usize> {
-        Some(self.model_row_of(name)? + self.parent_offset())
+    /// The display row of the entry `key`.
+    pub(crate) fn display_row_of(&self, key: &str) -> Option<usize> {
+        Some(self.model_row_of(key)? + self.parent_offset())
     }
 
     pub fn set_loading(&mut self, loading: bool) {
@@ -1386,7 +1409,7 @@ impl FileTableDelegate {
         let name = self.model.order().get(model_row).copied().and_then(|ix| {
             let id = EntryId::new(ix);
             (self.model.entries().kind(id) == EntryKind::Directory)
-                .then(|| self.model.entries().name(id).to_string())
+                .then(|| key_of(self.model.entries(), id).into_owned())
         });
         let Some(name) = name else {
             return row;
@@ -1819,12 +1842,7 @@ impl FileTableDelegate {
     /// case the caller leaves the row-0 default alone. `O(n)`, but this
     /// only ever runs once per completed directory load, never per frame.
     fn select_row_by_name(&mut self, name: &str) -> bool {
-        let Some(row) = self
-            .model
-            .order()
-            .iter()
-            .position(|&ix| self.model.entries().name(EntryId::new(ix)) == name)
-        else {
+        let Some(row) = self.model_row_of(name) else {
             return false;
         };
         // `row` is a *model*-space index (into `model.order()`), but
@@ -1905,14 +1923,20 @@ impl FileTableDelegate {
         Some(self.model.entries().name(EntryId::new(ix)).to_string())
     }
 
-    /// Names of every selected entry, filtered out or not -- what a reread
+    /// The cursor entry's key ([`crate::entry_key`]): what puts the cursor
+    /// on it again.
+    pub(crate) fn cursor_key(&self) -> Option<String> {
+        self.display_row_key(self.display_row()?)
+    }
+
+    /// The keys of every selected entry, filtered out or not -- what a reread
     /// selects again (FR-SEL-04). `O(selected)`.
     pub(crate) fn selected_names(&self) -> HashSet<String> {
         let entries = self.model.entries();
         self.model
             .selection()
             .iter()
-            .map(|ix| entries.name(EntryId::new(ix)).to_string())
+            .map(|ix| key_of(entries, EntryId::new(ix)).into_owned())
             .collect()
     }
 
@@ -1958,10 +1982,9 @@ impl FileTableDelegate {
         let Some(names) = &self.cut_names else {
             return false;
         };
-        self.model
-            .order()
-            .get(model_row)
-            .is_some_and(|&ix| names.contains(self.model.entries().name(EntryId::new(ix))))
+        self.model.order().get(model_row).is_some_and(|&ix| {
+            names.contains(key_of(self.model.entries(), EntryId::new(ix)).as_ref())
+        })
     }
 
     /// Whether the display cursor is on the synthetic ".." row. See the
@@ -5305,6 +5328,11 @@ impl FileTable {
         self.state.read(cx).delegate().cursor_entry_name()
     }
 
+    /// What finds it again: see `FileTableDelegate::cursor_key`.
+    pub(crate) fn cursor_key(&self, cx: &App) -> Option<String> {
+        self.state.read(cx).delegate().cursor_key()
+    }
+
     /// What the user did not choose about it, for the same purpose.
     pub(crate) fn unchosen(&self, cx: &App) -> Unchosen {
         self.state.read(cx).delegate().unchosen()
@@ -5369,11 +5397,7 @@ impl FileTable {
                 .filter(|f| f.lossy);
             lossy.next().map(|file| file.name)
         };
-        Some(format!(
-            "The name of \u{201c}{}\u{201d} is not valid text (UTF-8), so Duet can\u{2019}t work \
-             with it; nothing was done. Rename it in a terminal first.",
-            crate::location::escape_for_display(&lossy?)
-        ))
+        Some(refused_name(&lossy?))
     }
 
     /// [`Self::refuse_lossy_names`], said. Whether the command is refused.
@@ -5403,7 +5427,7 @@ impl FileTable {
             return;
         };
         let on_it = self
-            .cursor_entry_name(cx)
+            .cursor_key(cx)
             .is_some_and(|name| local_vpath(&dir.join(name)).is_ok_and(|path| path == *target));
         if on_it {
             self.accept_cursor(cx);
@@ -6256,12 +6280,19 @@ impl FileTable {
         let missed = self
             .state
             .update(cx, |state, _| state.delegate_mut().missed.take());
-        if let Some(name) = missed {
-            let message = format!(
-                "\u{201c}{}\u{201d} is no longer in \u{201c}{}\u{201d}.",
-                crate::location::escape_for_display(&name),
-                self.location.label()
-            );
+        if let Some(key) = missed {
+            let name = escape_for_display(listed_name(&key));
+            let message = if self.state.read(cx).delegate().is_ambiguous(&key) {
+                format!(
+                    "The name of \u{201c}{name}\u{201d} is not valid text (UTF-8), and others \
+                     here look the same, so Duet can\u{2019}t tell which one was found."
+                )
+            } else {
+                format!(
+                    "\u{201c}{name}\u{201d} is no longer in \u{201c}{}\u{201d}.",
+                    self.location.label()
+                )
+            };
             self.live_notice(message, Notice::Warning, cx);
         }
     }
@@ -7634,12 +7665,12 @@ impl FileTable {
             NextCursor::Named(names) => names.first().cloned(),
             NextCursor::Found(name) => Some(name.clone()),
             NextCursor::Restored(name, _) => name.clone(),
-            _ => delegate.cursor_entry_name(),
+            _ => delegate.cursor_key(),
         };
         // Search results and a branch view name entries by their path; the
         // history leads to the folder's own listing.
         let cursor = match cursor {
-            Some(path) if self.fed.is_some() => path.split('/').next().map(str::to_string),
+            Some(path) if self.fed.is_some() => Some(top_of(&path)),
             cursor => cursor,
         };
         Visited {
@@ -8548,7 +8579,7 @@ fn swap_listing(
         let cursor_before = delegate.display_row();
         let cursor_was_visible = cursor_before.is_some_and(|row| visible.contains(&row));
         let top_before = (!visible.is_empty())
-            .then(|| delegate.display_row_name(visible.start))
+            .then(|| delegate.display_row_key(visible.start))
             .flatten();
         delegate.apply_live_listing(
             entries,
@@ -8614,6 +8645,15 @@ fn display_name(dir: &Path) -> String {
     dir.file_name().map_or_else(
         || dir.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// Why no command works with an entry listed as `name`, which is not its name.
+pub(crate) fn refused_name(name: &str) -> String {
+    format!(
+        "The name of \u{201c}{}\u{201d} is not valid text (UTF-8), so Duet can\u{2019}t work \
+         with it; nothing was done. Rename it in a terminal first.",
+        escape_for_display(name)
     )
 }
 

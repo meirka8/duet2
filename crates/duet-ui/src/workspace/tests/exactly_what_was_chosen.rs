@@ -476,7 +476,10 @@ fn an_undecodable_folder_is_not_opened_in_the_other_panel(cx: &mut TestAppContex
     with_workspace(cx, |workspace, vcx| {
         let dir = folder();
         std::fs::create_dir(dir.path().join(OsStr::from_bytes(b"x\xff"))).unwrap();
-        let table = at(&workspace, vcx, dir.path(), "x\u{FFFD}");
+        let table = at(&workspace, vcx, dir.path(), "a");
+        let key = crate::entry_key::entry_key("x\u{FFFD}", true).into_owned();
+        table.update(vcx, |t, cx| t.select_file_by_name(&key, cx));
+        assert_eq!(cursor_of(vcx, &table).as_deref(), Some("x\u{FFFD}"));
         let right = workspace.read_with(vcx, |ws, cx| ws.table_on(PanelSide::Right, cx));
         let before = right.read_with(vcx, |t, _| t.location().clone());
         // Appears only now, so that there is one row of the name.

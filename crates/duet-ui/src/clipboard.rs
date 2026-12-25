@@ -90,13 +90,8 @@ impl CutMarks {
             .iter()
             .filter_map(|(dir, names)| Some((dir.strip_prefix(root).ok()?, names)))
             .flat_map(|(rel, names)| {
-                names.iter().map(move |name| {
-                    if rel.as_os_str().is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{}/{name}", rel.to_string_lossy())
-                    }
-                })
+                let below = move |key: &String| crate::entry_key::below(rel, key);
+                names.iter().map(below)
             })
             .collect();
         (!names.is_empty()).then(|| Arc::new(names))
@@ -112,7 +107,7 @@ impl CutMarks {
                     by_dir
                         .entry(dir.to_path_buf())
                         .or_default()
-                        .insert(name.to_string_lossy().into_owned());
+                        .insert(crate::entry_key::os_key(name));
                 }
             }
         }

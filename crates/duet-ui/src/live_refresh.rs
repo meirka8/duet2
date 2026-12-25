@@ -623,7 +623,7 @@ impl PendingChanges {
                         continue;
                     }
                     if let Some(name) = path.file_name() {
-                        self.names.insert(name.to_string_lossy().into_owned());
+                        self.names.insert(crate::entry_key::os_key(name));
                     }
                 }
                 if self.names.len() > MAX_TRACKED_NAMES {
