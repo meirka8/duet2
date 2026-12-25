@@ -66,10 +66,17 @@ const LEAVE_FIRST: [ColumnKind; 4] = [
 /// (a first frame before the panel has been measured).
 pub(crate) const NAME_IDEAL: f32 = 360.0;
 
-/// The narrowest any fixed-width column can be drag-resized to. Below
-/// this a column is unreadable, and the widget's own 10 px floor would
-/// let a user lose a column by accident.
-pub(crate) const FIXED_MIN: f32 = 40.0;
+/// The narrowest Ext can be drag-resized to: the widget's own 10 px floor
+/// would let a user lose a column by accident. The others: see
+/// [`ColumnKind::min_width`].
+const EXTENSION_MIN: f32 = 40.0;
+
+/// The narrowest Size: "1023.9 MB" whole, in a wide font such as DejaVu Sans
+/// too. Cut, a size loses its unit.
+const SIZE_MIN: f32 = 104.0;
+
+/// The narrowest Attr: "drwxrwxrwx".
+const ATTRIBUTES_MIN: f32 = 110.0;
 
 /// The view mode whose layout T-4.2.4 configures. `settings.toml` keys
 /// layouts by view name so T-4.2.5's Brief/Thumbnails/Tree modes can add
@@ -132,6 +139,18 @@ impl ColumnKind {
             ColumnKind::Size => 110.0,
             ColumnKind::Modified => 170.0,
             ColumnKind::Attributes => 110.0,
+        }
+    }
+
+    /// The narrowest a column can be made, by the user or by the file: its
+    /// usual values are whole. (Extensions have no usual width.)
+    pub(crate) fn min_width(self) -> f32 {
+        match self {
+            ColumnKind::Name => NAME_MIN,
+            ColumnKind::Extension => EXTENSION_MIN,
+            ColumnKind::Size => SIZE_MIN,
+            ColumnKind::Modified => MODIFIED_MIN,
+            ColumnKind::Attributes => ATTRIBUTES_MIN,
         }
     }
 
@@ -206,7 +225,7 @@ impl ColumnLayout {
 
     /// Reads a `[panels.layouts.<view>]` section. Unknown keys are
     /// skipped (a plugin column whose plugin is gone, a typo), duplicates
-    /// collapse to the first, a stored width below [`FIXED_MIN`] is
+    /// collapse to the first, a stored width below [`ColumnKind::min_width`] is
     /// raised to it, and a missing Name is put back at the front. Returns
     /// `None` when nothing usable is left (an empty `columns = []`, or
     /// only unknown keys), so the caller falls back to the default rather
@@ -221,7 +240,7 @@ impl ColumnLayout {
                 continue;
             }
             let width = match spec.width {
-                Some(w) if kind != ColumnKind::Name && w.is_finite() => w.max(FIXED_MIN),
+                Some(w) if kind != ColumnKind::Name && w.is_finite() => w.max(kind.min_width()),
                 _ => kind.default_width(),
             };
             columns.push(ColumnEntry { kind, width });
@@ -303,14 +322,14 @@ impl ColumnLayout {
     }
 
     /// Takes the width the user dragged column `kind` to. Name's is ignored
-    /// (elastic), the rest are clamped to [`FIXED_MIN`]. Returns whether the
+    /// (elastic), the rest have a [`ColumnKind::min_width`]. Returns whether the
     /// stored width changed by a pixel or more -- sub-pixel jitter from the
     /// drag must not trigger a settings write.
     pub(crate) fn set_width(&mut self, kind: ColumnKind, width: f32) -> bool {
         if kind == ColumnKind::Name || !width.is_finite() {
             return false;
         }
-        let width = width.max(FIXED_MIN);
+        let width = width.max(kind.min_width());
         match self.columns.iter_mut().find(|c| c.kind == kind) {
             Some(entry) if (entry.width - width).abs() >= 1.0 => {
                 entry.width = width;
@@ -327,8 +346,7 @@ impl ColumnLayout {
     /// Name takes what the others leave. While that is less than
     /// [`NAME_ROOM`], the others give way, one step at a time:
     ///
-    /// 1. Modified narrows, down to [`MODIFIED_MIN`] (or the width the user
-    ///    gave it, if that is less);
+    /// 1. Modified narrows, down to [`MODIFIED_MIN`];
     /// 2. columns are left out: Attr, Ext, Modified, Size.
     ///
     /// `None` is a panel not measured yet: every column, Name at
@@ -354,7 +372,7 @@ impl ColumnLayout {
                 let slack = shown
                     .iter()
                     .find(|c| c.kind == ColumnKind::Modified)
-                    .map_or(0.0, |c| (c.width - MODIFIED_MIN).max(0.0));
+                    .map_or(0.0, |c| c.width - MODIFIED_MIN);
                 if short <= slack {
                     break;
                 }
@@ -381,7 +399,7 @@ impl ColumnLayout {
             .iter()
             .filter(|c| c.kind != ColumnKind::Name && c.kind != kind)
             .map(|c| match c.kind {
-                ColumnKind::Modified => c.width.min(MODIFIED_MIN),
+                ColumnKind::Modified => MODIFIED_MIN,
                 _ => c.width,
             })
             .sum();
@@ -526,7 +544,7 @@ mod tests {
             columns: vec![
                 duet_config::ColumnSpec {
                     key: "size".into(),
-                    width: Some(90.0),
+                    width: Some(120.0),
                 },
                 duet_config::ColumnSpec {
                     key: "camera".into(),
@@ -538,7 +556,7 @@ mod tests {
                 },
                 duet_config::ColumnSpec {
                     key: "attrs".into(),
-                    width: Some(5.0), // below FIXED_MIN
+                    width: Some(5.0), // too narrow
                 },
             ],
         };
@@ -547,8 +565,8 @@ mod tests {
             kinds(&layout),
             [ColumnKind::Name, ColumnKind::Size, ColumnKind::Attributes]
         );
-        assert_eq!(layout.columns()[1].width, 90.0, "first occurrence wins");
-        assert_eq!(layout.columns()[2].width, FIXED_MIN, "clamped up");
+        assert_eq!(layout.columns()[1].width, 120.0, "first occurrence wins");
+        assert_eq!(layout.columns()[2].width, ATTRIBUTES_MIN, "clamped up");
     }
 
     #[test]
@@ -638,11 +656,13 @@ mod tests {
             !layout.set_width(ColumnKind::Size, 110.4),
             "sub-pixel jitter"
         );
-        assert!(layout.set_width(ColumnKind::Size, 90.0));
+        assert!(layout.set_width(ColumnKind::Size, 120.0));
         assert!(layout.set_width(ColumnKind::Modified, 12.0));
         assert_eq!(layout.columns()[0].width, NAME_IDEAL, "Name untouched");
-        assert_eq!(layout.columns()[1].width, 90.0);
-        assert_eq!(layout.columns()[2].width, FIXED_MIN);
+        assert_eq!(layout.columns()[1].width, 120.0);
+        assert_eq!(layout.columns()[2].width, MODIFIED_MIN);
+        assert!(layout.set_width(ColumnKind::Size, 20.0));
+        assert_eq!(layout.columns()[1].width, SIZE_MIN);
         assert!(!layout.set_width(ColumnKind::Size, f32::NAN));
         assert!(!layout.set_width(ColumnKind::Attributes, 200.0), "hidden");
     }
@@ -705,14 +725,14 @@ mod tests {
         assert_eq!(kinds(&all, 450.0), [Size, Name, Modified]);
         assert_eq!(kinds(&all, 300.0), [Size, Name]);
 
-        // A date the user made narrower than that stays as it is.
+        // A date at its narrowest has nothing to give.
         all = ColumnLayout::default();
         all.set_width(Modified, 100.0);
         assert_eq!(
-            drawn(&all, 370.0),
-            [(Name, NAME_ROOM), (Size, 110.0), (Modified, 100.0)]
+            drawn(&all, 420.0),
+            [(Name, NAME_ROOM), (Size, 110.0), (Modified, MODIFIED_MIN)]
         );
-        assert_eq!(drawn(&all, 369.0), [(Name, 259.0), (Size, 110.0)]);
+        assert_eq!(drawn(&all, 419.0), [(Name, 309.0), (Size, 110.0)]);
     }
 
     #[test]

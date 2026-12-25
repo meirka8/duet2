@@ -320,7 +320,8 @@ fn built_in_light_hex() -> (
         ("cursor_fg", "#eff1f5"),
         ("cursor_inactive", "#1a52c4"),
         ("selection_bg", "#bcc0cc"),
-        ("selection_fg", "#4c4f69"),
+        // Latte's text (#4c4f69) darker: that is 4.4:1 on `selection_bg`.
+        ("selection_fg", "#3c3f57"),
         ("header_bg", "#e6e9ef"),
         // Latte's subtext1 rather than subtext0 (#6c6f85, 4.1:1), for AA.
         ("header_fg", "#5c5f77"),
@@ -815,6 +816,11 @@ mod tests {
             for (what, fg, bg) in [
                 ("header_fg on header_bg", color.header_fg, color.header_bg),
                 ("cursor_fg on cursor_bg", color.cursor_fg, color.cursor_bg),
+                (
+                    "selection_fg on selection_bg",
+                    color.selection_fg,
+                    color.selection_bg,
+                ),
                 (
                     "accent on panel_bg_active",
                     color.accent,

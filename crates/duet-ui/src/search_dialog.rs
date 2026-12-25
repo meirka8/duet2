@@ -110,7 +110,7 @@ use std::time::{Duration, Instant};
 
 use duet_index::{DirectoryModel, SortOptions};
 use duet_search::{
-    ContentEncodings, ContentSpec, KindFilter, SearchEvent, SearchHandle, SearchHit,
+    ContentEncodings, ContentSpec, KindFilter, Place, SearchEvent, SearchHandle, SearchHit,
     SearchProgress, SearchSink, SearchSpec, SkippedArchive, parse_roots, parse_size, parse_time,
     relative_name,
 };
@@ -1491,6 +1491,7 @@ impl SearchDialogState {
             })
             .when(is_cursor && !list_focused, |row| {
                 row.bg(tokens.color.selection_bg)
+                    .text_color(tokens.color.selection_fg)
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if this.lists_skipped {
@@ -1519,7 +1520,7 @@ impl SearchDialogState {
         let name = escape_for_display(&name).into_owned();
         let room = (list_width - px(2. * ROW_PADDING + COLUMN_GAP)) / 2.;
         self.blank_row(ix, ix == self.skipped_cursor, cx)
-            .child(path_cell(name, room, window))
+            .child(path_cell(name, 0, room, window))
             .child(cut_with_ellipsis(div().flex_1().min_w_0()).child(skipped_text(archive)))
             .into_any_element()
     }
@@ -1542,6 +1543,19 @@ impl SearchDialogState {
         if hit.metadata.kind == EntryKind::Directory {
             name.push('/');
         }
+        // How much of it is the archive: as much as the archive's own path.
+        let archive = match &hit.place {
+            Place::Archive { file, .. } => {
+                let file = relative_name(&self.results_root, file);
+                let len = escape_for_display(&file).len();
+                if name[..].as_bytes().get(len) == Some(&b'/') {
+                    len + 1
+                } else {
+                    0
+                }
+            }
+            Place::Disk(_) => 0,
+        };
         let mut size = String::new();
         write_size(&mut size, hit.metadata.kind, hit.metadata.size);
         let mut date = String::new();
@@ -1552,7 +1566,7 @@ impl SearchDialogState {
             room -= px(ARCHIVE_COLUMN + COLUMN_GAP);
         }
         self.blank_row(ix, ix == self.cursor, cx)
-            .child(path_cell(name, room, window))
+            .child(path_cell(name, archive, room, window))
             // In words, not in colour. A column of its own once there is one.
             .when(self.in_archives > 0, |row| {
                 row.child(
@@ -1586,12 +1600,14 @@ impl SearchDialogState {
     }
 }
 
-/// A row's cell of `room` px for `path`, whose name stays in sight. To be
-/// made where the row's font is set.
-fn path_cell(path: String, room: Pixels, window: &Window) -> gpui::Div {
+/// A row's cell of `room` px for `path`, whose name stays in sight, and that
+/// of the archive in its first `archive` bytes. To be made where the row's
+/// font is set.
+fn path_cell(path: String, archive: usize, room: Pixels, window: &Window) -> gpui::Div {
     let path = SharedString::from(path);
     let font = window.text_style().font();
-    let path = cut::fit_path(&path, room, &font, ROW_TEXT_SIZE, window).unwrap_or(path);
+    let cut = cut::fit_path(&path, archive, room, &font, ROW_TEXT_SIZE, window);
+    let path = cut.unwrap_or(path);
     let shown = path.clone();
     // Not `cut_with_ellipsis`: it adds up the characters without their
     // kerning, and would cut a text that just fits a second time.

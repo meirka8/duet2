@@ -2794,13 +2794,13 @@ impl FileTableDelegate {
         window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> gpui::Stateful<gpui::Div> {
-        let (cursor_bg, cursor_fg, cursor_inactive, selection_bg, disabled_fg) = {
+        let (cursor_bg, cursor_fg, cursor_inactive, selection, disabled_fg) = {
             let tokens = TokenPalette::current(cx);
             (
                 tokens.color.cursor_bg,
                 tokens.color.cursor_fg,
                 tokens.color.cursor_inactive,
-                tokens.color.selection_bg,
+                (tokens.color.selection_bg, tokens.color.selection_fg),
                 tokens.color.disabled_fg,
             )
         };
@@ -2874,7 +2874,7 @@ impl FileTableDelegate {
         if paint == CursorPaint::Filled {
             cell = cell.bg(cursor_bg).text_color(cursor_fg);
         } else if selected {
-            cell = cell.bg(selection_bg);
+            cell = cell.bg(selection.0).text_color(selection.1);
         }
         if paint == CursorPaint::Frame {
             let frame = inactive_cursor_frame(cursor_inactive);
@@ -3110,10 +3110,13 @@ impl TableDelegate for FileTableDelegate {
                 .relative()
                 .text_color(tokens.color.cursor_fg)
                 .child(row_fill("file-table-cursor-fill", tokens.color.cursor_bg)),
-            CursorPaint::None | CursorPaint::Frame if selected => row.relative().child(row_fill(
-                "file-table-marked-fill",
-                tokens.color.selection_bg,
-            )),
+            CursorPaint::None | CursorPaint::Frame if selected => row
+                .relative()
+                .text_color(tokens.color.selection_fg)
+                .child(row_fill(
+                    "file-table-marked-fill",
+                    tokens.color.selection_bg,
+                )),
             CursorPaint::None | CursorPaint::Frame => row,
         };
         // FR-NAV-02: the inactive panel's cursor is a frame over the
@@ -5094,17 +5097,14 @@ impl FileTable {
         )
     }
 
-    /// Called after the body painted (the measuring canvas): if the
+    /// Asked after the body painted (the measuring canvas): whether the
     /// cursor row now sits somewhere other than where the open menu was
-    /// anchored, render again so the menu follows it.
-    fn recheck_menu_anchor(&mut self, cx: &mut Context<Self>) {
-        let Some(keyboard_menu) = &self.keyboard_menu else {
-            return;
-        };
+    /// anchored, which takes another frame for the menu to follow it.
+    fn menu_anchor_moved(&self, cx: &App) -> bool {
         let probed = self.state.read(cx).delegate().cursor_bounds.get();
-        if probed != keyboard_menu.anchored_to {
-            cx.notify();
-        }
+        self.keyboard_menu
+            .as_ref()
+            .is_some_and(|menu| probed != menu.anchored_to)
     }
 
     /// The open keyboard menu, if any.
@@ -5125,17 +5125,18 @@ impl FileTable {
         self.state.read(cx).delegate().cursor_bounds.get()
     }
 
-    /// The measuring canvas's report -- see the `viewport` field.
-    fn record_viewport(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+    /// The measuring canvas's report -- see the `viewport` field. Whether the
+    /// size is a new one.
+    fn record_viewport(&mut self, bounds: Bounds<Pixels>) -> bool {
         self.viewport_origin = bounds.origin;
         let size = bounds.size;
-        if (self.viewport.width - size.width).abs() >= px(1.0)
-            || (self.viewport.height - size.height).abs() >= px(1.0)
-        {
+        let is_new = (self.viewport.width - size.width).abs() >= px(1.0)
+            || (self.viewport.height - size.height).abs() >= px(1.0);
+        if is_new {
             self.viewport = size;
             self.grid_scrolled_cursor = None;
-            cx.notify();
         }
+        is_new
     }
 
     fn brief_geometry(&self, cx: &App) -> BriefGeometry {
@@ -8210,8 +8211,10 @@ impl Render for FileTable {
                 // `adjust_to_container_size`, see
                 // `gpui-component-0.5.1/src/resizable/panel.rs`) and feeds
                 // it to `FileTableDelegate::apply_responsive_widths`. A
-                // width change takes effect on the next frame, via
-                // `TableState::refresh` -- not just `cx.notify()`, which
+                // width change takes effect on the next frame, which it has
+                // to ask for once this one is done: gpui drops a
+                // `cx.notify()` made while it draws. It also takes
+                // `TableState::refresh`: another frame alone
                 // only repaints with whatever `col_groups` already holds.
                 // `TableState` computes `col_groups` (the column layout it
                 // actually renders from) once at construction and caches
@@ -8224,18 +8227,23 @@ impl Render for FileTable {
                 // updating correctly all along, but the table kept
                 // painting whatever `columns` looked like at construction.
                 gpui::canvas(
-                    move |bounds, _window, cx| {
+                    move |bounds, window, cx| {
                         // T-4.2.5: the grid views size themselves from this.
-                        let _ = this.update(cx, |this, cx| {
-                            this.record_viewport(bounds, cx);
-                            this.recheck_menu_anchor(cx);
+                        let is_new = this.update(cx, |this, cx| {
+                            this.record_viewport(bounds) | this.menu_anchor_moved(cx)
                         });
-                        state.update(cx, |state, cx| {
-                            let delegate = state.delegate_mut();
-                            if delegate.apply_responsive_widths(f32::from(bounds.size.width)) {
+                        let refits = state.update(cx, |state, cx| {
+                            let width = f32::from(bounds.size.width);
+                            let refits = state.delegate_mut().apply_responsive_widths(width);
+                            if refits {
                                 state.refresh(cx);
                             }
+                            refits
                         });
+                        // Also for the path above, which has the same width.
+                        if refits || is_new.unwrap_or(false) {
+                            window.defer(cx, |window, _| window.refresh());
+                        }
                     },
                     |_, _, _, _| {},
                 )
@@ -10385,33 +10393,35 @@ mod tests {
             assert!(!delegate.is_drawn(Attributes), "left out, not removed");
 
             // The narrowed date is not what the user dragged.
-            delegate.record_column_widths(&[160.0, 155.0, 100.0], cx);
-            assert_eq!(width_of(delegate, Size), 100.0);
+            delegate.record_column_widths(&[160.0, 155.0, 105.0], cx);
+            assert_eq!(width_of(delegate, Size), 105.0);
             assert_eq!(width_of(delegate, Modified), 170.0);
             assert_eq!(width_of(delegate, Attributes), 110.0);
-            // Now 165 px, all there is: no wider, and still as the user set it.
-            assert_eq!(delegate.shown[1].width, 165.0);
-            delegate.record_column_widths(&[160.0, 230.0, 100.0], cx);
+            // Now 160 px, all there is: no wider, and still as the user set it.
+            assert_eq!(delegate.shown[1].width, 160.0);
+            delegate.record_column_widths(&[160.0, 230.0, 105.0], cx);
             assert_eq!(width_of(delegate, Modified), 170.0);
-            // 60 px more for Size: as far as nothing has to go, and back.
-            delegate.record_column_widths(&[160.0, 165.0, 160.0], cx);
+            // 55 px more for Size: as far as nothing has to go, and back.
+            delegate.record_column_widths(&[160.0, 160.0, 160.0], cx);
             assert_eq!(width_of(delegate, Size), 115.0);
             assert_eq!(
                 drawn_columns(delegate),
                 [(Name, 160.0), (Modified, 150.0), (Size, 115.0)]
             );
-            delegate.record_column_widths(&[160.0, 150.0, 90.0], cx);
-            assert_eq!(width_of(delegate, Size), 90.0);
-            delegate.record_column_widths(&[160.0, 145.0, 90.0], cx);
-            assert_eq!(width_of(delegate, Modified), 145.0);
+            // No narrower than their usual values are.
+            delegate.record_column_widths(&[160.0, 150.0, 40.0], cx);
+            assert_eq!(width_of(delegate, Size), 104.0);
+            assert_eq!(delegate.shown[1].width, 161.0);
+            delegate.record_column_widths(&[160.0, 45.0, 104.0], cx);
+            assert_eq!(width_of(delegate, Modified), 150.0);
 
             // Where only Size is left beside the name, too.
             delegate.seed_available_width(290.0 + TABLE_CHROME_RESERVE);
-            assert_eq!(drawn_columns(delegate), [(Name, 200.0), (Size, 90.0)]);
-            delegate.record_column_widths(&[200.0, 150.0], cx);
+            assert_eq!(drawn_columns(delegate), [(Name, 186.0), (Size, 104.0)]);
+            delegate.record_column_widths(&[186.0, 150.0], cx);
             assert_eq!(drawn_columns(delegate), [(Name, 160.0), (Size, 130.0)]);
-            delegate.record_column_widths(&[160.0, 100.0], cx);
-            assert_eq!(drawn_columns(delegate), [(Name, 190.0), (Size, 100.0)]);
+            delegate.record_column_widths(&[160.0, 110.0], cx);
+            assert_eq!(drawn_columns(delegate), [(Name, 180.0), (Size, 110.0)]);
             delegate.seed_available_width(425.0 + TABLE_CHROME_RESERVE);
 
             delegate.move_column(2, 1, window, cx);

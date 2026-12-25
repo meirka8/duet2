@@ -7917,6 +7917,13 @@ fn panel_chrome(
         )
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What the footer of each table said when it was last drawn.
+    static DRAWN_FOOTER: std::cell::RefCell<std::collections::HashMap<gpui::EntityId, SharedString>> =
+        std::cell::RefCell::default();
+}
+
 /// A panel's footer, which is `long` where there is room: see
 /// [`footer_text`].
 ///
@@ -7943,6 +7950,11 @@ fn footer_line(long: SharedString, panel: Entity<Panel>) -> impl IntoElement {
                         }
                         false => shortened(text, width, window, cx),
                     };
+                    #[cfg(test)]
+                    DRAWN_FOOTER.with_borrow_mut(|drawn| {
+                        let table = panel.read(cx).active_table().entity_id();
+                        drawn.insert(table, text.clone())
+                    });
                     let size = window.text_style().font_size.to_pixels(window.rem_size());
                     window.text_system().shape_line(text, size, &runs, None)
                 },
@@ -7980,7 +7992,14 @@ fn footer_text(
         return (cut.map_or(name, |cut| cut.text), true);
     }
     let shorter = |form| panel_footer_text_as(form, table, cx);
-    footer_that_fits(width, long, shorter, window)
+    let (text, fits) = footer_that_fits(width, long, shorter, window);
+    // What is typed comes before all the rest.
+    if !fits && let Some(typed) = table.quick_search_indicator_text(cx) {
+        let typed = SharedString::from(typed);
+        let fits = line_width(&typed, window) <= width;
+        return (typed, fits);
+    }
+    (text, fits)
 }
 
 /// The name under the cursor, if the footer of `table` is to show it.
@@ -9097,6 +9116,37 @@ mod tests {
                     assert!(last.left() >= panel.left() && last.right() <= pencil.left());
                     assert!(pencil.right() <= panel.right(), "{pencil:?} {panel:?}");
                 }
+            }
+        });
+    }
+
+    /// The window is made smaller, once: no other event and no draw of the
+    /// test's own is needed for the columns and the path to fit it. And it
+    /// comes to rest.
+    #[gpui::test]
+    fn a_resize_alone_fits_the_columns_and_the_path(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let root = tempfile::tempdir().unwrap();
+            let deep = root.path().join("one-folder/another-folder/a-third/last");
+            std::fs::create_dir_all(&deep).unwrap();
+            std::fs::write(deep.join(LONG_NAME), "x").unwrap();
+            focus_left_panel_at(&workspace, vcx, &deep);
+            let table = left_active_table(&workspace, vcx);
+            for (width, columns) in [(1200., 3), (640., 2), (900., 3), (700., 2)] {
+                vcx.simulate_resize(gpui::size(px(width), px(420.)));
+                // Read without `run_until_parked`, which would draw again
+                // for anything that waits.
+                let drawn = table.read_with(vcx, |t, cx| t.drawn_columns(cx));
+                assert_eq!(drawn.len(), columns, "{width}: {drawn:?}");
+                let panel = vcx.debug_bounds("workspace-left-panel").unwrap();
+                let state = table.read_with(vcx, |t, _| t.state().entity_id());
+                let last = format!("file-table-header-{state}-{}", columns - 1);
+                let size = vcx.debug_bounds(last.leak()).unwrap();
+                assert!(size.right() <= panel.right(), "{width}: {size:?} {panel:?}");
+                let last = vcx.debug_bounds("crumb-left-last").unwrap();
+                let pencil = vcx.debug_bounds("path-bar-edit-left").unwrap();
+                assert!(last.right() <= pencil.left(), "{width}: {last:?}");
+                assert!(pencil.right() <= panel.right(), "{pencil:?} {panel:?}");
             }
         });
     }
@@ -21322,6 +21372,24 @@ mod tests {
                     "{text}"
                 );
             }
+            // What is typed is seen in the place of the name, where all the
+            // rest has no room too.
+            on(vcx, names[0]);
+            focus_left_panel(&workspace, vcx);
+            for (keys, typed) in [
+                ("2 0 1 5", "find: 2015 (1/1)"),
+                ("z", "find: 2015z (no match)"),
+            ] {
+                vcx.simulate_keystrokes(keys);
+                for width in [2000., 180.] {
+                    let text = footer(vcx, width);
+                    assert!(text.ends_with(typed), "{width}: {text}");
+                }
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                let drawn = DRAWN_FOOTER.with_borrow(|drawn| drawn[&table.entity_id()].clone());
+                assert!(drawn.contains(typed), "{drawn}");
+            }
+            vcx.simulate_keystrokes("escape");
             // One that is whole in its row leaves the counts.
             on(vcx, "a.txt");
             assert!(footer(vcx, 2000.).starts_with("0 of 3 files"));

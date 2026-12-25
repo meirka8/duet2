@@ -2088,6 +2088,7 @@ left out.
 A name too long for its column keeps its extension and the end of its stem.
 In the Thumbnails view it does not yet. In the search dialog's list a long
 path is cut among its folders, and only then in its name.
+For a result in an archive the archive's name stays in sight beside it.
 Two such names can still look the same ("IMG_2025…_holid.jpeg"). While
 nothing is selected, the footer therefore shows the whole name under the
 cursor, in the place of the counts, when its row had no room for it (a name
