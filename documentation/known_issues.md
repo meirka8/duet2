@@ -952,6 +952,12 @@ its last step; the sources stayed. Now:
     as a quota above it cannot be seen.) The same for a folder without any files
     if the destination has it too, and nothing else tells the two apart; there
     only another name helps.
+  - **Two empty files always count as the same** (`.gitkeep`, `__init__.py`):
+    between two accounts, one that is in both is not replaced, but stays and is
+    reported; everything else is moved. It is the same for a symbolic link that
+    points to the same place in both, whatever the times, but that one stops a
+    move with "Overwrite" if it is one of those compared before: rename it, or
+    choose "Skip".
   - **A move that was interrupted while it removed its sources is refused when
     it is resumed**, between the same mounts: the copies it made look the same.
     Everything is there. If you know that the two are different storages,
@@ -960,16 +966,17 @@ its last step; the sources stayed. Now:
   - **Files can still be lost** if none of the compared files looks the same
     although the folders are one: a mount remembers an older state of all of
     them, with another size or other content (rclone's `--dir-cache-time` and
-    its cache), after they were changed through the other one or elsewhere. The
-    same with a local folder and an rclone `union` or `combine` that has it in
-    it, or a mount with `--vfs-disk-space-total-size`, whose size says nothing,
-    or a disk that was made bigger after the remote was mounted: the mount can
-    go on giving the old size. Where files have no times of their own
-    (`--no-modtime`, or a remote that gives the present time) the size alone
-    counts, without a look into the files. Duet takes a mount to have times once
-    a folder of it has two files that were changed at different times, more than
-    a day ago. In a folder with one file, or only new ones, files of the same
-    size count as the same. Do not move between two mounts of one storage.
+    its cache), after they were changed through the other one or elsewhere: for
+    example edits that are not uploaded yet (`--vfs-write-back`). The same with
+    a local folder and an rclone `union` or `combine` that has it in it, or a
+    mount with `--vfs-disk-space-total-size`, whose size says nothing, or a disk
+    that was made bigger after the remote was mounted: the mount can go on
+    giving the old size. Where files have no times of their own (`--no-modtime`,
+    or a remote that gives the present time) the size alone counts, without a
+    look into the files. Duet takes a mount to have times once a folder of it
+    has two files that were changed at different times, more than a day ago. In
+    a folder with one file, or only new ones, files of the same size count as
+    the same. Do not move between two mounts of one storage.
   - Two rclone mounts with the same remote name and path from two different
     configuration files, or with the same `--devname` with a colon in it, count
     as one folder, and a move between them is refused.

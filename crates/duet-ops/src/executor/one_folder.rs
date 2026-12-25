@@ -289,16 +289,17 @@ impl Doubt {
                 if found == Compared::Different || self.is_elsewhere(at, there.parent()?).await {
                     return None;
                 }
-                if let Compared::OtherTime { size, .. } = found
-                    && !self.look.same_ends(source, there, size).await
-                {
-                    return None;
-                }
+                let unread = match found {
+                    Compared::OtherTime { size, .. } => {
+                        self.look.same_ends(source, there, size).await?.unread
+                    }
+                    _ => String::new(),
+                };
                 let [source, there] = [source, there].map(plain);
                 return Some(format!(
                     "it cannot be told whether {source} and {there} are one file, seen through \
-                     two mounts of the same storage, so it was not replaced. If they are two \
-                     files, rename {there} first, then move again"
+                     two mounts of the same storage, so it was not replaced. {unread}If they are \
+                     two files, rename {there} first, then move again"
                 ));
             }
             above = at.parent();
@@ -558,16 +559,16 @@ impl Ask<'_> {
             .for_each(samples.into_iter().collect(), |look, (from, samples)| {
                 let to = to.clone();
                 async move {
-                    let sample = look.suspect(&samples, &from, &to).await;
-                    sample.map(|sample| (from, sample))
+                    let suspect = look.suspect(&samples, &from, &to).await;
+                    suspect.map(|suspect| (from, suspect))
                 }
             });
-        for (from, sample) in found.await?.into_iter().flatten() {
+        for (from, suspect) in found.await?.into_iter().flatten() {
             if !(self.look.go_on)().await {
                 return None;
             }
-            if !self.look.is_elsewhere(&from, to).await {
-                return Some(sample.cannot_be_told());
+            if suspect.can_be_one || !self.look.is_elsewhere(&from, to).await {
+                return Some(suspect.cannot_be_told());
             }
         }
         None
@@ -605,9 +606,19 @@ enum Compared {
     /// them with `--use-server-modtime`), and one without times shows that of
     /// the folder, of which the kernel can remember several.
     OtherTime { there_is_older: bool, size: u64 },
+    /// Two empty files, whatever their times: nothing tells them apart, nor
+    /// does that say anything about their folders.
+    Empty,
     /// Not known to be different. One has no time that says anything, or
     /// cannot be looked at.
     Perhaps,
+}
+
+/// Two files can be one ([`Look::same_ends`]).
+#[derive(Debug, Default)]
+struct SameEnds {
+    /// A sentence for the user if one could not be read, else empty.
+    unread: String,
 }
 
 /// How far apart a drive and a server can have the time of one file: many
@@ -631,13 +642,24 @@ struct Sample {
     there: VPath,
 }
 
-impl Sample {
+/// What [`Look::suspect`] finds.
+#[derive(Debug)]
+struct Suspect {
+    sample: Sample,
+    /// [`SameEnds::unread`]
+    unread: String,
+    /// Whether [`Look::is_elsewhere`] was asked already, and said no.
+    can_be_one: bool,
+}
+
+impl Suspect {
     fn cannot_be_told(&self) -> String {
+        let Suspect { sample, unread, .. } = self;
         let Sample {
             state,
             source,
             there,
-        } = self;
+        } = sample;
         let [source, there] = [source, there].map(plain);
         let what = if *state == State::Folder {
             "folder"
@@ -659,7 +681,8 @@ impl Sample {
         };
         format!(
             "it cannot be told whether {source} and {there} are one {what}, seen through two \
-             mounts of the same storage, so the job was stopped before its first step. {then}"
+             mounts of the same storage, so the job was stopped before its first step. \
+             {unread}{then}"
         )
     }
 }
@@ -838,7 +861,17 @@ impl Look {
     /// Reading takes much longer than looking, so only what decides is read:
     /// a file that would be replaced, and the others if nothing else has shown
     /// that there are two folders.
-    async fn suspect(&self, samples: &[Sample], from: &VPath, to: &VPath) -> Option<Sample> {
+    ///
+    /// An empty file that would be replaced is left to [`Doubt`], which keeps
+    /// it: one `.gitkeep` is no reason not to move all the others.
+    async fn suspect(&self, samples: &[Sample], from: &VPath, to: &VPath) -> Option<Suspect> {
+        let suspect = |sample: &Sample, unread: String, are_two: Option<bool>| {
+            Some(Suspect {
+                sample: sample.clone(),
+                unread,
+                can_be_one: are_two == Some(false),
+            })
+        };
         let mut there_too = None;
         let mut all_alike = true;
         let mut unread = Vec::new();
@@ -873,20 +906,21 @@ impl Look {
                 if are_two == Some(true) {
                     return None;
                 }
-                if self.same_ends(source, there, size).await {
-                    return Some(sample.clone());
+                if let Some(same) = self.same_ends(source, there, size).await {
+                    return suspect(sample, same.unread, are_two);
                 }
                 all_alike = false;
                 continue;
             }
             match (sample.state, found) {
                 (_, Compared::Different) => all_alike = false,
-                (State::MayBeReplaced, _) => return Some(sample.clone()),
+                (State::MayBeReplaced | State::ReplacedIfOlder, Compared::Empty) => {}
+                (State::MayBeReplaced, _) => return suspect(sample, String::new(), are_two),
                 (State::ReplacedIfOlder, found) if found != is_newer => {
-                    return Some(sample.clone());
+                    return suspect(sample, String::new(), are_two);
                 }
                 (State::Copied | State::Folder, _) => {
-                    there_too.get_or_insert(sample);
+                    there_too.get_or_insert((sample, String::new()));
                 }
                 (State::ReplacedIfOlder | State::Kept, _) => {}
             }
@@ -896,27 +930,33 @@ impl Look {
         let is_copied = |sample: &Sample| sample.state == State::Copied;
         if !all_alike
             || (there_too.is_none() && !unread.iter().any(|(sample, _)| is_copied(sample)))
-            || (!unread.is_empty() && self.is_elsewhere(from, to).await)
         {
             return None;
         }
-        for (sample, size) in unread {
-            if !self.same_ends(&sample.source, &sample.there, size).await {
+        // (Not asked so far: what would be replaced has ended the search or
+        // was different.)
+        if !unread.is_empty() {
+            are_two = Some(self.is_elsewhere(from, to).await);
+            if are_two == Some(true) {
                 return None;
             }
+        }
+        for (sample, size) in unread {
+            let same = self.same_ends(&sample.source, &sample.there, size).await?;
             if is_copied(sample) {
-                there_too.get_or_insert(sample);
+                there_too.get_or_insert((sample, same.unread));
             }
         }
-        there_too.cloned()
+        let (sample, unread) = there_too?;
+        suspect(sample, unread, are_two)
     }
 
-    /// Whether two files of `size` begin and end with the same bytes. Not
-    /// before it is certain that they do not is it `false`: neither if one
-    /// cannot be read, nor if the job is cancelled meanwhile, which is not
-    /// waited for. However slow the drive is, there is no other limit: that
-    /// would make a refusal of every file on it.
-    async fn same_ends(&self, a: &VPath, there: &VPath, size: u64) -> bool {
+    /// Whether two files of `size` begin and end with the same bytes. `None`
+    /// only if the bytes certainly differ; `Some` also if a file can't be read
+    /// or the job is cancelled, which does not wait for the drive.
+    ///
+    /// There is no time limit: on a slow drive every file would be refused.
+    async fn same_ends(&self, a: &VPath, there: &VPath, size: u64) -> Option<SameEnds> {
         let last = size.saturating_sub(END);
         for from in [0, last].into_iter().take(1 + usize::from(last > 0)) {
             let len = END.min(size - from);
@@ -925,16 +965,22 @@ impl Look {
                 self.read_part(there, from, len)
             );
             match (a, there) {
-                (Some(a), Some(there)) if a == there => {}
-                (Some(_), Some(_)) => return false,
-                _ => return true,
+                (Ok(a), Ok(there)) if a == there => {}
+                (Ok(_), Ok(_)) => return None,
+                (Err(unread), _) | (_, Err(unread)) => return Some(SameEnds { unread }),
             }
         }
-        true
+        Some(SameEnds::default())
     }
 
-    /// `len` bytes of a file, or `None`.
-    async fn read_part(&self, path: &VPath, from: u64, len: u64) -> Option<Vec<u8>> {
+    /// `len` bytes of a file, or [`SameEnds::unread`].
+    async fn read_part(
+        &self,
+        path: &VPath,
+        from: u64,
+        len: u64,
+    ) -> std::result::Result<Vec<u8>, String> {
+        let shown = plain(path);
         let (fs, path) = (Arc::clone(&self.fs), path.clone());
         let mut reads = on_a_thread_of_its_own(async move {
             let read = || Box::pin(read_part(&*fs, &path, from, len)) as BoxFuture<'_, _>;
@@ -942,10 +988,15 @@ impl Look {
         });
         loop {
             tokio::select! {
-                read = &mut reads => return result_of(read)?.ok(),
+                read = &mut reads => return match result_of(read) {
+                    Some(read) => {
+                        read.map_err(|e| format!("{shown} could not be read ({}). ", e.message()))
+                    }
+                    None => Err(String::new()),
+                },
                 () = tokio::time::sleep(Duration::from_millis(20)) => {
                     if !(self.go_on)().await {
-                        return None;
+                        return Err(String::new());
                     }
                 }
             }
@@ -971,6 +1022,9 @@ impl Look {
         };
         if (meta_a.kind, meta_a.size) != (meta_there.kind, meta_there.size) {
             return Compared::Different;
+        }
+        if meta_a.kind == EntryKind::File && meta_a.size == 0 {
+            return Compared::Empty;
         }
         if !self.has_time(a, meta_a.modified).await
             || !self.has_time(there, meta_there.modified).await
@@ -1687,13 +1741,211 @@ mod tests {
             if let Some(found) = found {
                 let told = found.cannot_be_told();
                 assert!(!told.contains("file://"), "{told}");
-                let copied = found.state == Copied;
+                let state = found.sample.state;
+                let copied = state == Copied;
                 assert_eq!(told.contains("yourself"), copied, "{told}");
                 assert_eq!(told.contains("move again"), !copied, "{told}");
-                let is_file = !copied && found.state != Folder;
+                let is_file = !copied && state != Folder;
                 assert_eq!(told.contains("\"Skip\""), is_file, "{told}");
                 // That is refused as well where the times are not certain.
                 assert!(!told.contains("if older"), "{told}");
+            }
+        }
+    }
+
+    /// Empty files that may be replaced are kept one by one later. Those that a
+    /// job before copied are not looked at again.
+    #[tokio::test]
+    async fn empty_files_say_nothing_about_their_folders() {
+        use State::{Copied, Folder, Kept, MayBeReplaced, ReplacedIfOlder};
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str, age: u64| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            let time = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000 - age);
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(time).unwrap();
+            at(path.to_str().unwrap())
+        };
+        let empty = (file("a", "", 0), file("b", "", 0));
+        let other_time = (file("c", "", 0), file("d", "", 9000));
+        let (same, other) = (
+            (file("e", "text", 0), file("f", "text", 0)),
+            (file("g", "text", 0), file("h", "longer", 0)),
+        );
+        let look = look_at(Arc::new(LocalFs));
+        let folder = at(dir.path().to_str().unwrap());
+        for empty in [&empty, &other_time] {
+            for (samples, stops) in [
+                (vec![(MayBeReplaced, empty)], false),
+                (vec![(ReplacedIfOlder, empty)], false),
+                (vec![(MayBeReplaced, empty), (MayBeReplaced, &same)], true),
+                (vec![(MayBeReplaced, empty), (Copied, &same)], true),
+                (vec![(MayBeReplaced, empty), (Copied, &other)], false),
+                (vec![(Copied, empty)], true),
+                (vec![(Copied, empty), (Kept, &same)], true),
+                (vec![(Copied, empty), (Kept, &other)], false),
+                (vec![(Kept, empty)], false),
+                (vec![(Kept, empty), (Copied, &same)], true),
+            ] {
+                let context = format!("{samples:?}");
+                let samples: Vec<Sample> = samples
+                    .into_iter()
+                    .map(|(state, (source, there))| {
+                        assert!(state != Folder);
+                        let (source, there) = (source.clone(), there.clone());
+                        Sample {
+                            state,
+                            source,
+                            there,
+                        }
+                    })
+                    .collect();
+                let found = look.suspect(&samples, &folder, &folder).await;
+                assert_eq!(found.is_some(), stops, "{context}");
+            }
+        }
+    }
+
+    /// `LocalFs`, with an account of 15 GiB at `cloud`, that counts readings.
+    struct Sized {
+        cloud: PathBuf,
+        here: u64,
+        opened: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl FileSystem for Sized {
+        fn scheme(&self) -> &'static str {
+            LocalFs.scheme()
+        }
+        fn caps(&self) -> duet_types::Caps {
+            LocalFs.caps()
+        }
+        fn read_dir(
+            &self,
+            p: &VPath,
+            opts: ListOpts,
+        ) -> futures_util::stream::BoxStream<'_, Result<Vec<duet_vfs::DirEntry>>> {
+            LocalFs.read_dir(p, opts)
+        }
+        async fn stat(&self, p: &VPath, follow: bool) -> Result<duet_types::Metadata> {
+            LocalFs.stat(p, follow).await
+        }
+        async fn volume_stats(&self, p: &VPath) -> Result<duet_vfs::VolumeStats> {
+            let in_cloud = local_path(p).unwrap().starts_with(&self.cloud);
+            Ok(duet_vfs::VolumeStats {
+                total_bytes: if in_cloud { 15 << 30 } else { self.here },
+                available_bytes: 0,
+            })
+        }
+        async fn open_read(&self, p: &VPath) -> Result<Box<dyn duet_vfs::AsyncReadSeek>> {
+            *self.opened.lock().unwrap() += 1;
+            LocalFs.open_read(p).await
+        }
+        async fn open_write(
+            &self,
+            _: &VPath,
+            _: duet_vfs::WriteOpts,
+        ) -> Result<Box<dyn duet_vfs::AsyncWriteCommit>> {
+            unreachable!()
+        }
+        async fn create_dir(&self, _: &VPath, _: Option<Mode>) -> Result<()> {
+            unreachable!()
+        }
+        async fn remove(&self, _: &VPath, _: RemoveKind) -> Result<()> {
+            unreachable!()
+        }
+        async fn rename(&self, _: &VPath, _: &VPath, _: duet_vfs::RenameFlags) -> Result<()> {
+            unreachable!()
+        }
+        async fn link(&self, _: &VPath, _: &VPath) -> Result<()> {
+            unreachable!()
+        }
+        async fn symlink(&self, _: &str, _: &VPath) -> Result<()> {
+            unreachable!()
+        }
+        async fn set_meta(&self, _: &VPath, _: &duet_types::MetaPatch) -> Result<()> {
+            unreachable!()
+        }
+        fn watch(
+            &self,
+            _: &VPath,
+        ) -> Result<futures_util::stream::BoxStream<'_, duet_vfs::ChangeEvent>> {
+            unreachable!()
+        }
+        async fn server_side_copy(
+            &self,
+            _: &VPath,
+            _: &VPath,
+            _: &(dyn Fn(u64) -> bool + Send + Sync),
+        ) -> Result<duet_vfs::CopyOutcome> {
+            unreachable!()
+        }
+        async fn sync(&self, _: &VPath) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    /// A folder here and an account of another size, with the same files of
+    /// other times: they are two, and no file is read to find that out.
+    #[tokio::test]
+    async fn nothing_is_read_where_the_sizes_of_the_drives_tell() {
+        const DAY: u64 = 24 * 60 * 60;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for (folder, age) in [("here", 0), ("cloud", 90)] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+            for n in 0..2 {
+                let path = root.join(folder).join(format!("f{n}"));
+                std::fs::write(&path, "text").unwrap();
+                let secs = 1_000_000_000 - (age + n) * DAY;
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                let time = std::time::UNIX_EPOCH + Duration::from_secs(secs);
+                file.set_modified(time).unwrap();
+            }
+        }
+        let mounts = format!(
+            "1 0 0:1 / / rw - ext4 /dev/x rw\n\
+             2 1 0:2 / {} rw - fuse.rclone r: rw\n",
+            root.join("cloud").display()
+        );
+        let mounts: Arc<[MountEntry]> = parse_mountinfo(mounts.as_bytes()).into();
+        for (gib, are_two) in [(500, true), (15, false)] {
+            for sides in [["here", "cloud"], ["cloud", "here"]] {
+                let fs = Arc::new(Sized {
+                    cloud: root.join("cloud"),
+                    here: gib << 30,
+                    opened: Mutex::default(),
+                });
+                let opened = || std::mem::take(&mut *fs.opened.lock().unwrap());
+                let mut look = look_at(Arc::clone(&fs) as Arc<_>);
+                look.mounts = Some(Arc::clone(&mounts));
+                let [from, to] = sides.map(|side| at(root.join(side).to_str().unwrap()));
+                let file = |n: &str| (from.join(n).unwrap(), to.join(n).unwrap());
+                for state in [State::MayBeReplaced, State::Copied] {
+                    let samples = ["f0", "f1"].map(|n| {
+                        let (source, there) = file(n);
+                        Sample {
+                            state,
+                            source,
+                            there,
+                        }
+                    });
+                    let found = look.suspect(&samples, &from, &to).await;
+                    let context = format!("{gib} GiB, {sides:?}, {state:?}");
+                    assert_eq!(found.is_none(), are_two, "{context}");
+                    assert_eq!(opened() == 0, are_two, "{context}");
+                }
+                let doubt = Doubt {
+                    look,
+                    from: HashSet::from([from.clone()]),
+                    elsewhere: Mutex::default(),
+                };
+                let (source, there) = file("f0");
+                let found = doubt.about(&source, &there).await;
+                assert_eq!(found.is_none(), are_two, "{gib} GiB, {sides:?}");
+                assert_eq!(opened() == 0, are_two, "{gib} GiB, {sides:?}");
             }
         }
     }
@@ -1712,7 +1964,8 @@ mod tests {
         for size in [0, 1, end - 1, end, end + 1, 2 * end, 2 * end + 1, 5 * end] {
             let one = file("one", &vec![7; size]);
             let same = file("same", &vec![7; size]);
-            assert!(look.same_ends(&one, &same, size as u64).await, "{size}");
+            let found = look.same_ends(&one, &same, size as u64).await;
+            assert_eq!(found.unwrap().unread, "", "{size}");
             for at in [0, end - 1, end, size / 2, size.saturating_sub(end), size] {
                 let at = at.min(size.saturating_sub(1));
                 let mut bytes = vec![7; size];
@@ -1723,13 +1976,17 @@ mod tests {
                 let other = file("other", &bytes);
                 let is_read = at < end || at >= size.saturating_sub(end);
                 let found = look.same_ends(&one, &other, size as u64).await;
-                assert_eq!(found, !is_read, "{size} {at}");
+                assert_eq!(found.is_some(), !is_read, "{size} {at}");
             }
             // One that cannot be read, or not as far as it says.
             let none = at("/duet-none");
-            assert!(look.same_ends(&one, &none, size as u64).await);
+            let found = look.same_ends(&one, &none, size as u64).await.unwrap();
+            assert!(
+                found.unread.starts_with("/duet-none could not be read ("),
+                "{found:?}"
+            );
             let (longer, other) = (size as u64 + 1, file("other", &vec![8; size]));
-            assert!(look.same_ends(&one, &other, longer).await || size >= end);
+            assert!(look.same_ends(&one, &other, longer).await.is_some() || size >= end);
         }
     }
 
@@ -1762,7 +2019,11 @@ mod tests {
         let [a, b] = ["a", "b"].map(|name| {
             let folder = dir.path().join(name);
             std::fs::create_dir(&folder).unwrap();
-            let file = std::fs::File::create(folder.join("f")).unwrap();
+            std::fs::write(folder.join("f"), "text").unwrap();
+            let file = std::fs::File::options()
+                .write(true)
+                .open(folder.join("f"))
+                .unwrap();
             let time = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
             file.set_modified(time).unwrap();
             at(folder.to_str().unwrap())

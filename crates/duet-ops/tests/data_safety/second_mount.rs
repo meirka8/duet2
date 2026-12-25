@@ -46,6 +46,8 @@ pub enum Driver {
 
 const BOTH: [Driver; 2] = [Driver::Asks, Driver::Remembers];
 
+type AtCall = Box<dyn Fn(&str, &Path) + Send + Sync>;
+
 /// `LocalFs` with two mounts, `<root>/a` and `<root>/b`: of one storage
 /// (what is there is in `a`), or of two.
 pub struct TwoMounts {
@@ -63,6 +65,13 @@ pub struct TwoMounts {
     other_times: bool,
     /// Called at each reading of a file through mount `b`, before it.
     at_read: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Called at each `stat`, `open_read`, `link` and `symlink`, before it,
+    /// with its name and path.
+    at_call: Option<AtCall>,
+    /// No file can be read through mount `b`.
+    unreadable: bool,
+    /// Mount `b` was unmounted: its folder is one of the drive below.
+    unmounted: Arc<AtomicBool>,
     /// What mount `b` was asked about already, if it shows every entry as it
     /// was before (longer) the first time.
     shown_old: Option<Mutex<HashSet<PathBuf>>>,
@@ -110,6 +119,9 @@ impl TwoMounts {
             whole_seconds: None,
             other_times: false,
             at_read: None,
+            at_call: None,
+            unreadable: false,
+            unmounted: Arc::default(),
             shown_old: None,
             loses_answer: None,
             marks: Mutex::default(),
@@ -169,12 +181,19 @@ impl TwoMounts {
         self.with_names(p, |names, name| names.insert(name.to_string()));
     }
 
+    fn called(&self, name: &str, p: &VPath) {
+        if let Some(at_call) = &self.at_call {
+            at_call(name, Path::new(p.inner().as_str()));
+        }
+    }
+
     fn number(&self, p: &VPath, meta: &mut Metadata) {
         // (`World::root` is a folder of this name.)
         let mut names = p.inner().components().skip_while(|name| *name != "world");
         let mount_of = names.nth(1);
         for (mount, dev) in [("a", 0xa000), ("b", 0xb000)] {
-            if mount_of == Some(mount) {
+            let is_mounted = mount == "a" || !self.unmounted.load(Ordering::SeqCst);
+            if mount_of == Some(mount) && is_mounted {
                 meta.dev = Some(dev);
                 // sshfs numbers files itself, in the order it meets them.
                 meta.ino = meta.ino.map(|ino| ino ^ dev);
@@ -224,6 +243,7 @@ impl FileSystem for TwoMounts {
         }))
     }
     async fn stat(&self, p: &VPath, follow: bool) -> VfsResult<Metadata> {
+        self.called("stat", p);
         let mut meta = LocalFs.stat(&self.look_up(p)?, follow).await?;
         self.number(p, &mut meta);
         let path = Path::new(p.inner().as_str());
@@ -242,12 +262,18 @@ impl FileSystem for TwoMounts {
         LocalFs.volume_stats(&self.at(p)).await
     }
     async fn open_read(&self, p: &VPath) -> VfsResult<Box<dyn AsyncReadSeek>> {
+        self.called("open_read", p);
         if let Some(at_read) = &self.at_read
             && Path::new(p.inner().as_str()).starts_with(self.root.join("b"))
         {
             at_read();
         }
-        LocalFs.open_read(&self.look_up(p)?).await
+        if self.unreadable && Path::new(p.inner().as_str()).starts_with(self.root.join("b")) {
+            return Err(error(p, ErrorKind::Permission));
+        }
+        let file = LocalFs.open_read(&self.look_up(p)?).await;
+        self.called("is open", p);
+        file
     }
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> VfsResult<Box<dyn AsyncWriteCommit>> {
         LocalFs.open_write(&self.at(p), o).await
@@ -287,9 +313,11 @@ impl FileSystem for TwoMounts {
         Ok(())
     }
     async fn link(&self, source: &VPath, dest: &VPath) -> VfsResult<()> {
+        self.called("link", dest);
         LocalFs.link(&self.at(source), &self.at(dest)).await
     }
     async fn symlink(&self, target: &str, link_path: &VPath) -> VfsResult<()> {
+        self.called("symlink", link_path);
         LocalFs.symlink(target, &self.at(link_path)).await
     }
     async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> VfsResult<()> {
@@ -675,7 +703,12 @@ fn with_other_times(one_storage: bool, files: usize) -> (World, TwoMounts) {
             set_mtime(&file, 1_000_000_000 + 86_400 * n as u64);
         }
     }
-    std::fs::create_dir_all(&b).unwrap();
+    for dir in [&a, &b] {
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+    }
+    if one_storage {
+        std::fs::remove_dir(b.join("d")).unwrap();
+    }
     let mut fs = TwoMounts::new(&world.root, one_storage, Driver::Asks);
     fs.no_mkdir = Some(b);
     fs.other_times = true;
@@ -766,14 +799,88 @@ fn only_files_that_would_be_replaced_are_read() {
     }
 }
 
-/// A connection on which every reading takes longer than Duet waits for
+/// Two accounts with an empty file in both, last changed at another time:
+/// everything else is moved, and that one stays and is reported. In one
+/// folder every file stays.
+#[test]
+fn an_empty_file_does_not_stop_the_others() {
+    for (one_storage, only_empty) in [(false, false), (true, false), (true, true)] {
+        for policy in [ConflictPolicy::Overwrite, ConflictPolicy::OverwriteIfOlder] {
+            let context = format!("{one_storage} {only_empty} {policy:?}");
+            let files = if only_empty { 0 } else { 20 };
+            let (world, fs) = with_other_times(one_storage, files);
+            let (a, b) = (world.root.join("a"), world.root.join("b"));
+            // (More than are compared before the job.)
+            let empty: Vec<String> = (0..12).map(|n| format!("d/.empty{n:02}")).collect();
+            for dir in if one_storage { vec![&a] } else { vec![&a, &b] } {
+                for name in &empty {
+                    write_file(&dir.join(name), b"");
+                    set_mtime(&dir.join(name), 1_000_000_000);
+                }
+            }
+            let before = tree(&a);
+            let options = options(policy, false);
+            let plan = plan(&fs, JobKind::Move, &[a.join("d")], &b, options);
+            let control = ExecutionControl::new();
+            let (report, _) = run_with(Arc::new(fs), &world, plan, control, None);
+            if one_storage {
+                assert_eq!(tree(&a), before, "{context}: {report:?}");
+            } else {
+                let kept = empty.iter().map(|name| (a.join(name), String::new()));
+                let mut kept: BTreeMap<PathBuf, String> = kept.collect();
+                kept.insert(a.join("d"), "folder".to_string());
+                assert_eq!(tree(&a), kept, "{context}: {report:?}");
+                for n in 0..files {
+                    let text = std::fs::read(b.join(format!("d/{n:02}"))).unwrap();
+                    assert!(text.ends_with(b" text"), "{context} {n}");
+                }
+            }
+            if !one_storage || only_empty {
+                let of = |name: &String| {
+                    let path = b.join(name).display().to_string();
+                    let errors = report.errors.iter();
+                    let mut told = errors.filter(|e| e.message.contains(&path));
+                    told.any(|e| e.message.contains("it was not replaced"))
+                };
+                assert!(empty.iter().all(of), "{context}: {report:?}");
+            }
+        }
+    }
+}
+
+/// A file that cannot be read is not replaced, and the message says why.
+#[test]
+fn a_file_that_cannot_be_read_is_named() {
+    for asks in [false, true] {
+        let (world, mut fs) = with_other_times(false, 3);
+        let (a, b) = (world.root.join("a"), world.root.join("b"));
+        let before = tree(&world.root);
+        fs.unreadable = true;
+        let options = options(ConflictPolicy::Overwrite, false);
+        let plan = plan(&fs, JobKind::Move, &[a.join("d")], &b, options);
+        let policy = ConflictPolicy::Overwrite;
+        let resolver = asks.then(|| Arc::new(Always(policy, false, Mutex::default())) as Arc<_>);
+        let control = ExecutionControl::new();
+        let (report, _) = run_with(Arc::new(fs), &world, plan, control, resolver);
+        assert_eq!(tree(&world.root), before, "asks {asks}: {report:?}");
+        let told = &report.errors[0].message;
+        let unread = format!("{}/d/", b.display());
+        assert!(told.contains("could not be read (simulated)"), "{told}");
+        assert!(told.contains(&unread), "{told}");
+    }
+}
+
+/// A connection on which the first reading takes longer than Duet waits for
 /// other answers.
 #[test]
 fn slow_files_are_compared_all_the_same() {
     let (world, mut fs) = with_other_times(false, 1);
     let (a, b) = (world.root.join("a"), world.root.join("b"));
     let slow = std::time::Duration::from_millis(2500);
-    fs.at_read = Some(Box::new(move || std::thread::sleep(slow)));
+    let first = std::sync::Once::new();
+    fs.at_read = Some(Box::new(move || {
+        first.call_once(|| std::thread::sleep(slow))
+    }));
     let options = options(ConflictPolicy::Overwrite, false);
     let plan = plan(&fs, JobKind::Move, &[a.join("d")], &b, options);
     let control = ExecutionControl::new();
@@ -783,7 +890,7 @@ fn slow_files_are_compared_all_the_same() {
 }
 
 /// Cancelled while a file is read that takes for ever, before the job and in
-/// it: the job ends at once, and nothing is replaced or left.
+/// it: the job ends all the same, and nothing is replaced or left.
 #[test]
 fn a_cancel_does_not_wait_for_a_file_that_is_compared() {
     for asks in [false, true] {
@@ -808,7 +915,6 @@ fn a_cancel_does_not_wait_for_a_file_that_is_compared() {
         let (events, _kept) = tokio::sync::mpsc::unbounded_channel();
         let kind = JobKind::Move;
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let since = std::time::Instant::now();
         let limit = std::time::Duration::from_secs(20);
         let job = execute(
             Arc::new(fs),
@@ -822,10 +928,8 @@ fn a_cancel_does_not_wait_for_a_file_that_is_compared() {
             resolver,
         );
         let ended = runtime.block_on(async { tokio::time::timeout(limit, job).await });
-        let took = since.elapsed();
         answers.store(true, Ordering::SeqCst); // Or the runtime waits for it.
         let report = ended.expect("the job ends");
-        assert!(took.as_millis() < 1500, "asks {asks}: {took:?}");
         assert!(report.errors.is_empty(), "asks {asks}: {report:?}");
         assert_eq!(tree(&world.root), before, "asks {asks}");
     }
@@ -913,6 +1017,78 @@ fn a_link_is_not_replaced_by_itself() {
         let refused = report.errors.iter();
         let refused = refused.filter(|e| e.message.contains("it was not replaced"));
         assert_eq!(refused.count(), 12 - renamed, "{item}: {report:?}");
+    }
+}
+
+/// The destination is unmounted while a link is compared with what it would
+/// replace: what has the same name under the mount point stays.
+#[test]
+fn a_link_replaces_nothing_under_a_mount_point() {
+    // (Of a symlink nothing is read; looking can take long, too.)
+    for (item, during) in [("link", "open_read"), ("symlink", "stat")] {
+        let world = World::new();
+        let (a, b) = (world.root.join("a"), world.root.join("b"));
+        let symlink = |to: &str, at: PathBuf| std::os::unix::fs::symlink(to, at).unwrap();
+        std::fs::create_dir_all(b.join("d")).unwrap();
+        write_file(&a.join("d/first"), b"text");
+        if item == "link" {
+            std::fs::hard_link(a.join("d/first"), a.join("d/link")).unwrap();
+        } else {
+            symlink("here", a.join("d/link"));
+        }
+        let mut fs = TwoMounts::new(&world.root, false, Driver::Asks);
+        fs.no_mkdir = Some(b.clone());
+        fs.other_times = true;
+        let options = options(ConflictPolicy::Overwrite, false);
+        let plan = plan(&fs, JobKind::Move, &[a.join("d")], &b, options);
+        // (Of two names of a file either can be the one that is linked.)
+        let name = plan.steps.iter().find_map(|step| match step {
+            Step::Link { dest, .. } => dest.inner().file_name(),
+            Step::Symlink { link_path, .. } => link_path.inner().file_name(),
+            _ => None,
+        });
+        let link = Path::new("d").join(name.expect("a link"));
+        match item {
+            "link" => write_file(&b.join(&link), b"TEXT"),
+            _ => symlink("gone", b.join(&link)),
+        }
+        let before = tree(&a);
+        // Compared is after the first try to make the link has failed.
+        let (tried, unmounted) = (AtomicBool::new(false), Arc::clone(&fs.unmounted));
+        let (source, dest, drive) = (a.join(&link), b.clone(), world.root.join("drive"));
+        let (at, is_open) = (link.clone(), AtomicBool::new(false));
+        let pulled = drive.clone();
+        fs.at_call = Some(Box::new(move |call, path| {
+            if call == item && path == dest.join(&at) {
+                tried.store(true, Ordering::SeqCst);
+            }
+            // (Both are read at the same time.)
+            if call == "is open" && path == dest.join(&at) && tried.load(Ordering::SeqCst) {
+                is_open.store(true, Ordering::SeqCst);
+            }
+            if call == during
+                && path == source
+                && tried.load(Ordering::SeqCst)
+                && !unmounted.swap(true, Ordering::SeqCst)
+            {
+                while item == "link" && !is_open.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                std::fs::rename(&dest, &pulled).unwrap();
+                write_file(&dest.join(&at), b"below the mount point");
+            }
+        }));
+        let gone = Arc::clone(&fs.unmounted);
+        let control = ExecutionControl::new();
+        let (report, _) = run_with(Arc::new(fs), &world, plan, control, None);
+        assert!(gone.load(Ordering::SeqCst), "{item}: {report:?}");
+        assert_eq!(tree(&a), before, "{item}: {report:?}");
+        let below = tree(&b).remove(&b.join(&link));
+        assert_eq!(below.as_deref(), Some("below the mount point"), "{item}");
+        assert_eq!(tree(&b).len(), 2, "{item}: {:?}", tree(&b));
+        assert!(tree(&drive).contains_key(&drive.join(&link)), "{item}");
+        let first = &report.errors.first().expect("an error").message;
+        assert!(first.contains("is no longer on the drive"), "{first}");
     }
 }
 

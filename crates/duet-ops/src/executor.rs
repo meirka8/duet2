@@ -4374,15 +4374,22 @@ async fn apply_link_conflict_resolution(
 
 /// What [`replace_another`] asks, for a link of either kind: how the attempt
 /// ends if `dest` must stay.
+///
+/// The comparing can take long on a slow drive, and what follows removes by
+/// path: so the folder must still be on its drive after it, or a file of the
+/// same name under the mount point would go.
 async fn not_its_own_source(
     ctx: &ExecutorContext,
     step_index: u32,
     dest: &VPath,
 ) -> Result<Option<StepAttempt>> {
-    if let Some(doubt) = ctx.doubt.get()
-        && let Some(reason) = doubt.about_link(&ctx.plan, step_index, dest).await
-    {
-        return not_replaced(ctx, reason).map(Some);
+    if let Some(doubt) = ctx.doubt.get() {
+        if let Some(reason) = doubt.about_link(&ctx.plan, step_index, dest).await {
+            return not_replaced(ctx, reason).map(Some);
+        }
+        ctx.guard
+            .check_paths(&*ctx.fs, &[dest], Freshness::Now)
+            .await?;
     }
     Ok(None)
 }
