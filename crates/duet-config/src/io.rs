@@ -63,6 +63,16 @@ pub fn read_to_string(path: &Path) -> Result<String> {
 /// The target's parent directory is created if it does not exist --
 /// including the directories a dangling symlink points into.
 pub fn atomic_write(path: &Path, contents: &str) -> Result<()> {
+    write(path, contents, false)
+}
+
+/// [`atomic_write`] for a file only its owner may read: it has the mode
+/// `0600` from the start, the temp file too, whatever the old file had.
+pub fn atomic_write_private(path: &Path, contents: &str) -> Result<()> {
+    write(path, contents, true)
+}
+
+fn write(path: &Path, contents: &str, private: bool) -> Result<()> {
     crate::guard::assert_not_ui_thread(path);
     let write_err = |source: std::io::Error| ConfigError::Write {
         path: path.to_path_buf(),
@@ -97,15 +107,21 @@ pub fn atomic_write(path: &Path, contents: &str) -> Result<()> {
         &dir_fd,
         &tmp_name,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
+        if private {
+            Mode::RUSR | Mode::WUSR
+        } else {
+            Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH
+        },
     )
     .map_err(|e| write_err(e.into()))?;
 
     // From here on the temp file exists: remove it on any failure.
     let result = (|| -> std::io::Result<()> {
         if let Some(stat) = &existing {
-            let mode = Mode::from_raw_mode(stat.st_mode) & Mode::from_raw_mode(0o777);
-            rustix::fs::fchmod(&tmp_fd, mode)?;
+            if !private {
+                let mode = Mode::from_raw_mode(stat.st_mode) & Mode::from_raw_mode(0o777);
+                rustix::fs::fchmod(&tmp_fd, mode)?;
+            }
             let (uid, gid) = (stat.st_uid, stat.st_gid);
             // Best effort: an unprivileged process may only keep its own
             // owner and groups it belongs to; EPERM leaves the defaults.
@@ -473,6 +489,21 @@ mod tests {
         atomic_write(&path, "new\n").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode, 0o600);
+    }
+
+    /// A private file is `0600`, new or not.
+    #[test]
+    fn a_private_write_is_for_the_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        atomic_write_private(&path, "a\n").unwrap();
+        assert_eq!(mode(), 0o600);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        atomic_write_private(&path, "b\n").unwrap();
+        assert_eq!(mode(), 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "b\n");
     }
 
     /// A failed rename (the target name is a non-empty directory) leaves

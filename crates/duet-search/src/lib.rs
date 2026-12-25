@@ -33,6 +33,6 @@ pub use spec::{
     parse_time,
 };
 pub use walk::{
-    HitLimits, PROGRESS_INTERVAL, Place, SearchEvent, SearchHandle, SearchHit, SearchProgress,
-    SearchSink, metadata_from_std, relative_name, run, start,
+    FileNumbers, HitLimits, PROGRESS_INTERVAL, Place, SearchEvent, SearchHandle, SearchHit,
+    SearchProgress, SearchSink, metadata_from_std, relative_name, run, start,
 };

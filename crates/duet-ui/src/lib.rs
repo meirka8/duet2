@@ -42,6 +42,7 @@ mod mask_dialog;
 mod mkdir_dialog;
 mod open_with;
 mod operation_manager;
+mod own_removals;
 pub mod panel;
 mod path_bar;
 mod recovery_dialog;

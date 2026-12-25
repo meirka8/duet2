@@ -51,6 +51,7 @@ use gpui::{
     Size, Subscription, Task, WeakEntity, Window, actions, px,
 };
 
+use crate::file_table::QuickSearchCancel;
 use crate::location::{PanelLocation, escape_for_display};
 use crate::workspace::{PanelSide, Workspace, yield_once};
 use hex::{BINARY_WIDTH, HEX_WIDTHS, HexLayout, HexRow};
@@ -112,6 +113,9 @@ pub(crate) fn bind_viewer_keys(cx: &mut App) {
         KeyBinding::new("ctrl-e", ViewerEncoding, Some("Viewer")),
         KeyBinding::new("ctrl-pagedown", ViewerNextFile, Some("Viewer")),
         KeyBinding::new("ctrl-pageup", ViewerPrevFile, Some("Viewer")),
+        // The panels' own Esc, which gives up a dialog on its way first.
+        // F3, which closes as well, does not.
+        KeyBinding::new("escape", QuickSearchCancel, Some("QuickView")),
     ]);
 }
 

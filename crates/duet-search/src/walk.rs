@@ -44,7 +44,7 @@
 //! works -- only crossing into one is skipped.
 
 use std::borrow::Cow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata as StdMetadata};
 use std::os::unix::ffi::OsStrExt as _;
@@ -547,6 +547,7 @@ pub(crate) struct Worker<'a> {
     last_flush: Instant,
     /// Content-search window buffer, reused for every file.
     pub(crate) buf: Vec<u8>,
+    numbers: FileNumbers,
 }
 
 impl<'a> Worker<'a> {
@@ -556,6 +557,7 @@ impl<'a> Worker<'a> {
             hits: Vec::new(),
             last_flush: Instant::now(),
             buf: Vec::new(),
+            numbers: FileNumbers::default(),
         }
     }
 
@@ -738,9 +740,11 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        let mut metadata = self.numbers.metadata(&path, &own);
+        metadata.name_is_lossy = path.to_str().is_none();
         self.hit(
             SearchHit {
-                metadata: metadata_from_std(&own),
+                metadata,
                 place: Place::Disk(path),
             },
             0,
@@ -781,7 +785,7 @@ impl<'a> Worker<'a> {
     }
 }
 
-/// The panel-listing subset of `meta` (kind, size, mtime, mode) -- what
+/// The panel-listing subset of `meta` (kind, size, mtime, mode, identity) -- what
 /// `duet_vfs::LocalFs::read_dir` fills for a panel, so a fed result costs
 /// the `EntryStore` no more than a listed one.
 pub fn metadata_from_std(meta: &StdMetadata) -> Metadata {
@@ -810,7 +814,35 @@ pub fn metadata_from_std(meta: &StdMetadata) -> Metadata {
         nanos: meta.mtime_nsec().clamp(0, 999_999_999) as u32,
     });
     out.mode = Some(meta.mode());
+    // 0 is no number.
+    (out.dev, out.ino) = (Some(meta.dev()), Some(meta.ino()).filter(|&ino| ino != 0));
+    out.created = meta.created().ok().map(Timestamp::from);
     out
+}
+
+/// Whether files keep their numbers ([`duet_types::numbers_last`]), by
+/// device: asked once for each while a lot of files is looked at.
+#[derive(Default)]
+pub struct FileNumbers(HashMap<u64, bool>);
+
+impl FileNumbers {
+    /// [`metadata_from_std`] of the entry `path`, with that. Blocking.
+    pub fn metadata(&mut self, path: &Path, meta: &StdMetadata) -> Metadata {
+        let mut out = metadata_from_std(meta);
+        let last = self.0.get(&meta.dev()).copied().or_else(|| {
+            // A link is on the drive its folder is on, not where it leads.
+            let on = if meta.is_symlink() {
+                path.parent()?
+            } else {
+                path
+            };
+            let last = duet_types::numbers_last(rustix::fs::statfs(on).ok()?.f_type);
+            self.0.insert(meta.dev(), last);
+            Some(last)
+        });
+        out.number_changes = last == Some(false);
+        out
+    }
 }
 
 /// Whether `path` is on a kernel pseudo-filesystem the walk should not
@@ -1250,7 +1282,8 @@ mod tests {
         assert_eq!(meta.kind, EntryKind::File);
         assert_eq!(meta.size, 10_000);
         assert!(meta.modified.is_some() && meta.mode.is_some());
-        assert!(meta.uid.is_none() && meta.ino.is_none());
+        assert!(meta.identity().is_some() && !meta.name_is_lossy);
+        assert!(meta.uid.is_none() && meta.accessed.is_none());
     }
 
     #[test]
