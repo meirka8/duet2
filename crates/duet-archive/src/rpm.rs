@@ -8,12 +8,13 @@
 //! header only what the payload needs is read. The payload is indexed and
 //! read where it is, by the tar code and with its seek index
 //! ([`crate::tar`]): like a compressed tar it is decompressed once to be
-//! listed, and held against the header's digest of it. (Before rpm 4.14
-//! there was none.)
+//! listed, and held against the header's digest of it; the header against
+//! the one in the signature. (Before rpm 4.14 there were none.) Who signed
+//! a package is not looked at.
 //!
 //! Hostile input: the tables' sizes are checked against the package and
-//! capped before anything is read; every offset and count in them against
-//! the table; the payload is `cpio.rs`'s and the index's business.
+//! capped before anything is read; every offset and count in them, the
+//! signature's too, against the table; the payload is `cpio.rs`'s and the index's business.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -48,6 +49,8 @@ const MAX_TABLE: u32 = 256 << 20;
 const MAX_NAMES: u32 = 64 << 20;
 
 mod tag {
+    /// In the signature: the header's SHA-256.
+    pub const HEADER_DIGEST: u32 = 273;
     pub const FILE_SIZES: u32 = 1028;
     pub const FILE_MODES: u32 = 1030;
     pub const FILE_TIMES: u32 = 1034;
@@ -100,8 +103,18 @@ impl<R: Seek> Seek for Hashed<R> {
 }
 
 impl<R: Read + Seek> Hashed<R> {
-    /// The hash of it all, in hexadecimal, after reading what was skipped.
-    fn finish(mut self, cancel: &CancelToken) -> Result<String> {
+    fn new(inner: R) -> Self {
+        Hashed {
+            inner,
+            pos: 0,
+            done: 0,
+            hash: Sha256::new(),
+        }
+    }
+
+    /// Whether it all, after reading what was skipped, has this hash, in
+    /// hexadecimal.
+    fn is(mut self, digest: &[u8], cancel: &CancelToken) -> Result<bool> {
         self.seek(SeekFrom::Start(self.done))
             .map_err(BlockingSource::io_error)?;
         let mut buf = vec![0; 256 * 1024];
@@ -115,7 +128,8 @@ impl<R: Read + Seek> Hashed<R> {
             }
         }
         let hash = self.hash.finalize();
-        Ok(hash.iter().map(|b| format!("{b:02x}")).collect())
+        let hash: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(hash.as_bytes().eq_ignore_ascii_case(digest))
     }
 }
 
@@ -143,6 +157,8 @@ fn read_at(input: &mut BlockingSource, at: u64, len: usize) -> Result<Vec<u8>> {
 struct Table {
     /// Tag: offset in the values, count.
     values: HashMap<u32, (u32, u32)>,
+    /// Where the table is, and the values in it.
+    start: u64,
     at: u64,
     len: u32,
 }
@@ -167,12 +183,27 @@ impl Table {
             return Err(short());
         }
         let index = read_at(input, at + 16, 16 * count as usize)?;
-        let values = index
-            .chunks_exact(16)
-            .map(|e| (be32(e, 0), (be32(e, 8), be32(e, 12))))
-            .collect();
+        let mut values = HashMap::with_capacity(count as usize);
+        for e in index.chunks_exact(16) {
+            let (tag, kind, offset, n) = (be32(e, 0), be32(e, 4), be32(e, 8), be32(e, 12));
+            // The least bytes a value of each type has: none, characters,
+            // numbers, a text's NUL, bytes, texts' NULs.
+            let least = match kind {
+                0 => 0,
+                1 | 2 | 6..=9 => 1,
+                3 => 2,
+                4 => 4,
+                5 => 8,
+                _ => return Err(corrupt(at, "a value of its header is of an unknown type")),
+            };
+            if u64::from(offset) + least * u64::from(n) > u64::from(len) {
+                return Err(corrupt(at, "a value of its header is out of bounds"));
+            }
+            values.insert(tag, (offset, n));
+        }
         Ok(Table {
             values,
+            start: at,
             at: values_at,
             len,
         })
@@ -366,6 +397,19 @@ impl ArchiveFormat for RpmFormat {
         }
         let signature = Table::read(input, LEAD, src.size)?;
         let header = Table::read(input, signature.end().next_multiple_of(8), src.size)?;
+        // Before anything else in it is believed.
+        if let Some(digest) = signature.text(input, tag::HEADER_DIGEST)? {
+            let all = Window {
+                base: header.start,
+                len: header.end() - header.start,
+                stream: 0,
+            };
+            let r = Windowed::new(&mut *input, all).map_err(BlockingSource::io_error)?;
+            if !Hashed::new(r).is(&digest, &src.options.cancel)? {
+                let why = "its header is damaged (wrong checksum)";
+                return Err(corrupt(header.start, why));
+            }
+        }
         if let Some(format) = header.text(input, tag::PAYLOAD_FORMAT)?
             && format != b"cpio"
         {
@@ -411,12 +455,8 @@ impl ArchiveFormat for RpmFormat {
             }
             false => digest,
         };
-        let mut r = Hashed {
-            inner: Windowed::new(&mut *input, window).map_err(BlockingSource::io_error)?,
-            pos: 0,
-            done: 0,
-            hash: Sha256::new(),
-        };
+        let r = Windowed::new(&mut *input, window).map_err(BlockingSource::io_error)?;
+        let mut r = Hashed::new(r);
         let shared = Arc::new(SeekShared::within(window));
         self.tar
             .index_with(src, &mut r, window.len, &shared, &mut |input, plain| {
@@ -436,10 +476,7 @@ impl ArchiveFormat for RpmFormat {
         // What the pass over an uncompressed payload skipped is read for
         // this, too: no more than unpacking a compressed one takes.
         if let Some(digest) = digest
-            && !r
-                .finish(&src.options.cancel)?
-                .as_bytes()
-                .eq_ignore_ascii_case(&digest)
+            && !r.is(&digest, &src.options.cancel)?
         {
             return Err(corrupt(base, "its files are damaged (wrong checksum)"));
         }

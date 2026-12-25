@@ -146,8 +146,7 @@ pub fn table(values: &[V]) -> Vec<u8> {
 /// Whether the package's header has the value `tag`.
 pub fn has_tag(rpm: &[u8], tag: u32) -> bool {
     let be32 = |at: usize| u32::from_be_bytes(rpm[at..at + 4].try_into().unwrap()) as usize;
-    let end = |at: usize| at + 16 + 16 * be32(at + 8) + be32(at + 12);
-    let header = end(96).next_multiple_of(8);
+    let header = header_of(rpm).start;
     (0..be32(header + 8)).any(|i| be32(header + 16 + 16 * i) == tag as usize)
 }
 
@@ -198,11 +197,38 @@ pub fn file_tags(files: &[F]) -> Vec<V> {
     ]
 }
 
-/// A package with these header values and payload bytes.
+/// A package with these header values and payload bytes, without a digest
+/// of the header.
 pub fn package(values: &[V], payload: &[u8]) -> Vec<u8> {
+    package_with(&[], values, payload)
+}
+
+/// The same with the header's SHA-256 in the signature, as rpm 4.14 and
+/// later have it, and the space they reserve there.
+pub fn signed(values: &[V], payload: &[u8]) -> Vec<u8> {
+    let digest = text(273, &sha256(&table(values)));
+    package_with(&[digest, (1008, 7, 40, vec![0; 40])], values, payload)
+}
+
+fn sha256(data: &[u8]) -> String {
+    let hash = sha2::Sha256::digest(data);
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Where the header starts and where it ends.
+pub fn header_of(rpm: &[u8]) -> std::ops::Range<usize> {
+    let be32 = |at: usize| u32::from_be_bytes(rpm[at..at + 4].try_into().unwrap()) as usize;
+    let end = |at: usize| at + 16 + 16 * be32(at + 8) + be32(at + 12);
+    let start = end(96).next_multiple_of(8);
+    start..end(start)
+}
+
+/// With more values in the signature.
+pub fn package_with(signature: &[V], values: &[V], payload: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; 96];
     out[..5].copy_from_slice(&[0xed, 0xab, 0xee, 0xdb, 3]);
-    out.extend(table(&[(1000, 4, 1, vec![0, 0, 1, 0]), text(1002, "odd")]));
+    let usual = [(1000, 4, 1, vec![0, 0, 1, 0]), text(1002, "odd")];
+    out.extend(table(&[signature, &usual].concat()));
     align(&mut out, 8);
     out.extend(table(values));
     out.extend(payload);
@@ -211,9 +237,7 @@ pub fn package(values: &[V], payload: &[u8]) -> Vec<u8> {
 
 /// The payload's SHA-256, as rpm 4.14 and later have it.
 pub fn digest_tags(payload: &[u8]) -> Vec<V> {
-    let hash = sha2::Sha256::digest(payload);
-    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-    vec![texts(5092, &[&hex]), ints(5093, [8])]
+    vec![texts(5092, &[&sha256(payload)]), ints(5093, [8])]
 }
 
 /// What the header says of `files` in format 4.
@@ -232,7 +256,7 @@ pub fn rpm(files: &[F], comp: Comp) -> Vec<u8> {
     let values = [text(1000, "demo"), text(1124, "cpio"), text(1125, "x")];
     let payload = compress(comp, &cpio(files));
     let values = [values.to_vec(), old_file_tags(files), digest_tags(&payload)];
-    package(&values.concat(), &payload)
+    signed(&values.concat(), &payload)
 }
 
 /// An old one, without a digest and a list of files Duet knows.
@@ -248,5 +272,5 @@ pub fn rpm_stripped(files: &[F], comp: Comp) -> Vec<u8> {
         file_tags(files),
         digest_tags(&payload),
     ];
-    package(&values.concat(), &payload)
+    signed(&values.concat(), &payload)
 }

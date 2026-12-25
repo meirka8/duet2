@@ -223,7 +223,8 @@ async fn packages_made_by_rpmbuild() {
     // payload.
     for format in ["4", "6"] {
         for payload in ["w6.gzdio", "w1.bzdio", "w1.xzdio", "w3.zstdio", "w.ufdio"] {
-            let make = |what: &str, made: &str| {
+            let mut damaged = Vec::new();
+            let mut make = |what: &str, made: &str| {
                 let out = Command::new("rpmbuild")
                     .args([what, "--define", &format!("_binary_payload {payload}")])
                     .args(["--define", &format!("_source_payload {payload}")])
@@ -240,6 +241,9 @@ async fn packages_made_by_rpmbuild() {
                 let bytes = std::fs::read(dir.path().join(made)).unwrap();
                 // The sizes format 6 has; what was asked for may be ignored.
                 let six = has_tag(&bytes, 5008);
+                let mut bad = bytes.clone();
+                bad[header_of(&bytes).end - 30] ^= 1;
+                damaged.push(bad);
                 assert!(!six || format == "6");
                 if format == "6" && !six {
                     eprintln!("NOT COVERED: this rpmbuild has no format 6 ({what})");
@@ -260,6 +264,9 @@ async fn packages_made_by_rpmbuild() {
                 let kind = k.world.vfs.stat(&p, false).await.unwrap().kind;
                 assert_eq!(kind == EntryKind::Symlink, name == "link");
                 assert!(read(&k, &p).await == data, "{format} {payload}: {name}");
+            }
+            for bad in damaged {
+                fatal(&bad, "its header is damaged").await;
             }
             let ghost = below(&root, "usr/share/demo/ghost");
             assert!(k.world.vfs.stat(&ghost, false).await.is_err());
@@ -453,7 +460,7 @@ async fn a_stripped_payload_is_held_against_the_header() {
                 continue; // One folder is all there is.
             }
             let needle = match count {
-                u32::MAX if matches!(bad[tag].0, 1117 | 1118) => "entries",
+                u32::MAX => "out of bounds",
                 _ => damaged,
             };
             fatal(&package(&bad, &payload), needle).await;
@@ -463,7 +470,12 @@ async fn a_stripped_payload_is_held_against_the_header() {
     let mut past = file_tags(&files);
     past.retain(|t| t.0 != 1034);
     past.push((1034, 4, 2, vec![0; 4]));
+    fatal(&package(&past, &payload), "out of bounds").await;
+    // The same for a type of shorter values.
+    past.last_mut().unwrap().1 = 7;
     fatal(&package(&past, &payload), damaged).await;
+    past.last_mut().unwrap().1 = 10;
+    fatal(&package(&past, &payload), "unknown type").await;
     let mut outside = file_tags(&files);
     outside[6] = ints(1116, [0, 9]);
     fatal(&package(&outside, &payload), damaged).await;
@@ -478,15 +490,10 @@ async fn damage_in_the_payload_is_noticed() {
     let files: Vec<F> = (0..40)
         .map(|i| F::file(&format!("./f{i}"), pattern(3000, i)))
         .collect();
-    let len = |b: &[u8]| {
-        let be32 = |at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap()) as usize;
-        let end = |at: usize| at + 16 + 16 * be32(at + 8) + be32(at + 12);
-        b.len() - end(end(96).next_multiple_of(8))
-    };
     for comp in [Comp::Zst, Comp::Plain, Comp::Gz] {
         for good in [rpm(&files, comp), rpm_stripped(&files, comp)] {
             parse(&good).await;
-            let payload = len(&good);
+            let payload = good.len() - header_of(&good).end;
             for n in 0..60 {
                 let mut bad = good.clone();
                 let at = bad.len() - 1 - n * (payload - 1) / 59;
@@ -513,6 +520,94 @@ async fn damage_in_the_payload_is_noticed() {
     fatal(&package(&tags[..1], &payload), "wrong checksum").await;
     tags[1] = ints(5093, [10]);
     parse(&package(&tags, &payload)).await;
+}
+
+/// One bit of the header, in both forms, and what it is checked against.
+#[tokio::test]
+async fn damage_in_the_header_is_noticed() {
+    let files = [
+        F::file("./usr/some name", b"0123456789"),
+        F::file("./usr/b", b""),
+    ];
+    let wrong = "its header is damaged (wrong checksum)";
+    for good in [rpm(&files, Comp::Gz), rpm_stripped(&files, Comp::Gz)] {
+        assert_eq!(parse(&good).await.rejected_total(), 0);
+        let header = header_of(&good);
+        let find = |what: &[u8]| {
+            let at = good[header.clone()].windows(what.len());
+            header.start + at.into_iter().position(|w| w == what).unwrap()
+        };
+        let digest = digest_tags(&good[header.end..])[0].3.clone();
+        // A letter of a name, a size, the payload's digest, and its tag.
+        let size = find(&[0, 0, 0, 10, 0, 0, 0, 0]) + 3;
+        for at in [
+            find(b"some name"),
+            size,
+            find(&digest),
+            find(&[0, 0, 0x13, 0xe4]) + 3,
+        ] {
+            let mut bad = good.clone();
+            bad[at] ^= 1;
+            fatal(&bad, wrong).await;
+        }
+        for at in header.clone() {
+            let mut bad = good.clone();
+            bad[at] ^= 1 << (at % 8);
+            fatal(&bad, "corrupt package").await;
+        }
+        // The header is intact, so a damaged signature is noticed or does
+        // not matter.
+        let intact = names(&*parse(&good).await);
+        let mut refused = 0;
+        for at in 96..header.start {
+            for bit in 0..8 {
+                let mut bad = good.clone();
+                bad[at] ^= 1 << bit;
+                match parse_with(&bad, ArchiveLimits::DEFAULT).await {
+                    Ok(i) => assert_eq!(names(&i), intact, "{at} {bit}"),
+                    Err(e) => {
+                        assert!(e.to_string().contains("corrupt package"), "{at}: {e}");
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        // Each bit of the digest, but for those that change a letter's case.
+        assert!(refused > 64 * 7, "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn what_the_signature_says() {
+    let files = [F::file("./a", b"a")];
+    let (tags, payload) = (old_file_tags(&files), cpio(&files));
+    let with = |v: V| package_with(&[v], &tags, &payload);
+    let digest = |package: &[u8]| {
+        let hash = signed(&tags, &payload);
+        let at = 96 + 16 + 4 * 16;
+        assert_eq!(header_of(package).len(), header_of(&hash).len());
+        String::from_utf8(hash[at..at + 64].to_vec()).unwrap()
+    };
+    // Without the digest; with it; with one that is none.
+    let old = package(&tags, &payload);
+    parse(&old).await;
+    parse(&with(text(273, &digest(&old).to_uppercase()))).await;
+    for bad in ["", "00", &digest(&old)[1..]] {
+        fatal(&with(text(273, bad)), "wrong checksum").await;
+    }
+    // Bounds, here as in the header.
+    for bad in [
+        (1008, 7, 4000, vec![0; 40]),
+        (1008, 7, u32::MAX, vec![0; 40]),
+        (273, 6, 200, vec![0; 65]),
+        // As bytes, these would fit into the 20 there are.
+        (269, 3, 11, vec![0; 8]),
+        (269, 4, 6, vec![0; 8]),
+        (269, 5, 3, vec![0; 8]),
+    ] {
+        fatal(&with(bad), "out of bounds").await;
+    }
+    fatal(&with((1008, 99, 1, vec![0; 8])), "unknown type").await;
 }
 
 /// What the header lists and the payload lacks: a file, and the one name of
@@ -650,7 +745,13 @@ async fn any_byte_changed() {
         F::hard("./a", 2, b""),
         F::hard("./b", 2, b"xyz"),
     ];
-    for good in [rpm(&files, Comp::Plain), rpm_stripped(&files, Comp::Plain)] {
+    for good in [
+        rpm(&files, Comp::Plain),
+        rpm_stripped(&files, Comp::Plain),
+        // Nothing stops these at the first checksum.
+        package(&old_file_tags(&files), &cpio(&files)),
+        package(&file_tags(&files), &stripped(&files)),
+    ] {
         for at in 96..good.len() {
             for value in [0, 1, b'0', b'f', 0x7f, 0xff] {
                 let mut bad = good.clone();

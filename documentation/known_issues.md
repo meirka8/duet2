@@ -2239,11 +2239,10 @@ listings add at planning; forward `confined` through the test wrappers.
 - **Damage in a cabinet's table of files** may show as wrong names or
   contents instead of an error: the format has no checksum for it.
 - **Damage in an old RPM package** (from before rpm 4.14, 2017) may show as
-  wrong contents instead of an error: there is no digest of the files in
-  its header. With one, it is checked when the package is opened, for which
-  the whole package is read, also if it is not compressed.
-  Damage in the header itself (names, sizes) is only noticed where it
-  contradicts the files: its signature is not checked.
+  wrong names or contents instead of an error: it has no SHA-256 of its
+  header and none of its files. With them, both are checked when the package
+  is opened, for which the whole package is read, also if it is not
+  compressed. Who signed a package is not checked.
 - **Discs with only a UDF file system do not open** (most DVD and Blu-ray
   images, Windows installation images). The message says so. Where a disc
   has both file systems, the ISO 9660 one is shown, even if it holds fewer
