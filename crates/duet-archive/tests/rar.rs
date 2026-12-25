@@ -1,0 +1,604 @@
+// SPDX-License-Identifier: MIT
+//! RAR headers (T-6.1.5): archives put together by hand after the format's
+//! descriptions, read by Duet and, to check the descriptions were
+//! understood, by the unpacking programs installed here, inside the
+//! sandbox. Then hostile ones.
+
+mod rar_support;
+
+use std::fs::File;
+use std::io::{Cursor, Read, Write};
+use std::path::Path;
+
+use duet_archive::ArchiveLimits;
+use duet_archive::rar::{self, Encryption, Headers, Kind, Lock, Member, Method, Version};
+use duet_archive::sandbox::{Arg, Limits, RunError, Tool, start};
+use duet_types::{ErrorKind, Timestamp, VfsError};
+use rar_support::*;
+
+fn read_with(bytes: &[u8], limits: ArchiveLimits) -> Result<Headers, Box<VfsError>> {
+    rar::read(
+        &mut Cursor::new(bytes),
+        bytes.len() as u64,
+        &limits,
+        &|| Ok(()),
+    )
+}
+
+fn read(bytes: &[u8]) -> Headers {
+    read_with(bytes, ArchiveLimits::DEFAULT).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn error(bytes: &[u8]) -> Box<VfsError> {
+    let e = read_with(bytes, ArchiveLimits::DEFAULT).expect_err("refused");
+    assert_eq!(e.kind(), ErrorKind::Fatal, "{e}");
+    e
+}
+
+fn data<'a>(bytes: &'a [u8], m: &Member) -> &'a [u8] {
+    &bytes[m.data_at as usize..][..m.packed as usize]
+}
+
+const TEXT: &[u8] = b"zazolc gesla jazn\n";
+
+fn big() -> Vec<u8> {
+    (0..300_000u32).map(|i| (i * 7 / 5) as u8).collect()
+}
+
+fn sample5() -> Vec<u8> {
+    rar5(&[
+        Block5::file("a.txt", TEXT),
+        Block5::dir("dir"),
+        Block5::file("dir/za\u{17c}\u{f3}\u{142}\u{107} \u{1f600}", &big()),
+        Block5::file("empty", b""),
+        Block5::link("link", 1, "dir/x"),
+        Block5::file("last", b"end"),
+    ])
+}
+
+/// Files only.
+fn plain5() -> Vec<u8> {
+    rar5(&[
+        Block5::file("a.txt", TEXT),
+        Block5::file("big", &big()),
+        Block5::file("empty", b""),
+        Block5::file("last", b"end"),
+    ])
+}
+
+fn sample4() -> Vec<u8> {
+    rar4(&[
+        Block4::file("a.txt", TEXT),
+        Block4::dir("dir"),
+        Block4::file("dir\\big", &big()),
+        Block4::file("empty", b""),
+        Block4::link("link", "dir/x"),
+        Block4::file("last", b"end"),
+    ])
+}
+
+fn names(h: &Headers) -> Vec<&str> {
+    h.members
+        .iter()
+        .map(|m| std::str::from_utf8(&m.name).unwrap())
+        .collect()
+}
+
+// --------------------------------------------------------- what is read
+
+#[test]
+fn rar_5_members() {
+    let bytes = sample5();
+    let h = read(&bytes);
+    assert_eq!(h.version, Version::V5);
+    assert!(!h.solid && !h.volume && h.locked.is_none());
+    let long = "dir/za\u{17c}\u{f3}\u{142}\u{107} \u{1f600}";
+    assert_eq!(names(&h), ["a.txt", "dir", long, "empty", "link", "last"]);
+    let m = &h.members;
+    assert_eq!(data(&bytes, &m[0]), TEXT);
+    assert_eq!(m[0].crc, Some(crc32fast::hash(TEXT)));
+    assert_eq!(m[0].mode, Some(0o100_640));
+    assert_eq!(m[0].modified, Some(Timestamp::new(1_700_000_000, 0)));
+    assert_eq!((m[0].size, m[0].method), (Some(18), Method::Stored));
+    assert_eq!(m[1].kind, Kind::Dir);
+    assert_eq!(data(&bytes, &m[2]), big());
+    assert_eq!(m[4].kind, Kind::Symlink(Some(b"dir/x".to_vec())));
+}
+
+#[test]
+fn rar_4_members() {
+    let bytes = sample4();
+    let h = read(&bytes);
+    assert_eq!(h.version, Version::V4);
+    assert_eq!(
+        names(&h),
+        ["a.txt", "dir", "dir/big", "empty", "link", "last"]
+    );
+    let m = &h.members;
+    assert_eq!(data(&bytes, &m[0]), TEXT);
+    assert_eq!(m[0].mode, Some(0o100_640));
+    assert_eq!(m[0].modified, Some(Timestamp::new(1_700_000_000, 0)));
+    assert_eq!(m[1].kind, Kind::Dir);
+    assert_eq!(data(&bytes, &m[2]), big());
+    assert_eq!(m[4].kind, Kind::Symlink(None));
+    assert_eq!(data(&bytes, &m[4]), b"dir/x");
+}
+
+#[test]
+fn rar_4_details() {
+    // "Aż" by a byte and a byte with the high one, "x" as it is, "語" in
+    // full, then "tail" from the plain name.
+    let mut name = b"A?x?tail\0".to_vec();
+    name.extend([0x01, 0b00_01_00_10, b'A', 0x7c, b'x']);
+    name.extend([0x9e, 0x8a, 0b11_00_00_00, 2]);
+    let large = Block4::entry(0x100, 0o100_600, b"large", &[], b"12345", None);
+    // One more second and 0.5 s = 5,000,000 units, in full.
+    let mut times = 0xf000u16.to_le_bytes().to_vec();
+    times.extend(&5_000_000u32.to_le_bytes()[..3]);
+    let bytes = rar4(&[
+        Block4::entry(0x200, 0o100_600, &name, &[], b"", None),
+        Block4::entry(0x200, 0o100_600, "\u{f3}".as_bytes(), &[], b"", None),
+        large,
+        Block4::entry(0x1000, 0o100_600, b"times", &times, b"", None),
+        Block4::entry(0x10, 0o100_600, b"solid", &[], b"", None),
+        // A service block, laid out like a file.
+        Block4 {
+            kind: 0x7a,
+            ..Block4::file("CMT", b"a comment")
+        },
+        // An unknown one with data.
+        Block4 {
+            kind: 0x7e,
+            flags: 0x8000,
+            fields: 4u32.to_le_bytes().to_vec(),
+            data: vec![0; 4],
+        },
+        Block4::file("after", b"x"),
+    ]);
+    let h = read(&bytes);
+    let tail = "A\u{17c}x\u{8a9e}tail";
+    assert_eq!(
+        names(&h),
+        [tail, "\u{f3}", "large", "times", "solid", "after"]
+    );
+    assert_eq!(data(&bytes, &h.members[2]), b"12345");
+    assert_eq!(
+        h.members[3].modified,
+        Some(Timestamp::new(1_700_000_001, 500_000_000))
+    );
+}
+
+#[test]
+fn rar_5_details() {
+    let mut key = numbers(&[0, 3]);
+    key.push(15);
+    key.extend([1; 16]);
+    key.extend([2; 16]);
+    let mut wrong_check = key.clone();
+    wrong_check.extend([3; 12]);
+    // The first four bytes of the SHA-256 of eight threes.
+    key.extend([3; 8]);
+    key.extend(first_of_sha256(&[3; 8]));
+    let mut hash = numbers(&[0]);
+    hash.extend([9; 32]);
+    let mut unix = numbers(&[0x01 | 0x02 | 0x04 | 0x10]);
+    unix.extend(1_600_000_000u32.to_le_bytes());
+    unix.extend(7u32.to_le_bytes());
+    unix.extend(123u32.to_le_bytes());
+    let mut windows = numbers(&[0x02]);
+    windows.extend(((1_600_000_000u64 + 11_644_473_600) * 10_000_000 + 5).to_le_bytes());
+    let bytes = rar5(&[
+        Block5::file("key", &[0; 16]).record(1, &key),
+        Block5::file("bad-check", &[0; 16]).record(1, &wrong_check),
+        Block5::file("newer", &[0; 16]).record(1, &numbers(&[9])),
+        Block5::file("hash", b"").record(2, &hash).record(77, b"?"),
+        Block5::file("unix", b"").record(3, &unix),
+        Block5::file("windows", b"").record(3, &windows),
+        Block5::link("same", 4, "hash"),
+        // Method 3, solid, 128 KiB << 5.
+        Block5::packed("packed", 3 << 7 | 0x40 | 5 << 10, 100, b"12"),
+        // RAR 7: version 1, 128 KiB << 16, and a half.
+        Block5::packed("newest", 1 | 1 << 7 | 16 << 10 | 16 << 15, 100, b"12"),
+        Block5 {
+            kind: 3,
+            ..Block5::file("CMT", b"a comment")
+        },
+        Block5 {
+            kind: 99,
+            data: vec![1; 100],
+            ..Block5::default()
+        },
+        Block5::file("after", b"x"),
+    ]);
+    let h = read(&bytes);
+    let m = &h.members;
+    assert_eq!(m.len(), 10);
+    let encryption = |check| {
+        Some(Encryption::V5 {
+            rounds: 15,
+            salt: [1; 16],
+            iv: [2; 16],
+            check,
+            keyed_sums: true,
+        })
+    };
+    assert_eq!(m[0].encryption, encryption(Some([3; 8])));
+    assert_eq!(m[1].encryption, encryption(None));
+    assert_eq!(m[2].encryption, Some(Encryption::Unknown));
+    assert_eq!(m[3].blake2, Some([9; 32]));
+    assert_eq!(m[4].modified, Some(Timestamp::new(1_600_000_000, 123)));
+    assert_eq!(m[5].modified, Some(Timestamp::new(1_600_000_000, 500)));
+    assert_eq!(m[6].kind, Kind::SameAs(b"hash".to_vec()));
+    let packed = |solid, dictionary| Method::Packed { solid, dictionary };
+    assert_eq!(m[7].method, packed(true, 4 << 20));
+    assert_eq!(m[8].method, packed(false, (8 << 30) + (4 << 30)));
+    assert_eq!(data(&bytes, &m[9]), b"x");
+}
+
+fn first_of_sha256(data: &[u8]) -> [u8; 4] {
+    use sha2::Digest;
+    let sum = sha2::Sha256::digest(data);
+    [sum[0], sum[1], sum[2], sum[3]]
+}
+
+#[test]
+fn encrypted_headers_are_seen_and_not_guessed_at() {
+    let mut out = b"Rar!\x1a\x07\x01\x00".to_vec();
+    let mut fields = numbers(&[0, 0]);
+    fields.push(15);
+    fields.extend([7; 16]);
+    Block5 {
+        kind: 4,
+        fields: fields.clone(),
+        ..Block5::default()
+    }
+    .write(&mut out);
+    let at = out.len() as u64;
+    out.extend([0x55; 100]);
+    let h = read(&out);
+    let lock = Lock::V5 {
+        at,
+        rounds: 15,
+        salt: [7; 16],
+        check: None,
+    };
+    assert_eq!((h.locked, h.members.len()), (Some(lock), 0));
+
+    // 2^40 rounds would keep a thread busy for weeks.
+    let mut out = b"Rar!\x1a\x07\x01\x00".to_vec();
+    fields[2] = 40;
+    Block5 {
+        kind: 4,
+        fields,
+        ..Block5::default()
+    }
+    .write(&mut out);
+    assert!(error(&out).message().contains("too much work"));
+
+    let mut out = b"Rar!\x1a\x07\x00".to_vec();
+    Block4::main(0x80).write(&mut out);
+    let at = out.len() as u64;
+    out.extend([0x55; 100]);
+    assert_eq!(read(&out).locked, Some(Lock::V4 { at }));
+}
+
+// ------------------------------------------- what other programs read
+
+/// What `tool` prints for `archive`, confined; `None` if not installed.
+fn ask(tools: &[&str], args: &[Arg], archive: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let tool = Tool::find(tools).ok()?;
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(archive).unwrap();
+    Some(ask_tool(&tool, args, &file))
+}
+
+fn ask_tool(tool: &Tool, args: &[Arg], file: &File) -> (Vec<u8>, bool) {
+    // However much it is.
+    let mut o = start(tool, args, file, u64::MAX, Limits::default()).unwrap();
+    let mut out = Vec::new();
+    let e = o.read_to_end(&mut out).unwrap_err();
+    match RunError::of(&e) {
+        Some(RunError::TooLittle { status, .. }) => (out, status.success()),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn text(s: &'static str) -> Arg {
+    Arg::Text(s)
+}
+
+/// All files of an archive one after another, as unpackers print them.
+fn contents(bytes: &[u8]) -> Vec<u8> {
+    let h = read(bytes);
+    let files = h.members.iter().filter(|m| m.kind == Kind::File);
+    files.flat_map(|m| data(bytes, m).to_vec()).collect()
+}
+
+fn missing(tool: &str) {
+    eprintln!("{tool} is not installed: not compared");
+}
+
+#[test]
+fn unrar_agrees() {
+    for bytes in [sample5(), sample4()] {
+        let list = [text("lb"), text("-p-"), text("--"), Arg::Archive];
+        let Some((out, ok)) = ask(&["unrar"], &list, &bytes) else {
+            return missing("unrar");
+        };
+        assert!(ok, "{}", String::from_utf8_lossy(&out));
+        let h = read(&bytes);
+        let mut theirs: Vec<_> = std::str::from_utf8(&out).unwrap().lines().collect();
+        let mut ours = names(&h);
+        theirs.sort_unstable();
+        ours.sort_unstable();
+        assert_eq!(theirs, ours);
+        let print = [
+            text("p"),
+            text("-inul"),
+            text("-p-"),
+            text("--"),
+            Arg::Archive,
+        ];
+        let (out, ok) = ask(&["unrar"], &print, &bytes).unwrap();
+        assert!(ok);
+        assert_eq!(out.len(), contents(&bytes).len());
+        assert!(out == contents(&bytes));
+    }
+}
+
+#[test]
+fn bsdtar_agrees() {
+    for bytes in [sample5(), sample4()] {
+        let list = [text("-tf"), Arg::Archive];
+        let Some((out, ok)) = ask(&["bsdtar"], &list, &bytes) else {
+            return missing("bsdtar");
+        };
+        assert!(ok, "{}", String::from_utf8_lossy(&out));
+        let h = read(&bytes);
+        let theirs: Vec<_> = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(|l| l.trim_end_matches('/'))
+            .collect();
+        assert_eq!(theirs, names(&h));
+        // libarchive 3.8 gives up at the first directory of a RAR 5 archive
+        // when it writes to standard output.
+        let bytes = if h.version == Version::V5 {
+            plain5()
+        } else {
+            bytes
+        };
+        let print = [text("-xOf"), Arg::Archive];
+        let (out, ok) = ask(&["bsdtar"], &print, &bytes).unwrap();
+        assert!(ok);
+        assert!(out == contents(&bytes));
+    }
+}
+
+#[test]
+fn seven_zip_agrees() {
+    let tools = ["/usr/lib/7zip/7z", "/usr/lib/p7zip/7z", "7zz"];
+    for bytes in [sample5(), sample4()] {
+        let print = [
+            text("x"),
+            text("-so"),
+            text("-p-"),
+            text("--"),
+            Arg::Archive,
+        ];
+        let Some((out, ok)) = ask(&tools, &print, &bytes) else {
+            return missing("7z");
+        };
+        assert!(ok, "{}", String::from_utf8_lossy(&out));
+        // It prints a link's target too, where that is data.
+        let h = read(&bytes);
+        let ours: Vec<u8> = h
+            .members
+            .iter()
+            .flat_map(|m| data(&bytes, m).to_vec())
+            .collect();
+        assert!(out == ours, "{} {}", out.len(), ours.len());
+    }
+}
+
+// ------------------------------------------------------------- hostile
+
+#[test]
+fn every_cut_is_noticed_or_harmless() {
+    for bytes in [sample5(), sample4()] {
+        let whole = read(&bytes);
+        for n in 0..bytes.len() {
+            // The middle of the big member is all alike.
+            if (2000..bytes.len() - 2000).contains(&n) && !n.is_multiple_of(997) {
+                continue;
+            }
+            // At a block's end it looks like an archive without an end
+            // block; what is listed is whole then.
+            if let Ok(h) = read_with(&bytes[..n], ArchiveLimits::DEFAULT) {
+                assert_eq!(h.members, whole.members[..h.members.len()], "{n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_changed_header_byte_is_noticed() {
+    for bytes in [sample5(), sample4()] {
+        let whole = read(&bytes);
+        let covered: Vec<_> = whole
+            .members
+            .iter()
+            .map(|m| m.data_at..m.data_at + m.packed)
+            .collect();
+        let end = whole.members.last().unwrap();
+        for at in 0..(end.data_at + end.packed) as usize {
+            if covered.iter().any(|r| r.contains(&(at as u64))) {
+                continue;
+            }
+            for bit in 0..8 {
+                let mut b = bytes.clone();
+                b[at] ^= 1 << bit;
+                error(&b);
+            }
+        }
+    }
+}
+
+/// Any fields, with a right checksum: errors, never a panic, and nothing
+/// outside the file.
+#[test]
+fn headers_that_lie_are_refused_or_harmless() {
+    let inside = |bytes: &[u8]| {
+        if let Ok(h) = read_with(bytes, ArchiveLimits::DEFAULT) {
+            for m in &h.members {
+                assert!(m.data_at + m.packed <= bytes.len() as u64);
+            }
+        }
+    };
+    for value in [0u8, 0x7f, 0x80, 0xff] {
+        let whole = Block5::link("a/name", 1, "target").record(3, &[2, 1, 2, 3, 4, 5, 6, 7, 8]);
+        for at in 0..whole.fields.len() + whole.extra.len() {
+            for n in [1, 4, 12] {
+                let mut b = whole.clone();
+                let part = if at < b.fields.len() {
+                    &mut b.fields[at..]
+                } else {
+                    &mut b.extra[at - whole.fields.len()..]
+                };
+                let n = n.min(part.len());
+                part[..n].fill(value);
+                inside(&rar5(&[b, Block5::file("x", b"y")]));
+            }
+        }
+        let whole = Block4::entry(
+            0x1700,
+            0o100_600,
+            b"ab\0\x01\xe4abcdefgh",
+            &[1; 20],
+            b"x",
+            None,
+        );
+        for at in 0..whole.fields.len() {
+            for flags in [0x9700, 0x8000, 0xffff, 0] {
+                let mut b = whole.clone();
+                b.flags = flags;
+                let n = 4.min(b.fields.len() - at);
+                b.fields[at..at + n].fill(value);
+                inside(&rar4(&[b, Block4::file("x", b"y")]));
+            }
+        }
+    }
+}
+
+#[test]
+fn hostile_sizes() {
+    // Data past the end, in small numbers and in ones that wrap around.
+    for claims in [100, u64::MAX, u64::MAX - 30, 1 << 63] {
+        let mut b = Block5::packed("a", 1 << 7, 5, b"12345");
+        b.claims = Some(claims);
+        let e = error(&rar5(&[b]));
+        assert!(e.message().contains("its end is missing"), "{e}");
+    }
+    let mut b = Block4::entry(0x100, 0o100_600, b"a", &[], b"12345", None);
+    b.fields[25..29].fill(0xff);
+    assert!(error(&rar4(&[b])).message().contains("end is missing"));
+
+    // Stored, and yet of another size.
+    let mut b = Block5::file("a", b"12345");
+    b.fields = Block5::file("a", b"123456").fields;
+    assert!(error(&rar5(&[b])).message().contains("sizes disagree"));
+    let b = Block4::entry(0, 0o100_600, b"a", &[], b"12345", Some((5, 1 << 30)));
+    assert!(error(&rar4(&[b])).message().contains("sizes disagree"));
+
+    // A header of no size, which would be read forever, and one too large.
+    let mut out = b"Rar!\x1a\x07\x00".to_vec();
+    out.extend([0; 40]);
+    assert!(error(&out).message().contains("impossible size"));
+    for size in [0u64, 1 << 21, u64::MAX] {
+        let mut out = b"Rar!\x1a\x07\x01\x00\0\0\0\0".to_vec();
+        number(&mut out, size);
+        out.extend([0; 40]);
+        error(&out);
+    }
+    // An extra area larger than its header.
+    let mut out = b"Rar!\x1a\x07\x01\x00".to_vec();
+    seal5(&numbers(&[1, 1, u64::MAX, 0]), &mut out);
+    assert!(error(&out).message().contains("too short"));
+}
+
+#[test]
+fn too_much_of_anything_is_refused() {
+    let limits = ArchiveLimits {
+        max_members: 10,
+        ..ArchiveLimits::DEFAULT
+    };
+    // Members, and blocks that are none.
+    let ten = |b: Block5| read_with(&rar5(&vec![b; 10]), limits).expect_err("refused");
+    assert!(ten(Block5::file("a", b"")).message().contains("10 entries"));
+    let other = Block5 {
+        kind: 99,
+        ..Block5::default()
+    };
+    assert!(ten(other).message().contains("10 entries"));
+    let b = vec![Block4::file("a", b""); 10];
+    assert!(read_with(&rar4(&b), limits).is_err());
+
+    let limits = ArchiveLimits {
+        max_name_bytes: 1000,
+        ..ArchiveLimits::DEFAULT
+    };
+    let b = vec![Block5::file(&"n".repeat(300), b""); 4];
+    assert!(read_with(&rar5(&b), limits).is_err());
+    let b = vec![Block5::link("n", 1, &"t".repeat(300)); 4];
+    assert!(read_with(&rar5(&b), limits).is_err());
+}
+
+#[test]
+fn what_is_no_archive_says_so() {
+    for bytes in [
+        &b""[..],
+        b"Rar!",
+        b"PK\x03\x04 something else",
+        b"Rar!\x1a\x07\x02\x00",
+    ] {
+        assert!(error(bytes).message().contains("not a RAR archive"));
+    }
+    assert!(error(b"RE~^ and more").message().contains("1.4"));
+    // Nothing but the first bytes, and no main header.
+    error(rar::MAGIC_V5);
+    error(rar::MAGIC_V4);
+    let mut out = rar::MAGIC_V5.to_vec();
+    Block5::file("a", b"x").write(&mut out);
+    error(&out);
+}
+
+#[test]
+fn reading_can_be_cancelled() {
+    let bytes = rar5(&vec![Block5::file("a", b""); 3000]);
+    let stop = || Err(Box::new(VfsError::new(ErrorKind::Retryable, "cancelled")));
+    let size = bytes.len() as u64;
+    let e = rar::read(
+        &mut Cursor::new(&bytes),
+        size,
+        &ArchiveLimits::DEFAULT,
+        &stop,
+    );
+    assert_eq!(e.unwrap_err().kind(), ErrorKind::Retryable);
+}
+
+/// The sandbox takes an archive no path leads to, as the mount table's
+/// copies are, and one that Duet has open for writing.
+#[test]
+fn an_unlinked_archive_is_readable() {
+    let Ok(tool) = Tool::find(&["bsdtar"]) else {
+        return missing("bsdtar");
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.rar");
+    std::fs::write(&path, plain5()).unwrap();
+    let file = File::options().read(true).write(true).open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(!Path::new(&path).exists());
+    let (out, ok) = ask_tool(&tool, &[text("-xOf"), Arg::Archive], &file);
+    assert!(ok && out == contents(&plain5()));
+}
