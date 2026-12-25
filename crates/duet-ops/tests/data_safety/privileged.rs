@@ -64,7 +64,7 @@ use tempfile::TempDir;
 
 use crate::harness::{
     Backend, Child, ChildEnd, ChildSpec, JOB, RESUME_JOB, World, block_on, crash_at, pattern,
-    resume, resume_in, run_job, vp, write_file,
+    resume, resume_in, resume_until_full, run_job, vp, write_file,
 };
 use crate::model::{
     StepStatus, Tree, check_no_content_lost, is_partial, read_journal, real, step_statuses,
@@ -2873,7 +2873,13 @@ fn dm_flakey_a_move_resumed_after_a_cut_and_cut_again_loses_no_file() {
                 eprintln!("not resumed: {context}: {e}");
             }
             if report.needs_attention() && ready.is_ok() {
-                let resumed = resume(&world, Backend::Local, &report);
+                // Without a journal, the lists of what is free are damaged by
+                // the cut, and nobody has repaired them.
+                let resumed = if journal {
+                    resume(&world, Backend::Local, &report)
+                } else {
+                    resume_until_full(&world, Backend::Local, &report)
+                };
                 if !journal {
                     assert_eq!(sources(), left, "{context}: {:?}", resumed.report);
                 }

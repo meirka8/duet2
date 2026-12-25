@@ -43,6 +43,12 @@ pub struct LocalFile {
     pending_seek: Option<io::Result<u64>>,
 }
 
+impl LocalFile {
+    pub(super) fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&self.file)
+    }
+}
+
 impl AsyncRead for LocalFile {
     fn poll_read(
         self: Pin<&mut Self>,

@@ -627,14 +627,14 @@ impl SpillArea {
         blocking(self.handle.as_ref(), move || me.reserve_blocking(size)).await
     }
 
-    /// Copies `size` bytes of `path` in `fs` to a new private spill file
+    /// Copies the `size` bytes of `reader` (of `path`) to a new private spill file
     /// covered by `reservation`. The file is closed (and so gone) if anything
     /// fails, or if the returned future is dropped, at any point before it
     /// is complete.
     pub(crate) async fn spill(
         self: &Arc<Self>,
         mut reservation: Reservation,
-        fs: &dyn FileSystem,
+        mut reader: Box<dyn AsyncReadSeek>,
         path: &VPath,
         size: u64,
         cancel: &CancelToken,
@@ -660,7 +660,6 @@ impl SpillArea {
         })
         .await?;
 
-        let mut reader = fs.open_read(path).await?;
         let mut total: u64 = 0;
         loop {
             cancel.check()?;
@@ -1164,7 +1163,14 @@ mod tests {
         let p = VPath::local(UnixPathBuf::new("/c").unwrap());
         let r = a.reserve(10).await.unwrap().unwrap();
         let f = a
-            .spill(r, &mem, &p, 10, &CancelToken::new(), None)
+            .spill(
+                r,
+                mem.open_read(&p).await.unwrap(),
+                &p,
+                10,
+                &CancelToken::new(),
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(a.bytes_in_use(), 10);

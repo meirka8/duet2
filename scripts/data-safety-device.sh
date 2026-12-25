@@ -140,6 +140,8 @@ fat-up)
     case $kind in vfat|exfat) ;; *) die "not a FAT filesystem: $kind" ;; esac
     make_image "$image" "$size_mb"
     "mkfs.$kind" "$image" >/dev/null || die "mkfs.$kind failed"
+    # For a test that changes the unmounted image.
+    chown "$owner_uid:$owner_gid" "$image"
     mkdir -p "$mnt"
     mount -t "$kind" -o "loop,uid=$owner_uid,gid=$owner_gid" "$image" "$mnt"
     ;;
