@@ -444,3 +444,20 @@ impl ReadOnlyBackend for ArBackend {
         }
     }
 }
+
+/// Whether a test that needs `program` can run. With
+/// `DUET_REQUIRE_IMAGE_TOOLS=1` (CI) a missing one is a failure.
+pub fn have_tool(program: &str) -> bool {
+    let found = std::process::Command::new(program)
+        .arg("--version")
+        .output()
+        .is_ok();
+    if !found {
+        assert!(
+            std::env::var_os("DUET_REQUIRE_IMAGE_TOOLS").is_none_or(|v| v != "1"),
+            "{program} is not installed"
+        );
+        eprintln!("SKIPPED: {program} is not installed");
+    }
+    found
+}

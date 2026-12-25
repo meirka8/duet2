@@ -1702,6 +1702,8 @@ dependencies = [
  "hmac",
  "libz-rs-sys",
  "lzma-rust2",
+ "lzxd",
+ "miniz_oxide",
  "pbkdf2",
  "proptest",
  "rustix 1.1.6",
@@ -3914,6 +3916,12 @@ checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
 dependencies = [
  "sha2 0.11.0",
 ]
+
+[[package]]
+name = "lzxd"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c17f346186eccb574ba5581acefc514f0c70a642db4f96e245034a0a158a7168"
 
 [[package]]
 name = "mac"

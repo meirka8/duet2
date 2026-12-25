@@ -10,8 +10,9 @@ use std::ops::ControlFlow;
 
 use duet_types::{EntryKind, Result, Timestamp};
 
-use super::{For, Image, SECTOR, Volume, corrupt, le32};
+use super::{For, Image, SECTOR, Volume, corrupt};
 use crate::index::MemberMeta;
+use crate::raw::le32;
 
 /// Continuation areas followed for one file. A name of 255 bytes and a
 /// link target of 4096 fit in three.

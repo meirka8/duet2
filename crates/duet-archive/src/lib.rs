@@ -18,12 +18,15 @@
 //!   (`duet_vfs::MountTable`), which owns lifetime, nesting and spilling.
 //!
 //! Formats: [`ar`], [`zip`] (read), [`tar`] (plain, gzip, bzip2, xz,
-//! zstd), `sevenz` (7z, read), [`deb`], [`iso`]. Writing into archives comes with T-6.1.10.
+//! zstd), `sevenz` (7z, read), [`deb`], [`rpm`], [`iso`],
+//! [`cab`]. Writing into archives comes with T-6.1.10.
 //!
 //! No `gpui` here (ADR-002); parsing runs on the core runtime.
 
 pub mod ar;
+pub mod cab;
 pub mod container;
+mod cpio;
 pub mod deb;
 mod format;
 mod fs;
@@ -32,7 +35,9 @@ pub mod io;
 pub mod iso;
 mod limits;
 pub mod member;
+mod raw;
 mod registry;
+pub mod rpm;
 #[cfg(feature = "sevenz")]
 pub mod sevenz;
 mod sfx;

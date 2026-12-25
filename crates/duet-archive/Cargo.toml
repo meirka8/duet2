@@ -12,7 +12,7 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = ["tar-gz", "tar-bz2", "tar-xz", "tar-zstd", "sevenz"]
+default = ["tar-gz", "tar-bz2", "tar-xz", "tar-zstd", "sevenz", "cab"]
 # The tar family's codecs (T-6.1.4). The tar parser itself needs none.
 tar-gz = ["dep:libz-rs-sys", "dep:zlib-rs"]
 tar-bz2 = ["dep:bzip2"]
@@ -20,6 +20,8 @@ tar-xz = ["dep:lzma-rust2", "dep:sha2"]
 tar-zstd = ["dep:zstd"]
 # 7z (T-6.1.5).
 sevenz = ["dep:sevenz-rust2"]
+# Cabinets (T-6.1.6).
+cab = ["dep:lzxd", "dep:miniz_oxide"]
 
 [dependencies]
 # The framework and the `ar` format are built on what `duet-vfs` already
@@ -66,6 +68,13 @@ zstd = { version = "0.14", optional = true, default-features = false }
 # makes only on request (or not at all). Pinned: it parses untrusted bytes,
 # so every new version is read before it is taken.
 sevenz-rust2 = { version = "=0.30.0", optional = true, default-features = false, features = ["aes256", "bzip2", "ppmd", "zstd"] }
+# Cabinets (T-6.1.6); their headers are read by hand (`src/cab.rs`). LZX:
+# the only decoder there is in Rust, no `unsafe`, no dependencies. It can
+# panic on damaged data, which is caught. MSZIP blocks refer back to the ones before
+# them, which takes miniz_oxide's own interface rather than `flate2`'s; it
+# is `flate2`'s backend here, so no new crate.
+lzxd = { version = "=0.2.7", optional = true }
+miniz_oxide = { version = "0.8.9", optional = true, default-features = false }
 # SHA-256 xz block checks; the same version lzma-rust2 already builds.
 sha2 = { version = "0.11", optional = true }
 
@@ -112,3 +121,11 @@ required-features = ["tar-gz", "tar-bz2", "tar-xz", "tar-zstd"]
 [[test]]
 name = "containers_cost"
 required-features = ["tar-gz"]
+
+[[test]]
+name = "rpm"
+required-features = ["tar-gz", "tar-bz2", "tar-xz", "tar-zstd"]
+
+[[test]]
+name = "cab"
+required-features = ["cab"]

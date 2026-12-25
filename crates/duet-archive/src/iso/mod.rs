@@ -48,6 +48,7 @@ use crate::index::{
 use crate::io::{Piece, Pieces, RangeReader};
 use crate::limits::ArchiveLimits;
 use crate::member::{MemberPath, NameEncoding, RejectReason, decode_name};
+use crate::raw::{self, fatal, le16, le32};
 use crate::registry::has_extension;
 use rock::{Rock, civil};
 
@@ -88,20 +89,8 @@ enum Place {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IsoFormat;
 
-fn fatal(message: impl Into<String>) -> Box<VfsError> {
-    Box::new(VfsError::new(ErrorKind::Fatal, message))
-}
-
 fn corrupt(at: u64, message: impl std::fmt::Display) -> Box<VfsError> {
-    fatal(format!("corrupt disc image at offset {at}: {message}"))
-}
-
-fn le16(b: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([b[at], b[at + 1]])
-}
-
-fn le32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+    raw::corrupt("disc image", at, message)
 }
 
 /// The image, read with a little ahead: directories lie next to each other,

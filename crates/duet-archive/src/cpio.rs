@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: MIT
+//! The cpio stream inside an RPM package: the `newc` format, and RPM's
+//! *stripped* form of it, in packages of format 6 and older ones with files
+//! over 4 GiB, whose entries only name a file of the package's header
+//! (`rpm.rs`).
+//!
+//! Hard links: every name is an entry of its own, and only the last one
+//! carries the data. The others are held back until it comes.
+//!
+//! Hostile input: numbers that are none, names over the limit, a stream
+//! that ends inside an entry and one that expands like a bomb fail the
+//! open; names held back count towards `max_name_bytes`.
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::Arc;
+
+use duet_types::{EntryKind, Result, Timestamp, VfsError};
+use duet_vfs::mount::{BlockingSource, CancelToken, Cancelled};
+
+use crate::index::{IndexBuilder, MemberMeta, RawKind, RawMember};
+use crate::limits::ratio_exceeded;
+use crate::member::RejectReason;
+use crate::raw;
+use crate::tar::{SeekShared, TarData, TarInput};
+
+/// A file as a package's header describes it.
+#[derive(Debug, Default)]
+pub(crate) struct Listed {
+    pub name: Vec<u8>,
+    pub size: u64,
+    pub mode: u32,
+    pub mtime: i64,
+    /// Which files are links of each other; `None` for one of its own.
+    pub inode: Option<(u32, u32)>,
+    /// Another file of the package has this one's data.
+    pub data_elsewhere: bool,
+}
+
+struct Entry {
+    name: Vec<u8>,
+    size: u64,
+    mode: u32,
+    mtime: i64,
+    owner: Option<(u32, u32)>,
+    /// Device and inode, if it has several names.
+    inode: Option<(u64, u32)>,
+}
+
+pub(crate) struct Walk<'a> {
+    pub input: &'a mut dyn TarInput,
+    pub out: &'a mut IndexBuilder<TarData>,
+    pub seek: Arc<SeekShared>,
+    /// The stream's size if it is not compressed, and as it is stored.
+    pub plain: Option<u64>,
+    pub stored: u64,
+    pub cancel: &'a CancelToken,
+    /// What the entries of a stripped stream are.
+    pub listed: &'a [Listed],
+    pub pos: u64,
+}
+
+/// The names of one file, and where its data is once that is known.
+#[derive(Default)]
+struct Links {
+    waiting: Vec<(Vec<u8>, MemberMeta)>,
+    data: Option<(u64, TarData)>,
+}
+
+const HEADER: usize = 110;
+const TRAILER: &[u8] = b"TRAILER!!!";
+
+fn corrupt(at: u64, why: impl std::fmt::Display) -> Box<VfsError> {
+    raw::corrupt("cpio stream", at, why)
+}
+
+impl Walk<'_> {
+    fn failed(&self, e: io::Error) -> Box<VfsError> {
+        if e.get_ref().is_some_and(|e| e.is::<Cancelled>()) {
+            return BlockingSource::io_error(e);
+        }
+        corrupt(self.pos, e)
+    }
+
+    /// Fills `buf`.
+    fn read(&mut self, buf: &mut [u8]) -> Result<()> {
+        let got = self.input.read_full(buf).map_err(|e| self.failed(e))?;
+        if got < buf.len() {
+            return Err(corrupt(self.pos, "it ends here, inside an entry"));
+        }
+        self.pos += got as u64;
+        Ok(())
+    }
+
+    /// Skips up to `n` bytes; returns how many there were.
+    fn skip(&mut self, n: u64) -> Result<u64> {
+        let mut left = n;
+        while left > 0 {
+            self.cancel.check()?;
+            let step = left.min(64 << 20);
+            let got = self.input.skip(step).map_err(|e| self.failed(e))?;
+            self.pos += got;
+            left -= got;
+            self.check_ratio()?;
+            if got < step {
+                break;
+            }
+        }
+        Ok(n - left)
+    }
+
+    /// To the next multiple of four. The stream may end before it.
+    fn align(&mut self) -> Result<()> {
+        self.skip(self.pos.next_multiple_of(4) - self.pos).map(drop)
+    }
+
+    fn check_ratio(&self) -> Result<()> {
+        let read = self.input.compressed_pos().unwrap_or(self.stored);
+        if self.plain.is_none()
+            && ratio_exceeded(self.out.limits(), self.pos, read.min(self.stored))
+        {
+            return Err(self.out.limits().over_ratio());
+        }
+        Ok(())
+    }
+
+    /// Reads every entry, and a compressed stream to its end.
+    pub fn run(&mut self) -> Result<()> {
+        let mut files: HashMap<(u64, u32), Links> = HashMap::new();
+        // Names without data so far.
+        let (mut waiting, mut waiting_bytes) = (0u64, 0u64);
+        while let Some(e) = self.entry()? {
+            let at = self.pos;
+            if let Some(size) = self.plain
+                && at.checked_add(e.size).is_none_or(|end| end > size)
+            {
+                return Err(corrupt(at, format!("an entry declares {} bytes", e.size)));
+            }
+            let meta = MemberMeta {
+                modified: Some(Timestamp::new(e.mtime, 0)),
+                mode: Some(e.mode),
+                uid: e.owner.map(|o| o.0),
+                gid: e.owner.map(|o| o.1),
+            };
+            let kind = match e.mode & 0o170_000 {
+                0o040_000 => RawKind::Dir,
+                0o120_000 => {
+                    if e.size > self.out.limits().max_path_len as u64 {
+                        self.out.reject(&e.name, RejectReason::BadLinkTarget)?;
+                        self.finish_entry(e.size)?;
+                        continue;
+                    }
+                    let mut target = vec![0; e.size as usize];
+                    self.read(&mut target)?;
+                    self.align()?;
+                    self.add(&e.name, RawKind::Symlink { target }, meta)?;
+                    continue;
+                }
+                0o010_000 => RawKind::Special(EntryKind::Fifo),
+                0o020_000 => RawKind::Special(EntryKind::CharDevice),
+                0o060_000 => RawKind::Special(EntryKind::BlockDevice),
+                0o140_000 => RawKind::Special(EntryKind::Socket),
+                _ => {
+                    let data = TarData {
+                        offset: at,
+                        sparse: None,
+                        seek: self.seek.clone(),
+                    };
+                    let Some(inode) = e.inode else {
+                        self.file(&e.name, e.size, data, meta)?;
+                        self.finish_entry(e.size)?;
+                        continue;
+                    };
+                    let links = files.entry(inode).or_default();
+                    if e.size > 0 {
+                        links.data = Some((e.size, data));
+                    }
+                    if let Some((size, data)) = links.data.clone() {
+                        for (name, meta) in std::mem::take(&mut links.waiting) {
+                            waiting -= 1;
+                            waiting_bytes -= name.len() as u64;
+                            self.file(&name, size, data.clone(), meta)?;
+                        }
+                        self.file(&e.name, size, data, meta)?;
+                    } else {
+                        waiting += 1;
+                        waiting_bytes += e.name.len() as u64;
+                        // They are counted when they are added.
+                        if waiting > self.out.limits().max_members {
+                            return Err(self.out.limits().over_members());
+                        }
+                        if waiting_bytes > self.out.limits().max_name_bytes {
+                            return Err(corrupt(at, "too many links without a file"));
+                        }
+                        links.waiting.push((e.name, meta));
+                    }
+                    self.finish_entry(e.size)?;
+                    continue;
+                }
+            };
+            self.add(&e.name, kind, meta)?;
+            self.finish_entry(e.size)?;
+        }
+        // Names whose data never came are of empty files.
+        for links in files.into_values() {
+            for (name, meta) in links.waiting {
+                let data = TarData {
+                    offset: 0,
+                    sparse: None,
+                    seek: self.seek.clone(),
+                };
+                self.file(&name, 0, data, meta)?;
+            }
+        }
+        while self.plain.is_none() && self.skip(64 << 20)? > 0 {}
+        Ok(())
+    }
+
+    fn add(&mut self, name: &[u8], kind: RawKind<TarData>, meta: MemberMeta) -> Result<()> {
+        self.out.add(RawMember { name, kind, meta })
+    }
+
+    fn file(&mut self, name: &[u8], size: u64, data: TarData, meta: MemberMeta) -> Result<()> {
+        let kind = RawKind::File {
+            size,
+            compressed: None,
+            data,
+        };
+        self.out.add(RawMember { name, kind, meta })
+    }
+
+    fn finish_entry(&mut self, size: u64) -> Result<()> {
+        if self.skip(size)? < size {
+            return Err(corrupt(self.pos, "it ends here, inside a file"));
+        }
+        self.align()
+    }
+
+    /// The next entry's header; `None` for the last.
+    fn entry(&mut self) -> Result<Option<Entry>> {
+        self.cancel.check()?;
+        self.check_ratio()?;
+        let at = self.pos;
+        let mut h = [0u8; HEADER];
+        self.read(&mut h[..6])?;
+        match &h[..6] {
+            // With and without a checksum, which RPM never writes.
+            b"070701" | b"070702" => {}
+            b"07070X" => return self.stripped(at).map(Some),
+            _ => return Err(corrupt(at, "an entry was expected here")),
+        }
+        self.read(&mut h[6..])?;
+        let field = |i: usize| hex(&h[6 + 8 * i..14 + 8 * i]).ok_or_else(|| bad_number(at));
+        let name_len = u64::from(field(11)?);
+        let longest = 4 * self.out.limits().max_path_len as u64 + 1;
+        if name_len == 0 || name_len > longest {
+            return Err(corrupt(at, format!("a name of {name_len} bytes")));
+        }
+        let mut name = vec![0; name_len as usize];
+        self.read(&mut name)?;
+        self.align()?;
+        if name.pop() != Some(0) {
+            return Err(corrupt(at, "a name without an end"));
+        }
+        if name == TRAILER {
+            return Ok(None);
+        }
+        let device = u64::from(field(7)?) << 32 | u64::from(field(8)?);
+        Ok(Some(Entry {
+            name,
+            size: u64::from(field(6)?),
+            mode: field(1)?,
+            mtime: i64::from(field(5)?),
+            owner: Some((field(2)?, field(3)?)),
+            inode: (field(4)? > 1).then_some((device, field(0)?)),
+        }))
+    }
+
+    fn stripped(&mut self, at: u64) -> Result<Entry> {
+        let mut index = [0u8; 8];
+        self.read(&mut index)?;
+        self.align()?;
+        let index = hex(&index).ok_or_else(|| bad_number(at))?;
+        let f = usize::try_from(index)
+            .ok()
+            .and_then(|i| self.listed.get(i))
+            .ok_or_else(|| corrupt(at, "an entry for a file the package does not list"))?;
+        Ok(Entry {
+            name: f.name.clone(),
+            size: if f.data_elsewhere { 0 } else { f.size },
+            mode: f.mode,
+            mtime: f.mtime,
+            owner: None,
+            inode: f.inode.map(|(dev, ino)| (u64::from(dev), ino)),
+        })
+    }
+}
+
+fn bad_number(at: u64) -> Box<VfsError> {
+    corrupt(at, "a malformed number")
+}
+
+fn hex(digits: &[u8]) -> Option<u32> {
+    digits
+        .iter()
+        .try_fold(0u32, |n, &c| Some(n << 4 | (c as char).to_digit(16)?))
+}
