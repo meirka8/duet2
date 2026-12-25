@@ -6278,7 +6278,8 @@ impl Workspace {
 
     /// `cmdline.insert_name` / `cmdline.insert_path` (Ctrl+Enter /
     /// Ctrl+Shift+Enter): the cursor entry's name or full path, shell-
-    /// quoted, appended to the command line. Focus stays where it is, as
+    /// quoted, appended to the command line; always the path while a `cd` is
+    /// on its way. Focus stays where it is, as
     /// in TC -- the user is either typing a command or picking files.
     pub(crate) fn insert_cursor_name_into_command_line(
         &mut self,
@@ -6293,6 +6294,8 @@ impl Workspace {
         let Some(dir) = self.require_local(side, LocalAction::InsertName, window, cx) else {
             return;
         };
+        // The name alone would be another file where the line runs.
+        let full_path = full_path || self.command_line.read(cx).may_run_elsewhere();
         let text = if full_path {
             dir.join(&name).to_string_lossy().into_owned()
         } else {

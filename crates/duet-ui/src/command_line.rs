@@ -439,7 +439,10 @@ impl History {
         use std::os::unix::fs::PermissionsExt as _;
         let read = || -> std::io::Result<String> {
             let mut file = std::fs::File::open(path)?;
-            if file.metadata()?.permissions().mode() & 0o077 != 0
+            let meta = file.metadata()?;
+            // Not a device: a link to /dev/null keeps no history.
+            if meta.is_file()
+                && meta.permissions().mode() & 0o077 != 0
                 && let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
             {
                 tracing::warn!(target: "duet_ui::command_line", "the command history stays readable to others: {err}");
@@ -1124,6 +1127,12 @@ impl CommandLineState {
                 cx,
             ),
         }
+    }
+
+    /// Whether the line being typed is for a folder the panel may not show
+    /// yet: a `cd`, or lines that can hold one, come first.
+    pub(crate) fn may_run_elsewhere(&self) -> bool {
+        self.pending_cd.is_some() || !self.waiting.is_empty()
     }
 
     /// Appends `text` (already quoted) plus a separating space, keeping
@@ -1984,8 +1993,7 @@ impl CommandLineState {
         if self.answer.is_some() {
             return;
         }
-        // The line is for a folder the panel may not show yet.
-        if self.pending_cd.is_some() || !self.waiting.is_empty() {
+        if self.may_run_elsewhere() {
             return;
         }
         if self.completion.is_some() {
@@ -2405,6 +2413,10 @@ mod tests {
             "PIN: ",
             "API token",
             "New Password :  ",
+            "\u{1b}[1mPassword:\u{1b}[0m ",
+            "\u{1b}[1;33mEnter PIN\u{1b}[m",
+            "\u{1b}]0;title\u{7}\u{1b}(B[sudo] Kennwort f\u{fc}r ich:\u{1b}[K",
+            "\u{1b}]8;;http://x\u{1b}\\API\u{1b}]8;;\u{1b}\\ token",
         ] {
             assert!(is_secret_prompt(prompt), "{prompt:?}");
         }
@@ -2414,6 +2426,10 @@ mod tests {
             "Continue? [y/N] ",
             "passwords.txt exists",
             "Remove the token file? [y/N] ",
+            "\u{1b}[31mspin:\u{1b}[0m",
+            // Cut off in the middle of a sequence.
+            "\u{1b}[1",
+            "\u{1b}",
             "",
         ] {
             assert!(!is_secret_prompt(prompt), "{prompt:?}");

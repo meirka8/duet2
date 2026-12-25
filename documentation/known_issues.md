@@ -315,6 +315,8 @@ Enter shows it again. What the pane still cannot do:
   password does run as a command, or is kept in the history:
   - other programs that ask in other words or another language, or fail
     without a prompt that Duet can see (`ssh`, which wants a terminal);
+  - a program left in the background (`… &`) that asks after its command
+    line has ended: the next line has started by then;
   - `sudo` that still remembers the password and doesn't ask: the line runs
     as a command, as it would in a terminal;
   - the `cd` fails, or Esc or Ctrl+C gives the lines up before the command

@@ -183,9 +183,10 @@ impl Tail {
 /// case-insensitively: the prompt ends with one (ignoring a `:` and
 /// blanks: `Password:`, `API token`), or it ends with `:` and has one
 /// earlier (`Enter passphrase for key 'k':`). `[sudo] …:` is `sudo`'s in
-/// any language.
+/// any language. Colours and other escape sequences don't count.
 pub fn is_secret_prompt(prompt: &str) -> bool {
     const WORDS: [&str; 4] = ["password", "passphrase", "pin", "token"];
+    let prompt = without_escapes(prompt);
     let trimmed = prompt.trim_end();
     let colon = trimmed.ends_with(':');
     let lower = trimmed.trim_end_matches(':').trim_end().to_lowercase();
@@ -203,10 +204,46 @@ pub fn is_secret_prompt(prompt: &str) -> bool {
     }
 }
 
+/// `text` without terminal escape sequences and other control characters: a
+/// coloured `Password:` is one too.
+fn without_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            if !c.is_control() || c == '\t' {
+                out.push(c);
+            }
+            continue;
+        }
+        match chars.next() {
+            // CSI (colours, cursor): up to its final byte.
+            Some('[') => {
+                chars.by_ref().find(|c| ('\x40'..='\x7e').contains(c));
+            }
+            // OSC and the like (titles, links): up to BEL or ESC \.
+            Some(']' | 'P' | '_' | '^' | 'X') => {
+                while let Some(c) = chars.next() {
+                    if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                        break;
+                    }
+                }
+            }
+            // A character set takes one more; the rest is two characters.
+            Some(' '..='/') => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Whether an output line says that a secret was asked for, or could not be:
 /// a prompt left behind (`Password:`), or any message of `sudo` or `doas`,
 /// whatever its language. Lines that only mention a password don't count.
 fn is_missed_secret_prompt(line: &str) -> bool {
+    let line = without_escapes(line);
     let line = line.trim();
     (line.ends_with(':') && is_secret_prompt(line))
         || line.starts_with("sudo:")
