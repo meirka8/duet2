@@ -3661,8 +3661,8 @@ async fn replace_another(
     if let Some(doubt) = ctx.doubt.get()
         && let Some(reason) = doubt.about(source, dest).await
     {
-        let e = VfsError::new(ErrorKind::Conflict, reason);
-        return Err(Box::new(e.with_path(dest.clone())));
+        // (That names the destination.)
+        return Err(Box::new(VfsError::new(ErrorKind::Conflict, reason)));
     }
     // A copy's publish renames its staged `.duet-partial-*`; a `Rename`
     // step renames the source itself.

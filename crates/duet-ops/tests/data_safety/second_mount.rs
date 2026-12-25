@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -868,6 +869,68 @@ fn a_cancelled_job_leaves_no_mark() {
     }
 }
 
+/// A drive that does not answer, on a runtime with one worker: a cancel ends
+/// the job, and once the drive is back no mark stays.
+#[test]
+fn a_drive_that_hangs_does_not_hold_a_cancelled_job() {
+    // While the first mark is made, while it is looked for, while it is removed.
+    for hangs_at in [1, 5, 1 + 60 * 3] {
+        let world = World::new();
+        let (mut fs, plan) = from_many_folders(&world);
+        let before = tree(&world.root);
+        let control = ExecutionControl::new();
+        let (cancels, answers) = (control.clone(), Arc::new(AtomicBool::new(false)));
+        let waits = Arc::clone(&answers);
+        fs.at_mark = Some(Box::new(move |count| {
+            if count >= hangs_at {
+                cancels.cancel();
+                while !waits.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }));
+        let journal = Journal::open(JobId(JOB), &world.state).expect("open journal");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let (id, kind) = (JobId(JOB), JobKind::Move);
+        let job = execute(
+            Arc::new(fs),
+            id,
+            kind,
+            plan,
+            journal,
+            4,
+            events,
+            control,
+            None,
+        );
+        let since = std::time::Instant::now();
+        let limit = std::time::Duration::from_secs(20);
+        let ended =
+            runtime.block_on(async { tokio::time::timeout(limit, tokio::spawn(job)).await });
+        answers.store(true, Ordering::SeqCst);
+        let report = ended.expect("the job ends").unwrap();
+        assert!(report.errors.is_empty(), "{hangs_at}: {report:?}");
+        let mut outcome = None;
+        while let Ok(event) = seen.try_recv() {
+            if let JobEvent::Finished { outcome: found, .. } = event {
+                outcome = Some(found);
+            }
+        }
+        assert_eq!(outcome, Some(JobOutcome::Cancelled), "{hangs_at}");
+        // What is left of the search cleans up.
+        while tree(&world.root) != before {
+            let waited = since.elapsed();
+            assert!(waited < 2 * limit, "{hangs_at}: {:?}", tree(&world.root));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
 /// Paused while it searches: nothing is asked until it goes on. One pause is
 /// told once, however many folders are being looked at.
 #[test]
@@ -888,17 +951,25 @@ fn a_paused_job_looks_no_further() {
         while control.state() != ControlState::Paused {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let then = fs.marks.lock().unwrap().len();
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let now = fs.marks.lock().unwrap().len();
+        // What was being asked at the time may still come.
+        let count = || fs.marks.lock().unwrap().len();
+        let (mut then, mut same) = (count(), 0);
+        for _ in 0..1000 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let now = count();
+            same = if now == then { same + 1 } else { 0 };
+            then = now;
+            if same == 15 {
+                break;
+            }
+        }
         control.resume();
-        (then, now)
+        (then, same)
     });
     let (report, events) = run_with(Arc::clone(&fs), &world, plan, control, None);
-    let (then, now) = watcher.join().unwrap();
-    assert_eq!(then, now);
-    assert!(now < 40, "{now}");
+    let (asked, same) = watcher.join().unwrap();
+    assert_eq!(same, 15, "it went on: {asked}");
+    assert!(asked < 40, "{asked}");
     assert!(report.errors.is_empty(), "{report:?}");
     let count = |of: fn(&JobEvent) -> bool| events.iter().filter(|e| of(e)).count();
     assert_eq!(count(|e| matches!(e, JobEvent::Paused { .. })), 1);

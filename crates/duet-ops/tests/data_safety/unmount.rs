@@ -295,7 +295,7 @@ impl FileSystem for DeviceFs {
             },
         })
     }
-    /// As two ordinary drives.
+    /// So a job makes its mark (`executor::one_folder`) in the destination only.
     async fn may_miss_new_names(&self, p: &VPath) -> bool {
         LocalFs.may_miss_new_names(p).await
     }

@@ -63,6 +63,16 @@ up() { # <mountpoint> <command...>
     echo "not mounted: $at" >&2
     return 1
 }
+serves() { # <port>: waits until the driver started last answers there.
+    local tries
+    for ((tries = 0; tries < 200; tries++)); do
+        if timeout 5 bash -c ": </dev/tcp/127.0.0.1/$1" 2>/dev/null; then return 0; fi
+        is_running "${drivers[-1]}" || break
+        sleep 0.05
+    done
+    echo "nothing answers on port $1" >&2
+    return 1
+}
 trap 'down; rm -rf --one-file-system "$dir"' EXIT
 trap 'exit 1' INT TERM HUP
 
@@ -166,7 +176,7 @@ rclone_mounts() {
     done >"$at/conf"
     rclone --config /dev/null --quiet serve s3 --addr 127.0.0.1:18099 "$at" 2>/dev/null &
     drivers+=($!) # Ended by `down`, too.
-    sleep 1
+    serves 18099
     for name in one two; do rclone_up "$at" $name $name:store; done
     name="rclone, one bucket under two names"
     twice "$name" "$at/store" "$at/one" "$at/two" || bad+=("$name")
@@ -181,7 +191,7 @@ rclone_mounts() {
     rclone --config /dev/null --quiet serve webdav --addr 127.0.0.1:18098 --dir-cache-time 0 \
         "$at/store" 2>/dev/null &
     drivers+=($!)
-    sleep 1
+    serves 18098
     rclone_up "$at" one web:
     for policy in overwrite older; do
         for sides in "one store" "store one"; do

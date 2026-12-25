@@ -47,7 +47,8 @@
 //!
 //! A job from thousands of folders is asked for minutes on a slow connection:
 //! a pause and a cancel take effect before the next folder. Whatever the
-//! answer, and also after a cancel, the marks are removed.
+//! answer, and also after a cancel, the marks are removed. If a drive does not
+//! answer at all a cancel ends the job all the same ([`find`]).
 //!
 //! What is left: `documentation/known_issues.md`.
 
@@ -72,7 +73,7 @@ use crate::recovery::producer_of;
 use crate::step::{RemoveMode, Step};
 
 /// How many source folders are asked at a time: a flat list can have
-/// thousands, on a slow connection. (Each holds a worker of the runtime.)
+/// thousands, on a slow connection. (Each holds a thread.)
 const AT_ONCE: usize = 4;
 const MARK: &str = "-duet-one-folder";
 const INNER: &str = "in";
@@ -134,7 +135,48 @@ enum Answer {
 
 /// Why the job must not run, if it takes from a folder it writes into. `None`
 /// as well if it was cancelled meanwhile.
+///
+/// A call to a drive that does not answer cannot be ended. After a cancel it
+/// gets [`ANSWERS`]; then it is left alone. If it does come back, what is left
+/// of the search only removes its marks.
 pub(super) async fn find(ctx: &ExecutorContext, is_move: bool) -> Option<String> {
+    let mut found = on_a_thread_of_its_own({
+        let ctx = ctx.clone();
+        async move { search(&ctx, is_move).await }
+    });
+    let given_up = async {
+        while ctx.control.state() != ControlState::Cancelled {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(ANSWERS).await;
+    };
+    tokio::select! {
+        found = &mut found => result_of(found).flatten(),
+        () = given_up => None,
+    }
+}
+
+/// For calls that may hang: they do not yield, and would hold one of the few
+/// workers of the runtime, without which nothing else goes on, a cancel
+/// neither.
+fn on_a_thread_of_its_own<T: Send + 'static>(
+    work: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || runtime.block_on(work))
+}
+
+/// `None` if the runtime is being ended, and the job with it.
+fn result_of<T>(work: std::result::Result<T, tokio::task::JoinError>) -> Option<T> {
+    work.map_err(|e| {
+        if e.is_panic() {
+            std::panic::resume_unwind(e.into_panic());
+        }
+    })
+    .ok()
+}
+
+async fn search(ctx: &ExecutorContext, is_move: bool) -> Option<String> {
     let plan = &*ctx.plan;
     let of = |role| plan.anchors.iter().filter(move |a| a.role == role);
     let mut to = of(AnchorRole::Destination).map(|a| a.path.clone());
@@ -241,6 +283,7 @@ impl Doubt {
                 let is_one = self.look.compare(source, there).await != Compared::Different
                     && !self.is_elsewhere(at, there.parent()?).await;
                 return is_one.then(|| {
+                    let [source, there] = [source, there].map(plain);
                     format!(
                         "it cannot be told whether {source} and {there} are one file, seen \
                          through two mounts of the same storage, so it was not replaced. If they \
@@ -359,6 +402,10 @@ impl Ask<'_> {
             return None;
         }
 
+        // (That took a while, perhaps longer than the job.)
+        if !(look.go_on)().await {
+            return None;
+        }
         let mark = to.join(&look.name).ok()?;
         let made = look.make(&mark).await;
         // T-10.2.1 crash point: the mark is in the destination.
@@ -550,6 +597,7 @@ impl Sample {
             source,
             there,
         } = self;
+        let [source, there] = [source, there].map(plain);
         let what = if *state == State::Folder {
             "folder"
         } else {
@@ -649,7 +697,8 @@ async fn is_elsewhere<'a>(
     if mounts.iter().any(|m| m.fs_type == "zfs") {
         return false;
     }
-    let Some(cloud) = size(cloud.to_path_buf()).await else {
+    let cloud = tokio::time::timeout(ANSWERS, size(cloud.to_path_buf()));
+    let Ok(Some(cloud)) = cloud.await else {
         return false;
     };
     // rclone says 1 PiB if it does not know.
@@ -689,7 +738,8 @@ async fn is_elsewhere<'a>(
     true
 }
 
-/// How long a disk may take to say its size.
+/// How long a drive may take to say its size, and to answer at all once the
+/// job is cancelled.
 const ANSWERS: Duration = Duration::from_secs(2);
 
 impl Look {
@@ -707,7 +757,7 @@ impl Look {
             .map(|folder| {
                 let go_on = Arc::clone(&self.go_on);
                 let look = call(self.clone(), folder);
-                tokio::spawn(async move {
+                on_a_thread_of_its_own(async move {
                     match go_on().await {
                         true => Some(look.await),
                         false => None,
@@ -715,7 +765,7 @@ impl Look {
                 })
             })
             .buffered(AT_ONCE)
-            .map(|done| done.expect("a look at a folder does not panic"))
+            .map(|done| result_of(done).flatten())
             .collect()
             .await;
         done.into_iter().collect()
@@ -852,11 +902,10 @@ impl Look {
             return false;
         };
         is_elsewhere(mounts, &at_a, &at_b, |at| {
-            let (fs, runtime) = (Arc::clone(&self.fs), tokio::runtime::Handle::current());
-            // On a thread that may hang: the call itself does not yield.
-            let size = tokio::task::spawn_blocking(move || {
+            let fs = Arc::clone(&self.fs);
+            let size = on_a_thread_of_its_own(async move {
                 let at = VPath::local(UnixPathBuf::new(at.to_str()?).ok()?);
-                Some(runtime.block_on(fs.volume_stats(&at)).ok()?.total_bytes)
+                Some(fs.volume_stats(&at).await.ok()?.total_bytes)
             });
             Box::pin(async { size.await.ok().flatten() })
         })
@@ -897,7 +946,11 @@ impl Look {
         let mut answer = Answer::Two;
         if self.exists(&inner).await? {
             answer = Answer::One;
-        } else if self.is_move && self.may_miss(from, dev).await && self.is_mounted(from).await {
+        } else if self.is_move
+            && self.may_miss(from, dev).await
+            && self.is_mounted(from).await
+            && (self.go_on)().await
+        {
             let mode = Some(Mode::new(0o700));
             let made = self.again(|| self.fs.create_dir(&mark, mode)).await;
             // T-10.2.1 crash point: the mark is in the source's folder too.
@@ -954,7 +1007,13 @@ async fn real_path(folder: &VPath) -> Option<PathBuf> {
     Some(real.ok().and_then(|real| real.ok()).unwrap_or(path))
 }
 
+/// As the panels show it.
+fn plain(path: &VPath) -> String {
+    local_path(path).map_or_else(|_| path.to_string(), |path| path.display().to_string())
+}
+
 fn says_one(from: &VPath, to: &VPath) -> String {
+    let [from, to] = [from, to].map(plain);
     format!(
         "{to} is the same folder as {from}, seen through another mount of the same storage; the \
          job would have put the files onto or into themselves, so it was stopped before its \
@@ -1155,6 +1214,7 @@ mod tests {
     #[tokio::test]
     async fn a_remote_of_the_size_of_no_disk_is_elsewhere() {
         const REMOTE: u64 = 15 << 30;
+        const HANGS: u64 = 1;
         const HOME: &str = "2 1 0:2 / /disk rw - ext4 /dev/x rw\n";
         const CLOUD: &str = "3 1 0:3 / /cloud rw - fuse.rclone r: rw\n";
         let ask = async |more: &str, [a, b]: [&str; 2], remote: Option<u64>, disk: Option<u64>| {
@@ -1164,7 +1224,10 @@ mod tests {
                 asked.lock().unwrap().push(at.clone());
                 Box::pin(async move {
                     match at.to_str().unwrap() {
-                        at if at.starts_with("/cloud") => remote,
+                        at if at.starts_with("/cloud") => match remote {
+                            Some(HANGS) => std::future::pending().await,
+                            _ => remote,
+                        },
                         "/disk/quota" | "/disk/quota/in" => Some(REMOTE),
                         at if at.starts_with("/disk") => Some(500 << 30),
                         "/dead" => std::future::pending().await,
@@ -1189,6 +1252,8 @@ mod tests {
             for unknown in [None, Some(0), Some(1 << 50)] {
                 assert!(!ask("", sides, unknown, None).await.0, "{unknown:?}");
             }
+            // (Not even a disk is asked after it.)
+            assert_eq!(ask("", sides, Some(HANGS), None).await, (false, 1));
             let dead = "4 1 0:4 / /dead rw - fuseblk /dev/y rw\n";
             assert!(!ask(dead, sides, Some(REMOTE), None).await.0);
             // The remote is a folder with a quota, or below one.
@@ -1338,6 +1403,7 @@ mod tests {
             // Moved again under another name, it would be there twice.
             if let Some(found) = found {
                 let told = found.cannot_be_told();
+                assert!(!told.contains("file://"), "{told}");
                 let copied = found.state == Copied;
                 assert_eq!(told.contains("yourself"), copied, "{told}");
                 assert_eq!(told.contains("move again"), !copied, "{told}");
