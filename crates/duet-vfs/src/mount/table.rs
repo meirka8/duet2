@@ -8,7 +8,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use duet_types::{Caps, ErrorKind, Metadata, MountId, Result, Scheme, Timestamp, VPath, VfsError};
+use duet_types::{
+    Caps, ContainerStamp, ErrorKind, Metadata, MountId, Result, Scheme, Timestamp, VPath, VfsError,
+};
 use tokio::runtime::Handle;
 
 use super::busy::{Busy, BusyMount, Work};
@@ -157,6 +159,12 @@ struct LiveEntry {
     confidential: bool,
     index: ParsedIndex,
     fingerprint: Fingerprint,
+    /// When the container was made, where that is known.
+    created: Option<Timestamp>,
+    /// The container was at rest while it was opened: what is read is of
+    /// the file in `fingerprint`, or fails. If not, the mount may be looked
+    /// at, but its index is not kept and no job reads from it.
+    settled: bool,
     /// Which parse made `index`: the serial of the mount that ran it, kept
     /// with the index in the cache.
     parse: u64,
@@ -404,7 +412,9 @@ impl Inner {
             let fits = entry.index_bytes <= self.config.index_cache_bytes;
             // An index of decrypted content is content too: names, and for
             // a compressed tar pieces of the data.
-            let cacheable = cacheable && fits && !entry.confidential;
+            // One whose container did not hold still may be of another file
+            // than its fingerprint says.
+            let cacheable = cacheable && fits && !entry.confidential && entry.settled;
             if cacheable && self.config.index_cache > 0 {
                 if let Some(pos) = st.cache.iter().position(|(cid, _)| cid == id)
                     && let Some((_, old)) = st.cache.remove(pos)
@@ -741,7 +751,7 @@ impl MountTable {
                 // any more. Before the gate, which would be retired along.
                 // If it cannot be looked at, the open says so if it matters.
                 let around = outwards(parent.mount());
-                let _ = self.retire_changed(around, true).await;
+                let _ = self.retire_changed(around, true, false).await;
                 // Single flight: one open per mount at a time; later
                 // callers find it live once the first finishes.
                 let gate = self
@@ -794,7 +804,7 @@ impl MountTable {
 
         let parent_lease = self.mount_inner(parent.mount(), "child", options).await?;
         let parent_fs = parent_lease.fs().clone();
-        let meta = parent_fs.stat(parent, true).await?;
+        let meta = parent_fs.stat_fresh(parent).await?;
         if !meta.kind.is_file() {
             return Err(with_parent(VfsError::new(
                 ErrorKind::Conflict,
@@ -833,13 +843,14 @@ impl MountTable {
         // A cached index, if the container is unchanged and the provider
         // still recognises and accepts it.
         let mut reused = None;
+        let mut settled = true;
         if let Some(c) = self.take_cached(id, &fingerprint)
             && provider.accepts_index(&c.index)
         {
             let spill = match c.spill {
                 Some(s) => Some(s),
                 None if c.spilled || must_spill => Some(
-                    self.spill_copy(&parent_fs, parent, meta.size, options)
+                    self.spill_copy(&parent_lease, parent, &fingerprint, options, &mut settled)
                         .await?,
                 ),
                 None => None,
@@ -862,7 +873,7 @@ impl MountTable {
             None => {
                 let spill = if must_spill {
                     Some(
-                        self.spill_copy(&parent_fs, parent, meta.size, options)
+                        self.spill_copy(&parent_lease, parent, &fingerprint, options, &mut settled)
                             .await?,
                     )
                 } else {
@@ -875,10 +886,17 @@ impl MountTable {
                 (index, None, spill, src)
             }
         };
+        // A copy was compared when it was made and does not change any more,
+        // whatever becomes of the container.
+        let look_again = spill.is_none() || fingerprint.drifts;
         if fingerprint.drifts {
             // Still? (See `ctime_drifts`.)
             let now = parent_fs.stat(parent, true).await?;
             fingerprint.drifts = ctime_drifts(parent_fs.as_ref(), parent, &now).await?;
+        }
+        if look_again {
+            // No answer is not a changed file.
+            settled &= is_unchanged(&parent_lease, parent, &fingerprint).await?;
         }
         // The open is over: the mount does not report to its opener, nor
         // can that one cancel what others may share by now.
@@ -914,6 +932,8 @@ impl MountTable {
             confidential,
             index,
             fingerprint,
+            created: meta.created.filter(|t| *t != Timestamp::EPOCH),
+            settled,
             parse: known.map_or(serial, |(parse, _)| parse),
             index_bytes,
             #[cfg(debug_assertions)]
@@ -952,7 +972,7 @@ impl MountTable {
         opened: &Fingerprint,
         gate: &Gate,
     ) {
-        let current = match self.freshness(parent, false).await {
+        let current = match self.freshness(parent, false, false).await {
             Ok(Freshness::Current) => {
                 let now = parent.fs().stat(container, true).await;
                 now.is_ok_and(|meta| opened.matches(&meta))
@@ -995,7 +1015,7 @@ impl MountTable {
     /// The container's `stat` error: `NotFound` when it was deleted or
     /// renamed, `Retryable` / `Permission` when it cannot be looked at now.
     pub async fn is_current(&self, lease: &MountLease) -> Result<bool> {
-        let found = self.freshness(lease, false).await?;
+        let found = self.freshness(lease, false, false).await?;
         Ok(matches!(found, Freshness::Current))
     }
 
@@ -1067,10 +1087,45 @@ impl MountTable {
     /// container changed yet again since; then that one is retired too, and
     /// an open still in progress is only shared if what it read is current.
     ///
+    /// For checks that nobody asked for (a file watch, say): an archive that
+    /// did not hold still while it was opened is not read again for that
+    /// alone ([`Self::refresh_asked`]).
+    ///
     /// # Errors
     /// As [`Self::is_current`]; nothing is retired then.
     pub async fn refresh(&self, lease: &MountLease) -> Result<bool> {
-        match self.freshness(lease, false).await? {
+        self.refresh_inner(lease, false).await
+    }
+
+    /// [`Self::refresh`] because the user asked for it: a mount whose
+    /// container did not hold still while it was opened is retired too, even
+    /// if the container is now as it was found. No job reads from such a one
+    /// ([`super::Vfs::pinned`]).
+    ///
+    /// # Errors
+    /// As for [`Self::refresh`].
+    pub async fn refresh_asked(&self, lease: &MountLease) -> Result<bool> {
+        let current = self.refresh_inner(lease, false).await?;
+        Ok(!self.retire_unsettled(&lease.id) && current)
+    }
+
+    /// [`Self::refresh_asked`] for a job: a server is asked anew
+    /// ([`FileSystem::stat_fresh`]).
+    pub(super) async fn refresh_for_job(&self, lease: &MountLease) -> Result<bool> {
+        let current = self.refresh_inner(lease, true).await?;
+        Ok(!self.retire_unsettled(&lease.id) && current)
+    }
+
+    /// Retires what is live of `id` and the archives around it from the
+    /// outermost one that did not hold still while it was opened.
+    fn retire_unsettled(&self, id: &MountId) -> bool {
+        let live = outwards(id).find_map(|m| self.inner.lease_live(m, "check"));
+        let unsettled = live.and_then(|lease| lease.unsettled());
+        unsettled.is_some_and(|(id, serial)| self.retire_inner(&id, Some(serial)))
+    }
+
+    async fn refresh_inner(&self, lease: &MountLease, fresh: bool) -> Result<bool> {
+        match self.freshness(lease, false, fresh).await? {
             Freshness::Current => return Ok(true),
             Freshness::Changed { id, serial } => {
                 self.retire_inner(&id, Some(serial));
@@ -1084,7 +1139,8 @@ impl MountTable {
                         gate.recheck.store(true, Ordering::SeqCst);
                     }
                 }
-                self.retire_changed(outwards(&lease.id), false).await?;
+                self.retire_changed(outwards(&lease.id), false, fresh)
+                    .await?;
             }
         }
         Ok(false)
@@ -1092,14 +1148,16 @@ impl MountTable {
 
     /// Checks the first of `ids` (innermost first) that is live, and
     /// retires the outermost container on the way to it that changed.
-    /// `only_read` as for [`Self::freshness`].
+    /// `only_read` and `fresh` as for [`Self::freshness`].
     async fn retire_changed(
         &self,
         mut ids: impl Iterator<Item = &MountId> + Send,
         only_read: bool,
+        fresh: bool,
     ) -> Result<()> {
         if let Some(lease) = ids.find_map(|m| self.inner.lease_live(m, "check"))
-            && let Freshness::Changed { id, serial } = self.freshness(&lease, only_read).await?
+            && let Freshness::Changed { id, serial } =
+                self.freshness(&lease, only_read, fresh).await?
         {
             self.retire_inner(&id, Some(serial));
         }
@@ -1108,8 +1166,14 @@ impl MountTable {
 
     /// Compares the containers on the way to `lease` with what was opened;
     /// with `only_read`, only those that reads through it still open: not
-    /// one that was copied, nor anything around that.
-    async fn freshness(&self, lease: &MountLease, only_read: bool) -> Result<Freshness> {
+    /// one that was copied, nor anything around that. `fresh`: with
+    /// [`FileSystem::stat_fresh`].
+    async fn freshness(
+        &self,
+        lease: &MountLease,
+        only_read: bool,
+        fresh: bool,
+    ) -> Result<Freshness> {
         if is_ui_thread() {
             return Err(fatal(
                 "archives are checked on the core runtime, never on the UI thread".to_string(),
@@ -1156,7 +1220,10 @@ impl MountTable {
         }
         // Outermost first: below a changed container nothing means much.
         for (id, serial, opened, fs, container) in levels.into_iter().rev() {
-            let meta = fs.stat(&container, true).await?;
+            let meta = match fresh {
+                true => fs.stat_fresh(&container).await?,
+                false => fs.stat(&container, true).await?,
+            };
             if !opened.matches(&meta) {
                 return Ok(Freshness::Changed { id, serial });
             }
@@ -1166,14 +1233,23 @@ impl MountTable {
 
     /// Copies the container to a spill file, first dropping the spill
     /// copies of cached indexes if the budget or the disk is short.
+    ///
+    /// Nobody looks at the container again once there is a copy, so the
+    /// copy has to be of one version: fails with `Retryable` if the
+    /// container is not the one of `found`, or changed while it was read.
+    /// `settled` becomes false if it never holds still, so that nothing can
+    /// be said.
     async fn spill_copy(
         &self,
-        fs: &Arc<dyn FileSystem>,
+        parent: &MountLease,
         path: &VPath,
-        size: u64,
+        found: &Fingerprint,
         options: &MountOptions,
+        settled: &mut bool,
     ) -> Result<Arc<SpillFile>> {
+        let fs = parent.fs();
         let area = &self.inner.spill;
+        let size = found.size;
         let reservation = match area.reserve(size).await? {
             Ok(r) => r,
             Err(_) => {
@@ -1211,15 +1287,47 @@ impl MountTable {
                 }
             }
         };
-        area.spill(
-            reservation,
-            fs.as_ref(),
-            path,
-            size,
-            &options.cancel,
-            options.progress.as_ref(),
-        )
-        .await
+        let changed = || {
+            Box::new(
+                VfsError::new(
+                    ErrorKind::Retryable,
+                    "the archive was changed while it was being opened; open it again once \
+                     nothing writes to it",
+                )
+                .with_path(path.clone()),
+            )
+        };
+        let opened = match fs.open_regular_with_metadata(path).await {
+            // It never holds still. That is good enough to look at, but
+            // nobody can say of which version the copy is.
+            Err(e) if e.kind().is_retryable() => {
+                let reader = fs.open_regular(path).await?;
+                reader.map(|r| (r, None))
+            }
+            opened => opened?.map(|(r, meta)| (r, Some(meta))),
+        };
+        let Some((reader, meta)) = opened else {
+            return Err(Box::new(
+                VfsError::new(
+                    ErrorKind::Retryable,
+                    "the archive is no longer a regular file; open it again",
+                )
+                .with_path(path.clone()),
+            ));
+        };
+        if meta.as_ref().is_some_and(|m| !found.matches(m)) {
+            return Err(changed());
+        }
+        let (cancel, progress) = (&options.cancel, options.progress.as_ref());
+        let copy = area
+            .spill(reservation, reader, path, size, cancel, progress)
+            .await?;
+        if meta.is_none() {
+            *settled = false;
+        } else if !is_unchanged(parent, path, found).await? {
+            return Err(changed());
+        }
+        Ok(copy)
     }
 
     /// Deletes the spill copies held only by cached indexes (the indexes
@@ -1445,6 +1553,28 @@ impl MountTable {
     }
 }
 
+/// Whether the container at `path`, read through `parent`, is still the one
+/// `found` was taken of, and the file on disk around it still the one that
+/// `parent` was opened from. Gone is changed.
+async fn is_unchanged(parent: &MountLease, path: &VPath, found: &Fingerprint) -> Result<bool> {
+    let now = parent.fs().stat_fresh(path).await;
+    let same = match now {
+        Ok(now) if found.matches(&now) => parent.still_reads_what_was_opened().await,
+        Ok(_) => Ok(false),
+        Err(e) => Err(e),
+    };
+    match same {
+        Err(e) if is_gone(&e) => Ok(false),
+        same => same,
+    }
+}
+
+/// Whether a container that cannot be looked at because of `e` is no longer
+/// there. (A file where a folder on the way to it was is a `Conflict`.)
+pub(super) fn is_gone(e: &VfsError) -> bool {
+    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::Conflict)
+}
+
 fn root_display(id: &MountId) -> String {
     match id {
         MountId::Root { scheme, authority } => match authority {
@@ -1496,6 +1626,118 @@ impl MountLease {
     /// same name replaced them. 0 for a root mount.
     pub fn hidden_members(&self) -> u64 {
         self.hidden
+    }
+
+    /// Which file on disk this mount was read from, as it was then; for an
+    /// archive inside others the outermost one's file, which decides
+    /// everything nested in it. What is read through this lease comes from
+    /// that file or fails; if the file was being changed while it was
+    /// opened that is not certain, and a job is refused it
+    /// ([`super::Vfs::pinned`]). `None` for a root mount. No I/O.
+    pub fn container(&self) -> Option<ContainerStamp> {
+        let st = self.inner.lock();
+        let (id, entry) = self.levels(&st).last()?;
+        let was = &entry.fingerprint;
+        Some(ContainerStamp {
+            path: id.parent()?.clone(),
+            size: was.size,
+            dev: was.dev,
+            ino: was.ino,
+            created: entry.created,
+            modified: was.modified,
+            changed: was
+                .changed
+                .filter(|t| *t != Timestamp::EPOCH && entry.settled && !was.drifts),
+        })
+    }
+
+    /// The entries of this mount and those around it, innermost first.
+    fn levels<'a>(&'a self, st: &'a State) -> impl Iterator<Item = (&'a MountId, &'a LiveEntry)> {
+        let entry = move |lease: &'a MountLease| {
+            let entry = lease.counted.then(|| st.entry(&lease.id, lease.serial))??;
+            Some((&lease.id, entry))
+        };
+        std::iter::successors(entry(self), move |(_, e)| entry(&e.parent))
+    }
+
+    /// New leases on the archives around this one, on the very mounts it
+    /// reads through, retired or not.
+    pub(super) fn around(&self) -> Vec<MountLease> {
+        let mut st = self.inner.lock();
+        let which: Vec<(MountId, u64)> = self
+            .levels(&st)
+            .skip(1)
+            .map(|(id, e)| (id.clone(), e.serial))
+            .collect();
+        which
+            .iter()
+            .filter_map(|(id, serial)| self.inner.lease_entry(&mut st, id, *serial, self.holder))
+            .collect()
+    }
+
+    /// For an archive on disk that is read in place: its file, kept open;
+    /// `None` where files have no numbers (remote drives), and for a copy.
+    ///
+    /// # Errors
+    /// Those of the open, and `NotFound` if the file is another by now.
+    pub(super) async fn hold_open(&self) -> Result<Option<Box<dyn crate::AsyncReadSeek>>> {
+        let (fs, path, was) = {
+            let st = self.inner.lock();
+            let Some((id, entry)) = self.levels(&st).next() else {
+                return Ok(None);
+            };
+            if entry.spill.is_some() || entry.fingerprint.ino.is_none() {
+                return Ok(None);
+            }
+            let path = id.parent().expect("a nested mount has a container");
+            (entry.parent.fs().clone(), path.clone(), entry.fingerprint)
+        };
+        match fs.open_regular_with_metadata(&path).await? {
+            Some((file, now)) if was.matches(&now) => Ok(Some(file)),
+            _ => Err(Box::new(
+                VfsError::new(ErrorKind::NotFound, "the archive was changed").with_path(path),
+            )),
+        }
+    }
+
+    /// The outermost archive on the way to this mount, itself included,
+    /// whose file did not hold still while it was opened.
+    pub(super) fn unsettled(&self) -> Option<(MountId, u64)> {
+        let st = self.inner.lock();
+        let moved = self.levels(&st).filter(|(_, e)| !e.settled).last();
+        moved.map(|(id, e)| (id.clone(), e.serial))
+    }
+
+    pub(super) fn is_of(&self, table: &MountTable) -> bool {
+        Arc::ptr_eq(&self.inner, &table.inner)
+    }
+
+    pub(super) fn is_same_mount(&self, other: &MountLease) -> bool {
+        self.counted == other.counted && self.serial == other.serial && self.id == other.id
+    }
+
+    /// Whether the file on disk that reads through this lease go to is the
+    /// one that was opened, whether or not the mount was retired. One
+    /// [`FileSystem::stat_fresh`], none if a copy of it is read, which was
+    /// compared when it was made ([`MountTable::spill_copy`]). What is inside it cannot
+    /// change: this lease holds the mounts around its own.
+    ///
+    /// # Errors
+    /// Those of the `stat`.
+    pub(super) async fn still_reads_what_was_opened(&self) -> Result<bool> {
+        let (fs, path, was) = {
+            let st = self.inner.lock();
+            if self.levels(&st).any(|(_, e)| e.spill.is_some()) {
+                return Ok(true);
+            }
+            let Some((id, entry)) = self.levels(&st).last() else {
+                return Ok(true);
+            };
+            let path = id.parent().expect("a nested mount has a container");
+            (entry.parent.fs().clone(), path.clone(), entry.fingerprint)
+        };
+        let _busy = self.inner.busy.begin(&self.id, Work::Check);
+        Ok(was.matches(&fs.stat_fresh(&path).await?))
     }
 
     /// The label this lease was taken with.

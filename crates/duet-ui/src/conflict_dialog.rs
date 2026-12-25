@@ -176,7 +176,9 @@ use duet_ops::{
 };
 use duet_types::VPath;
 use duet_vfs::{FileSystem, LocalFs};
-use duet_widgets::input::{Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline};
+use duet_widgets::input::{
+    Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline, focus_and_select,
+};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -187,6 +189,7 @@ use gpui::{
 use tokio::io::AsyncReadExt;
 
 use crate::file_table::{write_byte_count, write_date};
+use crate::rename_dialog::split_stem_extension;
 use crate::workspace::Workspace;
 
 /// One conflict awaiting a live answer -- the request half of
@@ -639,6 +642,11 @@ impl ConflictDialogState {
             let input = NameField::new(&default_name, "New name", window, cx);
             let subscription = cx.subscribe_in(input.state(), window, Self::on_rename_event);
             self._subscriptions.push(subscription);
+            // Typing replaces the name, up to its extension.
+            let (stem, _) = split_stem_extension(&default_name);
+            input.state().update(cx, |state, cx| {
+                focus_and_select(state, stem.chars().count(), window, cx);
+            });
             self.rename_input = Some(input);
         }
         self.renaming = true;

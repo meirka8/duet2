@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex};
 
 use duet_config::MaskHistory;
 use duet_search::NameMask;
-use duet_widgets::input::{Escape, Input, InputEvent, InputState, Position};
+use duet_widgets::input::{Escape, Input, InputEvent, InputState, Position, focus_and_select};
 use duet_widgets::layout::ClickOutside as _;
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
@@ -296,7 +296,7 @@ impl MaskDialogState {
         });
         let _subscriptions = vec![cx.subscribe_in(&input, window, Self::on_input_event)];
         input.update(cx, |state, cx| {
-            state.set_cursor_position(Position::new(0, u32::MAX), window, cx);
+            focus_and_select(state, usize::MAX, window, cx);
         });
         let listing = target
             .read_with(cx, |table, _| table.state().clone())
@@ -505,7 +505,11 @@ impl Render for MaskDialogState {
                             .text_color(tokens.color.cursor_fg)
                     })
                     .when(!current, |this| {
-                        this.hover(|style| style.bg(tokens.color.tab_active_bg))
+                        this.hover(|style| {
+                            style
+                                .bg(tokens.color.tab_active_bg)
+                                .text_color(tokens.color.panel_fg_active)
+                        })
                     })
                     .child(SharedString::from(mask.clone()))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -530,7 +534,11 @@ impl Render for MaskDialogState {
                     .px_1()
                     .rounded_sm()
                     .cursor_pointer()
-                    .hover(|style| style.bg(tokens.color.tab_active_bg))
+                    .hover(|style| {
+                        style
+                            .bg(tokens.color.tab_active_bg)
+                            .text_color(tokens.color.panel_fg_active)
+                    })
                     .when(self.include_dirs, |this| {
                         this.text_color(tokens.color.accent)
                     })

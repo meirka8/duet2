@@ -2001,8 +2001,8 @@ file. What that leaves:
 - **With `restore_selection_after_operation = false`** F8 asks after every
   finished copy that ended the marks, since it is then about another file.
 - **Only delete asks.** F5, F6, Shift+F6 and Ctrl+A open a dialog that names
-  the file in any case (F5 and F6 also say why it is this one); Ctrl+X takes
-  the file under the cursor without one.
+  the file in any case and says why it is this one; Ctrl+X takes the
+  file under the cursor and says so in its notice.
 - **A program that saves by writing a new file over the old one** (many
   editors do) makes another file of it: F8 on it asks once more and says that
   it was replaced, until the user moves the cursor or marks it again. Not
@@ -2012,7 +2012,15 @@ file. What that leaves:
   (`mv`) is another file, whatever its time says.
 - **After a restart** the file under a tab's cursor is known by its name
   only: one that was replaced while Duet was not running is not noticed.
-  The same for a folder returned to through the history.
+  (Alt+Left, Alt+Right, going up and a reopened tab do know the file: F8
+  asks if another one has its place, or if it is gone.)
+- **Back from search results or a branch view** the cursor is on the folder
+  the file was in, and F8 asks before it deletes the whole of it. The same
+  for an archive the tab was inside at the last start. Backspace out of an
+  archive or a folder leads onto it as ever, and F8 is about it.
+- **A folder returned to asks once more than needed** when the user's own
+  job took the file away meanwhile, and after marks were left behind there:
+  marks do not come back, so F8 would be about the file under the cursor.
 
 ## T-5.2.6: what the delete question does and does not notice
 
@@ -2050,12 +2058,31 @@ compared. The panel uses the same rule. What is left:
   compared by modification time and size.
 - On X11 a key held down while the window is without the keyboard for over a
   second counts as pressed anew when it comes back.
-- The check is made right before the job is queued. A file replaced after
-  that, while the job waits or runs, goes: the job's steps carry paths, not
-  files (`delete_dialog::Checked` is what they would need).
+- The check, for every command, is made right before the job is queued. A
+  file replaced after that, while the job waits or runs, goes: the job's
+  steps carry paths, not files (`delete_dialog::Checked` is what they would
+  need). There is no limit to that time for a job that waits in the queue
+  behind others, or for space on the drive. Comparing again in the executor
+  would close the gap.
+- A file that is written to all the time, on a drive without times of
+  creation, is refused as a replaced one by each paste of a cut (stop the
+  program first); the dialogs go on after the second Enter.
 - With `never` a full folder is deleted without a word, as it says; so is
   one that was empty in the panel and has been filled since.
-- F5, F6 and the other dialogs act on whatever has the name on Enter.
+- F6, Shift+F6 and Ctrl+A compare too, with the same rule, right before the
+  job is queued: for a replaced file nothing is done, the dialog stays open
+  and says so, and the next Enter (not within 300 ms) is for what is there
+  now. A copy goes on with the new file, since it takes nothing away, unless
+  its kind changed (a folder or a link in the file's place). What does not
+  compare: the symbolic and hard link commands, which take nothing away; a
+  paste of files that were copied; a paste of files that another program, or
+  another running Duet, cut; and "Re-run failed and skipped", which queues
+  the old job's steps again. A paste of files cut in Duet compares and moves
+  nothing if one was replaced: then none of them is cut any more. It does not
+  compare if something else was copied since and the cut was picked again
+  from a clipboard manager.
+- Reading the clipboard of another program has no time limit: while a
+  program that owns it does not answer, Ctrl+V waits for it.
 - Of a selected folder only the folder itself is compared, not its contents.
 - Spaces that are not the ordinary one (no-break, em, ideographic) are
   written out in the questions (`[U+00A0]`) but look like it in the panel;
@@ -2088,6 +2115,7 @@ left out.
 A name too long for its column keeps its extension and the end of its stem.
 In the Thumbnails view it does not yet. In the search dialog's list a long
 path is cut among its folders, and only then in its name.
+For a result in an archive the archive's name stays in sight beside it.
 A search dialog too low for its whole form shows one line in its place while
 the keyboard is in the results; Tab, Shift+Tab or a switch's key brings it back.
 Two such names can still look the same ("IMG_2025…_holid.jpeg"). While
@@ -2123,11 +2151,6 @@ selected and total bytes go before the free space does.
 - **Alt+Shift+Num + for "select all with same name" is Duet's own key.**
   TC 11 has no default key for the command. It is also in the row context
   menu and the command palette.
-- **The field opens with the last mask with the cursor at its end, not
-  with the text selected.** TC selects it so typing replaces it.
-  `gpui-component`'s input has no public way to select a range (the
-  same limit the rename dialog documents); Ctrl+A in the field selects
-  all.
 - **A mask ending in `/` does not select directories.** TC's Num +
   takes `name\` to mean a directory; here directories are included with
   the dialog's Alt+D switch (or Shift+Num +) instead, and `name/` matches
@@ -2211,10 +2234,18 @@ selected and total bytes go before the free space does.
 - **A mount cannot be cancelled.** Esc while a row says "Mounting…" closes
   the menu and the panel does not move, but udisks finishes the mount (and
   polkit's prompt stays up) regardless; a failure is still reported.
+- **Esc cannot end a system call.** A dialog closes at once and its job is
+  not started, but planning that hangs on a dead drive keeps one of the
+  core runtime's threads (at most 8) until the call returns, if ever.
+  Quitting then closes the window, but the process stays until the drive
+  answers. The job is given up: nothing starts when it does.
 - **The operation-queue check is Duet's own queued jobs only, and by
   path.** An unfinished copy, move or delete in the queue with a step under
   the drive's mount points blocks unmount and eject. Not seen: a job still
-  being planned in its dialog (it is not in the queue until planning ends),
+  being planned in its dialog (it is not in the queue until planning ends;
+  the dialog says "Preparing the copy…" when that takes a while, and Esc
+  gives it up: it never gets into the queue, or, if it was handed over in
+  that very moment, it is stopped and a message says that Esc came too late),
   a job started while polkit's prompt for the unmount is up, a job that
   reaches the drive through a symlink, and steps on a nested mount (inside
   an archive) -- to revisit when pack/unpack lands. The executor's own
@@ -2296,8 +2327,10 @@ size, modification time, ctime, device and inode are the same.
   without looking at it a rewrite that puts the old modification time back
   would go unnoticed and members would return the wrong bytes. The error
   is `Retryable` ("the archive changed since it was opened"); opening the
-  archive again reads its index anew. A job reading from the archive at
-  that moment fails for the members it has not opened yet.
+  archive again reads its index anew. A job that is pinned to the archive
+  (`Vfs::pin`, T-6.1.10) gets a final error instead, for the members it is
+  reading and all that follow; started again, it reads the archive as it is
+  then, also if a panel still shows the old one.
 - **A rewrite in place at the same size within one tick of the
   filesystem's timestamp clock goes unnoticed** (a few milliseconds; a
   second or two on filesystems with coarse timestamps). So does one that
@@ -2307,14 +2340,37 @@ size, modification time, ctime, device and inode are the same.
   again after: a `chmod` in a tight loop, `cp -a` still setting extended
   attributes, or two archives exchanged in a loop, at both of those moments,
   makes it look so for as long as the archive stays open.)
-- **A folder on the way to the archive, or a symlink it was opened through,
-  that is swapped for another and back while a member is being opened goes
-  unnoticed**, and the member's bytes
-  then come from the other archive. The file is compared before and after
-  each open, which catches the archive itself being replaced or swapped
-  there and back, but both looks go by the path, and moving a folder or
-  a symlink does not touch the ctime of the file it leads to. Closing this needs handles that
-  can say which file they are of, a change to `AsyncReadSeek`.
+- **On a remote drive, a folder on the way to the archive that is swapped
+  for another and back while a member is being opened goes unnoticed**, and
+  the member's bytes then come from the other archive: only the path can be
+  looked at there, before and after the open. On local drives the opened
+  file itself is compared (T-6.1.10).
+- **On FAT a rewrite in place that puts the modification time back goes
+  unnoticed**, by a job at a member's end too: FAT keeps one time for both,
+  so nothing tells the old version from the new (exFAT is the same once the
+  drive was mounted again, and so is sshfs). A job that is resumed compares
+  each member's size and time there (`ContainerStamp::compare`).
+- **Writes through a memory mapping made before the archive was opened can go
+  unnoticed**: the kernel moves the times when a page is written to for the
+  first time, not for each write after that. A job can then copy a member
+  that is part old and part new. Few programs change archives that way.
+- **On NFS and SMB another computer's rewrite may be seen late.** A job asks
+  the server anew at each member's end (`FileSystem::stat_fresh`), but what
+  the server says of a file somebody is still writing can be some seconds
+  old, and a panel's check goes by what this computer remembers. (From the
+  documentation of the kernel; not tried with a server.)
+- **An archive that is written to while it is opened from a copy** (remote
+  drives, an archive inside a compressed one) fails to open: "open it again
+  once nothing writes to it". A remote file that shows another modification
+  time at every look can be browsed, but no job reads from it; it has to be
+  copied to this computer first.
+- **A drive cannot be ejected while a job copies out of an archive on it**,
+  also while the job is paused: it keeps the archive open. (From the step on
+  in which F5 copies out of archives, T-6.1.10.)
+- **A member that is being read in a panel or the viewer when its archive is
+  rewritten in place can show bytes of both versions**, unless the format's
+  own checksum notices. A job looks at the archive again at each member's
+  end (`Vfs::pinned`) and fails instead.
 - **The table of contents of a very large archive is not kept once it is
   closed**, so entering it again reads it again. Closed archives' indexes
   share 256 MiB (`MountTableConfig::index_cache_bytes`, by estimate), which
@@ -2460,9 +2516,7 @@ the same day.
   name"). On such filesystems this can leave real files unlisted.
 - **Folders with non-UTF-8 names are not listed.** `VPath` carries text,
   so no path can be built to them yet; they are counted in the footer
-  ("N folders not listed: their names are not valid UTF-8"). The check is
-  for U+FFFD in the decoded name, so a folder whose real name contains
-  U+FFFD (valid UTF-8) is skipped the same way. A *file* with
+  ("N folders not listed: their names are not valid UTF-8"). A *file* with
   such a name is listed under its lossily decoded name, as in any panel, and
   every command on it is refused with a notice (copying its name as text is
   not); so is one on marks that include such a file. What is *inside* a

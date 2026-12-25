@@ -118,7 +118,7 @@
 //! that already has enough worker threads to tolerate it, because the real
 //! off-thread dispatch is the shell layer running the *whole task* off the
 //! GPUI thread in the first place, not per-syscall isolation. Every sibling
-//! dialog's `spawn_delete_job`/`spawn_plan_and_enqueue` already does exactly
+//! dialog's `spawn_delete_job`/`start_job` already does exactly
 //! this for `Journal::open`'s own synchronous file creation.
 //!
 //! The GPUI-side continuation, though, is `window.spawn` (an
@@ -213,7 +213,7 @@ pub(crate) struct RecoveryDialogState {
     /// guards against a double-Enter/double-`D` re-entering
     /// [`Self::resume_selected`]/[`Self::discard_selected`] while a
     /// previous one is still running, same reasoning as every sibling
-    /// dialog's own `planning_in_progress`/`rerun_in_progress` guard.
+    /// dialog's own `planning` guard.
     busy: bool,
     focus_handle: FocusHandle,
     workspace: WeakEntity<Workspace>,
@@ -604,7 +604,7 @@ fn path_str(p: &VPath) -> &str {
 }
 
 impl Render for RecoveryDialogState {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
         let title = format!(
             "{} interrupted operation{} \u{2014} review",
@@ -649,7 +649,7 @@ impl Render for RecoveryDialogState {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .max_h(px(320.))
+                    .max_h(crate::workspace::list_height(window, 320., 110.))
                     .overflow_y_scroll()
                     .children(rows),
             )
@@ -705,21 +705,22 @@ fn render_report_row(
         .gap_px()
         .px_2()
         .py_1()
-        .when(selected, |this| this.bg(tokens.color.selection_bg))
+        .when(selected, |this| {
+            this.bg(tokens.color.selection_bg)
+                .text_color(tokens.color.selection_fg)
+        })
         .child(
             div()
                 .text_size(px(12.))
                 .min_w(px(0.))
                 .child(report_summary(report)),
         )
-        .when(inspecting, |this| {
-            this.child(render_inspect_detail(report, tokens))
-        })
+        .when(inspecting, |this| this.child(render_inspect_detail(report)))
 }
 
 /// The cursor row's expanded detail: "`N` of `M` steps remaining", plus one
-/// line per still-dangling step.
-fn render_inspect_detail(report: &RecoveryReport, tokens: &TokenPalette) -> impl IntoElement {
+/// line per still-dangling step. In the colour of the row's text.
+fn render_inspect_detail(report: &RecoveryReport) -> impl IntoElement {
     let step_lines: Vec<_> = report
         .incomplete_steps
         .iter()
@@ -728,7 +729,6 @@ fn render_inspect_detail(report: &RecoveryReport, tokens: &TokenPalette) -> impl
             div()
                 .text_size(px(11.))
                 .min_w(px(0.))
-                .text_color(tokens.color.statusbar_fg)
                 .child(format!("step {ix}: {}", describe_incomplete_step(step)))
         })
         .collect();
@@ -738,16 +738,11 @@ fn render_inspect_detail(report: &RecoveryReport, tokens: &TokenPalette) -> impl
         .flex_col()
         .gap_px()
         .pl_2()
-        .child(
-            div()
-                .text_size(px(11.))
-                .text_color(tokens.color.statusbar_fg)
-                .child(format!(
-                    "{} of {} steps remaining",
-                    report.remaining_steps().len(),
-                    report.plan.steps.len()
-                )),
-        )
+        .child(div().text_size(px(11.)).child(format!(
+            "{} of {} steps remaining",
+            report.remaining_steps().len(),
+            report.plan.steps.len()
+        )))
         .children(step_lines)
 }
 

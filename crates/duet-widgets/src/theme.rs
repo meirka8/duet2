@@ -136,6 +136,22 @@ struct HoverSuppression {
 
 impl Global for HoverSuppression {}
 
+/// The background of a row under the mouse: `tab_active_bg`, in a light theme
+/// half way to the panel's own. Marked rows (`selection_bg`) are darker than
+/// the panel there too, and would look nearly the same.
+fn row_hover(color: &ColorTokens) -> Hsla {
+    let (hover, panel) = (color.tab_active_bg.to_rgb(), color.panel_bg_active.to_rgb());
+    if color.panel_bg_active.l < 0.5 {
+        return color.tab_active_bg;
+    }
+    Hsla::from(Rgba {
+        r: (hover.r + panel.r) / 2.,
+        g: (hover.g + panel.g) / 2.,
+        b: (hover.b + panel.b) / 2.,
+        a: hover.a,
+    })
+}
+
 /// Fully transparent -- what [`suppress_row_hover`] swaps `table_hover`
 /// to. Alpha `0.0` paints nothing no matter what `h`/`s`/`l` are, which is
 /// what makes this work as a *global* override: a single flat color can't
@@ -320,7 +336,8 @@ fn built_in_light_hex() -> (
         ("cursor_fg", "#eff1f5"),
         ("cursor_inactive", "#1a52c4"),
         ("selection_bg", "#bcc0cc"),
-        ("selection_fg", "#4c4f69"),
+        // Latte's text (#4c4f69) darker: that is 4.4:1 on `selection_bg`.
+        ("selection_fg", "#3c3f57"),
         ("header_bg", "#e6e9ef"),
         // Latte's subtext1 rather than subtext0 (#6c6f85, 4.1:1), for AA.
         ("header_fg", "#5c5f77"),
@@ -592,9 +609,10 @@ impl TokenPalette {
             // (a first attempt using `info`, a light "sky" cyan, made
             // hovering any *ordinary* row -- by far the common case --
             // show `panel_fg_active`'s light text on a light background,
-            // "almost indistinguishable" per UAT). `tab_active_bg` is this
+            // "almost indistinguishable" per UAT). See [`row_hover`]:
+            // `tab_active_bg` is this
             // palette's own "elevated/currently-relevant surface" role.
-            theme.table_hover = self.color.tab_active_bg;
+            theme.table_hover = row_hover(&self.color);
             // The column headers. The upstream dark theme has them at 2.3:1.
             theme.table_head = self.color.header_bg;
             theme.table_head_foreground = self.color.header_fg;
@@ -607,7 +625,7 @@ impl TokenPalette {
         // if suppression was already active, so a theme hot-reload
         // (T-4.1.5) mid-suppression doesn't make hover flash visible
         // again for one frame.
-        let real_table_hover = self.color.tab_active_bg;
+        let real_table_hover = row_hover(&self.color);
         if cx.has_global::<HoverSuppression>() {
             let suppressed = cx.global::<HoverSuppression>().suppressed;
             cx.global_mut::<HoverSuppression>().real_table_hover = real_table_hover;
@@ -760,7 +778,7 @@ mod tests {
     /// indicator, so WCAG 2.2 SC 1.4.11 asks for 3:1 against whatever it
     /// can sit on: either panel background (the active panel loses focus
     /// without repainting first), a selected row, and a hovered row
-    /// (`table_hover` is `tab_active_bg`, see `install`).
+    /// (see `row_hover`).
     #[test]
     fn inactive_cursor_frame_is_visible_in_both_built_in_themes() {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
@@ -769,7 +787,7 @@ mod tests {
                 ("panel_bg_active", color.panel_bg_active),
                 ("panel_bg_inactive", color.panel_bg_inactive),
                 ("selection_bg", color.selection_bg),
-                ("tab_active_bg (row hover)", color.tab_active_bg),
+                ("a hovered row", row_hover(&color)),
             ] {
                 let ratio = contrast(color.cursor_inactive, bg);
                 assert!(
@@ -806,7 +824,7 @@ mod tests {
     }
 
     /// Text pairs the panels and the drive menu (T-6.1.14) draw: WCAG AA
-    /// (4.5:1) in both built-in themes, and a control outline in
+    /// (4.5:1) in both built-in themes, under the mouse too, and a control outline in
     /// `panel_fg_inactive` at 3:1 (SC 1.4.11).
     #[test]
     fn header_cursor_and_secondary_text_reach_aa_in_both_built_in_themes() {
@@ -814,7 +832,14 @@ mod tests {
             let color = TokenPalette::built_in(mode).color;
             for (what, fg, bg) in [
                 ("header_fg on header_bg", color.header_fg, color.header_bg),
+                // The rows of the cursor and marked ones keep their fill
+                // under the mouse, and their small text has the same colour.
                 ("cursor_fg on cursor_bg", color.cursor_fg, color.cursor_bg),
+                (
+                    "selection_fg on selection_bg",
+                    color.selection_fg,
+                    color.selection_bg,
+                ),
                 (
                     "accent on panel_bg_active",
                     color.accent,
@@ -832,14 +857,25 @@ mod tests {
                     color.panel_bg_active,
                 ),
                 (
-                    "panel_fg_active on tab_active_bg (row hover)",
+                    "panel_fg_active on tab_active_bg (hover: switches, path)",
                     color.panel_fg_active,
                     color.tab_active_bg,
+                ),
+                (
+                    "panel_fg_active on a hovered row",
+                    color.panel_fg_active,
+                    row_hover(&color),
                 ),
             ] {
                 let ratio = contrast(fg, bg);
                 assert!(ratio >= 4.5, "{mode:?}: {what} is {ratio:.2}:1");
             }
+            // Not to be taken for each other.
+            let ratio = contrast(row_hover(&color), color.selection_bg);
+            assert!(
+                ratio >= 1.3,
+                "{mode:?}: hovered and marked are {ratio:.2}:1"
+            );
         }
     }
 
@@ -984,7 +1020,7 @@ mod tests {
             // T-4.1.5's hot reload: a different theme installs while
             // suppression is still active.
             let light = TokenPalette::built_in(ThemeMode::Light);
-            let light_hover = light.color.tab_active_bg;
+            let light_hover = row_hover(&light.color);
             light.install(cx);
 
             assert!(

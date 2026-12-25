@@ -116,7 +116,7 @@ use std::time::{Duration, Instant};
 
 use duet_index::{DirectoryModel, SortOptions};
 use duet_search::{
-    ContentEncodings, ContentSpec, KindFilter, SearchEvent, SearchHandle, SearchHit,
+    ContentEncodings, ContentSpec, KindFilter, Place, SearchEvent, SearchHandle, SearchHit,
     SearchProgress, SearchSink, SearchSpec, SkippedArchive, parse_roots, parse_size, parse_time,
     relative_name,
 };
@@ -124,18 +124,21 @@ use duet_types::{EntryKind, ErrorKind, VPath};
 use duet_vfs::mount::{CacheDirProblem, CacheDirRefused};
 use duet_widgets::compat::cut_with_ellipsis;
 use duet_widgets::cut;
-use duet_widgets::input::{Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline};
+use duet_widgets::input::{
+    Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline, focus_and_select,
+};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Render,
     ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    UniformListScrollHandle, WeakEntity, Window, actions, div, px, uniform_list,
+    UniformListScrollHandle, WeakEntity, Window, actions, div, point, px, uniform_list,
 };
 
 use crate::archives::{Archives, OpenError, OpenTicket, archive_trouble};
 use crate::dialog_job::focus_at_end;
+use crate::entry_key::listed_name;
 use crate::file_table::{fed_model, write_date, write_size};
 use crate::location::{PanelLocation, escape_for_display};
 use crate::viewer::ViewPlace;
@@ -613,9 +616,9 @@ pub(crate) struct SearchDialogState {
     folded: bool,
     /// The field to focus at the next render, as it unfolds the form.
     pending_field: Option<usize>,
-    /// The window's height the last time, and the least one that has room
+    /// The window's size the last time, and the least height that has room
     /// for the whole form, as far as is known.
-    window_height: Pixels,
+    window_size: gpui::Size<Pixels>,
     whole_from: Pixels,
     scroll: UniformListScrollHandle,
     phase: Phase,
@@ -681,9 +684,9 @@ impl SearchDialogState {
             .iter()
             .map(|input| cx.subscribe_in(input.state(), window, Self::on_input_event))
             .collect();
-        inputs[0]
-            .state()
-            .update(cx, |state, cx| focus_at_end(state, window, cx));
+        inputs[0].state().update(cx, |state, cx| {
+            focus_and_select(state, usize::MAX, window, cx)
+        });
         Self {
             inputs,
             options: memory.options,
@@ -710,7 +713,7 @@ impl SearchDialogState {
             may_fold: false,
             folded: false,
             pending_field: None,
-            window_height: Pixels::ZERO,
+            window_size: gpui::Size::default(),
             whole_from: Pixels::ZERO,
             scroll: UniformListScrollHandle::new(),
             phase: Phase::Idle,
@@ -1120,11 +1123,20 @@ impl SearchDialogState {
         }
         match &found {
             PanelLocation::Local(path) if path.to_str().is_none() => {
-                let name = escape_for_display(&name);
-                let message = format!(
-                    "The name of \u{201c}{name}\u{201d} is not valid text (UTF-8), so Duet \
-                     can\u{2019}t view it."
-                );
+                let message = match folder.up_to_valid() {
+                    Some((_, broken)) => {
+                        let folder = escape_for_display(listed_name(&broken));
+                        format!(
+                            "The name of the folder \u{201c}{folder}\u{201d} is not valid text \
+                             (UTF-8), so Duet can\u{2019}t view what is in it."
+                        )
+                    }
+                    None => format!(
+                        "The name of \u{201c}{}\u{201d} is not valid text (UTF-8), so Duet \
+                         can\u{2019}t view it.",
+                        escape_for_display(&name)
+                    ),
+                };
                 self.say(message, cx);
             }
             PanelLocation::Local(_) => {
@@ -1396,26 +1408,46 @@ impl SearchDialogState {
     }
 
     /// Decides whether the form is folded in the frame now drawn.
-    fn fold_or_unfold(&mut self, window: &Window, cx: &App) {
-        if !self.folded {
+    fn fold_or_unfold(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let size = window.viewport_size();
+        if self.folded {
+            // There may be fewer lines in a wider form: it is measured anew.
+            if size.width >= self.window_size.width + px(1.) {
+                self.whole_from = Pixels::ZERO;
+            }
+        } else {
             // How much of the form the last frame had no room for.
             let missing = self.form_scroll.max_offset().height;
             self.whole_from = if missing < px(1.) {
                 Pixels::ZERO
             } else {
-                self.window_height + missing
+                self.window_size.height + missing
             };
         }
-        self.window_height = window.viewport_size().height;
-        if matches!(self.current_stop(window, cx), Some(Stop::Field(_))) {
+        let is_resized = std::mem::replace(&mut self.window_size, size) != size;
+        if let Some(Stop::Field(ix)) = self.current_stop(window, cx) {
             self.may_fold = false;
+            if is_resized {
+                self.scroll_to_field(ix);
+            }
         }
         let has_rows = if self.lists_skipped {
             !self.skipped.is_empty()
         } else {
             !self.results.is_empty()
         };
-        self.folded = self.may_fold && has_rows && self.window_height < self.whole_from;
+        let folds = self.may_fold && has_rows;
+        self.folded = folds && size.height < self.whole_from;
+        if folds && !self.folded {
+            // Whether it had the room is known once it is drawn. Not to be
+            // left to the next event: that may be the first click of a double
+            // click, and the rows would move before the second.
+            cx.defer_in(window, |this, _, cx| {
+                if !this.folded && this.form_scroll.max_offset().height >= px(1.) {
+                    cx.notify();
+                }
+            });
+        }
     }
 
     #[cfg(test)]
@@ -1437,15 +1469,7 @@ impl SearchDialogState {
             };
         }
         let p = &self.progress;
-        let mut found = match self.results.len() {
-            n if p.more => format!("the first {} found", group_digits(n as u64)),
-            1 => "1 found".to_string(),
-            n => format!("{} found", group_digits(n as u64)),
-        };
-        if self.in_archives > 0 {
-            let inside = group_digits(self.in_archives as u64);
-            found.push_str(&format!(" ({inside} in archives)"));
-        }
+        let found = self.found_text();
         let mut scanned = format!(
             "{} folders, {} entries",
             group_digits(p.dirs),
@@ -1463,11 +1487,7 @@ impl SearchDialogState {
         } else {
             String::new()
         };
-        let errors = match p.errors {
-            0 => String::new(),
-            1 => " \u{b7} 1 error".to_string(),
-            n => format!(" \u{b7} {n} errors"),
-        };
+        let errors = self.errors_text();
         match self.phase {
             Phase::Idle => "Enter starts the search.".to_string(),
             Phase::Running => {
@@ -1490,6 +1510,41 @@ impl SearchDialogState {
                 )
             }
         }
+    }
+
+    fn found_text(&self) -> String {
+        let mut found = match self.results.len() {
+            n if self.progress.more => format!("the first {} found", group_digits(n as u64)),
+            1 => "1 found".to_string(),
+            n => format!("{} found", group_digits(n as u64)),
+        };
+        if self.in_archives > 0 {
+            let inside = group_digits(self.in_archives as u64);
+            found.push_str(&format!(" ({inside} in archives)"));
+        }
+        found
+    }
+
+    fn errors_text(&self) -> String {
+        match self.progress.errors {
+            0 => String::new(),
+            1 => " \u{b7} 1 error".to_string(),
+            n => format!(" \u{b7} {n} errors"),
+        }
+    }
+
+    /// [`Self::status_text`], and shorter forms of it for where there is no
+    /// room.
+    fn status_forms(&self) -> Vec<String> {
+        let mut forms = vec![self.status_text()];
+        if let Phase::Done { elapsed, cancelled } = self.phase {
+            let verb = if cancelled { "Stopped" } else { "Done" };
+            let (found, errors) = (self.found_text(), self.errors_text());
+            let seconds = elapsed.as_secs_f64();
+            forms.push(format!("{verb}: {found} in {seconds:.1} s{errors}"));
+            forms.push(format!("{verb}: {found}{errors}"));
+        }
+        forms
     }
 
     /// The word on archives that were not searched; `None` if there are none.
@@ -1553,6 +1608,7 @@ impl SearchDialogState {
             })
             .when(is_cursor && !list_focused, |row| {
                 row.bg(tokens.color.selection_bg)
+                    .text_color(tokens.color.selection_fg)
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if this.lists_skipped {
@@ -1581,7 +1637,7 @@ impl SearchDialogState {
         let name = escape_for_display(&name).into_owned();
         let room = (list_width - px(2. * ROW_PADDING + COLUMN_GAP)) / 2.;
         self.blank_row(ix, ix == self.skipped_cursor, cx)
-            .child(path_cell(name, room, window))
+            .child(path_cell(name, 0, room, window))
             .child(cut_with_ellipsis(div().flex_1().min_w_0()).child(skipped_text(archive)))
             .into_any_element()
     }
@@ -1604,6 +1660,19 @@ impl SearchDialogState {
         if hit.metadata.kind == EntryKind::Directory {
             name.push('/');
         }
+        // How much of it is the archive: as much as the archive's own path.
+        let archive = match &hit.place {
+            Place::Archive { file, .. } => {
+                let file = relative_name(&self.results_root, file);
+                let len = escape_for_display(&file).len();
+                if name[..].as_bytes().get(len) == Some(&b'/') {
+                    len + 1
+                } else {
+                    0
+                }
+            }
+            Place::Disk(_) => 0,
+        };
         let mut size = String::new();
         write_size(&mut size, hit.metadata.kind, hit.metadata.size);
         let mut date = String::new();
@@ -1614,7 +1683,7 @@ impl SearchDialogState {
             room -= px(ARCHIVE_COLUMN + COLUMN_GAP);
         }
         self.blank_row(ix, ix == self.cursor, cx)
-            .child(path_cell(name, room, window))
+            .child(path_cell(name, archive, room, window))
             // In words, not in colour. A column of its own once there is one.
             .when(self.in_archives > 0, |row| {
                 row.child(
@@ -1648,12 +1717,14 @@ impl SearchDialogState {
     }
 }
 
-/// A row's cell of `room` px for `path`, whose name stays in sight. To be
-/// made where the row's font is set.
-fn path_cell(path: String, room: Pixels, window: &Window) -> gpui::Div {
+/// A row's cell of `room` px for `path`, whose name stays in sight, and that
+/// of the archive in its first `archive` bytes. To be made where the row's
+/// font is set.
+fn path_cell(path: String, archive: usize, room: Pixels, window: &Window) -> gpui::Div {
     let path = SharedString::from(path);
     let font = window.text_style().font();
-    let path = cut::fit_path(&path, room, &font, ROW_TEXT_SIZE, window).unwrap_or(path);
+    let cut = cut::fit_path(&path, archive, room, &font, ROW_TEXT_SIZE, window);
+    let path = cut.unwrap_or(path);
     let shown = path.clone();
     // Not `cut_with_ellipsis`: it adds up the characters without their
     // kerning, and would cut a text that just fits a second time.
@@ -1683,6 +1754,62 @@ fn whole_rows(list: gpui::Stateful<gpui::Div>) -> impl IntoElement {
     .w_full()
     .flex_1()
     .min_h(px(ROW_HEIGHT * MIN_RESULT_ROWS + 2.))
+}
+
+/// The parts of `area` with lines of `children` at its top and its bottom
+/// that are only partly in it.
+fn half_seen(
+    area: Bounds<Pixels>,
+    children: impl Iterator<Item = Bounds<Pixels>>,
+) -> impl Iterator<Item = Bounds<Pixels>> {
+    let (mut top, mut bottom) = (area.top(), area.bottom());
+    // (Whole pixels are not always quite that.)
+    let some = px(0.5);
+    for child in children.filter(|child| child.size.height <= area.size.height) {
+        if child.top() < area.top() - some {
+            top = top.max(child.bottom());
+        } else if child.bottom() > area.bottom() + some {
+            bottom = bottom.min(child.top());
+        }
+    }
+    let part = |from, to| Bounds::from_corners(area.origin + point(px(0.), from), to);
+    let above = part(Pixels::ZERO, point(area.right(), top));
+    let below = part(bottom - area.top(), area.bottom_right());
+    [above, below]
+        .into_iter()
+        .filter(|part| part.size.height > Pixels::ZERO)
+}
+
+/// One line: the first of `forms` there is room for, or the last with an
+/// ellipsis.
+fn first_that_fits(forms: Vec<String>) -> gpui::Div {
+    let line = gpui::canvas(
+        move |bounds, window, cx| {
+            let style = window.text_style();
+            let size = style.font_size.to_pixels(window.rem_size());
+            let (font, room) = (style.font(), bounds.size.width);
+            let mut forms = forms.into_iter().map(SharedString::from).peekable();
+            let text = loop {
+                let text = forms.next().unwrap_or_default();
+                if forms.peek().is_none() || cut::width(&text, &font, size, window) <= room {
+                    break text;
+                }
+            };
+            let shown = text.clone();
+            let mut line = cut_with_ellipsis(div().w(room))
+                .debug_selector(move || format!("search-status-{shown}"))
+                .child(text)
+                .into_any_element();
+            line.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+            line
+        },
+        |_, mut line, window, cx| line.paint(window, cx),
+    );
+    div()
+        .relative()
+        // As high as a line.
+        .child("\u{a0}")
+        .child(line.absolute().top_0().left_0().size_full())
 }
 
 /// Beside `area`, how much of it is in sight and where: the bar and the part
@@ -1750,7 +1877,11 @@ fn switch(
         .px_1()
         .rounded_sm()
         .cursor_pointer()
-        .hover(|style| style.bg(tokens.color.tab_active_bg))
+        .hover(|style| {
+            style
+                .bg(tokens.color.tab_active_bg)
+                .text_color(tokens.color.panel_fg_active)
+        })
         .when(on, |this| this.text_color(tokens.color.accent))
         .child(SharedString::from(format!("{label}: {value} ({key})")))
 }
@@ -2223,13 +2354,21 @@ impl Render for SearchDialogState {
                     .child(small_field("before", &self.inputs[6], 150.))
                     .child(levels),
             )
-            // Where only a part of the form is in sight, which one.
+            // Where only a part of the form is in sight, which one; and no
+            // field in part.
             .child({
                 let form = self.form_scroll.clone();
                 let (track, thumb) = (tokens.color.scrollbar_track, muted);
+                let background = tokens.color.panel_bg_active;
                 gpui::canvas(
                     |_, _, _| {},
                     move |_, _, window, _| {
+                        let children = (0..form.children_count())
+                            .filter_map(|ix| form.bounds_for_item(ix))
+                            .map(|child| child + form.offset());
+                        for part in half_seen(form.bounds(), children) {
+                            window.paint_quad(gpui::fill(part, background));
+                        }
                         let mark =
                             scroll_mark(form.bounds(), form.offset().y, form.max_offset().height);
                         if let Some((bar, marked)) = mark {
@@ -2285,9 +2424,10 @@ impl Render for SearchDialogState {
                     .gap_3()
                     .text_size(px(11.))
                     .child(
-                        cut_with_ellipsis(div().flex_1().min_w_0())
-                            .text_color(status_color)
-                            .child(SharedString::from(self.status_text())),
+                        first_that_fits(self.status_forms())
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(status_color),
                     )
                     .when_some(self.skipped_line(), |this, line| {
                         this.child(
@@ -2394,6 +2534,32 @@ mod tests {
             roots: roots.into(),
             ..SearchFields::default()
         }
+    }
+
+    #[test]
+    fn a_line_partly_in_sight_is_covered() {
+        let at = |top: f32, height: f32| {
+            Bounds::new(point(px(10.), px(top)), gpui::size(px(50.), px(height)))
+        };
+        let area = Bounds::new(point(px(10.), px(100.)), gpui::size(px(200.), px(100.)));
+        let covered = |children: &[Bounds<Pixels>]| -> Vec<(f32, f32)> {
+            half_seen(area, children.iter().copied())
+                .map(|part| {
+                    assert_eq!((part.left(), part.right()), (area.left(), area.right()));
+                    (part.top().into(), part.bottom().into())
+                })
+                .collect()
+        };
+        assert_eq!(covered(&[at(100., 40.), at(160., 40.)]), []);
+        // Out of sight altogether, or about to be.
+        assert_eq!(covered(&[at(40., 50.), at(200., 40.), at(160.2, 40.)]), []);
+        assert_eq!(covered(&[at(100., 40.), at(180., 30.)]), [(180., 200.)]);
+        assert_eq!(
+            covered(&[at(80., 30.), at(115., 40.), at(170., 32.), at(175., 30.)]),
+            [(100., 110.), (170., 200.)]
+        );
+        // Nothing else would be left.
+        assert_eq!(covered(&[at(90., 120.)]), []);
     }
 
     #[test]

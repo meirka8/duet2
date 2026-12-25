@@ -2497,7 +2497,7 @@ pub async fn execute(
                 step_index: 0,
                 path: None,
                 kind: e.kind(),
-                message: format!("failed to journal JobStarted: {e}"),
+                message: format!("couldn't write the job's record: {e}"),
             }],
             started_at: Some(started_at),
             finished_at: Some(finished_at),
@@ -2705,7 +2705,7 @@ pub async fn execute(
                             step_index,
                             path: step_primary_path(step),
                             kind: e.kind(),
-                            message: format!("failed to journal Intent: {e}"),
+                            message: format!("couldn't write the job's record: {e}"),
                         }),
                     );
                 }
@@ -2798,7 +2798,7 @@ pub async fn execute(
             step_index: plan.steps.len() as u32,
             path: None,
             kind: e.kind(),
-            message: format!("failed to journal JobFinished: {e}"),
+            message: format!("couldn't write the job's record: {e}"),
         });
     }
     let _ = ctx.events.send(JobEvent::Finished {
@@ -2896,7 +2896,7 @@ async fn run_batch(
                         step_index,
                         path: step_primary_path(step),
                         kind: e.kind(),
-                        message: format!("failed to journal Intent: {e}"),
+                        message: format!("couldn't write the job's record: {e}"),
                     }),
                 );
             }
@@ -3091,7 +3091,7 @@ async fn run_step_with_retry(
                         step_index,
                         path: step_primary_path(step),
                         kind: e.kind(),
-                        message: format!("failed to journal Completion: {e}"),
+                        message: format!("couldn't write the job's record: {e}"),
                     }));
                 }
             }
@@ -3125,7 +3125,7 @@ async fn run_step_with_retry(
                         step_index,
                         path: step_primary_path(step),
                         kind: e.kind(),
-                        message: format!("failed to journal Intent: {e}"),
+                        message: format!("couldn't write the job's record: {e}"),
                     }));
                 }
                 intent_durable = true;
@@ -3269,7 +3269,7 @@ async fn run_step_with_retry(
                 step_index,
                 path: step_primary_path(step),
                 kind: e.kind(),
-                message: format!("failed to journal Completion: {e}"),
+                message: format!("couldn't write the job's record: {e}"),
             }));
         }
         match &outcome {
@@ -3548,8 +3548,7 @@ async fn retry_backoff(ctx: &ExecutorContext, attempt: u32) -> ControlState {
 fn permission_hint(kind: ErrorKind, message: &str) -> String {
     if kind == ErrorKind::Permission {
         format!(
-            "{message} (permission denied -- retrying elevated isn't available yet; \
-             tracked as T-9.1.13)"
+            "{message} (this needs other permissions; Duet can't ask for administrator rights yet)"
         )
     } else {
         message.to_string()
@@ -7223,7 +7222,7 @@ mod tests {
         assert_eq!(report.errors.len(), 1);
         assert_eq!(report.errors[0].kind, ErrorKind::Permission);
         assert!(
-            report.errors[0].message.contains("T-9.1.13"),
+            report.errors[0].message.contains("administrator rights"),
             "message should hint that elevation isn't available yet: {:?}",
             report.errors[0].message
         );
@@ -7544,7 +7543,7 @@ mod tests {
             None,
         )
         .await;
-        assert!(report.errors[0].message.contains("JobStarted"));
+        assert!(report.errors[0].message.contains("the job's record"));
         let mut events = Vec::new();
         while let Some(event) = rx.recv().await {
             events.push(event);

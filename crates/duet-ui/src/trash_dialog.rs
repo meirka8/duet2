@@ -253,7 +253,7 @@ pub(crate) struct TrashDialogState {
     /// `true` while a restore/purge batch is running -- guards against a
     /// double-Enter/double-`D`/double-`E` re-entering [`Self::run_jobs`]
     /// while a previous one is still in flight, same reasoning as every
-    /// sibling dialog's own `planning_in_progress`/`busy` guard.
+    /// sibling dialog's own `planning`/`busy` guard.
     busy: bool,
     /// See the module doc comment's "confirmation gate" section.
     confirm_armed: Option<(ConfirmKind, Instant)>,
@@ -714,7 +714,7 @@ fn trash_dialog_hint(
 }
 
 impl Render for TrashDialogState {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
         let title = trash_dialog_title(
             self.loading,
@@ -776,7 +776,7 @@ impl Render for TrashDialogState {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .max_h(px(360.))
+                    .max_h(crate::workspace::list_height(window, 360., 110.))
                     .overflow_y_scroll()
                     .children(reading)
                     .children(rows),
@@ -847,6 +847,10 @@ fn render_entry_row(
         .unwrap_or(0);
     write_date(&mut date, secs);
     let marker = if marked { "[x]" } else { "[ ]" };
+    let small_fg = match selected {
+        true => tokens.color.selection_fg,
+        false => tokens.color.statusbar_fg,
+    };
 
     div()
         .id(("trash-dialog-row", ix))
@@ -855,7 +859,10 @@ fn render_entry_row(
         .gap_2()
         .px_2()
         .py_1()
-        .when(selected, |this| this.bg(tokens.color.selection_bg))
+        .when(selected, |this| {
+            this.bg(tokens.color.selection_bg)
+                .text_color(tokens.color.selection_fg)
+        })
         .child(div().text_size(px(11.)).child(marker))
         .child(
             div()
@@ -868,16 +875,11 @@ fn render_entry_row(
                     div()
                         .text_size(px(11.))
                         .min_w(px(0.))
-                        .text_color(tokens.color.statusbar_fg)
+                        .text_color(small_fg)
                         .child(location),
                 ),
         )
-        .child(
-            div()
-                .text_size(px(11.))
-                .text_color(tokens.color.statusbar_fg)
-                .child(date),
-        )
+        .child(div().text_size(px(11.)).text_color(small_fg).child(date))
 }
 
 #[cfg(test)]

@@ -649,15 +649,21 @@ impl Archives {
 
     /// Whether the archive `lease` shows changed on disk, and what `at` is
     /// now.
-    /// `device` is what [`device_under`] said when it was opened.
+    /// `device` is what [`device_under`] said when it was opened, `asked`
+    /// whether the user wants it, not a watch.
     pub(crate) async fn refresh(
         &self,
         lease: &MountLease,
         at: &VPath,
         device: Option<u64>,
+        asked: bool,
     ) -> Refreshed {
         let ticket = OpenTicket::default();
-        let err = match self.table().refresh(lease).await {
+        let current = match asked {
+            true => self.table().refresh_asked(lease).await,
+            false => self.table().refresh(lease).await,
+        };
+        let err = match current {
             Ok(true) => return Refreshed::Same,
             Ok(false) => match self.place(at, &ticket).await {
                 Ok(opened) => return Refreshed::Reopened(opened),

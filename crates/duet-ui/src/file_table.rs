@@ -40,6 +40,7 @@
 //! Caching an owned `SharedString` per name once, alongside size/date,
 //! avoids both the leak and any unsafe lifetime extension.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -103,7 +104,7 @@ mod targets;
 
 #[cfg(test)]
 pub(crate) use targets::Chosen;
-pub(crate) use targets::{FileTargets, Unchosen};
+pub(crate) use targets::{FileTargets, TargetFile, Unchosen};
 
 pub(crate) use archive::AfterOpening;
 
@@ -698,8 +699,9 @@ enum NextCursor {
     First,
     /// The first of these entries that is there: the folder just left
     /// (T-4.3.1), what the cursor was on when the tab was last here. `..` when none is: the first
-    /// entry is not what the user came back for.
-    Named(Vec<String>),
+    /// entry is not what the user came back for. With which file the first of
+    /// them was, as far as known, and what the user had not chosen about it.
+    Named(Vec<String>, targets::Unchosen),
     /// This entry, which a search found here. `..` when it is gone, and the
     /// user hears of it.
     Found(String),
@@ -713,7 +715,9 @@ enum NextCursor {
 
 impl NextCursor {
     fn named(name: Option<String>) -> Self {
-        name.map_or(Self::First, |name| Self::Named(vec![name]))
+        name.map_or(Self::First, |name| {
+            Self::Named(vec![name], targets::Unchosen::default())
+        })
     }
 
     fn restored(name: Option<String>, unchosen: targets::Unchosen) -> Self {
@@ -1146,7 +1150,7 @@ impl FileTableDelegate {
         let next = std::mem::take(&mut self.next_cursor);
         let row = match &next {
             NextCursor::First => Some(0),
-            NextCursor::Named(names) => names.iter().find_map(|name| self.model_row_of(name)),
+            NextCursor::Named(names, _) => names.iter().find_map(|name| self.model_row_of(name)),
             NextCursor::Found(name) => {
                 let known = !self.is_ambiguous(name);
                 known.then(|| self.model_row_of(name)).flatten()
@@ -1161,6 +1165,10 @@ impl FileTableDelegate {
         self.set_cursor_row(row);
         self.range_anchor = None;
         match next {
+            // The same for a place in the history.
+            NextCursor::Named(names, unchosen) if row.is_some() => {
+                self.restore_unchosen(names.into_iter().next(), unchosen);
+            }
             // The file a restored tab was on is gone, or was not chosen then.
             NextCursor::Restored(name, unchosen) => self.restore_unchosen(name, unchosen),
             NextCursor::Found(name) if row.is_none() => self.missed = Some(name),
@@ -1594,16 +1602,27 @@ impl FileTableDelegate {
     /// visible for the entire time the filtered view sits there, not just
     /// the moment a keystroke lands.
     pub(crate) fn quick_search_indicator_text(&self) -> Option<String> {
+        self.quick_search_text(0)
+    }
+
+    /// [`Self::quick_search_indicator_text`] without the first `left_out`
+    /// characters typed; `None` if that leaves nothing of them.
+    fn quick_search_text(&self, left_out: usize) -> Option<String> {
         let session = self.quick_search.as_ref()?;
+        let mut query = Cow::Borrowed(session.query.as_str());
+        if left_out > 0 {
+            let (from, _) = query.char_indices().nth(left_out)?;
+            query = Cow::Owned(format!("\u{2026}{}", &query[from..]));
+        }
         Some(match session.mode {
             QuickSearchMode::Jump => match &session.jump_match {
-                Some(m) => format!("find: {} ({}/{})", session.query, m.ordinal, m.total),
-                None => format!("find: {} (no match)", session.query),
+                Some(m) => format!("find: {query} ({}/{})", m.ordinal, m.total),
+                None => format!("find: {query} (no match)"),
             },
             QuickSearchMode::Filter => {
                 let count = session.filter_match_count.unwrap_or(0);
                 let noun = if count == 1 { "match" } else { "matches" };
-                format!("filter: {} ({count} {noun}) (Esc to exit)", session.query)
+                format!("filter: {query} ({count} {noun}) (Esc to exit)")
             }
         })
     }
@@ -2794,13 +2813,13 @@ impl FileTableDelegate {
         window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> gpui::Stateful<gpui::Div> {
-        let (cursor_bg, cursor_fg, cursor_inactive, selection_bg, disabled_fg) = {
+        let (cursor_bg, cursor_fg, cursor_inactive, selection, disabled_fg) = {
             let tokens = TokenPalette::current(cx);
             (
                 tokens.color.cursor_bg,
                 tokens.color.cursor_fg,
                 tokens.color.cursor_inactive,
-                tokens.color.selection_bg,
+                (tokens.color.selection_bg, tokens.color.selection_fg),
                 tokens.color.disabled_fg,
             )
         };
@@ -2874,7 +2893,7 @@ impl FileTableDelegate {
         if paint == CursorPaint::Filled {
             cell = cell.bg(cursor_bg).text_color(cursor_fg);
         } else if selected {
-            cell = cell.bg(selection_bg);
+            cell = cell.bg(selection.0).text_color(selection.1);
         }
         if paint == CursorPaint::Frame {
             let frame = inactive_cursor_frame(cursor_inactive);
@@ -3110,10 +3129,13 @@ impl TableDelegate for FileTableDelegate {
                 .relative()
                 .text_color(tokens.color.cursor_fg)
                 .child(row_fill("file-table-cursor-fill", tokens.color.cursor_bg)),
-            CursorPaint::None | CursorPaint::Frame if selected => row.relative().child(row_fill(
-                "file-table-marked-fill",
-                tokens.color.selection_bg,
-            )),
+            CursorPaint::None | CursorPaint::Frame if selected => row
+                .relative()
+                .text_color(tokens.color.selection_fg)
+                .child(row_fill(
+                    "file-table-marked-fill",
+                    tokens.color.selection_bg,
+                )),
             CursorPaint::None | CursorPaint::Frame => row,
         };
         // FR-NAV-02: the inactive panel's cursor is a frame over the
@@ -3723,9 +3745,7 @@ pub(crate) fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32) {
 /// to Unix seconds, via Howard Hinnant's `days_from_civil` -- the mirror
 /// algorithm his own page publishes alongside the `civil_from_days` above.
 /// Kept immediately next to its forward twin, and round-trip-tested
-/// against it, so the pair can't drift (the same reasoning
-/// `rename_dialog::split_stem_extension`/`join_stem_extension` are kept
-/// adjacent for).
+/// against it, so the pair can't drift.
 ///
 /// Added by T-5.2.8, whose attributes dialog needs to turn an edited
 /// `YYYY-MM-DD HH:MM` field back into a `duet_types::Timestamp`. Seconds
@@ -4255,6 +4275,19 @@ struct Visited {
     place: PanelLocation,
     /// The entry the cursor was on when the tab left it.
     cursor: Option<String>,
+    /// Which file that was, and what the user had not chosen about it.
+    unchosen: Unchosen,
+}
+
+impl Visited {
+    /// The cursor for the folder's own listing, after search results or a
+    /// branch view of it.
+    fn back(self) -> NextCursor {
+        match self.cursor {
+            Some(name) => NextCursor::Named(vec![name], self.unchosen),
+            None => NextCursor::Parent,
+        }
+    }
 }
 
 /// What a navigation does to the tab's history.
@@ -5045,7 +5078,7 @@ impl FileTable {
     /// `gpui_component`'s right-click `ContextMenu` does), anchored by
     /// [`keyboard_menu_anchor`] and kept inside the window. The anchor
     /// uses the cursor row's bounds from the last paint; when this
-    /// frame's paint finds them different, [`Self::recheck_menu_anchor`]
+    /// frame's paint finds them different, [`Self::menu_anchor_moved`]
     /// asks for one more frame.
     fn render_keyboard_menu(&mut self, window: &Window, cx: &App) -> Option<AnyElement> {
         // The focus went elsewhere (a click into another surface, a
@@ -5094,17 +5127,14 @@ impl FileTable {
         )
     }
 
-    /// Called after the body painted (the measuring canvas): if the
+    /// Asked after the body painted (the measuring canvas): whether the
     /// cursor row now sits somewhere other than where the open menu was
-    /// anchored, render again so the menu follows it.
-    fn recheck_menu_anchor(&mut self, cx: &mut Context<Self>) {
-        let Some(keyboard_menu) = &self.keyboard_menu else {
-            return;
-        };
+    /// anchored, which takes another frame for the menu to follow it.
+    fn menu_anchor_moved(&self, cx: &App) -> bool {
         let probed = self.state.read(cx).delegate().cursor_bounds.get();
-        if probed != keyboard_menu.anchored_to {
-            cx.notify();
-        }
+        self.keyboard_menu
+            .as_ref()
+            .is_some_and(|menu| probed != menu.anchored_to)
     }
 
     /// The open keyboard menu, if any.
@@ -5125,17 +5155,18 @@ impl FileTable {
         self.state.read(cx).delegate().cursor_bounds.get()
     }
 
-    /// The measuring canvas's report -- see the `viewport` field.
-    fn record_viewport(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+    /// The measuring canvas's report -- see the `viewport` field. Whether the
+    /// size is a new one.
+    fn record_viewport(&mut self, bounds: Bounds<Pixels>) -> bool {
         self.viewport_origin = bounds.origin;
         let size = bounds.size;
-        if (self.viewport.width - size.width).abs() >= px(1.0)
-            || (self.viewport.height - size.height).abs() >= px(1.0)
-        {
+        let is_new = (self.viewport.width - size.width).abs() >= px(1.0)
+            || (self.viewport.height - size.height).abs() >= px(1.0);
+        if is_new {
             self.viewport = size;
             self.grid_scrolled_cursor = None;
-            cx.notify();
         }
+        is_new
     }
 
     fn brief_geometry(&self, cx: &App) -> BriefGeometry {
@@ -5505,7 +5536,14 @@ impl FileTable {
 
     /// What the user did not choose about it, for the same purpose.
     pub(crate) fn unchosen(&self, cx: &App) -> Unchosen {
-        self.state.read(cx).delegate().unchosen()
+        let delegate = self.state.read(cx).delegate();
+        let unchosen = delegate.unchosen();
+        // Which do not come along.
+        if delegate.has_visible_marks() {
+            unchosen.without_the_marks()
+        } else {
+            unchosen
+        }
     }
 
     /// The cursor entry's name when it is a file (anything but a
@@ -5530,6 +5568,16 @@ impl FileTable {
     /// What this panel's commands act on now, and how that was chosen.
     pub(crate) fn file_targets(&self, cx: &App) -> FileTargets {
         self.state.read(cx).delegate().file_targets()
+    }
+
+    /// See `FileTableDelegate::cursor_why`.
+    pub(crate) fn cursor_why(&self, cx: &App) -> Vec<String> {
+        self.state.read(cx).delegate().cursor_why()
+    }
+
+    /// The entry under the cursor, whatever is marked.
+    pub(crate) fn cursor_target(&self, cx: &App) -> Option<TargetFile> {
+        self.state.read(cx).delegate().cursor_target()
     }
 
     /// When the listing shown was read.
@@ -5621,6 +5669,25 @@ impl FileTable {
         self.state.read(cx).delegate().quick_search_indicator_text()
     }
 
+    /// What is typed in the quick search as `fits` allows: its end, where
+    /// there is no room for all.
+    pub(crate) fn quick_search_text_that(
+        &self,
+        fits: impl Fn(&SharedString) -> bool,
+        cx: &App,
+    ) -> Option<(SharedString, bool)> {
+        let delegate = self.state.read(cx).delegate();
+        let mut forms = (0..).map_while(|n| delegate.quick_search_text(n).map(SharedString::from));
+        let mut last = forms.next()?;
+        while !fits(&last) {
+            let Some(next) = forms.next() else {
+                return Some((last, false));
+            };
+            last = next;
+        }
+        Some((last, true))
+    }
+
     /// The tab's current sort column + direction -- T-4.3.7's
     /// `Panel::snapshot`/`ClosedTab`/`new_tab` (inherit the active tab's
     /// sort into a freshly created sibling) all read this.
@@ -5687,12 +5754,19 @@ impl FileTable {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_volume_stats(&mut self, stats: duet_vfs::VolumeStats) {
+        self.volume_stats = Some(stats);
+    }
+
     /// The volume's free/total space as of the last successful query, or
     /// `None` before the first one completes. See the field's doc comment.
     /// `None` inside an archive, where the figure of the folder shown
-    /// before says nothing.
+    /// before says nothing, and where the filesystem has no figure (it says
+    /// 0 of 0 then).
     pub fn volume_stats(&self) -> Option<duet_vfs::VolumeStats> {
-        self.volume_stats.filter(|_| !self.location.is_virtual())
+        self.volume_stats
+            .filter(|stats| stats.total_bytes > 0 && !self.location.is_virtual())
     }
 
     /// Moves the cursor by `delta` rows and scrolls it into view if (and
@@ -5951,8 +6025,10 @@ impl FileTable {
 
     /// Esc in the panel: ends a quick search if one runs, else stops
     /// opening an archive, else cancels the directory sizes being computed
-    /// (FR-SEL-02), else takes the notices down: an error stays until then.
-    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// (FR-SEL-02). Otherwise it is the workspace's, which gives up a paste
+    /// that is being prepared, or else takes the notices down: an error stays
+    /// until then.
+    fn escape(&mut self, cx: &mut Context<Self>) {
         if self.state.read(cx).delegate().quick_search.is_some() {
             self.exit_quick_search(cx);
         // T-6.1.13: Esc first stops a branch view still listing.
@@ -5960,7 +6036,7 @@ impl FileTable {
             && !self.stop_branch_walk(cx)
             && !self.cancel_dir_sizes(cx)
         {
-            window.clear_notifications(cx);
+            cx.propagate();
         }
     }
 
@@ -7488,11 +7564,19 @@ impl FileTable {
     ) -> (u64, (SortColumn, bool)) {
         // Up to a folder on the way here (a breadcrumb, Ctrl+\, `cd ..`):
         // onto the entry that leads back, as with Backspace.
+        let from = self.leaving(cx);
         let next_cursor = match next_cursor {
+            // Out of search results or a branch view.
+            NextCursor::First if self.fed.is_some() && location == self.location => {
+                from.clone().back()
+            }
             NextCursor::First => NextCursor::named(self.location.child_towards(&location)),
             next => next,
         };
-        let from = self.leaving(cx);
+        let next_cursor = match history {
+            History::Push | History::Keep => self.as_last_seen(&location, next_cursor),
+            History::Back | History::Forward => next_cursor,
+        };
         // T-5.3.7: any navigation replaces a fed listing with a real one;
         // T-6.1.13: dropping a branch view's walk stops it.
         self.fed = None;
@@ -7580,6 +7664,7 @@ impl FileTable {
             let Some(target) = self.location.join(&name) else {
                 return;
             };
+            self.accept_cursor(cx);
             self.navigate_to(target, History::Push, NextCursor::First, window, cx);
         } else {
             self.open_cursor_file(window, cx);
@@ -7831,28 +7916,73 @@ impl FileTable {
     /// now, else onto `..`.
     fn cursor_back_at(&self, visited: &Visited) -> NextCursor {
         let child = self.location.child_towards(&visited.place);
-        NextCursor::Named(visited.cursor.iter().cloned().chain(child).collect())
+        let names = visited.cursor.iter().cloned().chain(child).collect();
+        NextCursor::Named(names, visited.unchosen.clone())
+    }
+
+    /// `next`, for `place`: which file its entry was when the cursor was last
+    /// on it there, as when the tab goes up from the folder it had entered.
+    fn as_last_seen(&self, place: &PanelLocation, next: NextCursor) -> NextCursor {
+        let NextCursor::Named(names, unchosen) = &next else {
+            return next;
+        };
+        if *unchosen != Unchosen::default() {
+            return next;
+        }
+        let latest_first = self.history_back.iter().rev();
+        let seen = latest_first
+            .chain(self.history_forward.iter().rev())
+            .find(|visited| visited.place == *place && visited.cursor.as_ref() == names.first());
+        match seen {
+            // Going up to the folder is for the whole of it.
+            Some(visited) if !visited.unchosen.is_above() => {
+                NextCursor::Named(names.clone(), visited.unchosen.clone())
+            }
+            _ => next,
+        }
+    }
+
+    /// The cursor to remember for a copy of the tab, for one to be opened
+    /// again and for the next start.
+    pub(crate) fn remembered_cursor(&self, cx: &App) -> (Option<String>, Unchosen) {
+        if self.fed.is_none() {
+            return (self.cursor_key(cx), self.unchosen(cx));
+        }
+        // They show the folder's own listing.
+        let left = self.leaving(cx);
+        (left.cursor, left.unchosen)
     }
 
     /// The place the tab is in, for its history.
     fn leaving(&self, cx: &App) -> Visited {
         let delegate = self.state.read(cx).delegate();
-        let cursor = match &delegate.next_cursor {
+        let (cursor, unchosen) = match &delegate.next_cursor {
             // Not listed yet: what the listing was to put the cursor on.
-            NextCursor::Named(names) => names.first().cloned(),
-            NextCursor::Found(name) => Some(name.clone()),
-            NextCursor::Restored(name, _) => name.clone(),
-            _ => delegate.cursor_key(),
+            NextCursor::Named(names, unchosen) => (names.first().cloned(), unchosen.clone()),
+            NextCursor::Found(name) => (Some(name.clone()), Unchosen::default()),
+            NextCursor::Restored(name, unchosen) => (name.clone(), unchosen.clone()),
+            _ => (delegate.cursor_key(), self.unchosen(cx)),
         };
         // Search results and a branch view name entries by their path; the
-        // history leads to the folder's own listing.
-        let cursor = match cursor {
-            Some(path) if self.fed.is_some() => Some(top_of(&path)),
-            cursor => cursor,
+        // history leads to the folder's own listing, and there to what the
+        // entry is in, which nobody chose.
+        let (cursor, unchosen) = match cursor {
+            Some(path) if self.fed.is_some() => {
+                let top = top_of(&path);
+                let unchosen = if top == path {
+                    unchosen
+                } else {
+                    unchosen.above(path)
+                };
+                (Some(top), unchosen)
+            }
+            Some(name) => (Some(name), unchosen),
+            None => (None, unchosen.of_the_marks()),
         };
         Visited {
             place: self.location.clone(),
             cursor,
+            unchosen,
         }
     }
 }
@@ -7909,6 +8039,7 @@ impl Render for FileTable {
                 .size_0()
         };
         div()
+            .relative()
             .size_full()
             .key_context("FileTable")
             .track_focus(&self.focus_handle)
@@ -8005,6 +8136,14 @@ impl Render for FileTable {
                     window.focus(&this.focus_handle);
                 }),
             )
+            // Any click gives the keyboard to the table widget inside, whose
+            // Up and Down go by a row of its own.
+            .on_mouse_down(
+                gpui::MouseButton::Middle,
+                cx.listener(|this, _event, window, _cx| {
+                    window.focus(&this.focus_handle);
+                }),
+            )
             // The other half of the hover-suppression fix above: any real
             // mouse movement anywhere within this table (not just over a
             // specific row -- `Div::on_mouse_move` fires whenever the
@@ -8075,8 +8214,8 @@ impl Render for FileTable {
                 this.exit_quick_search_if_jump(cx);
                 this.move_cursor_by_page(1, cx);
             }))
-            .on_action(cx.listener(|this, _: &QuickSearchCancel, window, cx| {
-                this.escape(window, cx);
+            .on_action(cx.listener(|this, _: &QuickSearchCancel, _window, cx| {
+                this.escape(cx);
             }))
             .on_action(cx.listener(|this, _: &QuickFilterToggle, _window, cx| {
                 this.toggle_quick_filter(cx);
@@ -8209,7 +8348,10 @@ impl Render for FileTable {
             // this codebase's own tests, the exact coupling this task's
             // click-handling tests (`panel.rs`) were deliberately built
             // to avoid.
-            .child(body)
+            // Not in the flow: whatever the size of what a view draws -- the
+            // Brief view's rows are as many as last had room -- it never
+            // makes the panel larger, which that size is measured by.
+            .child(div().absolute().inset_0().overflow_hidden().child(body))
             .child(
                 // Measures the panel's real width every frame (the same
                 // canvas-based idiom `gpui-component`'s own
@@ -8217,8 +8359,10 @@ impl Render for FileTable {
                 // `adjust_to_container_size`, see
                 // `gpui-component-0.5.1/src/resizable/panel.rs`) and feeds
                 // it to `FileTableDelegate::apply_responsive_widths`. A
-                // width change takes effect on the next frame, via
-                // `TableState::refresh` -- not just `cx.notify()`, which
+                // width change takes effect on the next frame, which it has
+                // to ask for once this one is done: gpui drops a
+                // `cx.notify()` made while it draws. It also takes
+                // `TableState::refresh`: another frame alone
                 // only repaints with whatever `col_groups` already holds.
                 // `TableState` computes `col_groups` (the column layout it
                 // actually renders from) once at construction and caches
@@ -8231,18 +8375,23 @@ impl Render for FileTable {
                 // updating correctly all along, but the table kept
                 // painting whatever `columns` looked like at construction.
                 gpui::canvas(
-                    move |bounds, _window, cx| {
+                    move |bounds, window, cx| {
                         // T-4.2.5: the grid views size themselves from this.
-                        let _ = this.update(cx, |this, cx| {
-                            this.record_viewport(bounds, cx);
-                            this.recheck_menu_anchor(cx);
+                        let is_new = this.update(cx, |this, cx| {
+                            this.record_viewport(bounds) | this.menu_anchor_moved(cx)
                         });
-                        state.update(cx, |state, cx| {
-                            let delegate = state.delegate_mut();
-                            if delegate.apply_responsive_widths(f32::from(bounds.size.width)) {
+                        let refits = state.update(cx, |state, cx| {
+                            let width = f32::from(bounds.size.width);
+                            let refits = state.delegate_mut().apply_responsive_widths(width);
+                            if refits {
                                 state.refresh(cx);
                             }
+                            refits
                         });
+                        // Also for the path above, which has the same width.
+                        if refits || is_new.unwrap_or(false) {
+                            window.defer(cx, |window, _| window.refresh());
+                        }
                     },
                     |_, _, _, _| {},
                 )
@@ -8826,10 +8975,31 @@ fn display_name(dir: &Path) -> String {
 }
 
 /// Why no command works with an entry listed as `name`, which is not its name.
+/// In a flat listing that is its path.
 pub(crate) fn refused_name(name: &str) -> String {
+    let broken = |part: &&str| part.contains(char::REPLACEMENT_CHARACTER);
+    if !broken(&base_name(name))
+        && let Some(folder) = name.split('/').find(broken)
+    {
+        return format!(
+            "The name of the folder \u{201c}{}\u{201d} is not valid text (UTF-8), so Duet \
+             can\u{2019}t work with what is in it; nothing was done. Rename it in a terminal \
+             first.",
+            escape_for_display(folder)
+        );
+    }
     format!(
         "The name of \u{201c}{}\u{201d} is not valid text (UTF-8), so Duet can\u{2019}t work \
          with it; nothing was done. Rename it in a terminal first.",
+        escape_for_display(name)
+    )
+}
+
+/// Why the folder listed as `name`, which is not its name, is not opened.
+pub(crate) fn refused_folder(name: &str) -> String {
+    format!(
+        "The name of the folder \u{201c}{}\u{201d} is not valid text (UTF-8), so Duet can\u{2019}t \
+         open it. Rename it in a terminal first.",
         escape_for_display(name)
     )
 }
@@ -10392,33 +10562,35 @@ mod tests {
             assert!(!delegate.is_drawn(Attributes), "left out, not removed");
 
             // The narrowed date is not what the user dragged.
-            delegate.record_column_widths(&[160.0, 155.0, 100.0], cx);
-            assert_eq!(width_of(delegate, Size), 100.0);
+            delegate.record_column_widths(&[160.0, 155.0, 105.0], cx);
+            assert_eq!(width_of(delegate, Size), 105.0);
             assert_eq!(width_of(delegate, Modified), 170.0);
             assert_eq!(width_of(delegate, Attributes), 110.0);
-            // Now 165 px, all there is: no wider, and still as the user set it.
-            assert_eq!(delegate.shown[1].width, 165.0);
-            delegate.record_column_widths(&[160.0, 230.0, 100.0], cx);
+            // Now 160 px, all there is: no wider, and still as the user set it.
+            assert_eq!(delegate.shown[1].width, 160.0);
+            delegate.record_column_widths(&[160.0, 230.0, 105.0], cx);
             assert_eq!(width_of(delegate, Modified), 170.0);
-            // 60 px more for Size: as far as nothing has to go, and back.
-            delegate.record_column_widths(&[160.0, 165.0, 160.0], cx);
+            // 55 px more for Size: as far as nothing has to go, and back.
+            delegate.record_column_widths(&[160.0, 160.0, 160.0], cx);
             assert_eq!(width_of(delegate, Size), 115.0);
             assert_eq!(
                 drawn_columns(delegate),
                 [(Name, 160.0), (Modified, 150.0), (Size, 115.0)]
             );
-            delegate.record_column_widths(&[160.0, 150.0, 90.0], cx);
-            assert_eq!(width_of(delegate, Size), 90.0);
-            delegate.record_column_widths(&[160.0, 145.0, 90.0], cx);
-            assert_eq!(width_of(delegate, Modified), 145.0);
+            // No narrower than their usual values are.
+            delegate.record_column_widths(&[160.0, 150.0, 40.0], cx);
+            assert_eq!(width_of(delegate, Size), 104.0);
+            assert_eq!(delegate.shown[1].width, 161.0);
+            delegate.record_column_widths(&[160.0, 45.0, 104.0], cx);
+            assert_eq!(width_of(delegate, Modified), 150.0);
 
             // Where only Size is left beside the name, too.
             delegate.seed_available_width(290.0 + TABLE_CHROME_RESERVE);
-            assert_eq!(drawn_columns(delegate), [(Name, 200.0), (Size, 90.0)]);
-            delegate.record_column_widths(&[200.0, 150.0], cx);
+            assert_eq!(drawn_columns(delegate), [(Name, 186.0), (Size, 104.0)]);
+            delegate.record_column_widths(&[186.0, 150.0], cx);
             assert_eq!(drawn_columns(delegate), [(Name, 160.0), (Size, 130.0)]);
-            delegate.record_column_widths(&[160.0, 100.0], cx);
-            assert_eq!(drawn_columns(delegate), [(Name, 190.0), (Size, 100.0)]);
+            delegate.record_column_widths(&[160.0, 110.0], cx);
+            assert_eq!(drawn_columns(delegate), [(Name, 180.0), (Size, 110.0)]);
             delegate.seed_available_width(425.0 + TABLE_CHROME_RESERVE);
 
             delegate.move_column(2, 1, window, cx);

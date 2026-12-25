@@ -241,8 +241,13 @@ const FOLDERS_ROOM: Pixels = gpui::px(32.);
 /// the name at its end stays whole; the name itself is cut only where there
 /// is no room for it, and then no folder is shown. `None` if all of it fits.
 /// Not remembered: for a few rows at a time.
+///
+/// The first `archive` bytes (0 for none) are the path of an archive the rest
+/// is in, with the slash after it. Its name is shown in any case, and has at
+/// most half of the room if that is not enough for both names.
 pub fn fit_path(
     text: &SharedString,
+    archive: usize,
     available: Pixels,
     font: &Font,
     size: Pixels,
@@ -256,8 +261,16 @@ pub fn fit_path(
     let name = SharedString::from(text[name_at..].to_string());
     let folders = SharedString::from(text[..name_at].to_string());
     let mut room = available - width(&name, font, size, window);
+    let in_archive = text[..archive].trim_end_matches('/').rfind('/');
+    let in_archive = in_archive.map_or(0, |at| at + 1)..archive;
     while name_at > 0 && room >= FOLDERS_ROOM {
         let cut = fit(&folders, Keep::Ends, room, font.clone(), size, window);
+        let has_archive = cut.as_ref().is_none_or(|cut| {
+            archive == 0 || cut.head >= in_archive.end || cut.tail <= in_archive.start
+        });
+        if !has_archive {
+            break;
+        }
         let shown = cut.map_or(folders.clone(), |cut| cut.text);
         let answer = SharedString::from(format!("{shown}{name}"));
         // The two can be a little wider side by side than apart.
@@ -267,13 +280,39 @@ pub fn fit_path(
         }
         room -= over.max(gpui::px(1.));
     }
-    let extension = match name.rfind('.') {
-        Some(dot) if dot > 0 && !name.ends_with('/') => name.len() - dot,
-        _ => 0,
+    let cut_name = |name: &SharedString, room: Pixels| {
+        let extension = match name.rfind('.') {
+            Some(dot) if dot > 0 && !name.ends_with('/') => name.len() - dot,
+            _ => 0,
+        };
+        let keep = Keep::Name { extension };
+        let cut = fit(name, keep, room, font.clone(), size, window);
+        cut.map_or(name.clone(), |cut| cut.text)
     };
-    let keep = Keep::Name { extension };
-    let cut = fit(&name, keep, available, font.clone(), size, window);
-    Some(cut.map_or(name, |cut| cut.text))
+    // (An archive the text ends with is the name itself.)
+    if archive == 0 || archive > name_at {
+        return Some(cut_name(&name, available));
+    }
+    let before = if in_archive.start > 0 {
+        "\u{2026}/"
+    } else {
+        ""
+    };
+    let between = if archive < name_at { "/\u{2026}/" } else { "/" };
+    let archive = SharedString::from(text[in_archive].trim_end_matches('/').to_string());
+    let measure = |text: &str| width(&text.to_string().into(), font, size, window);
+    let mut room = available - measure(before) - measure(between);
+    loop {
+        let rest = (room - width(&name, font, size, window)).max(room / 2.);
+        let archive = cut_name(&archive, rest);
+        let name = cut_name(&name, room - width(&archive, font, size, window));
+        let answer = format!("{before}{archive}{between}{name}");
+        let over = measure(&answer) - available;
+        if over <= Pixels::ZERO || room <= Pixels::ZERO {
+            return Some(answer.into());
+        }
+        room -= over.max(gpui::px(1.));
+    }
 }
 
 /// Shapes the characters `part` of `text` and enters their widths in
@@ -479,11 +518,13 @@ mod tests {
         vcx.update(|window, _| {
             let (font, size) = (gpui::font("Any"), gpui::px(10.));
             let wide = |text: &str| width(&text.to_string().into(), &font, size, window);
-            let fitted = |text: &str, room: Pixels| {
-                let cut = fit_path(&text.to_string().into(), room, &font, size, window)?;
+            let fitted_in = |text: &str, archive: &str, room: Pixels| {
+                let (text, archive) = (text.to_string().into(), archive.len());
+                let cut = fit_path(&text, archive, room, &font, size, window)?;
                 assert!(wide(&cut) <= room, "{cut}");
                 Some(cut.to_string())
             };
+            let fitted = |text: &str, room: Pixels| fitted_in(text, "", room);
             let path = format!("a.zip/sub/{}needle.txt", "deep/".repeat(30));
             assert_eq!(fitted(&path, wide(&path)), None);
             let cut = fitted(&path, wide(&path) / 2.).unwrap();
@@ -498,6 +539,33 @@ mod tests {
             assert_eq!(fitted(&path, name).as_deref(), Some("needle.txt"));
             let cut = fitted(&path, wide("needle.txt") - px(8.)).unwrap();
             assert!(cut.starts_with("n") && cut.ends_with(".txt"), "{cut}");
+
+            // Of what is in an archive, that archive is seen too.
+            let long = "needle_in_a_very_long_file_name_that_goes_on_final.txt";
+            let half = wide(long) / 2.;
+            let cut = fitted_in(&format!("good.zip/{long}"), "good.zip/", half).unwrap();
+            assert!(cut.starts_with("good.zip/needle_"), "{cut}");
+            assert!(cut.ends_with("_final.txt"), "{cut}");
+            for folder in ["", &"deep/".repeat(30)] {
+                let archive = format!("{}good.zip/", "far/".repeat(30));
+                let path = format!("{archive}{folder}{long}");
+                let begins = match folder {
+                    "" => "\u{2026}/good.zip/needle_",
+                    _ => "\u{2026}/good.zip/\u{2026}/needle_",
+                };
+                let cut = fitted_in(&path, &archive, half * 1.2).unwrap();
+                assert!(cut.starts_with(begins), "{cut}");
+                assert!(cut.ends_with("_final.txt"), "{cut}");
+            }
+            // The archive's name is long too: each has its part.
+            let path = format!("{long}.zip/{long}");
+            let cut = fitted_in(&path, &format!("{long}.zip/"), half).unwrap();
+            let (archive, name) = cut.split_once('/').unwrap();
+            assert!(
+                archive.starts_with("need") && archive.ends_with(".zip"),
+                "{cut}"
+            );
+            assert!(name.starts_with("need") && name.ends_with(".txt"), "{cut}");
         });
     }
 

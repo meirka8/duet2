@@ -1458,6 +1458,10 @@ fn render_job_row(
         )
     });
     let on_disk_fraction = on_disk_fraction(job, progress.as_ref());
+    let small_fg = match selected {
+        true => tokens.color.selection_fg,
+        false => tokens.color.statusbar_fg,
+    };
     div()
         .id(("operation-manager-row", id as usize))
         .debug_selector(move || format!("operation-manager-row-{id}"))
@@ -1466,7 +1470,10 @@ fn render_job_row(
         .gap_px()
         .px_2()
         .py_1()
-        .when(selected, |this| this.bg(tokens.color.selection_bg))
+        .when(selected, |this| {
+            this.bg(tokens.color.selection_bg)
+                .text_color(tokens.color.selection_fg)
+        })
         .child(
             div()
                 .flex()
@@ -1480,11 +1487,11 @@ fn render_job_row(
                 .child(
                     div()
                         .text_size(px(11.))
-                        .text_color(tokens.color.statusbar_fg)
+                        .text_color(small_fg)
                         .child(controls_hint(&job.state)),
                 ),
         )
-        .child(summary_line(job, progress, tokens))
+        .child(summary_line(job, progress, small_fg))
         .when_some(overall, |this, (overall, percent)| {
             this.child(
                 div()
@@ -1505,7 +1512,7 @@ fn render_job_row(
                             .w(px(PERCENT_LABEL_WIDTH))
                             .text_right()
                             .text_size(px(11.))
-                            .text_color(tokens.color.statusbar_fg)
+                            .text_color(small_fg)
                             .child(percent),
                     ),
             )
@@ -1522,7 +1529,7 @@ fn render_job_row(
                     .h(px(CURRENT_FILE_LINE_HEIGHT))
                     .gap_1()
                     .text_size(px(11.))
-                    .text_color(tokens.color.statusbar_fg)
+                    .text_color(small_fg)
                     .child(
                         div()
                             .debug_selector(move || format!("operation-manager-file-{id}"))
@@ -1551,12 +1558,10 @@ fn render_job_row(
 fn summary_line(
     job: &Job,
     progress: Option<ProgressSnapshot>,
-    tokens: &TokenPalette,
+    small_fg: gpui::Hsla,
 ) -> impl IntoElement {
     let id = job.id.0;
-    let line = div()
-        .text_size(px(11.))
-        .text_color(tokens.color.statusbar_fg);
+    let line = div().text_size(px(11.)).text_color(small_fg);
     let live = matches!(
         job.state,
         JobState::Running { .. } | JobState::Paused { .. }

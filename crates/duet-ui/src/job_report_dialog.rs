@@ -100,6 +100,7 @@ use duet_ops::{
     ConflictResolver, JobKind, JobReport, Plan, QueueManager, SkipEntry, StepFailure,
     plan_from_report,
 };
+use duet_widgets::input::Escape;
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -108,7 +109,9 @@ use gpui::{
     WeakEntity, Window, actions, div, px,
 };
 
-use crate::dialog_job::{report_job_outcome, spawn_plan_and_enqueue};
+use crate::dialog_job::{
+    Handover, JobStart, Planning, Plans, hint_or_preparing, planning_cover, prepare, start_job,
+};
 use crate::operation_manager::describe_kind;
 use crate::workspace::{NoticeLevel, Workspace};
 
@@ -146,10 +149,8 @@ pub(crate) struct JobReportDialogState {
     plan: Arc<Plan>,
     report: JobReport,
     focus_handle: FocusHandle,
-    /// Guards against a double-Enter re-entering [`Self::rerun`] while a
-    /// previous enqueue is still in flight -- same reasoning as
-    /// `DeleteDialogState::planning_in_progress`.
-    rerun_in_progress: bool,
+    /// Whether the job is being prepared.
+    planning: Planning,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     queue: Arc<QueueManager>,
@@ -166,6 +167,12 @@ pub(crate) struct JobReportDialogState {
     /// call this time instead of silently re-skipping through
     /// `PlanOptions::default_conflict`.
     conflict_resolver: Arc<dyn ConflictResolver>,
+}
+
+impl Plans for JobReportDialogState {
+    fn planning(&mut self) -> &mut Planning {
+        &mut self.planning
+    }
 }
 
 impl JobReportDialogState {
@@ -192,7 +199,7 @@ impl JobReportDialogState {
             plan,
             report,
             focus_handle,
-            rerun_in_progress: false,
+            planning: Planning::default(),
             workspace,
             tokio_handle,
             queue,
@@ -236,6 +243,7 @@ impl JobReportDialogState {
     /// Escape: close without re-running anything, mirroring
     /// `DeleteDialogState::cancel`.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.planning.end();
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_job_report_dialog(window, cx);
@@ -245,7 +253,7 @@ impl JobReportDialogState {
     /// `R`/Enter: rebuilds the failed-and-skipped subset of this job's plan
     /// (`duet_ops::plan_from_report`) and enqueues it as a fresh job of the
     /// same kind, off the UI thread through the shared
-    /// [`spawn_plan_and_enqueue`]. The rebuilt plan is already in hand and
+    /// [`prepare`]. The rebuilt plan is already in hand and
     /// needs no planner run at all, so the closure simply hands it back as
     /// `Ok(...)` -- the same shape `crate::link_dialog`'s own
     /// `LinkKind::Symlink` arm uses for the equally synchronous,
@@ -253,10 +261,9 @@ impl JobReportDialogState {
     ///
     /// On success the dialog closes immediately without waiting for the
     /// retry job itself (this app's own "dialog closes, operation proceeds
-    /// in background" convention); on failure it stays open with the error
-    /// surfaced as a toast.
-    fn rerun(&mut self, cx: &mut Context<Self>) {
-        if self.rerun_in_progress || !has_anything_to_report(&self.report) {
+    /// in background" convention); on failure it stays open and says why.
+    fn rerun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.planning.takes_enter(cx) || !has_anything_to_report(&self.report) {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
@@ -271,33 +278,24 @@ impl JobReportDialogState {
             return;
         };
 
-        self.rerun_in_progress = true;
-
         let plan = plan_from_report(&self.plan, &self.report);
-        let rx = spawn_plan_and_enqueue(
-            &self.tokio_handle,
+        let work = prepare(
             self.kind,
-            self.queue.clone(),
             state_dir,
             self.conflict_resolver.clone(),
             None,
             move |_fs| async move { Ok(plan) },
         );
-        let workspace = self.workspace.clone();
-        let this_entity = cx.entity();
-        cx.spawn(async move |_this, cx| {
-            let outcome = rx.await;
-            let _ = this_entity.update(cx, |this, cx| {
-                this.rerun_in_progress = false;
-                cx.notify();
-            });
-            if report_job_outcome(outcome, &workspace, cx) {
-                let _ = workspace.update(cx, |workspace, cx| {
-                    workspace.close_job_report_dialog_deferred(cx);
-                });
-            }
-        })
-        .detach();
+        let start = JobStart {
+            tokio_handle: self.tokio_handle.clone(),
+            queue: self.queue.clone(),
+            workspace: self.workspace.clone(),
+            handover: Handover::new(),
+        };
+        let started = |workspace: &mut Workspace, _, cx: &mut Context<Workspace>| {
+            workspace.close_job_report_dialog_deferred(cx)
+        };
+        start_job(self, start, work, started, window, cx);
     }
 }
 
@@ -367,7 +365,7 @@ fn skip_path(entry: &SkipEntry) -> String {
 }
 
 impl Render for JobReportDialogState {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
         let title = report_title(self.kind, &self.report);
 
@@ -400,6 +398,7 @@ impl Render for JobReportDialogState {
 
         div()
             .id("job-report-dialog")
+            .relative()
             .key_context("JobReport")
             .track_focus(&self.focus_handle)
             .flex()
@@ -413,7 +412,7 @@ impl Render for JobReportDialogState {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .max_h(px(320.))
+                    .max_h(crate::workspace::list_height(window, 320., 110.))
                     // The AC's whole point: fifty failures are fifty rows
                     // in one scrollable list, never fifty dialogs. The
                     // bound plus scrolling is what keeps the card a fixed
@@ -428,13 +427,19 @@ impl Render for JobReportDialogState {
                     })
                     .children(skip_rows),
             )
-            .child(
+            .child(hint_or_preparing(
                 div()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
                     .child("Enter/R to re-run the failed and skipped items, Esc to close"),
-            )
-            .on_action(cx.listener(|this, _: &RerunFailedItems, _window, cx| this.rerun(cx)))
+                &self.planning,
+                "Preparing the new job\u{2026} (Esc cancels)",
+                tokens,
+            ))
+            .children(planning_cover(&self.planning))
+            // Esc, as `planning_cover` has it.
+            .on_action(cx.listener(|this, _: &Escape, window, cx| this.cancel(window, cx)))
+            .on_action(cx.listener(|this, _: &RerunFailedItems, window, cx| this.rerun(window, cx)))
             .on_action(cx.listener(|this, _: &CloseJobReport, window, cx| this.cancel(window, cx)))
     }
 }
@@ -588,7 +593,7 @@ mod tests {
 
     #[test]
     fn error_path_falls_back_for_a_failure_with_no_path_at_all() {
-        let f = failure(None, ErrorKind::Fatal, "failed to journal JobStarted");
+        let f = failure(None, ErrorKind::Fatal, "couldn't write the job's record");
         assert_eq!(error_path(&f), "(no path)");
     }
 

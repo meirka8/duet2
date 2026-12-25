@@ -24,7 +24,7 @@ const FILE_KEYS: [&str; 8] = [
 ];
 
 /// The files `a` to `c`, a folder `full` with something in it, and `empty`.
-fn folder() -> tempfile::TempDir {
+pub(super) fn folder() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("empty")).unwrap();
     std::fs::create_dir(dir.path().join("full")).unwrap();
@@ -35,7 +35,7 @@ fn folder() -> tempfile::TempDir {
 }
 
 /// `dir` on the left, the cursor on `name`.
-fn at(
+pub(super) fn at(
     workspace: &Entity<Workspace>,
     vcx: &mut VisualTestContext,
     dir: &Path,
@@ -48,7 +48,7 @@ fn at(
     table
 }
 
-fn with_policy(
+pub(super) fn with_policy(
     cx: &mut TestAppContext,
     policy: &str,
     f: impl FnOnce(Entity<Workspace>, &mut VisualTestContext),
@@ -57,19 +57,19 @@ fn with_policy(
     with_configured_workspace(cx, Some(&settings), |workspace, vcx, _| f(workspace, vcx));
 }
 
-fn jobs(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> usize {
+pub(super) fn jobs(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> usize {
     workspace.read_with(vcx, |ws, _| ws.queue.snapshot().len())
 }
 
 /// `file` is another one, of the same name.
-fn replace(file: &Path) {
+pub(super) fn replace(file: &Path) {
     let new = file.with_file_name(".new");
     std::fs::write(&new, "someone else's").unwrap();
     std::fs::rename(&new, file).unwrap();
 }
 
 /// `file` becomes a folder with something in it.
-fn replace_by_a_folder(file: &Path) {
+pub(super) fn replace_by_a_folder(file: &Path) {
     std::fs::remove_file(file).unwrap();
     std::fs::create_dir(file).unwrap();
     std::fs::write(file.join("in"), "").unwrap();
