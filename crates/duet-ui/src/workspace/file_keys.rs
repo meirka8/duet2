@@ -108,7 +108,8 @@ pub(super) struct StartingDelete {
     pub(super) seq: u64,
     pub(super) targets: Vec<VPath>,
     pub(super) shown: ShownThen,
-    pub(super) cancel: duet_ops::CancelToken,
+    pub(super) handover: crate::dialog_job::Handover,
+    pub(super) _quit: gpui::Subscription,
 }
 
 /// What F8 is about, from the key press to the job.
@@ -290,7 +291,7 @@ impl Workspace {
             .partition(|delete| delete.shown.is_shown(self, cx));
         self.starting_deletes = go_on;
         for delete in &stop {
-            delete.cancel.cancel();
+            delete.handover.give_up();
         }
         if !stop.is_empty() {
             self.nothing_goes(cx);

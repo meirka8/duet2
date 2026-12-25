@@ -70,7 +70,7 @@ use gpui::{
 };
 
 use crate::dialog_job::{
-    JobStart, Planning, Plans, focus_at_end, hint_or_preparing, plan_and_enqueue, planning_cover,
+    Handover, JobStart, Planning, Plans, focus_at_end, hint_or_preparing, planning_cover, prepare,
     start_job,
 };
 use crate::file_table::local_vpath;
@@ -120,8 +120,8 @@ pub(crate) struct LinkDialogState {
     /// the *other* panel's current directory plus `source_name`, matching
     /// F5/F6's own "destination defaults to the other panel" convention.
     link_path: Entity<InputState>,
-    /// The job is being prepared.
-    planning: Option<Planning>,
+    /// Whether the job is being prepared.
+    planning: Planning,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     queue: Arc<QueueManager>,
@@ -134,7 +134,7 @@ pub(crate) struct LinkDialogState {
 }
 
 impl Plans for LinkDialogState {
-    fn planning(&mut self) -> &mut Option<Planning> {
+    fn planning(&mut self) -> &mut Planning {
         &mut self.planning
     }
 }
@@ -172,7 +172,7 @@ impl LinkDialogState {
             source,
             source_name,
             link_path,
-            planning: None,
+            planning: Planning::default(),
             workspace,
             tokio_handle,
             queue,
@@ -236,7 +236,7 @@ impl LinkDialogState {
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.planning = None;
+        self.planning.end();
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_link_dialog(window, cx);
@@ -250,7 +250,7 @@ impl LinkDialogState {
     /// can reject a directory before a doomed job ever reaches the
     /// executor.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning.is_some() {
+        if self.planning.is_running() {
             return;
         }
 
@@ -280,9 +280,8 @@ impl LinkDialogState {
 
         let kind = self.kind;
         let source = self.source.clone();
-        let work = plan_and_enqueue(
+        let work = prepare(
             kind.job_kind(),
-            self.queue.clone(),
             state_dir,
             self.conflict_resolver.clone(),
             self.flat.clone().map(|flat| (flat, vec![source.clone()])),
@@ -299,6 +298,7 @@ impl LinkDialogState {
             tokio_handle: self.tokio_handle.clone(),
             queue: self.queue.clone(),
             workspace: self.workspace.clone(),
+            handover: Handover::new(),
         };
         let started = |workspace: &mut Workspace, _, cx: &mut Context<Workspace>| {
             workspace.close_link_dialog_deferred(cx)

@@ -110,7 +110,7 @@ use gpui::{
 };
 
 use crate::dialog_job::{
-    JobStart, Planning, Plans, hint_or_preparing, plan_and_enqueue, planning_cover, start_job,
+    Handover, JobStart, Planning, Plans, hint_or_preparing, planning_cover, prepare, start_job,
 };
 use crate::operation_manager::describe_kind;
 use crate::workspace::{NoticeLevel, Workspace};
@@ -149,8 +149,8 @@ pub(crate) struct JobReportDialogState {
     plan: Arc<Plan>,
     report: JobReport,
     focus_handle: FocusHandle,
-    /// The job is being prepared.
-    planning: Option<Planning>,
+    /// Whether the job is being prepared.
+    planning: Planning,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     queue: Arc<QueueManager>,
@@ -170,7 +170,7 @@ pub(crate) struct JobReportDialogState {
 }
 
 impl Plans for JobReportDialogState {
-    fn planning(&mut self) -> &mut Option<Planning> {
+    fn planning(&mut self) -> &mut Planning {
         &mut self.planning
     }
 }
@@ -199,7 +199,7 @@ impl JobReportDialogState {
             plan,
             report,
             focus_handle,
-            planning: None,
+            planning: Planning::default(),
             workspace,
             tokio_handle,
             queue,
@@ -243,7 +243,7 @@ impl JobReportDialogState {
     /// Escape: close without re-running anything, mirroring
     /// `DeleteDialogState::cancel`.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.planning = None;
+        self.planning.end();
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_job_report_dialog(window, cx);
@@ -253,7 +253,7 @@ impl JobReportDialogState {
     /// `R`/Enter: rebuilds the failed-and-skipped subset of this job's plan
     /// (`duet_ops::plan_from_report`) and enqueues it as a fresh job of the
     /// same kind, off the UI thread through the shared
-    /// [`plan_and_enqueue`]. The rebuilt plan is already in hand and
+    /// [`prepare`]. The rebuilt plan is already in hand and
     /// needs no planner run at all, so the closure simply hands it back as
     /// `Ok(...)` -- the same shape `crate::link_dialog`'s own
     /// `LinkKind::Symlink` arm uses for the equally synchronous,
@@ -264,7 +264,7 @@ impl JobReportDialogState {
     /// in background" convention); on failure it stays open with the error
     /// surfaced as a toast.
     fn rerun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning.is_some() || !has_anything_to_report(&self.report) {
+        if self.planning.is_running() || !has_anything_to_report(&self.report) {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
@@ -280,9 +280,8 @@ impl JobReportDialogState {
         };
 
         let plan = plan_from_report(&self.plan, &self.report);
-        let work = plan_and_enqueue(
+        let work = prepare(
             self.kind,
-            self.queue.clone(),
             state_dir,
             self.conflict_resolver.clone(),
             None,
@@ -292,6 +291,7 @@ impl JobReportDialogState {
             tokio_handle: self.tokio_handle.clone(),
             queue: self.queue.clone(),
             workspace: self.workspace.clone(),
+            handover: Handover::new(),
         };
         let started = |workspace: &mut Workspace, _, cx: &mut Context<Workspace>| {
             workspace.close_job_report_dialog_deferred(cx)

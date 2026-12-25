@@ -86,7 +86,7 @@ use gpui::{
 };
 
 use crate::dialog_job::{
-    JobStart, Planning, Plans, focus_at_end, hint_or_preparing, plan_and_enqueue, planning_cover,
+    Handover, JobStart, Planning, Plans, focus_at_end, hint_or_preparing, planning_cover, prepare,
     start_job,
 };
 use crate::flat_source::FlatSource;
@@ -144,8 +144,8 @@ pub(crate) struct RenameDialogState {
     extension: Option<String>,
     /// The editable half: pre-filled with the stem only.
     stem_input: Entity<InputState>,
-    /// The job is being prepared.
-    planning: Option<Planning>,
+    /// Whether the job is being prepared.
+    planning: Planning,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     queue: Arc<QueueManager>,
@@ -158,7 +158,7 @@ pub(crate) struct RenameDialogState {
 }
 
 impl Plans for RenameDialogState {
-    fn planning(&mut self) -> &mut Option<Planning> {
+    fn planning(&mut self) -> &mut Planning {
         &mut self.planning
     }
 }
@@ -195,7 +195,7 @@ impl RenameDialogState {
             original_name,
             extension,
             stem_input,
-            planning: None,
+            planning: Planning::default(),
             workspace,
             tokio_handle,
             queue,
@@ -254,7 +254,7 @@ impl RenameDialogState {
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.planning = None;
+        self.planning.end();
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_rename_dialog(window, cx);
@@ -264,7 +264,7 @@ impl RenameDialogState {
     /// Enter: rejoins stem + extension, plans the rename, enqueues it --
     /// the plan itself is synchronous and infallible-ish
     /// (`plan_rename_in_place` needs no `FileSystem` at all), but it still
-    /// goes through `crate::dialog_job::plan_and_enqueue` because
+    /// goes through `crate::dialog_job::prepare` because
     /// `QueueManager::enqueue` synchronously opens the job's journal file,
     /// and design.md §8.2's "main thread does no I/O, ever" covers that.
     ///
@@ -275,7 +275,7 @@ impl RenameDialogState {
     /// reported as a skipped step, i.e. visible noise in the operation
     /// manager for a request that meant nothing).
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning.is_some() {
+        if self.planning.is_running() {
             return;
         }
 
@@ -312,13 +312,12 @@ impl RenameDialogState {
         };
 
         let source = self.source.clone();
-        let work = plan_and_enqueue(
+        let work = prepare(
             // A rename *is* a move, as far as the queue's own vocabulary
             // goes (`JobKind` has no `Rename` variant, and `plan_move`
             // emits the very same `Step::Rename` for a same-device move) --
             // the operation manager labels this "Move", which is honest.
             JobKind::Move,
-            self.queue.clone(),
             state_dir,
             self.conflict_resolver.clone(),
             self.flat.clone().map(|flat| (flat, vec![source.clone()])),
@@ -328,6 +327,7 @@ impl RenameDialogState {
             tokio_handle: self.tokio_handle.clone(),
             queue: self.queue.clone(),
             workspace: self.workspace.clone(),
+            handover: Handover::new(),
         };
         let started = |workspace: &mut Workspace, _, cx: &mut Context<Workspace>| {
             workspace.close_rename_dialog_deferred(cx)

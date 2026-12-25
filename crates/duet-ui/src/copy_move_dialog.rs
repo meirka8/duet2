@@ -115,8 +115,8 @@ use std::sync::Arc;
 
 use duet_index::DirectoryModel;
 use duet_ops::{
-    CancelToken, ConflictPolicy, ConflictResolver, JobKind, PlanOptions, PlannerError,
-    QueueManager, plan_copy, plan_move,
+    ConflictPolicy, ConflictResolver, JobKind, PlanOptions, PlannerError, QueueManager, plan_copy,
+    plan_move,
 };
 use duet_types::{EntryKind, VPath};
 use duet_vfs::{FileSystem, LocalFs};
@@ -131,7 +131,9 @@ use gpui::{
 use gpui::prelude::FluentBuilder as _;
 
 use crate::delete_dialog::{whole_name_line, why_line};
-use crate::dialog_job::{JobStart, Planning, Plans, hint_or_preparing, planning_cover, start_job};
+use crate::dialog_job::{
+    Handover, JobStart, Planning, Plans, Prepared, hint_or_preparing, planning_cover, start_job,
+};
 use crate::file_table::local_vpath;
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, single_name};
 use crate::location::{name_for_title, title_line};
@@ -287,8 +289,8 @@ pub(crate) struct CopyMoveDialogState {
     /// priority than whatever's already running now, not a separate
     /// concept from priority itself.
     queued: bool,
-    /// The job is being prepared.
-    planning: Option<Planning>,
+    /// Whether the job is being prepared.
+    planning: Planning,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     queue: Arc<QueueManager>,
@@ -317,7 +319,7 @@ pub(crate) struct CopyMoveDialogState {
 }
 
 impl Plans for CopyMoveDialogState {
-    fn planning(&mut self) -> &mut Option<Planning> {
+    fn planning(&mut self) -> &mut Planning {
         &mut self.planning
     }
 }
@@ -353,7 +355,7 @@ impl CopyMoveDialogState {
             conflict_choice: initial_conflict_choice,
             verify: false,
             queued: false,
-            planning: None,
+            planning: Planning::default(),
             workspace,
             tokio_handle,
             queue,
@@ -436,7 +438,7 @@ impl CopyMoveDialogState {
     }
 
     fn set_conflict_choice(&mut self, choice: ConflictChoice, cx: &mut Context<Self>) {
-        if self.planning.is_some() {
+        if self.planning.is_running() {
             return;
         }
         self.conflict_choice = choice;
@@ -444,7 +446,7 @@ impl CopyMoveDialogState {
     }
 
     fn toggle_verify(&mut self, cx: &mut Context<Self>) {
-        if self.planning.is_some() {
+        if self.planning.is_running() {
             return;
         }
         self.verify = !self.verify;
@@ -452,7 +454,7 @@ impl CopyMoveDialogState {
     }
 
     fn toggle_queued(&mut self, cx: &mut Context<Self>) {
-        if self.planning.is_some() {
+        if self.planning.is_running() {
             return;
         }
         self.queued = !self.queued;
@@ -462,7 +464,7 @@ impl CopyMoveDialogState {
     /// Escape: cancel without doing anything, exactly like
     /// `HotlistDelegate::cancel`.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.planning = None;
+        self.planning.end();
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_copy_move_dialog(window, cx);
@@ -472,7 +474,7 @@ impl CopyMoveDialogState {
     /// Tab, inside the destination field -- see the module doc comment's
     /// "Tab-completion" section for the full, deliberately narrow scope.
     fn try_complete_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning.is_some() {
+        if self.planning.is_running() {
             return;
         }
         let text = self.destination.read(cx).value().to_string();
@@ -514,7 +516,7 @@ impl CopyMoveDialogState {
     /// `Window` -- see that method's own doc comment for why) rather than
     /// closing and losing the sources/options the user already set up.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning.is_some() {
+        if self.planning.is_running() {
             return;
         }
 
@@ -553,13 +555,13 @@ impl CopyMoveDialogState {
         };
         let priority = if self.queued { 10 } else { 0 };
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-        let queue = self.queue.clone();
         let flat = self.flat.clone();
         let moved = self.sources.clone();
 
+        let handover = Handover::new();
+        let cancel = handover.token().clone();
         let work = async move {
             check_flat(flat.clone(), &sources).await?;
-            let cancel = CancelToken::new();
             let plan_result = match kind {
                 JobKind::Copy => {
                     plan_copy(fs.as_ref(), &sources, &dest_vpath, options, &cancel).await
@@ -573,20 +575,20 @@ impl CopyMoveDialogState {
             };
             let mut plan = plan_result.map_err(|err| describe_planner_error(&err))?;
             crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref()).await;
-            Ok(queue.enqueue(
+            Ok(Prepared {
                 kind,
                 plan,
                 priority,
                 fs,
                 state_dir,
-                JOB_CONCURRENCY,
-                conflict_resolver,
-            ))
+                resolver: conflict_resolver,
+            })
         };
         let start = JobStart {
             tokio_handle: self.tokio_handle.clone(),
             queue: self.queue.clone(),
             workspace: self.workspace.clone(),
+            handover,
         };
         let started = move |workspace: &mut Workspace, job, cx: &mut Context<Workspace>| {
             if kind == JobKind::Move {

@@ -1210,6 +1210,9 @@ pub struct Workspace {
     /// ([`Self::close_copy_move_dialog`]) restores focus immediately and
     /// never touches this field.
     pending_focus_restore: Option<FocusHandle>,
+    /// `pending_focus_restore` is for later: something lay over the dialog
+    /// that closed.
+    pub(crate) focus_restore_waits: bool,
     /// `true` when a T-5.2.1 copy/move job has finished since the last
     /// render and both panels need to re-list their current directory to
     /// reflect what it actually did on disk -- same "no live `Window`"
@@ -2132,6 +2135,7 @@ impl Workspace {
             session_path,
             pending_notice,
             pending_focus_restore: None,
+            focus_restore_waits: false,
             pending_panel_refresh: false,
             pending_refresh_keeps_selection: false,
             restore_selection_after_operation,
@@ -4050,7 +4054,7 @@ impl Workspace {
             // It may be the dialog itself that is closing it.
             let workspace = cx.entity();
             cx.defer(move |cx| {
-                dialog.update(cx, |dialog, _| *dialog.planning() = None);
+                dialog.update(cx, |dialog, _| dialog.planning().end());
                 if dialog.read(cx).kind() == JobKind::Move {
                     workspace.update(cx, |this, cx| this.nothing_goes(cx));
                 }
@@ -4330,14 +4334,15 @@ impl Workspace {
             self.push_pending_notice(NoticeLevel::Error, crate::dialog_job::NO_STATE_DIR, cx);
             return;
         };
-        let cancel = duet_ops::CancelToken::new();
+        let handover = crate::dialog_job::Handover::new();
         self.dialogs_prepared += 1;
         let seq = self.dialogs_prepared;
         self.starting_deletes.push(StartingDelete {
             seq,
             targets: delete.targets.clone(),
             shown: shown.clone(),
-            cancel: cancel.clone(),
+            _quit: handover.given_up_at_quit(cx),
+            handover: handover.clone(),
         });
         let rx = crate::delete_dialog::spawn_delete_job(
             &self.tokio_handle,
@@ -4354,8 +4359,9 @@ impl Workspace {
             },
             self.queue.clone(),
             state_dir,
-            cancel,
+            handover,
         );
+        let queue = self.queue.clone();
         let workspace = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -4365,11 +4371,18 @@ impl Workspace {
                         let before = this.starting_deletes.len();
                         this.starting_deletes.retain(|delete| delete.seq != seq);
                         let given_up = this.starting_deletes.len() == before;
-                        // Esc can come after the job had started.
-                        if given_up && !matches!(started, Ok(Ok(DeleteStart::Enqueued(_)))) {
+                        if given_up {
+                            // Esc can come after the job was handed over.
+                            let late = match &started {
+                                Ok(Ok(DeleteStart::Enqueued(job))) => {
+                                    crate::dialog_job::stop_late(&queue, *job)
+                                }
+                                _ => None,
+                            };
+                            let nothing = "Delete cancelled; nothing was deleted.";
                             this.push_pending_notice(
                                 NoticeLevel::Warning,
-                                "Delete cancelled; nothing was deleted.",
+                                late.unwrap_or(nothing),
                                 cx,
                             );
                         }
@@ -4377,9 +4390,11 @@ impl Workspace {
                     })
                     .unwrap_or(true);
                 let outcome = match started {
-                    Ok(Ok(DeleteStart::WriteProtected { .. } | DeleteStart::Replaced(_)))
-                        if given_up =>
-                    {
+                    Ok(Ok(
+                        DeleteStart::WriteProtected { .. }
+                        | DeleteStart::Replaced(_)
+                        | DeleteStart::Enqueued(_),
+                    )) if given_up => {
                         return;
                     }
                     Ok(Ok(DeleteStart::WriteProtected {
@@ -6502,7 +6517,11 @@ impl Render for Workspace {
         // notice queue below on general principle (restoring focus first
         // reads more naturally than the other order), though the two are
         // otherwise independent.
-        if let Some(handle) = self.pending_focus_restore.take() {
+        // What had opened over the dialog keeps the keyboard until it closes.
+        let covered =
+            self.focus_restore_waits && (self.a_dialog_is_open() || self.an_overlay_is_open());
+        if !covered && let Some(handle) = self.pending_focus_restore.take() {
+            self.focus_restore_waits = false;
             window.focus(&handle);
         }
 
@@ -7115,7 +7134,7 @@ fn copy_move_dialog_overlay(
 /// else happens. It may be the dialog itself that is closing it.
 fn give_up_planning<D: Plans>(dialog: Option<Entity<D>>, cx: &mut Context<Workspace>) {
     if let Some(dialog) = dialog {
-        cx.defer(move |cx| dialog.update(cx, |dialog, _| *dialog.planning() = None));
+        cx.defer(move |cx| dialog.update(cx, |dialog, _| dialog.planning().end()));
     }
 }
 

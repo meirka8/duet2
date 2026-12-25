@@ -733,11 +733,13 @@ fn enter_after_a_refused_f8_opens_nothing(cx: &mut TestAppContext) {
             assert!(!ws.enter_is_early(window, cx));
             // As if a delete of it were being planned.
             let shown = ShownThen::of(ws, &table, window, cx);
+            let handover = crate::dialog_job::Handover::new();
             ws.starting_deletes.push(StartingDelete {
                 seq: u64::MAX,
                 targets: vec![crate::file_table::local_vpath(&sub).unwrap()],
                 shown,
-                cancel: duet_ops::CancelToken::new(),
+                _quit: handover.given_up_at_quit(cx),
+                handover,
             });
         });
         let here = |vcx: &mut VisualTestContext| {

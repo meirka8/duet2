@@ -56,7 +56,7 @@ use gpui::{
 };
 
 use crate::dialog_job::{
-    JobStart, Planning, Plans, focus_at_end, hint_or_preparing, plan_and_enqueue, planning_cover,
+    Handover, JobStart, Planning, Plans, focus_at_end, hint_or_preparing, planning_cover, prepare,
     start_job,
 };
 use crate::file_table::local_vpath;
@@ -68,8 +68,8 @@ pub(crate) struct MkdirDialogState {
     /// Pre-filled with the active panel's folder plus a trailing
     /// `/`, so the user only has to type the new segment(s).
     destination: Entity<InputState>,
-    /// The job is being prepared.
-    planning: Option<Planning>,
+    /// Whether the job is being prepared.
+    planning: Planning,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     queue: Arc<QueueManager>,
@@ -80,7 +80,7 @@ pub(crate) struct MkdirDialogState {
     /// guessing a location for a job's crash-safety journal.
     state_dir: Option<PathBuf>,
     /// The workspace's one live, interactive resolver -- see
-    /// `crate::dialog_job::plan_and_enqueue`'s doc comment for why
+    /// `crate::dialog_job::prepare`'s doc comment for why
     /// even a `mkdir` wants one (a non-directory already occupying the
     /// target is a real, promptable conflict).
     conflict_resolver: Arc<dyn ConflictResolver>,
@@ -90,7 +90,7 @@ pub(crate) struct MkdirDialogState {
 }
 
 impl Plans for MkdirDialogState {
-    fn planning(&mut self) -> &mut Option<Planning> {
+    fn planning(&mut self) -> &mut Planning {
         &mut self.planning
     }
 }
@@ -118,7 +118,7 @@ impl MkdirDialogState {
 
         Self {
             destination,
-            planning: None,
+            planning: Planning::default(),
             workspace,
             tokio_handle,
             queue,
@@ -179,7 +179,7 @@ impl MkdirDialogState {
     /// Escape: cancel without doing anything, exactly like
     /// `CopyMoveDialogState::cancel`.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.planning = None;
+        self.planning.end();
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_mkdir_dialog(window, cx);
@@ -187,14 +187,14 @@ impl MkdirDialogState {
     }
 
     /// Enter: `plan_mkdir` + `QueueManager::enqueue`, both off the UI
-    /// thread (`crate::dialog_job::plan_and_enqueue`), bridged back
+    /// thread (`crate::dialog_job::prepare`), bridged back
     /// with `cx.spawn`. On success the dialog closes without waiting for
     /// the job itself (TC's own "dialog closes, operation proceeds in
     /// background" convention); on failure it stays open with the error as
     /// a toast, so the user can fix the path they typed rather than start
     /// over.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning.is_some() {
+        if self.planning.is_running() {
             return;
         }
 
@@ -222,9 +222,8 @@ impl MkdirDialogState {
             return;
         };
 
-        let work = plan_and_enqueue(
+        let work = prepare(
             JobKind::CreateDir,
-            self.queue.clone(),
             state_dir,
             self.conflict_resolver.clone(),
             None,
@@ -234,6 +233,7 @@ impl MkdirDialogState {
             tokio_handle: self.tokio_handle.clone(),
             queue: self.queue.clone(),
             workspace: self.workspace.clone(),
+            handover: Handover::new(),
         };
         let started = |workspace: &mut Workspace, _, cx: &mut Context<Workspace>| {
             workspace.close_mkdir_dialog_deferred(cx)

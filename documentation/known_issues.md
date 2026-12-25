@@ -1932,12 +1932,16 @@ side, shows them.
 - **A mount cannot be cancelled.** Esc while a row says "Mounting…" closes
   the menu and the panel does not move, but udisks finishes the mount (and
   polkit's prompt stays up) regardless; a failure is still reported.
+- **Esc cannot end a system call.** A dialog closes at once and its job is
+  not started, but planning that hangs on a dead drive keeps one of the
+  core runtime's threads (at most 8) until the call returns, if ever.
 - **The operation-queue check is Duet's own queued jobs only, and by
   path.** An unfinished copy, move or delete in the queue with a step under
   the drive's mount points blocks unmount and eject. Not seen: a job still
   being planned in its dialog (it is not in the queue until planning ends;
   the dialog says "Preparing the copy…" when that takes a while, and Esc
-  gives it up),
+  gives it up: it never gets into the queue, or, if it was handed over in
+  that very moment, it is stopped and a message says that it had begun),
   a job started while polkit's prompt for the unmount is up, a job that
   reaches the drive through a symlink, and steps on a nested mount (inside
   an archive) -- to revisit when pack/unpack lands. The executor's own

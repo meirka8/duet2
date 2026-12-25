@@ -108,7 +108,7 @@ use gpui::{
 
 use crate::delete_dialog::{ENTER_HELD, hint_line};
 use crate::dialog_job::{
-    JobStart, Planning, Plans, hint_or_preparing, plan_and_enqueue, planning_cover, start_job,
+    Handover, JobStart, Planning, Plans, hint_or_preparing, planning_cover, prepare, start_job,
 };
 use crate::file_table::{civil_from_unix, unix_from_civil, write_date};
 use crate::flat_source::FlatSource;
@@ -201,8 +201,8 @@ pub(crate) struct AttributesDialogState {
     /// task's AC: "recursive apply runs through the operation queue, not
     /// synchronously").
     recursive: bool,
-    /// The job is being prepared.
-    planning: Option<Planning>,
+    /// Whether the job is being prepared.
+    planning: Planning,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     queue: Arc<QueueManager>,
@@ -242,7 +242,7 @@ struct ShownFields {
 }
 
 impl Plans for AttributesDialogState {
-    fn planning(&mut self) -> &mut Option<Planning> {
+    fn planning(&mut self) -> &mut Planning {
         &mut self.planning
     }
 }
@@ -339,7 +339,7 @@ impl AttributesDialogState {
             modified,
             accessed,
             recursive: false,
-            planning: None,
+            planning: Planning::default(),
             workspace,
             tokio_handle,
             queue,
@@ -515,7 +515,7 @@ impl AttributesDialogState {
     }
 
     fn toggle_recursive(&mut self, cx: &mut Context<Self>) {
-        if self.planning.is_some() {
+        if self.planning.is_running() {
             return;
         }
         self.recursive = !self.recursive;
@@ -525,7 +525,7 @@ impl AttributesDialogState {
     /// Escape: cancel without doing anything, exactly like
     /// `CopyMoveDialogState::cancel`.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.planning = None;
+        self.planning.end();
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_attributes_dialog(window, cx);
@@ -560,7 +560,7 @@ impl AttributesDialogState {
     /// plan for it anyway; there is simply no reason to journal a job whose
     /// every step would be a no-op.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning.is_some() {
+        if self.planning.is_running() {
             return;
         }
         let too_soon = self
@@ -658,9 +658,8 @@ impl AttributesDialogState {
 
         let targets = self.targets.clone();
         let recursive = self.recursive;
-        let work = plan_and_enqueue(
+        let work = prepare(
             JobKind::ChangeAttributes,
-            self.queue.clone(),
             state_dir,
             // A `SetMeta` step has no conflict concept today (the executor
             // never builds a `ConflictPrompt` for one), so this resolver
@@ -676,6 +675,7 @@ impl AttributesDialogState {
             tokio_handle: self.tokio_handle.clone(),
             queue: self.queue.clone(),
             workspace: self.workspace.clone(),
+            handover: Handover::new(),
         };
         let started = |workspace: &mut Workspace, _, cx: &mut Context<Workspace>| {
             workspace.close_attributes_dialog_deferred(cx)

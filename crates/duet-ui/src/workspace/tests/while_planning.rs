@@ -2,9 +2,10 @@
 //! A dialog between Enter and its job being in the queue, which takes a
 //! while on a slow drive.
 
-use super::fast_keys::{give_it_time, told};
+use super::fast_keys::told;
+use super::stale_rows::with_no_confirmation;
 use super::*;
-use crate::dialog_job::planning_gate;
+use crate::dialog_job::planning_gate::{Held, Where, hold};
 
 /// The dialogs with fields, and what each says when that takes a while.
 const DIALOGS: [(&str, &str); 7] = [
@@ -96,7 +97,10 @@ fn draw(vcx: &mut VisualTestContext) {
 fn planning(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Option<bool> {
     fn of<D: Plans>(dialog: &Option<Entity<D>>, cx: &mut App) -> Option<bool> {
         let dialog = dialog.as_ref()?;
-        dialog.update(cx, |d, _| d.planning().as_ref().map(|p| p.said()))
+        dialog.update(cx, |d, _| {
+            let planning = d.planning();
+            planning.is_running().then(|| planning.said())
+        })
     }
     vcx.run_until_parked();
     workspace.update(vcx, |ws, cx| {
@@ -131,6 +135,13 @@ fn assert_says(
     assert!(at.is_contained_within(&dialog), "{text}: {at:?} {dialog:?}");
 }
 
+/// Lets what `held` holds back go on, to its end.
+fn let_go(vcx: &mut VisualTestContext, held: Held) {
+    held.open();
+    wait_until(vcx, |_| held.is_over());
+    vcx.run_until_parked();
+}
+
 fn jobs(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> usize {
     let (queue, _, _) = queue_state_dir_and_handle(workspace, vcx);
     queue.snapshot().len()
@@ -160,7 +171,7 @@ fn a_dialog_whose_job_is_prepared_takes_nothing_but_esc(cx: &mut TestAppContext)
             open(which, &workspace, vcx, left.path());
             let asked = chosen(&workspace, vcx).expect(which);
 
-            let held = planning_gate::hold();
+            let held = hold(Where::Waiting);
             press_enter(vcx);
             assert_eq!(held.waiting(), 1, "{which}");
             assert_eq!(planning(&workspace, vcx), Some(false), "{which}: at once");
@@ -191,9 +202,7 @@ fn a_dialog_whose_job_is_prepared_takes_nothing_but_esc(cx: &mut TestAppContext)
 
             vcx.simulate_keystrokes("escape");
             assert_eq!(chosen(&workspace, vcx), None, "{which}");
-            wait_until(vcx, |_| held.waiting() == 0);
-            drop(held);
-            give_it_time(vcx, Duration::from_millis(50));
+            let_go(vcx, held);
             assert_eq!(jobs(&workspace, vcx), had, "{which}: given up");
             let after = (on_disk(left.path()), on_disk(right.path()));
             assert_eq!(after, before, "{which}");
@@ -201,7 +210,7 @@ fn a_dialog_whose_job_is_prepared_takes_nothing_but_esc(cx: &mut TestAppContext)
             // The keyboard is the panel's again.
             open(which, &workspace, vcx, left.path());
             assert_eq!(chosen(&workspace, vcx).as_ref(), Some(&asked), "{which}");
-            let held = planning_gate::hold();
+            let held = hold(Where::Waiting);
             press_enter(vcx);
             vcx.simulate_keystrokes(everything);
             drop(held);
@@ -232,14 +241,12 @@ fn a_click_beside_the_dialog_gives_the_job_up(cx: &mut TestAppContext) {
             let (left, right) = two_folders(&workspace, vcx);
             let before = (on_disk(left.path()), on_disk(right.path()));
             open(which, &workspace, vcx, left.path());
-            let held = planning_gate::hold();
+            let held = hold(Where::Waiting);
             press_enter(vcx);
             assert_eq!(planning(&workspace, vcx), Some(false), "{which}");
             vcx.simulate_click(gpui::point(px(3.), px(3.)), gpui::Modifiers::none());
             assert_eq!(chosen(&workspace, vcx), None, "{which}");
-            wait_until(vcx, |_| held.waiting() == 0);
-            drop(held);
-            give_it_time(vcx, Duration::from_millis(50));
+            let_go(vcx, held);
             assert_eq!(jobs(&workspace, vcx), 0, "{which}");
             let after = (on_disk(left.path()), on_disk(right.path()));
             assert_eq!(after, before, "{which}");
@@ -257,7 +264,7 @@ fn a_dialog_whose_job_cannot_be_prepared_is_as_it_was(cx: &mut TestAppContext) {
             open(which, &workspace, vcx, left.path());
             let asked = chosen(&workspace, vcx).expect(which);
             told(&workspace, vcx);
-            let held = planning_gate::hold();
+            let held = hold(Where::Waiting);
             press_enter(vcx);
             vcx.simulate_input("lost");
             vcx.executor().advance_clock(Duration::from_millis(150));
@@ -274,10 +281,10 @@ fn a_dialog_whose_job_cannot_be_prepared_is_as_it_was(cx: &mut TestAppContext) {
                 "{said:?}"
             );
             assert_eq!(chosen(&workspace, vcx).as_ref(), Some(&asked), "{which}");
-            vcx.simulate_input("Q");
+            vcx.simulate_input("~");
             let now = chosen(&workspace, vcx).unwrap();
             assert_ne!(now, asked, "{which} takes keys again");
-            assert_eq!(now.replacen('Q', "", 1), asked, "{which}");
+            assert_eq!(now.replacen('~', "", 1), asked, "{which}");
             vcx.simulate_keystrokes("escape");
             assert_eq!(chosen(&workspace, vcx), None, "{which}");
             assert_eq!(jobs(&workspace, vcx), 0, "{which}");
@@ -306,7 +313,7 @@ fn a_delete_that_takes_long_to_prepare(cx: &mut TestAppContext) {
                 vcx.simulate_keystrokes("tab shift-tab");
             }
             let focused = dialog.read_with(vcx, |d, _| d.focused_write_protected_choice());
-            let held = planning_gate::hold();
+            let held = hold(Where::Waiting);
             vcx.dispatch_action(ConfirmDelete);
             assert_eq!(held.waiting(), 1);
             assert_eq!(planning(&workspace, vcx), Some(false));
@@ -325,8 +332,7 @@ fn a_delete_that_takes_long_to_prepare(cx: &mut TestAppContext) {
             vcx.simulate_keystrokes("escape");
             assert!(workspace.read_with(vcx, |ws, _| ws.delete_dialog.is_none()));
             drop(dialog);
-            drop(held);
-            give_it_time(vcx, Duration::from_millis(100));
+            let_go(vcx, held);
             assert_eq!(jobs(&workspace, vcx), 0);
             assert!(free.exists() && guarded.exists());
         }
@@ -346,7 +352,7 @@ fn a_re_run_that_takes_long_to_prepare(cx: &mut TestAppContext) {
         open_report_via_the_manager(&workspace, vcx, job);
         let _ = job_report_state(&workspace, vcx);
         unlock_dir(&locked);
-        let held = planning_gate::hold();
+        let held = hold(Where::Waiting);
         vcx.dispatch_action(RerunFailedItems);
         assert_eq!(held.waiting(), 1);
         let over = cover(vcx);
@@ -363,9 +369,288 @@ fn a_re_run_that_takes_long_to_prepare(cx: &mut TestAppContext) {
         assert_eq!(held.waiting(), 1);
         vcx.simulate_keystrokes("escape");
         assert!(workspace.read_with(vcx, |ws, _| ws.job_report_dialog.is_none()));
-        drop(held);
-        give_it_time(vcx, Duration::from_millis(50));
+        let_go(vcx, held);
         assert_eq!(jobs(&workspace, vcx), 1, "only the first job");
         assert!(files[0].exists());
+    });
+}
+
+/// Something that prepares a job: opens it in the left folder, and starts it.
+type Start = fn(&Entity<Workspace>, &mut VisualTestContext, &Path);
+
+/// The dialogs with fields.
+fn starts() -> Vec<(&'static str, Start)> {
+    fn start<const N: usize>(ws: &Entity<Workspace>, vcx: &mut VisualTestContext, left: &Path) {
+        open(DIALOGS[N].0, ws, vcx, left);
+        press_enter(vcx);
+    }
+    vec![
+        (DIALOGS[0].0, start::<0>),
+        (DIALOGS[1].0, start::<1>),
+        (DIALOGS[2].0, start::<2>),
+        (DIALOGS[3].0, start::<3>),
+        (DIALOGS[4].0, start::<4>),
+        (DIALOGS[5].0, start::<5>),
+        (DIALOGS[6].0, start::<6>),
+        ("delete", |ws, vcx, _| {
+            vcx.dispatch_action(DeletePermanentDialog);
+            let _ = open_delete_dialog_state(ws, vcx);
+            vcx.dispatch_action(ConfirmDelete);
+        }),
+    ]
+}
+
+fn no_dialog_is_open(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> bool {
+    workspace.read_with(vcx, |ws, _| !ws.a_dialog_is_open())
+}
+
+/// The planner sits in a system call, where nothing stops it, when Esc comes:
+/// the job is not queued once the call returns.
+#[gpui::test]
+fn esc_while_the_planner_is_in_a_system_call(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        for (which, start) in starts() {
+            for beside in [false, true] {
+                let (left, right) = two_folders(&workspace, vcx);
+                let before = (on_disk(left.path()), on_disk(right.path()));
+                let held = hold(Where::InASystemCall);
+                start(&workspace, vcx, left.path());
+                wait_until(vcx, |_| held.reached());
+                told(&workspace, vcx);
+                if beside {
+                    vcx.simulate_click(gpui::point(px(3.), px(3.)), gpui::Modifiers::none());
+                } else {
+                    vcx.simulate_keystrokes("escape");
+                }
+                assert!(no_dialog_is_open(&workspace, vcx), "{which}");
+                let_go(vcx, held);
+                assert_eq!(jobs(&workspace, vcx), 0, "{which}");
+                let after = (on_disk(left.path()), on_disk(right.path()));
+                assert_eq!(after, before, "{which}");
+                assert_eq!(told(&workspace, vcx), Vec::<String>::new(), "{which}");
+            }
+        }
+    });
+}
+
+/// The same for a delete that asks nothing first.
+#[gpui::test]
+fn esc_while_a_delete_without_a_question_is_in_a_system_call(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let (left, _right) = two_folders(&workspace, vcx);
+        told(&workspace, vcx);
+        let held = hold(Where::InASystemCall);
+        vcx.dispatch_action(DeletePermanentDialog);
+        wait_until(vcx, |_| held.reached());
+        vcx.simulate_keystrokes("escape");
+        let_go(vcx, held);
+        assert_eq!(jobs(&workspace, vcx), 0);
+        assert!(left.path().join("a.txt").exists());
+        let said = told(&workspace, vcx);
+        assert_eq!(said, ["Delete cancelled; nothing was deleted."]);
+    });
+}
+
+/// Esc a moment after the job was handed over: it is stopped, and as it had
+/// begun, or was even done, that is said.
+#[gpui::test]
+fn esc_after_the_job_was_handed_over(cx: &mut TestAppContext) {
+    fn check(
+        which: &str,
+        workspace: &Entity<Workspace>,
+        vcx: &mut VisualTestContext,
+        start: Start,
+    ) {
+        let (left, _right) = two_folders(workspace, vcx);
+        let had = jobs(workspace, vcx);
+        told(workspace, vcx);
+        let held = hold(Where::HandedOver);
+        start(workspace, vcx, left.path());
+        wait_until(vcx, |_| held.reached());
+        vcx.simulate_keystrokes("escape");
+        assert!(no_dialog_is_open(workspace, vcx), "{which}");
+        assert_eq!(told(workspace, vcx), Vec::<String>::new(), "{which}");
+        let_go(vcx, held);
+        let mut said = Vec::new();
+        wait_until(vcx, |vcx| {
+            said.extend(told(workspace, vcx));
+            !said.is_empty()
+        });
+        assert_eq!(said.len(), 1, "{which}: {said:?}");
+        let begun = said[0].contains("had already begun and is being stopped");
+        let ended = said[0].contains("had already ended and could not be cancelled");
+        assert!(begun || ended, "{which}: {said:?}");
+        assert!(said[0].contains("Ctrl+O shows"), "{which}: {said:?}");
+        let (queue, _, _) = queue_state_dir_and_handle(workspace, vcx);
+        let all = queue.snapshot();
+        assert_eq!(all.len(), had + 1, "{which}");
+        let job = all.iter().map(|job| job.id).max_by_key(|id| id.0).unwrap();
+        let _ = wait_for_terminal(vcx, &queue, job);
+    }
+    with_workspace(cx, |workspace, vcx| {
+        for (which, start) in starts() {
+            check(which, &workspace, vcx, start);
+        }
+    });
+    with_no_confirmation(cx, |workspace, vcx| {
+        let start: Start = |_, vcx, _| vcx.dispatch_action(DeletePermanentDialog);
+        check("delete without a question", &workspace, vcx, start);
+    });
+}
+
+/// What can open over a dialog whose job is being prepared.
+const OVER_IT: [&str; 2] = ["a conflict dialog", "the operation manager"];
+
+fn open_over(what: &str, workspace: &Entity<Workspace>, vcx: &mut VisualTestContext, dir: &Path) {
+    if what == OVER_IT[0] {
+        let at = |name| crate::file_table::local_vpath(&dir.join(name)).unwrap();
+        let prompt = sample_conflict_prompt(at("one"), at("two"), 1, 2);
+        // As another job's conflict opens it.
+        workspace.update(vcx, |ws, cx| {
+            let request = ConflictRequest {
+                prompt,
+                response_tx: std::sync::mpsc::channel().0,
+            };
+            ws.open_conflict_dialog_deferred(request, cx);
+        });
+        draw(vcx);
+        let handle = workspace.read_with(vcx, |ws, cx| {
+            ws.conflict_dialog
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .focus_handle(cx)
+        });
+        assert!(vcx.update(|window, _| handle.is_focused(window)));
+    } else {
+        vcx.simulate_keystrokes("ctrl-o");
+        assert!(workspace.read_with(vcx, |ws, _| ws.operation_manager.is_some()));
+    }
+    draw(vcx);
+}
+
+fn close_what_is_over(what: &str, workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) {
+    if what == OVER_IT[0] {
+        workspace.update_in(vcx, |ws, window, cx| ws.close_conflict_dialog(window, cx));
+    } else {
+        // It still has the keyboard.
+        vcx.simulate_keystrokes("escape");
+        assert!(workspace.read_with(vcx, |ws, _| ws.operation_manager.is_none()));
+    }
+    // The test window draws by itself whatever is dirty.
+    vcx.run_until_parked();
+}
+
+/// It saved where the keyboard was: at the cover, which is gone when it
+/// closes. The dialog whose job could not be prepared has the keyboard then.
+#[gpui::test]
+fn the_keyboard_comes_back_from_what_opened_over_the_dialog(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        // Nothing is told about the focus in a window that is not in front.
+        vcx.update(|window, _| window.activate_window());
+        for what in OVER_IT {
+            for fails_first in [true, false] {
+                let (left, _right) = two_folders(&workspace, vcx);
+                open("copy", &workspace, vcx, left.path());
+                let asked = chosen(&workspace, vcx).unwrap();
+                let held = hold(Where::Waiting);
+                press_enter(vcx);
+                draw(vcx);
+                open_over(what, &workspace, vcx, left.path());
+                std::fs::remove_file(left.path().join("a.txt")).unwrap();
+                if fails_first {
+                    let_go(vcx, held);
+                    wait_until(vcx, |vcx| planning(&workspace, vcx).is_none());
+                    close_what_is_over(what, &workspace, vcx);
+                } else {
+                    close_what_is_over(what, &workspace, vcx);
+                    vcx.simulate_input("lost");
+                    let_go(vcx, held);
+                    wait_until(vcx, |vcx| planning(&workspace, vcx).is_none());
+                }
+                assert_eq!(chosen(&workspace, vcx).as_ref(), Some(&asked), "{what}");
+                vcx.simulate_input("~");
+                let now = chosen(&workspace, vcx).unwrap();
+                assert_eq!(now.replacen('~', "", 1), asked, "{what}");
+                assert_ne!(now, asked, "{what}");
+                vcx.simulate_keystrokes("escape");
+                assert_eq!(chosen(&workspace, vcx), None, "{what}");
+                assert_eq!(jobs(&workspace, vcx), 0);
+            }
+        }
+    });
+}
+
+/// The dialog closes because its job is queued: what lies over it keeps the
+/// keyboard, and the panel has it after that.
+#[gpui::test]
+fn a_dialog_that_closes_takes_no_keyboard_from_what_is_over_it(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        // Nothing is told about the focus in a window that is not in front.
+        vcx.update(|window, _| window.activate_window());
+        for what in OVER_IT {
+            for (which, start) in [starts()[0], starts()[7]] {
+                let (left, _right) = two_folders(&workspace, vcx);
+                let panel = workspace
+                    .read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+                let held = hold(Where::Waiting);
+                start(&workspace, vcx, left.path());
+                draw(vcx);
+                open_over(what, &workspace, vcx, left.path());
+                let has_it = vcx.update(|window, cx| window.focused(cx)).unwrap();
+                let_go(vcx, held);
+                wait_until(vcx, |vcx| {
+                    let ws = workspace.read_with(vcx, |ws, _| {
+                        ws.copy_move_dialog.is_none() && ws.delete_dialog.is_none()
+                    });
+                    ws && planning(&workspace, vcx).is_none()
+                });
+                draw(vcx);
+                let now = vcx.update(|window, cx| window.focused(cx));
+                assert_eq!(now, Some(has_it), "{what} over {which}");
+                close_what_is_over(what, &workspace, vcx);
+                vcx.update(|window, _| assert!(panel.is_focused(window), "{what} over {which}"));
+                told(&workspace, vcx);
+            }
+        }
+    });
+}
+
+/// The window closes, which quits, while the planner is in a system call: the
+/// job is not queued while the rest is taken down.
+#[gpui::test]
+fn closing_the_window_gives_the_job_up(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (left, right) = two_folders(&workspace, vcx);
+        let before = (on_disk(left.path()), on_disk(right.path()));
+        let (queue, _, _) = queue_state_dir_and_handle(&workspace, vcx);
+        let held = hold(Where::InASystemCall);
+        open("copy", &workspace, vcx, left.path());
+        press_enter(vcx);
+        wait_until(vcx, |_| held.reached());
+        vcx.update(|window, _| window.remove_window());
+        vcx.cx.update(|cx| cx.shutdown());
+        held.open();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(queue.snapshot().len(), 0);
+        let after = (on_disk(left.path()), on_disk(right.path()));
+        assert_eq!(after, before);
+    });
+}
+
+#[gpui::test]
+fn closing_the_window_gives_a_delete_without_a_question_up(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let (left, _right) = two_folders(&workspace, vcx);
+        let (queue, _, _) = queue_state_dir_and_handle(&workspace, vcx);
+        let held = hold(Where::InASystemCall);
+        vcx.dispatch_action(DeletePermanentDialog);
+        wait_until(vcx, |_| held.reached());
+        vcx.update(|window, _| window.remove_window());
+        vcx.cx.update(|cx| cx.shutdown());
+        held.open();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(queue.snapshot().len(), 0);
+        assert!(left.path().join("a.txt").exists());
     });
 }
