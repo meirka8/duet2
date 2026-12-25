@@ -31,8 +31,8 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
 use duet_types::{ErrorKind, Result, VfsError};
 use duet_vfs::mount::{MountSource, ScratchFile};
@@ -40,10 +40,10 @@ use rustix::fs::{MemfdFlags, Mode, SealFlags};
 use tokio::runtime::Handle;
 
 use super::refused;
-use super::run::{self, Failure, Order, Part, Run, Ticket};
+use super::run::{self, Failure, LOOK, Order, Part, Run, Ticket};
 use super::single::Single;
-use crate::sandbox::{self, Arg, Limits, StartError, Tool};
-use crate::solid::budget::{MemBudget, abandoned};
+use crate::sandbox::{self, Arg, Limits, RunError, StartError, Tool, Turn};
+use crate::solid::budget::{CHARGE_WAIT, MemBudget, abandoned};
 use crate::solid::source::{CANCEL_GRAIN, SyncSource, vfs_to_io};
 use crate::solid::spill::MemberSpills;
 use crate::solid::stream::Unpack;
@@ -59,6 +59,8 @@ const ALLOWANCE: u64 = 128 << 20;
 /// how much memory it takes: at most this. (Unverified on real archives.)
 const PPMD: u64 = 256 << 20;
 
+const UNRAR: &str = "unrar";
+
 /// A program that unpacks RAR.
 #[derive(Debug, Clone)]
 pub struct Program {
@@ -70,6 +72,8 @@ pub struct Program {
     pub args: Vec<Arg>,
     /// It prints the targets of links too, where they are data.
     pub prints_links: bool,
+    /// The exit status by which it says that a checksum is wrong.
+    pub bad_checksum: Option<i32>,
     /// It gets through an archive that has more in it than files with data.
     pub any_archive: bool,
 }
@@ -85,24 +89,28 @@ pub fn programs() -> Vec<Program> {
             .chain([Arg::Archive])
             .collect(),
         prints_links: false,
+        bad_checksum: None,
         any_archive: true,
     };
     vec![
         // One thread, as there are no others; no messages; no password
         // asked for; older versions of a file too.
-        program(
-            "unrar",
-            &["unrar"],
-            &["p", "-mt1", "-inul", "-p-", "-ver", "--"],
-        ),
+        Program {
+            bad_checksum: Some(3),
+            ..program(
+                UNRAR,
+                &["unrar"],
+                &["p", "-mt1", "-inul", "-p-", "-ver", "--"],
+            )
+        },
         Program {
             prints_links: true,
             // Not the `7z` in `$PATH`, which may be a script.
             ..program(
                 "7-Zip",
                 &["/usr/lib/7zip/7z", "/usr/lib/p7zip/7z", "7zz"],
-                // Messages apart from the data.
-                &["x", "-so", "-bso2", "-p-", "--"],
+                // Messages apart from the data; one thread.
+                &["x", "-so", "-bso2", "-mmt=off", "-p-", "--"],
             )
         },
         Program {
@@ -121,7 +129,11 @@ pub(super) struct Shared {
     pub(super) budget: Arc<MemBudget>,
     spills: MemberSpills,
     started: AtomicU64,
-    /// The copy of a solid archive on the disk, made once.
+    /// See [`RarFormat`](super::RarFormat).
+    patience: Duration,
+    silence: Duration,
+    /// The copy of a solid archive on the disk. Locked while it is made, so
+    /// that there is only one.
     copy: Mutex<Option<Arc<Copied>>>,
 }
 
@@ -137,7 +149,8 @@ pub struct RarState(pub(super) Arc<Shared>);
 impl Default for RarState {
     fn default() -> Self {
         let none = crate::solid::spill::SpillConfig::OFF;
-        RarState::new(DECODER_MEMORY, MemberSpills::new(None, none))
+        let limits = (CHARGE_WAIT, Limits::default().silence);
+        RarState::new(DECODER_MEMORY, limits, MemberSpills::new(None, none))
     }
 }
 
@@ -146,7 +159,11 @@ impl Default for RarState {
 pub(super) const DECODER_MEMORY: u64 = 1 << 30;
 
 impl RarState {
-    pub(super) fn new(memory: u64, spills: MemberSpills) -> Self {
+    pub(super) fn new(
+        memory: u64,
+        (patience, silence): (Duration, Duration),
+        spills: MemberSpills,
+    ) -> Self {
         let id = run::unique();
         let budget = MemBudget::new(memory);
         budget.set_reclaimer(move |which| run::evict(Some(id), which));
@@ -155,6 +172,8 @@ impl RarState {
             budget,
             spills,
             started: AtomicU64::new(0),
+            patience,
+            silence,
             copy: Mutex::default(),
         }))
     }
@@ -185,7 +204,7 @@ impl RarState {
 pub(super) struct Copied {
     file: File,
     /// Of one on the disk: its bytes are reserved while this is there.
-    on_disk: Option<ScratchFile>,
+    _on_disk: Option<ScratchFile>,
 }
 
 /// How a member is to be had.
@@ -312,13 +331,17 @@ impl Packed {
         let mut from = SyncSource::open(&self.handle, &self.src)?;
         from.seek(SeekFrom::Start(at))?;
         let mut from = head.chain(from.take(len)).chain(tail);
+        let moved = || self.shared.budget.moved();
         if total <= IN_MEMORY {
             let mut file = memory_file()?;
-            pass_on(&mut from, total, gone, |_, b| file.write_all(b))?;
+            pass_on(&mut from, total, gone, |_, b| {
+                moved();
+                file.write_all(b)
+            })?;
             seal(&file)?;
             return Ok(Copied {
                 file,
-                on_disk: None,
+                _on_disk: None,
             });
         }
         let room = || {
@@ -333,10 +356,13 @@ impl Packed {
         if !copy.grow_blocking(total).map_err(vfs_to_io)? {
             return Err(room());
         }
-        pass_on(&mut from, total, gone, |at, b| copy.write_at(b, at))?;
+        pass_on(&mut from, total, gone, |at, b| {
+            moved();
+            copy.write_at(b, at)
+        })?;
         Ok(Copied {
             file: copy.open_read()?,
-            on_disk: Some(copy),
+            _on_disk: Some(copy),
         })
     }
 
@@ -389,50 +415,88 @@ impl Packed {
         if let Some(file) = self.in_place()? {
             return Ok(Arc::new(Copied {
                 file,
-                on_disk: None,
+                _on_disk: None,
             }));
         }
-        let known = || {
-            self.shared
-                .copy
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-        };
-        if let Some(copy) = known().clone() {
-            drop(SyncSource::open(&self.handle, &self.src)?);
-            return Ok(copy);
-        }
-        let copy = Arc::new(self.copy(&[], (0, self.src.size), &[], gone)?);
+        let copy = || self.copy(&[], (0, self.src.size), &[], gone).map(Arc::new);
         // One in memory is counted with its program, and ends with it.
-        if copy.on_disk.is_some() {
-            *known() = Some(copy.clone());
+        if self.src.size <= IN_MEMORY {
+            return copy();
         }
+        let mut known = loop {
+            match self.shared.copy.try_lock() {
+                Ok(k) => break k,
+                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+                // Another reader is making it.
+                Err(TryLockError::WouldBlock) if gone.load(Ordering::Relaxed) => {
+                    return Err(abandoned());
+                }
+                Err(TryLockError::WouldBlock) => std::thread::sleep(LOOK),
+            }
+        };
+        if let Some(copy) = &*known {
+            drop(SyncSource::open(&self.handle, &self.src)?);
+            return Ok(copy.clone());
+        }
+        let copy = copy()?;
+        *known = Some(copy.clone());
         Ok(copy)
+    }
+
+    /// Waits until a program may be started. Those that are not being read
+    /// from make room for it, now or as soon as they have not been for long
+    /// enough: so nobody waits for himself, or two for each other.
+    fn turn(&self, gone: &AtomicBool) -> io::Result<Turn> {
+        let budget = &self.shared.budget;
+        let mut seen = budget.moves();
+        let mut until = Instant::now() + self.shared.patience;
+        // Looks after an eviction before there is another.
+        let mut ending = 0;
+        let mut look = Duration::ZERO;
+        loop {
+            if let Some(turn) = Turn::wait(look) {
+                return Ok(turn);
+            }
+            look = LOOK;
+            if gone.load(Ordering::Relaxed) {
+                return Err(abandoned());
+            }
+            if ending > 0 {
+                ending -= 1;
+            } else if run::evict(None, &|_| true) {
+                ending = 10;
+            }
+            let now = budget.moves();
+            if now != seen {
+                (seen, until) = (now, Instant::now() + self.shared.patience);
+            }
+            if Instant::now() >= until {
+                return Err(no_program(StartError::Busy));
+            }
+        }
     }
 
     /// Starts `program` from the beginning.
     fn start(&self, (program, tool): &(Program, Tool), gone: &AtomicBool) -> io::Result<Run> {
         let ppmd = if self.order.old { PPMD } else { 0 };
         let memory = self.order.dictionary + ALLOWANCE + ppmd;
-        let charge = self.shared.budget.charge(
+        let charge = self.shared.budget.charge_patiently(
             memory + self.copy_in_memory(),
-            Some(&|| gone.load(Ordering::Relaxed)),
+            self.shared.patience,
+            &|| gone.load(Ordering::Relaxed),
         )?;
         let archive = self.archive(gone)?;
-        // What waits makes room for what works.
-        if sandbox::all_taken() {
-            run::evict(None, &|_| true);
-        }
+        let turn = self.turn(gone)?;
         let total = self.order.total(program.prints_links);
         let limits = Limits {
             memory,
             // An hour, and a second for each MiB.
             cpu: Limits::default().cpu + Duration::from_secs(total >> 20),
-            // Not longer for a member further back in a solid archive: what
+            // No longer for a member further back in a solid archive: what
             // comes before it is printed too, and so breaks the silence.
-            ..Limits::default()
+            silence: self.shared.silence,
         };
-        let out = sandbox::start(tool, &program.args, &archive.file, total, limits)
+        let out = sandbox::start_in(turn, tool, &program.args, &archive.file, total, limits)
             .map_err(no_program)?;
         self.shared.started.fetch_add(1, Ordering::Relaxed);
         Ok(Run::new(
@@ -443,6 +507,24 @@ impl Packed {
             // Its room on the disk is taken as long as the program has it.
             archive,
         ))
+    }
+
+    /// The programs that were tried ended without a word.
+    fn damaged(&self) -> io::Error {
+        let names: Vec<&str> = self.programs.iter().map(|(p, _)| p.name).collect();
+        let help = if names.contains(&UNRAR) {
+            ""
+        } else {
+            ". Installing unrar may help"
+        };
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the archive is damaged, or none of the installed programs ({}) can unpack \
+                 it{help}",
+                names.join(", ")
+            ),
+        )
     }
 
     /// A run that was left where this can go on.
@@ -515,20 +597,17 @@ impl Unpack for Packed {
             None => self.left_over(at)?,
         };
         let mut left = self.programs.iter();
-        let mut why = None;
+        // One before ended without having printed anything.
+        let mut failed = false;
         loop {
+            let mut by = None;
             let mut r = match run.take() {
                 Some(r) => r,
-                None => match (left.next(), why.take()) {
-                    (Some(p), _) => self.start(p, gone)?,
-                    (None, Some(e)) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("no installed program could unpack it: {e}"),
-                        ));
-                    }
-                    (None, None) => return Err(no_program(StartError::NoTool)),
-                },
+                None => {
+                    let p = left.next().ok_or_else(|| self.damaged())?;
+                    by = Some(&p.0);
+                    self.start(p, gone)?
+                }
             };
             let result = r.read(part, at, len, gone);
             let keep = |r| run::park(self.shared.id, r, self.in_order());
@@ -545,7 +624,23 @@ impl Unpack for Packed {
                     drop(keep(r));
                     return Err(abandoned());
                 }
-                Err(Failure::Nothing(e)) => why = Some(e),
+                Err(Failure::Nothing(status)) => {
+                    // No other would find it right.
+                    if let Some(p) = by
+                        && p.bad_checksum.is_some_and(|s| status.code() == Some(s))
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("the archive is damaged: {} finds a wrong checksum", p.name),
+                        ));
+                    }
+                    failed = true;
+                }
+                // Nor is it a matter of trying again, if another found
+                // nothing in it either.
+                Err(Failure::Failed(e)) if failed && RunError::of(&e) == Some(RunError::Silent) => {
+                    return Err(self.damaged());
+                }
                 Err(Failure::Failed(e)) => return Err(e),
             }
         }

@@ -14,6 +14,7 @@
 //!   from there), at any time. After [`IDLE`] it is ended anyway.
 
 use std::io::{self, Read};
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -30,8 +31,8 @@ const IDLE: Duration = Duration::from_secs(60);
 /// How long a stream that is not being read keeps its run for certain.
 const HELD: Duration = Duration::from_secs(5);
 
-/// How often a read that waits for output looks whether it is still wanted.
-const LOOK: Duration = Duration::from_millis(100);
+/// How often a read that waits looks whether it is still wanted.
+pub(super) const LOOK: Duration = Duration::from_millis(100);
 
 /// A member's data, as a program prints it.
 #[derive(Debug, Clone)]
@@ -78,8 +79,8 @@ impl Order {
 pub(super) enum Failure {
     /// Nobody wants it any more. The run can go on.
     Gone,
-    /// The program ended without having printed anything.
-    Nothing(io::Error),
+    /// The program ended with this status, without having printed anything.
+    Nothing(ExitStatus),
     Failed(io::Error),
 }
 
@@ -219,7 +220,10 @@ impl Run {
     fn printed(&mut self, buf: &mut [u8], gone: &AtomicBool) -> io::Result<Option<usize>> {
         while !gone.load(Ordering::Relaxed) {
             if self.out.wait(LOOK)? {
-                return self.out.read(buf).map(Some);
+                let n = self.out.read(buf)?;
+                // Others may be waiting for this one to be done.
+                self.charge.budget().moved();
+                return Ok(Some(n));
             }
         }
         Ok(None)
@@ -227,9 +231,7 @@ impl Run {
 
     fn failure(&self, e: io::Error) -> Failure {
         match RunError::of(&e) {
-            Some(RunError::TooLittle { got: 0, .. }) => {
-                Failure::Nothing(io::Error::new(io::ErrorKind::InvalidData, e))
-            }
+            Some(RunError::TooLittle { got: 0, status }) => Failure::Nothing(status),
             // Not the archive's fault, perhaps; it may be tried again.
             Some(RunError::Silent) | None => Failure::Failed(e),
             Some(_) => bad(format!(

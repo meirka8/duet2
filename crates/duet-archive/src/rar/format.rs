@@ -8,6 +8,7 @@
 
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use duet_types::{Caps, EntryKind, Result, VfsError};
@@ -27,6 +28,8 @@ use crate::io::RangeReader;
 use crate::links::Links;
 use crate::member::{NameEncoding, NameOptions, RejectReason};
 use crate::registry::has_extension;
+use crate::sandbox::Limits;
+use crate::solid::budget::CHARGE_WAIT;
 use crate::solid::spill::{MemberSpills, SpillConfig};
 use crate::solid::stream::MemberStream;
 use crate::sum::{Check, Sums};
@@ -43,6 +46,11 @@ pub struct RarFormat {
     pub spill: SpillConfig,
     /// Memory the programs of one mount may take at once.
     pub decoder_memory: u64,
+    /// How long a read waits for that memory, or for a program to be
+    /// allowed to run, while no other gets on.
+    pub patience: Duration,
+    /// How long a program may print nothing.
+    pub silence: Duration,
     /// What unpacks, best first.
     pub programs: Vec<Program>,
     /// For tests: stored members go through a program as well. No archive
@@ -61,6 +69,8 @@ impl Default for RarFormat {
                 ..SpillConfig::DEFAULT
             },
             decoder_memory: DECODER_MEMORY,
+            patience: CHARGE_WAIT,
+            silence: Limits::default().silence,
             programs: programs(),
             stored_too: false,
         }
@@ -433,6 +443,7 @@ impl ArchiveFormat for RarFormat {
     fn mount_state(&self, src: &MountSource, _index: &ArchiveIndex<RarData>) -> Result<RarState> {
         Ok(RarState::new(
             self.decoder_memory,
+            (self.patience, self.silence),
             MemberSpills::new(src.options.scratch.clone(), self.spill),
         ))
     }

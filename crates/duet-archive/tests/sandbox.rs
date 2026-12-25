@@ -1313,6 +1313,7 @@ fn memory_has_to_be_sealed() {
         (0, 0o400),
         (SEALED & !libc::F_SEAL_WRITE, 0o400),
         (SEALED & !libc::F_SEAL_GROW, 0o400),
+        (SEALED & !libc::F_SEAL_SHRINK, 0o400),
         (SEALED & !libc::F_SEAL_SEAL, 0o400),
         (SEALED, 0o500),
     ] {

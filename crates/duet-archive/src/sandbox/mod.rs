@@ -293,25 +293,23 @@ const TURN: Duration = Duration::from_secs(5);
 static RUNNING: Mutex<usize> = Mutex::new(0);
 static ENDED: Condvar = Condvar::new();
 
-/// Whether [`start`] would have to wait for one of them to end.
-pub fn all_taken() -> bool {
-    *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) >= MOST_AT_ONCE
-}
-
-/// The right to run a program.
-struct Turn;
+/// The right to run a program: one of [`MOST_AT_ONCE`].
+#[derive(Debug)]
+pub struct Turn(());
 
 impl Turn {
-    fn wait() -> Result<Turn, StartError> {
+    /// Waits for one for at most `at_most`. Blocking.
+    pub fn wait(at_most: Duration) -> Option<Turn> {
+        assert_not_ui_thread();
         let running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
         let (mut running, _) = ENDED
-            .wait_timeout_while(running, TURN, |n| *n >= MOST_AT_ONCE)
+            .wait_timeout_while(running, at_most, |n| *n >= MOST_AT_ONCE)
             .unwrap_or_else(PoisonError::into_inner);
         if *running >= MOST_AT_ONCE {
-            return Err(StartError::Busy);
+            return None;
         }
         *running += 1;
-        Ok(Turn)
+        Some(Turn(()))
     }
 }
 
@@ -351,6 +349,18 @@ pub fn start(
     start_heard(tool, args, archive, size, limits, None)
 }
 
+/// [`start`] for one who has waited for a turn already.
+pub fn start_in(
+    turn: Turn,
+    tool: &Tool,
+    args: &[Arg],
+    archive: &File,
+    size: u64,
+    limits: Limits,
+) -> Result<Output, StartError> {
+    run(turn, tool, args, archive, size, limits, None)
+}
+
 /// [`start`] with the program's standard error going to `messages`: for
 /// tests, to say why a program did not do what it should. It is as
 /// confined as ever, with one more pipe to write to.
@@ -363,11 +373,23 @@ pub fn start_heard(
     limits: Limits,
     messages: Option<PipeWriter>,
 ) -> Result<Output, StartError> {
+    let turn = Turn::wait(TURN).ok_or(StartError::Busy)?;
+    run(turn, tool, args, archive, size, limits, messages)
+}
+
+fn run(
+    turn: Turn,
+    tool: &Tool,
+    args: &[Arg],
+    archive: &File,
+    size: u64,
+    limits: Limits,
+    messages: Option<PipeWriter>,
+) -> Result<Output, StartError> {
     assert_not_ui_thread();
     if !archive.metadata()?.is_file() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
     }
-    let turn = Turn::wait()?;
     // A new open file description: neither write access nor the position is
     // shared. Number 3 at least, out of the way of the standard streams.
     let by_number = |fd: i32| format!("/proc/self/fd/{fd}");

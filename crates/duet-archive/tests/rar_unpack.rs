@@ -111,6 +111,15 @@ static PROGRAM: extern "C" fn() = {
                 }
             }
             "nothing" => std::process::exit(2),
+            "checksum" => std::process::exit(3),
+            // 60 times 50 ms.
+            "slow" => {
+                let all = stretch(1, 0, 60_000);
+                for piece in all.chunks(1000) {
+                    print(piece);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
             "complain" => {
                 print_toys(&archive, 0);
                 std::process::exit(2);
@@ -135,6 +144,7 @@ fn own(what: &'static str) -> Program {
         find: vec![me.to_str().unwrap().into()],
         args: vec![Arg::Text(what), Arg::Archive],
         prints_links: false,
+        bad_checksum: None,
         any_archive: true,
     }
 }
@@ -538,6 +548,46 @@ async fn a_wrong_length_or_none_at_all() {
     assert_eq!(raw.state.started(), 2);
     let raw = Raw::new(&bytes, with(vec![own("do:short"), own("do:toy")])).await;
     raw.error("f").await;
+    // Which they were, and what may help.
+    let called = |name, what| Program { name, ..own(what) };
+    let nothing = |names: &[&'static str]| {
+        let all = names.iter().map(|&n| called(n, "do:nothing"));
+        Raw::new(&bytes, with(all.collect()))
+    };
+    let e = nothing(&["unrar", "bsdtar"]).await.error("f").await;
+    assert_eq!(
+        e.to_string(),
+        "the archive is damaged, or none of the installed programs (unrar, bsdtar) can unpack it"
+    );
+    let e = nothing(&["bsdtar"]).await.error("f").await.to_string();
+    assert!(
+        e.ends_with("(bsdtar) can unpack it. Installing unrar may help"),
+        "{e}"
+    );
+    // One that says the checksum is wrong is believed.
+    let unrar = Program {
+        bad_checksum: Some(3),
+        ..own("do:checksum")
+    };
+    let raw = Raw::new(&bytes, with(vec![unrar, own("do:toy")])).await;
+    let e = raw.error("f").await;
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+    assert!(e.to_string().contains("damaged"), "{e}");
+    assert_eq!(raw.state.started(), 1);
+    // A silent one may do better next time, but not if another found nothing.
+    for (before, kind) in [
+        (None, ErrorKind::Retryable),
+        (Some(own("do:nothing")), ErrorKind::Fatal),
+    ] {
+        let programs = before.into_iter().chain([own("do:hang-at-once")]);
+        let format = RarFormat {
+            silence: Duration::from_millis(500),
+            ..with(programs.collect())
+        };
+        let raw = Raw::new(&bytes, format).await;
+        let e = VfsError::from_io(raw.error("f").await);
+        assert_eq!(e.kind(), kind, "{e}");
+    }
     // All of it, checked: what the program thinks of it is no matter.
     let raw = Raw::new(&bytes, with(vec![own("do:complain")])).await;
     assert!(raw.read("f").await.unwrap() == stretch(5, 0, 100_000));
@@ -663,6 +713,12 @@ async fn a_solid_archive_elsewhere() {
         }
         assert_eq!(raw.space.bytes_in_use() >> 20, 17);
     }
+    // Once, also for two who come first together.
+    raw.state = raw.fmt.mount_state(&raw.src, &raw.index).unwrap();
+    assert_eq!(raw.space.bytes_in_use(), 0);
+    let (a, b) = tokio::join!(raw.read("a"), raw.read("b"));
+    assert!(a.unwrap() == stretch(1, 0, 1000) && b.unwrap() == stretch(2, 0, 1000));
+    assert_eq!(raw.space.bytes_in_use() >> 20, 17);
     // Never on the disk what a password protects.
     raw.src.confidential = true;
     let raw = Raw {
@@ -746,10 +802,7 @@ async fn one_more_than_may_run() {
         held.push(r);
     }
     assert_eq!(raw.state.waiting(), (0, MOST_AT_ONCE));
-    // Too soon to take one's place: it may be tried again.
-    let e = raw.error("g").await;
-    assert_eq!(VfsError::from_io(e).kind(), ErrorKind::Retryable);
-    // The wait for a turn was longer than a held one is safe.
+    // It waits until one of them is not safe any more.
     assert_eq!(raw.read("g").await.unwrap(), stretch(2, 0, 10));
     assert_eq!(raw.state.waiting(), (0, MOST_AT_ONCE - 1));
     // The one it was taken from goes on all the same.
@@ -759,6 +812,96 @@ async fn one_more_than_may_run() {
         assert!(rest == stretch(1, 10, 1_999_990));
     }
     assert_eq!((raw.state.waiting(), raw.state.memory()), ((0, 0), 0));
+}
+
+/// Four files are copied at once, and of RAR 4 only two fit into the memory:
+/// the others wait, for longer than their patience, while those get on.
+#[tokio::test(flavor = "multi_thread")]
+async fn those_that_get_on_are_waited_for() {
+    let mut packed = Block4::entry(0, 0o100_644, b"f", &[], &toy(1, 60_000), None);
+    packed.fields[4..8].copy_from_slice(&60_000u32.to_le_bytes());
+    let sum = crc32fast::hash(&stretch(1, 0, 60_000));
+    packed.fields[9..13].copy_from_slice(&sum.to_le_bytes());
+    packed.fields[18] = 0x33;
+    // For memory, and for a place to run.
+    for (bytes, memory, readers) in [
+        (rar4(&[packed]), 1 << 30, 4),
+        (rar5(&[toy5("f", PACKED, 1, 60_000)]), 8 << 30, 6),
+    ] {
+        let format = RarFormat {
+            decoder_memory: memory,
+            patience: Duration::from_millis(1500),
+            ..no_spills(with(vec![own("do:slow")]))
+        };
+        let raw = Arc::new(Raw::new(&bytes, format).await);
+        let mut all = tokio::task::JoinSet::new();
+        for _ in 0..readers {
+            let raw = raw.clone();
+            all.spawn(async move { raw.read("f").await });
+        }
+        for got in all.join_all().await {
+            assert!(got.unwrap() == stretch(1, 0, 60_000));
+        }
+        assert_eq!(raw.state.started(), readers);
+    }
+}
+
+/// Two readers have a program each, all that fit, and want another before
+/// they go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_waits_for_ever() {
+    let bytes = rar5(&[toy5("f", PACKED, 1, 2_000_000), toy5("g", PACKED, 2, 10)]);
+    let format = RarFormat {
+        decoder_memory: 260 << 20,
+        ..no_spills(with(vec![own("do:toy")]))
+    };
+    let raw = Raw::new(&bytes, format).await;
+    let begin = async || {
+        let mut r = raw.open("f").await.unwrap();
+        r.read_exact(&mut [0; 10]).await.unwrap();
+        r
+    };
+    let go_on = async |mut r: Box<dyn AsyncReadSeek>| {
+        assert_eq!(raw.read("g").await.unwrap(), stretch(2, 0, 10));
+        let mut rest = Vec::new();
+        r.read_to_end(&mut rest).await.unwrap();
+        assert!(rest == stretch(1, 10, 1_999_990));
+    };
+    let (a, b) = (begin().await, begin().await);
+    assert_eq!(raw.state.waiting(), (0, 2));
+    tokio::join!(go_on(a), go_on(b));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_for_those_that_do_not_get_on() {
+    let bytes = rar5(&[toy5("f", PACKED, 1, 1_000_000)]);
+    let mut format = RarFormat {
+        decoder_memory: 8 << 30,
+        ..with(vec![own("do:hang-at-once")])
+    };
+    let raw = Arc::new(Raw::new(&bytes, format.clone()).await);
+    let read = |raw: &Arc<Raw>| {
+        let raw = raw.clone();
+        tokio::spawn(async move { raw.read("f").await })
+    };
+    let stuck: Vec<_> = (0..MOST_AT_ONCE).map(|_| read(&raw)).collect();
+    until("four", || raw.state.started() == MOST_AT_ONCE as u64).await;
+    let of_four = raw.state.memory();
+    // Given up while it waits for its turn, it does not wait to the end.
+    let fifth = read(&raw);
+    until("it waits", || raw.state.memory() > of_four).await;
+    let begun = Instant::now();
+    fifth.abort();
+    until("it is gone", || raw.state.memory() == of_four).await;
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    // Another time it may work.
+    format.patience = Duration::from_millis(300);
+    let other = Raw::new(&bytes, format).await;
+    let e = VfsError::from_io(other.error("f").await);
+    assert_eq!(e.kind(), ErrorKind::Retryable, "{e}");
+    assert_eq!((other.state.started(), other.state.memory()), (0, 0));
+    stuck.iter().for_each(tokio::task::JoinHandle::abort);
+    until("all are gone", || raw.state.memory() == 0).await;
 }
 
 #[tokio::test]

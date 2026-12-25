@@ -2335,8 +2335,10 @@ is not registered yet, so none of this reaches a user so far.
   Elsewhere Duet sets a limit (1) that keeps the kernel from offering a dump.
 - **At most four such programs run at once,** for all archives together. A
   file being read that nobody has read from for five seconds gives its
-  program up (and starts another when it is read on). If there is none, a
-  fifth waits five seconds and then fails; trying again helps.
+  program up (and starts another when it is read on). A fifth waits while
+  the others get on, and fails once nothing has moved for ten seconds;
+  trying again helps. The same goes for memory: of files from RAR 4
+  archives, two are unpacked at a time.
 - **Members whose dictionary is over 1 GiB do not open** (RAR 5 can write up
   to 4 GiB, RAR 7 more).
 - **A stored member with neither a CRC-32 nor a BLAKE2 checksum is read
