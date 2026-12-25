@@ -180,14 +180,17 @@ rclone_mounts() {
     nothing_in_the_cloud "rclone, 70 files without times" "$at" || bad+=("many (marks)")
     down
 
-    # Two accounts with files of the same names and sizes, but other times.
+    # Two accounts with files of the same names and sizes, but other content
+    # and times.
     at=$dir/rclone/times
     DUET_TEST_MANY=20 filled "$at"
     cp -a "$at/store/d" "$at/other"
-    find "$at/other/d" -type f -exec touch -r {} -d '-90 days' {} \;
+    find "$at/other/d" -type f -exec sh -c '
+        printf X | dd of="$1" conv=notrunc status=none; touch -r "$2/${1##*/other/}" -d "-90 days" "$1"
+    ' - {} "$at/store" \;
     rclone_up "$at" one "cloud:$at/store"
     rclone_up "$at" two "cloud:$at/other"
-    name="rclone, two folders that differ by times"
+    name="rclone, two folders whose files differ by content and times"
     twice "$name" "$at/store" "$at/one" "$at/two" two || bad+=("$name")
     down
 
@@ -228,6 +231,38 @@ rclone_mounts() {
         done
     done
     nothing_in_the_cloud "rclone, times in whole seconds" "$at" || bad+=("seconds (marks)")
+    down
+
+    # One bucket, seen with the times that rclone gave the files and with the
+    # server's own, which are those of the uploads.
+    if ! [ -x "$(command -v python3)" ]; then echo "python3: not installed"; return 0; fi
+    at=$dir/rclone/server_times
+    DUET_TEST_MANY=20 filled "$at"
+    rm -r "$at/store/d/empty"
+    for name in one two; do
+        printf '[%s]\ntype = s3\nprovider = Rclone\nendpoint = http://127.0.0.1:18096\n' "$name"
+        printf 'access_key_id = none\nsecret_access_key = none\n'
+    done >"$at/conf"
+    rclone --config /dev/null --quiet serve s3 --addr 127.0.0.1:18097 --dir-cache-time 0 \
+        "$at" 2>/dev/null &
+    drivers+=($!)
+    serves 18097
+    python3 -I crates/duet-ops/tests/fuse/s3_two_times.py 18096 18097 &
+    drivers+=($!)
+    serves 18096
+    rclone_up "$at" one one:store
+    rclone_up "$at" two two:store --use-server-modtime
+    [ "$(stat -c %Y "$at/one/d/g")" = "$(($(stat -c %Y "$at/two/d/g") + 3 * 86400))" ] ||
+        { echo "not the two times"; bad+=("two times (setup)"); }
+    for sides in "one two" "two one"; do
+        read -r from to <<<"$sides"
+        for policy in overwrite older ask; do
+            name="rclone, two times for each file, $from to $to, $policy"
+            DUET_TEST_POLICY=$policy twice "$name" "$at/store" "$at/$from" "$at/$to" ||
+                bad+=("$name")
+        done
+    done
+    nothing_in_the_cloud "rclone, two times for each file" "$at" || bad+=("two times (marks)")
     down
 }
 

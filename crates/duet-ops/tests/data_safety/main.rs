@@ -41,6 +41,8 @@
 //!   outside the tree changes.
 //! - [`unmount`] -- a drive unmounted under a job: the device guard stops
 //!   it, and nothing lands on the filesystem underneath the mount point.
+//! - [`linked_folder`] -- moves into and trashing from folders reached
+//!   through a symbolic link, to the same and to another drive.
 //! - [`checklist`] -- keeps the table in `docs/crash-safety.md` and the
 //!   tests here from drifting apart.
 //!
@@ -54,6 +56,7 @@ mod enospc;
 mod faults;
 mod foreign;
 mod harness;
+mod linked_folder;
 mod model;
 mod no_rename_flags;
 mod permissions;

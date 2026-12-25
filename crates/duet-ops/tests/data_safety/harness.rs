@@ -155,6 +155,17 @@ impl World {
         world
     }
 
+    /// `far`: a folder to make on another device.
+    pub fn with_far(far: PathBuf) -> World {
+        use std::os::unix::fs::MetadataExt;
+        let mut world = World::new();
+        std::fs::create_dir_all(&far).unwrap();
+        let dev = |path: &Path| std::fs::metadata(path).unwrap().dev();
+        assert_ne!(dev(&far), dev(&world.root), "{far:?}");
+        world.far = Some(far);
+        world
+    }
+
     pub fn far(&self) -> &Path {
         self.far.as_deref().expect("world has no second device")
     }

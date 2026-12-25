@@ -200,7 +200,9 @@ fn mount_point_of(path: &Path) -> Option<PathBuf> {
             Err(_) => existing = existing.parent()?,
         }
     };
-    let mut mount = existing;
+    // Above the folder itself, not above a link to it.
+    let existing = existing.canonicalize().ok()?;
+    let mut mount = existing.as_path();
     while let Some(parent) = mount.parent() {
         match std::fs::metadata(parent) {
             Ok(meta) if meta.dev() == dev => mount = parent,
@@ -239,6 +241,15 @@ mod tests {
             mount.display(),
             dir.path().display()
         );
+    }
+
+    #[test]
+    fn mount_point_of_a_linked_folder_is_that_of_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("/proc/self", &link).unwrap();
+        let mount = mount_point_of(&link.join("missing"));
+        assert_eq!(mount, Some(PathBuf::from("/proc")));
     }
 
     #[test]

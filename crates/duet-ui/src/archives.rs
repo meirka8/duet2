@@ -35,7 +35,7 @@ use crate::location::escape_for_display;
 /// What Enter opens as a folder by its name. Everything else is launched,
 /// the documents and packages that happen to be zip or ar files included
 /// (`.docx`, `.jar`, `.epub`, `.deb`, ...); Ctrl+PgDn enters those.
-const ENTER_EXTENSIONS: &[&str] = &["zip", "7z", "a", "ar"];
+const ENTER_EXTENSIONS: &[&str] = &["zip", "7z", "iso", "a", "ar"];
 
 /// Whether Enter opens a file of this name as a folder.
 pub(crate) fn enter_opens(name: &str) -> bool {
@@ -717,6 +717,7 @@ mod tests {
             "a.tar.bz2",
             "a.tar.xz",
             "a.tar.zst",
+            "a.iso",
         ] {
             assert!(enter_opens(name), "{name}");
         }
@@ -759,6 +760,18 @@ mod tests {
             Arrival::Archive(opened) => opened,
             Arrival::Folder(dir) => panic!("at {}", dir.display()),
         }
+    }
+
+    /// What helps is only in the message: closing another archive.
+    #[test]
+    fn a_lack_of_memory_is_said_as_it_is() {
+        let why = "its list of files takes 50 MiB. Close one and try again";
+        let e = OpenError::from(Box::new(VfsError::new(ErrorKind::Memory, why)));
+        let shown = e.message("a.7z").unwrap();
+        assert_eq!(
+            shown,
+            format!("\u{201c}a.7z\u{201d} can\u{2019}t be opened: {why}")
+        );
     }
 
     #[test]

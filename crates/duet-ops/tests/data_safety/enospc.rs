@@ -492,6 +492,15 @@ pub fn run_case(case: &str, small: &Path) {
             cases::journal_filling_up_mid_job_stops_cleanly_and_resumes(small)
         }
         "a_file_goes_to_its_own_drives_trash_and_back" => crate::drive_trash::own_trash(small),
+        "a_link_goes_to_the_trash_of_the_drive_it_is_on" => {
+            crate::linked_folder::trashes_a_link(small)
+        }
+        "what_is_in_a_linked_folder_goes_to_that_drives_trash" => {
+            crate::linked_folder::trashes_through_a_link(small)
+        }
+        "what_could_not_be_restored_to_its_folder_is_not_trashed" => {
+            crate::linked_folder::does_not_trash_from_a_folder_without_a_name(small)
+        }
         other => panic!("unknown case {other:?}"),
     }
 }

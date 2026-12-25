@@ -19,7 +19,7 @@ use duet_vfs::memfs::MemFs;
 use duet_vfs::mount::{MountSource, ScratchSpace, SecretSource};
 use duet_vfs::{AsyncReadSeek, TypedProvider};
 use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
-use sevenz_rust2::{ArchiveEntry, ArchiveWriter, Password, SourceReader};
+use sevenz_rust2::{Archive, ArchiveEntry, ArchiveWriter, Password, SourceReader};
 use tokio::io::AsyncReadExt;
 
 use super::common::*;
@@ -39,6 +39,8 @@ pub struct E {
     pub mode: Option<u32>,
     pub crc: Option<u32>,
     pub anti: bool,
+    /// The header has no checksum for it.
+    pub unchecked: bool,
 }
 
 impl E {
@@ -49,6 +51,7 @@ impl E {
             mode: Some(mode),
             crc: None,
             anti: false,
+            unchecked: false,
         }
     }
 
@@ -65,6 +68,11 @@ impl E {
     }
 }
 
+pub type Coder = (Vec<u8>, Vec<u8>);
+
+pub const DELTA: &[u8] = &[3];
+pub const AES: &[u8] = &[6, 0xf1, 7, 1];
+
 /// One block: the coder's id and properties, the packed bytes, and the
 /// number of (non-empty) entries in it.
 #[derive(Clone)]
@@ -72,6 +80,8 @@ pub struct B {
     pub id: Vec<u8>,
     pub props: Vec<u8>,
     pub packed: Vec<u8>,
+    /// Coders the data passes through after that one: id and properties.
+    pub then: Vec<Coder>,
     /// Overrides what the block says it unpacks to.
     pub unpacked: Option<u64>,
     pub entries: Vec<E>,
@@ -97,6 +107,7 @@ impl B {
             id: COPY.to_vec(),
             props: Vec::new(),
             packed,
+            then: Vec::new(),
             unpacked: None,
             entries,
         }
@@ -132,6 +143,59 @@ fn bits(out: &mut Vec<u8>, it: impl Iterator<Item = bool>) {
     }
 }
 
+/// `b`'s coders, the last one to run first.
+fn folder(h: &mut Vec<u8>, b: &B) {
+    num(h, 1 + b.then.len() as u64);
+    let first = (b.id.clone(), b.props.clone());
+    for (id, props) in b.then.iter().rev().chain([&first]) {
+        h.push(id.len() as u8 | if props.is_empty() { 0 } else { 0x20 });
+        h.extend(id);
+        if !props.is_empty() {
+            num(h, props.len() as u64);
+            h.extend(props);
+        }
+    }
+    for i in 0..b.then.len() as u64 {
+        num(h, i);
+        num(h, i + 1);
+    }
+}
+
+/// An archive whose table of contents is itself packed, in `b`, which
+/// unpacks to `size` bytes.
+pub fn packed_header(b: &B, size: u64, crc: Option<u32>) -> Vec<u8> {
+    let mut h = vec![0x17, 0x06, 0, 1, 0x09];
+    num(&mut h, b.packed.len() as u64);
+    h.extend([0, 0x07, 0x0b, 1, 0]);
+    folder(&mut h, b);
+    h.push(0x0c);
+    (0..=b.then.len()).for_each(|_| num(&mut h, size));
+    if let Some(crc) = crc {
+        h.extend([0x0a, 1]);
+        h.extend(crc.to_le_bytes());
+    }
+    h.extend([0, 0]);
+    container(&b.packed, &h)
+}
+
+/// A block of `entries`, encrypted and nothing else.
+pub fn aes(password: &str, entries: Vec<E>) -> B {
+    let mut b = B::copy(entries);
+    let mut w = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+    w.set_encrypt_header(false);
+    let options = AesEncoderOptions::new(Password::new(password));
+    w.set_content_methods(vec![options.into()]);
+    let e = ArchiveEntry::new_file("x");
+    w.push_archive_entry(e, Some(Cursor::new(b.packed)))
+        .unwrap();
+    let bytes = w.finish().unwrap().into_inner();
+    let a = Archive::read(&mut Cursor::new(&bytes), &Password::empty()).unwrap();
+    b.packed = bytes[32..][..a.pack_sizes()[0] as usize].to_vec();
+    b.id = AES.to_vec();
+    b.props = a.blocks[0].coders[0].properties().to_vec();
+    b
+}
+
 /// The header of an archive of `blocks`, packed one after another.
 pub fn header(blocks: &[B]) -> Vec<u8> {
     let mut h = vec![0x01];
@@ -148,20 +212,13 @@ pub fn header(blocks: &[B]) -> Vec<u8> {
         h.extend([0, 0x07, 0x0b]);
         num(&mut h, blocks.len() as u64);
         h.push(0);
-        for b in &blocks {
-            num(&mut h, 1);
-            h.push(b.id.len() as u8 | if b.props.is_empty() { 0 } else { 0x20 });
-            h.extend(&b.id);
-            if !b.props.is_empty() {
-                num(&mut h, b.props.len() as u64);
-                h.extend(&b.props);
-            }
-        }
+        blocks.iter().for_each(|b| folder(&mut h, b));
         h.push(0x0c);
         let sum = |b: &B| b.entries.iter().map(|e| e.data.len() as u64).sum();
-        blocks
-            .iter()
-            .for_each(|b| num(&mut h, b.unpacked.unwrap_or_else(|| sum(b))));
+        for b in &blocks {
+            let size = b.unpacked.unwrap_or_else(|| sum(b));
+            (0..=b.then.len()).for_each(|_| num(&mut h, size));
+        }
         h.extend([0, 0x08, 0x0d]);
         blocks.iter().for_each(|b| num(&mut h, streams(b) as u64));
         h.push(0x09);
@@ -171,8 +228,15 @@ pub fn header(blocks: &[B]) -> Vec<u8> {
                 num(&mut h, e.data.len() as u64);
             }
         }
-        h.extend([0x0a, 1]);
-        for e in files.iter().filter(|e| !e.data.is_empty()) {
+        let full = || files.iter().filter(|e| !e.data.is_empty());
+        h.push(0x0a);
+        if full().any(|e| e.unchecked) {
+            h.push(0);
+            bits(&mut h, full().map(|e| !e.unchecked));
+        } else {
+            h.push(1);
+        }
+        for e in full().filter(|e| !e.unchecked) {
             h.extend(
                 e.crc
                     .unwrap_or_else(|| crc32fast::hash(&e.data))
@@ -315,8 +379,11 @@ impl Raw {
         fmt: SevenZFormat,
         secrets: Option<Arc<dyn SecretSource>>,
     ) -> Raw {
+        Raw::of(raw_source(bytes, secrets), fmt).await
+    }
+
+    pub async fn of(mut src: MountSource, fmt: SevenZFormat) -> Raw {
         let tmp = tempfile::tempdir().unwrap();
-        let mut src = raw_source(bytes, secrets);
         src.options.scratch = Some(ScratchSpace::standalone(tmp.path().join("mounts"), None));
         let index = index(&src, ArchiveLimits::DEFAULT).await.unwrap();
         let state = fmt.mount_state(&src, &index).unwrap();

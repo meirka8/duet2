@@ -3661,12 +3661,21 @@ async fn replace_another(
     if let Some(doubt) = ctx.doubt.get()
         && let Some(reason) = doubt.about(source, dest).await
     {
-        // (That names the destination.)
-        return Err(Box::new(VfsError::new(ErrorKind::Conflict, reason)));
+        return not_replaced(ctx, reason);
     }
     // A copy's publish renames its staged `.duet-partial-*`; a `Rename`
     // step renames the source itself.
     replace_rename(ctx, step_index, from, dest, from != source).await
+}
+
+/// Ends an attempt whose destination can be its source, for `reason` (which
+/// names the destination). A cancel ends the comparing early: then nothing was
+/// found, and nothing failed.
+fn not_replaced(ctx: &ExecutorContext, reason: String) -> Result<StepAttempt> {
+    match ctx.control.state() {
+        ControlState::Cancelled => Ok(StepAttempt::Interrupted),
+        _ => Err(Box::new(VfsError::new(ErrorKind::Conflict, reason))),
+    }
 }
 
 /// How many times [`replace_rename`] looks again at a destination that
@@ -4363,14 +4372,19 @@ async fn apply_link_conflict_resolution(
     }
 }
 
-/// What [`replace_another`] asks, for a link of either kind.
-async fn not_its_own_source(ctx: &ExecutorContext, step_index: u32, dest: &VPath) -> Result<()> {
+/// What [`replace_another`] asks, for a link of either kind: how the attempt
+/// ends if `dest` must stay.
+async fn not_its_own_source(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    dest: &VPath,
+) -> Result<Option<StepAttempt>> {
     if let Some(doubt) = ctx.doubt.get()
         && let Some(reason) = doubt.about_link(&ctx.plan, step_index, dest).await
     {
-        return Err(Box::new(VfsError::new(ErrorKind::Conflict, reason)));
+        return not_replaced(ctx, reason).map(Some);
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Forces `dest` to be replaced with a hardlink to `source` -- there is no
@@ -4385,7 +4399,9 @@ async fn replace_link(
     source: &VPath,
     dest: &VPath,
 ) -> Result<StepAttempt> {
-    not_its_own_source(ctx, step_index, dest).await?;
+    if let Some(ended) = not_its_own_source(ctx, step_index, dest).await? {
+        return Ok(ended);
+    }
     replacing(ctx, dest, |occupied| async move {
         if occupied {
             ctx.fs.remove(dest, RemoveKind::File).await?;
@@ -4570,7 +4586,9 @@ async fn replace_symlink(
     target: &str,
     link_path: &VPath,
 ) -> Result<StepAttempt> {
-    not_its_own_source(ctx, step_index, link_path).await?;
+    if let Some(ended) = not_its_own_source(ctx, step_index, link_path).await? {
+        return Ok(ended);
+    }
     replacing(ctx, link_path, |occupied| async move {
         if occupied {
             ctx.fs.remove(link_path, RemoveKind::File).await?;
@@ -6475,6 +6493,50 @@ mod tests {
             "2 failures + 1 real attempt"
         );
         assert_eq!(std::fs::read(dst.path().join("a.txt")).unwrap(), b"hello");
+    }
+
+    /// Whoever says there is no memory has waited for it already: once is
+    /// enough. The file is reported, not passed over, and stays where it
+    /// is; the next one is copied.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lack_of_memory_fails_the_file_at_once_and_says_so() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(src.path().join(name), b"hello").unwrap();
+        }
+        let open_read_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let fs: Arc<dyn FileSystem> = Arc::new(FlakyFs {
+            inner: LocalFs,
+            remaining_failures: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            fail_kind: ErrorKind::Memory,
+            open_read_calls: Arc::clone(&open_read_calls),
+        });
+        let copy = |name: &str| Step::CopyFile {
+            source: vpath_for(&src.path().join(name)),
+            dest: vpath_for(&dst.path().join(name)),
+            size: 5,
+            conflict: None,
+        };
+        let plan = Plan::new(vec![copy("a.txt"), copy("b.txt")], PlanOptions::default());
+
+        let (report, events) = run(fs, plan, state.path(), 1).await;
+
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert_eq!(report.errors[0].kind, ErrorKind::Memory);
+        assert_eq!(report.errors[0].step_index, 0);
+        assert!(report.errors[0].message.contains("injected failure"));
+        assert_eq!(report.files_completed, 1, "only the other one");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, JobEvent::StepSkipped { .. }))
+        );
+        assert_eq!(open_read_calls.load(Ordering::SeqCst), 2, "one try each");
+        assert!(src.path().join("a.txt").exists());
+        assert_eq!(std::fs::read_dir(dst.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read(dst.path().join("b.txt")).unwrap(), b"hello");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10520,6 +10582,9 @@ mod tests {
                     fake_pending: Arc::clone(&self.fake_pending),
                 }))),
                 other => {
+                    if matches!(other, Ok(None)) {
+                        self.refused_handles.fetch_add(1, Ordering::SeqCst);
+                    }
                     self.live_handles.fetch_sub(1, Ordering::SeqCst);
                     other
                 }
@@ -10622,6 +10687,7 @@ mod tests {
         let fs = FlushFs::new(&copied_into);
         let flushes = Arc::clone(&fs.flushes);
         let per_path = Arc::clone(&fs.per_path_syncs);
+        let refused = Arc::clone(&fs.refused_handles);
         let fs: Arc<dyn FileSystem> = Arc::new(fs);
         let plan = plan_tree_copy(&*fs, src.path(), dst.path()).await;
         assert_eq!(plan.options.durability, Durability::Batched);
@@ -10646,7 +10712,14 @@ mod tests {
             "{} flushes for {FILES} files: the copies are not sharing flushes",
             flushes.len()
         );
-        assert_eq!(per_path.load(Ordering::SeqCst), 0, "syncfs was available");
+        // After the shared flush each file is asked through its descriptor.
+        // Where a process may have few of them open (1024: 256 for this), the
+        // others are by path.
+        assert_eq!(
+            per_path.load(Ordering::SeqCst),
+            refused.load(Ordering::SeqCst),
+            "syncfs was available"
+        );
         for record in journal_records(state.path()) {
             let JournalRecord::Completion {
                 step_index,

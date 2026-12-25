@@ -934,33 +934,42 @@ its last step; the sources stayed. Now:
   folder. If not, a move compares up to 8 files per source folder that it
   could replace with what the destination has under the same names, by size
   and time (up to 2 seconds apart: many servers count in seconds), and is
-  refused if one is the same. A file that was not compared, or that you are
-  asked about, is not replaced either if it is the same; the job goes on with
-  the others. What is left:
+  refused if one is the same. If only the time differs, it reads the first and
+  the last 64 KiB of both files: two mounts can show two times for one file
+  (S3 with and without `--use-server-modtime`; old times of the folder that
+  the kernel remembers, with `--no-modtime`). A file that was not compared, or
+  that you are asked about, is not replaced either if it is the same; the job
+  goes on with the others. On a slow connection the reading takes its time,
+  for each file that would be replaced by one of the same size but another
+  time; Cancel ends it at once. What is left:
   - **A move between rclone mounts of different names or paths is refused if one
     of these files is there already, the same**, though they can be two
-    accounts. The message names one; rename it, or choose "Skip" or
-    "Overwrite if older", and move again. (Not between a local disk and a
-    remote whose size is not that of any disk of this machine; but there too if
-    the local folder is one bound to another place, `mount --bind`, as a quota
-    above it cannot be seen.) The same for a
-    folder without any files if the destination has it too, and nothing else
-    tells the two apart; there only another name helps. A resumed
-    move with nothing left but removals is refused there too, as the copies
-    it made look the same: both are there, remove the sources yourself.
+    accounts, or two versions of a file that differ only in the middle. The
+    message names one; rename it, or choose "Skip", and move again. ("Overwrite
+    if older" helps only where both show the same times.) (Not between a local
+    disk and a remote whose size is not that of any disk of this machine; but
+    there too if the local folder is one bound to another place, `mount --bind`,
+    as a quota above it cannot be seen.) The same for a folder without any files
+    if the destination has it too, and nothing else tells the two apart; there
+    only another name helps.
+  - **A move that was interrupted while it removed its sources is refused when
+    it is resumed**, between the same mounts: the copies it made look the same.
+    Everything is there. If you know that the two are different storages,
+    remove the sources that are left yourself; if they are one, that would
+    delete the only copy.
   - **Files can still be lost** if none of the compared files looks the same
-    although the folders are one: the mount remembers an older state of all of
-    them; or a file's times differ between two remotes for one storage. The
-    same with a local folder and an rclone `union` or `combine` that has it
-    in it, or a mount with `--vfs-disk-space-total-size`, whose size says
-    nothing, or a disk that was made bigger after the remote was mounted: the
-    mount can go on giving the old size. FTP servers that give times in minutes
-    or in another time zone are not recognised. Where files have no times of
-    their own (`--no-modtime`, or a remote that gives the present time) the size
-    alone counts. Duet takes a mount to have times once a folder of it has two
-    files that were changed at different times, more than a day ago. In a folder
-    with one file, or only new ones, files of the same size count as the same.
-    Do not move between two mounts of one storage.
+    although the folders are one: a mount remembers an older state of all of
+    them, with another size or other content (rclone's `--dir-cache-time` and
+    its cache), after they were changed through the other one or elsewhere. The
+    same with a local folder and an rclone `union` or `combine` that has it in
+    it, or a mount with `--vfs-disk-space-total-size`, whose size says nothing,
+    or a disk that was made bigger after the remote was mounted: the mount can
+    go on giving the old size. Where files have no times of their own
+    (`--no-modtime`, or a remote that gives the present time) the size alone
+    counts, without a look into the files. Duet takes a mount to have times once
+    a folder of it has two files that were changed at different times, more than
+    a day ago. In a folder with one file, or only new ones, files of the same
+    size count as the same. Do not move between two mounts of one storage.
   - Two rclone mounts with the same remote name and path from two different
     configuration files, or with the same `--devname` with a colon in it, count
     as one folder, and a move between them is refused.
@@ -1010,9 +1019,25 @@ trusted:
 - An entry whose recorded path leads off the drive (absolute, or with `..`),
   or is no possible path, is not listed.
 - Restoring, deleting and trashing follow no symbolic link between the drive's
-  top folder and the entry. An entry that came from below a symlinked folder
-  of the drive therefore cannot be restored there; copy it out of
-  `.Trash-<uid>/files` instead.
+  top folder and the entry. An entry whose recorded path leads through a
+  symlinked folder of the drive therefore cannot be restored there; copy it
+  out of `.Trash-<uid>/files` instead. (Duet itself records the path without
+  symbolic links since 2026-12-25.)
+
+Until 2026-12-25 the drive was looked for along the path as it was given, and
+a symbolic link counted as being where it points. What was trashed from a
+linked folder on another drive, and a link to something on another drive, went
+to a `.Trash-<uid>` in the linked folder or beside the link, which the trash
+does not list: such folders can still be there, with the files in `files`. A
+link that leads nowhere could not be trashed at all. What is really in a folder
+of such a drive whose name is not valid UTF-8 is not trashed: the trash could
+not restore it.
+
+Moves into a linked folder have used the folder's drive, not the link's, since
+the same day. Two that worked before are refused now, as they are without the
+link, and the sources stay: onto a folder of the same name that is not empty,
+on the source's drive ("Directory not empty"; copy and delete to merge them),
+and into a bind mount of the source's drive ("Invalid cross-device link").
 
 What is not covered: a bind mount of the same drive at `files` is followed
 (only root can make one), and another filesystem mounted inside a trashed
@@ -2213,10 +2238,14 @@ listings add at planning; forward `confined` through the test wrappers.
   listing itself never looks. An inner archive that was copied to the cache
   folder (inside a deflated or ZipCrypto member) keeps showing the copy,
   which was checked.
-- **Decrypted data can stay on the disk.** An archive inside a deflated or
-  ZipCrypto member is copied, decrypted, to `$XDG_CACHE_HOME/duet/mounts`
-  while it is open; a compressed tar keeps parts of its data there too. The
-  files have no name and are freed when the archive is closed or Duet
+- **Decrypted data can stay on the disk.** An archive inside an encrypted
+  member is copied whole, decrypted, to `$XDG_CACHE_HOME/duet/mounts` while
+  it is open, unless that member is stored with AES in a zip: only there can
+  it be read in place. That holds for encrypted members of a 7z too. The
+  spill caches add nothing to it: files in a compressed tar or a 7z that a
+  password protects, at whatever level, are not kept there, so reading
+  backwards in them unpacks the archive again (about once per 768 KiB). The
+  copies have no name and are freed when the archive is closed or Duet
   exits, but freed blocks are not overwritten, and swap or hibernation can
   hold the data and keys. If the cache folder is on NFS, a `.nfs*` file
   with the data is visible there until the archive is closed.
@@ -2257,6 +2286,36 @@ listings add at planning; forward `confined` through the test wrappers.
   (name, method, encryption flag, CRC, compressed size) is listed but
   fails to open.
 
+## T-6.1.6: what the disc image and Debian package backends do not do
+
+**Found during:** T-6.1.6, first half (branch `feature/phase-6-containers`,
+2026-12-25, Phase 6 plan B9). rpm and cab are the second half.
+
+- **Opening a large `.deb` takes as long as unpacking it once.** The files
+  are in a compressed tar, which has no table of contents. A package with an
+  uncompressed one (`dpkg-deb -Znone`) is listed without being read whole.
+- **A `.deb` whose `data.tar` or `control.tar` is compressed with `.lzma`**
+  (dpkg wrote these until about 2011) does not open: it is said to have no
+  `data.tar`.
+- **Links in `data/` lead where they would on an installed system:** `/` and
+  any `..` too many end at `data/`, so none leads into `control/`.
+- **Discs with only a UDF file system do not open** (most DVD and Blu-ray
+  images, Windows installation images). The message says so. Where a disc
+  has both file systems, the ISO 9660 one is shown, even if it holds fewer
+  files, unless it is empty or only has a `README.TXT`.
+- **Raw CD images** (2352-byte sectors, `.bin`), a second session of a
+  multi-session disc and the boot image of a bootable one are not shown.
+- **Files compressed with zisofs, stored interleaved, or on another disc of
+  a set are listed but do not open.** The message names the reason.
+- **An image that is cut short** (a download that did not finish) does not
+  open at all if a file reaches past its end.
+- **Names without Rock Ridge or Joliet** are shown as they are stored,
+  mostly in capitals, without the version (`;1`).
+- **An empty folder `rr_moved`** is shown in images that genisoimage made of
+  deeply nested folders. What was in it is where it belongs.
+- **A folder that is in an image twice is shown once,** the second one is
+  counted as left out. That is what ends a folder that contains itself.
+
 ## T-6.1.5 (read): what the 7z backend does not do yet
 
 **Found during:** T-6.1.5 read part, 7z half (branch
@@ -2287,14 +2346,34 @@ second half; writing 7z is B13.
   there the two differ. Measured in name order on one block: 200 files of
   8 types unpack it 4.5 times, 800 files of 20 types 26.7 times. Copying
   out of archives (T-6.1.10, Phase 6 plan B10) has to sort by it.
-- **A hostile archive can waste time and memory** (safety audit,
-  2026-12-25; nothing is lost and nothing wrong is shown). A small archive
-  whose header passes through dozens of filters kept one processor core busy
-  for 39 s, and leaving the archive does not stop that. With a password
-  entered, many encryption layers cost about half a second each. The memory
-  limits count per open archive: four hostile ones together took 4 GB. To
-  come: a cap on filters per block, cancel while a header is read, and one
-  limit for the whole program.
+- **What a hostile archive can still cost** (after the safety audit of
+  2026-12-25). Leaving an archive while it opens stops the work within
+  64 KiB of unpacked data, except for two things that run to their end:
+  making a key from the password (under a second), and parsing a table of
+  contents that is already unpacked (about a second for a million files).
+  A file nobody reads any more stops as soon, or after another 1 MiB of the
+  archive when nothing comes out of it. A block or table of contents that
+  passes through more than 8 methods, needs more than one key made from the
+  password, or is compressed twice, is refused; 7-Zip's own archives need 8
+  and 1 at most (an encrypted executable), and compress twice only when told
+  to by hand (`-m0=lzma2 -m1=bzip2`).
+- **All open archives share one memory limit.** Unpacking may take 768 MiB
+  for ordinary archives and 1152 MiB for ones that need more than 288 MiB
+  each, or a single larger one; lists of files 192 MiB, and 832 MiB for
+  lists over 64 MiB each (some 200,000 files). The two kinds do not take
+  from each other, so a huge archive in one panel leaves an ordinary one in
+  the other readable. A second huge one may have to wait up to 10 s for the
+  first to finish, and then says so (a copy waits that long once per file,
+  reports the file as not copied and goes on); a list of files that does not
+  fit is refused at once, with the advice to close another archive, except
+  one of up to 8 MiB (some 30,000 files), which always opens. That can also
+  happen with harmless archives of a million files each: the third did not
+  open in a test. Lists kept for closed archives (up to 256 MiB) are not
+  counted. The limits are the same whatever memory the computer has.
+- **An encrypted file without a checksum does not open** unless another file
+  in its block has one and is reached within 16 MiB: Duet could not tell
+  its contents from the noise a wrong password gives. 7-Zip always writes
+  checksums.
 - **How soon a wrong password shows.** 7z has no quick check. A new
   password is tried on the file that takes the least unpacking, up to
   16 MiB, before the first file is read. If there is none, the verdict
@@ -2332,7 +2411,8 @@ second half; writing 7z is B13.
   as that read decodes it (at most **512 MiB and 128 files per mount**,
   least recently used evicted); later reads and backward seeks in it come
   from the spill. A plain forward read of every member (a copy-out)
-  spills nothing. **Still slow:** the first read of a member before the
+  spills nothing, and neither does anything in an archive inside an
+  encrypted one. **Still slow:** the first read of a member before the
   ring decompresses from the start of the stream (forward reads reuse the
   decoder, so reading in order stays O(n)), and so does the second (it
   fills the spill); a member under 1 MiB or over 256 MiB outside the ring,

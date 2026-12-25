@@ -58,6 +58,11 @@ pub struct TwoMounts {
     no_mkdir: Option<PathBuf>,
     /// The mount, `a` or `b`, that knows no fractions of a second.
     whole_seconds: Option<&'static str>,
+    /// Mount `b` shows other times: of when a file was uploaded (S3), or the
+    /// ones the folder had when each was looked at.
+    other_times: bool,
+    /// Called at each reading of a file through mount `b`, before it.
+    at_read: Option<Box<dyn Fn() + Send + Sync>>,
     /// What mount `b` was asked about already, if it shows every entry as it
     /// was before (longer) the first time.
     shown_old: Option<Mutex<HashSet<PathBuf>>>,
@@ -103,6 +108,8 @@ impl TwoMounts {
             remembered: Mutex::default(),
             no_mkdir: None,
             whole_seconds: None,
+            other_times: false,
+            at_read: None,
             shown_old: None,
             loses_answer: None,
             marks: Mutex::default(),
@@ -176,6 +183,15 @@ impl TwoMounts {
                 {
                     modified.nanos = 0;
                 }
+                if self.other_times
+                    && mount == "b"
+                    && let Some(modified) = &mut meta.modified
+                {
+                    // Each another one, all long ago.
+                    let name = p.inner().file_name().unwrap_or_default();
+                    let days = 3 + name.bytes().map(i64::from).sum::<i64>() % 7;
+                    modified.secs -= days * 24 * 60 * 60;
+                }
             }
         }
     }
@@ -226,6 +242,11 @@ impl FileSystem for TwoMounts {
         LocalFs.volume_stats(&self.at(p)).await
     }
     async fn open_read(&self, p: &VPath) -> VfsResult<Box<dyn AsyncReadSeek>> {
+        if let Some(at_read) = &self.at_read
+            && Path::new(p.inner().as_str()).starts_with(self.root.join("b"))
+        {
+            at_read();
+        }
         LocalFs.open_read(&self.look_up(p)?).await
     }
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> VfsResult<Box<dyn AsyncWriteCommit>> {
@@ -635,6 +656,178 @@ fn a_file_is_known_by_a_rounded_time() {
                 }
             }
         }
+    }
+}
+
+/// Neither mount rounds, and still no file has the time that it has itself.
+/// `files` in `d`, all alike but the time and the content.
+fn with_other_times(one_storage: bool, files: usize) -> (World, TwoMounts) {
+    let world = World::new();
+    let (a, b) = (world.root.join("a"), world.root.join("b"));
+    for (dir, what) in [(&a, "text"), (&b, "TEXT")] {
+        for n in 0..files {
+            let file = dir.join(format!("d/{n:02}"));
+            if one_storage && dir == &b {
+                continue;
+            }
+            // Different only at the end, which is read, too.
+            write_file(&file, format!("{n:060000}{n:060000} {what}").as_bytes());
+            set_mtime(&file, 1_000_000_000 + 86_400 * n as u64);
+        }
+    }
+    std::fs::create_dir_all(&b).unwrap();
+    let mut fs = TwoMounts::new(&world.root, one_storage, Driver::Asks);
+    fs.no_mkdir = Some(b);
+    fs.other_times = true;
+    (world, fs)
+}
+
+/// As two remotes for one bucket can be, or one that shows the folder's time.
+#[test]
+fn files_with_other_times_are_not_moved_onto_themselves() {
+    use ConflictPolicy::{Overwrite, OverwriteIfOlder, Skip};
+    for policy in [Overwrite, OverwriteIfOlder, Skip] {
+        for (killed, asks) in [(false, false), (false, true), (true, false)] {
+            let context = format!("{policy:?}, only removals {killed}, asks {asks}");
+            let (world, fs) = with_other_times(true, 20);
+            let a = world.root.join("a");
+            let before = tree(&a);
+            let to = world.root.join("b");
+            let options = options(policy, false);
+            let mut plan = plan(&fs, JobKind::Move, &[a.join("d")], &to, options);
+            if killed {
+                plan = only_removals(&fs, plan);
+            }
+            let resolver =
+                asks.then(|| Arc::new(Always(policy, false, Mutex::default())) as Arc<_>);
+            let control = ExecutionControl::new();
+            let (report, _) = run_with(Arc::new(fs), &world, plan, control, resolver);
+            assert_eq!(tree(&a), before, "{context}: {report:?}");
+            if policy != Skip && !asks {
+                assert_refused(&report, &context);
+                let told = &report.errors[0].message;
+                assert!(!told.contains("if older"), "{told}");
+            }
+            if policy != Skip && asks {
+                let refused = report.errors.iter();
+                let refused = refused.filter(|e| e.message.contains("it was not replaced"));
+                assert_eq!(refused.count(), 20, "{context}: {report:?}");
+            }
+        }
+    }
+}
+
+/// Other files of the same names and lengths are replaced, whatever their
+/// times; each is read at both ends once before the job, if at all, and once
+/// in it.
+#[test]
+fn files_of_the_same_length_are_moved_onto_other_ones() {
+    use ConflictPolicy::{Overwrite, OverwriteIfOlder};
+    for policy in [Overwrite, OverwriteIfOlder] {
+        let (world, mut fs) = with_other_times(false, 20);
+        let (a, b) = (world.root.join("a"), world.root.join("b"));
+        let reads = Arc::new(Mutex::new(0));
+        let count = Arc::clone(&reads);
+        fs.at_read = Some(Box::new(move || *count.lock().unwrap() += 1));
+        let expected: Vec<String> = tree(&a).into_values().collect();
+        let options = options(policy, false);
+        let plan = plan(&fs, JobKind::Move, &[a.join("d")], &b, options);
+        let control = ExecutionControl::new();
+        let (report, _) = run_with(Arc::new(fs), &world, plan, control, None);
+        assert!(report.errors.is_empty(), "{policy:?}: {report:?}");
+        assert!(report.skipped.is_empty(), "{policy:?}: {report:?}");
+        assert_eq!(tree(&a), BTreeMap::new(), "{policy:?}");
+        let now: Vec<String> = tree(&b).into_values().collect();
+        assert!(now == expected, "{policy:?}: {:?}", tree(&b).keys());
+        assert_eq!(*reads.lock().unwrap(), 2 * (8 + 20), "{policy:?}");
+    }
+}
+
+/// Files that stay, and those that differ by their length, are not read.
+#[test]
+fn only_files_that_would_be_replaced_are_read() {
+    for policy in [ConflictPolicy::Skip, ConflictPolicy::Overwrite] {
+        let (world, mut fs) = with_other_times(false, 20);
+        let (a, b) = (world.root.join("a"), world.root.join("b"));
+        if policy == ConflictPolicy::Overwrite {
+            for n in 0..20 {
+                write_file(&b.join(format!("d/{n:02}")), b"short");
+            }
+        }
+        let reads = Arc::new(Mutex::new(0));
+        let count = Arc::clone(&reads);
+        fs.at_read = Some(Box::new(move || *count.lock().unwrap() += 1));
+        let options = options(policy, false);
+        let plan = plan(&fs, JobKind::Move, &[a.join("d")], &b, options);
+        let control = ExecutionControl::new();
+        let (report, _) = run_with(Arc::new(fs), &world, plan, control, None);
+        assert!(report.errors.is_empty(), "{policy:?}: {report:?}");
+        assert_eq!(*reads.lock().unwrap(), 0, "{policy:?}");
+    }
+}
+
+/// A connection on which every reading takes longer than Duet waits for
+/// other answers.
+#[test]
+fn slow_files_are_compared_all_the_same() {
+    let (world, mut fs) = with_other_times(false, 1);
+    let (a, b) = (world.root.join("a"), world.root.join("b"));
+    let slow = std::time::Duration::from_millis(2500);
+    fs.at_read = Some(Box::new(move || std::thread::sleep(slow)));
+    let options = options(ConflictPolicy::Overwrite, false);
+    let plan = plan(&fs, JobKind::Move, &[a.join("d")], &b, options);
+    let control = ExecutionControl::new();
+    let (report, _) = run_with(Arc::new(fs), &world, plan, control, None);
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(tree(&a), BTreeMap::new());
+}
+
+/// Cancelled while a file is read that takes for ever, before the job and in
+/// it: the job ends at once, and nothing is replaced or left.
+#[test]
+fn a_cancel_does_not_wait_for_a_file_that_is_compared() {
+    for asks in [false, true] {
+        let (world, mut fs) = with_other_times(false, 20);
+        let before = tree(&world.root);
+        let control = ExecutionControl::new();
+        let (cancels, answers) = (control.clone(), Arc::new(AtomicBool::new(false)));
+        let waits = Arc::clone(&answers);
+        fs.at_read = Some(Box::new(move || {
+            cancels.cancel();
+            while !waits.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }));
+        let (a, b) = (world.root.join("a"), world.root.join("b"));
+        let options = options(ConflictPolicy::Overwrite, false);
+        let plan = plan(&fs, JobKind::Move, &[a.join("d")], &b, options);
+        let resolver = asks.then(|| {
+            Arc::new(Always(ConflictPolicy::Overwrite, false, Mutex::default())) as Arc<_>
+        });
+        let journal = Journal::open(JobId(JOB), &world.state).unwrap();
+        let (events, _kept) = tokio::sync::mpsc::unbounded_channel();
+        let kind = JobKind::Move;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let since = std::time::Instant::now();
+        let limit = std::time::Duration::from_secs(20);
+        let job = execute(
+            Arc::new(fs),
+            JobId(JOB),
+            kind,
+            plan,
+            journal,
+            4,
+            events,
+            control,
+            resolver,
+        );
+        let ended = runtime.block_on(async { tokio::time::timeout(limit, job).await });
+        let took = since.elapsed();
+        answers.store(true, Ordering::SeqCst); // Or the runtime waits for it.
+        let report = ended.expect("the job ends");
+        assert!(took.as_millis() < 1500, "asks {asks}: {took:?}");
+        assert!(report.errors.is_empty(), "asks {asks}: {report:?}");
+        assert_eq!(tree(&world.root), before, "asks {asks}");
     }
 }
 

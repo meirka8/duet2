@@ -77,10 +77,12 @@ use duet_vfs::mount::{BlockingSource, MountSource};
 use tokio::runtime::Handle;
 
 pub use codec::{Checkpoint, Codec, Restart, SeekIndex, SeekShared};
+pub(crate) use codec::{Window, Windowed};
 pub use header::{Chunk, MAX_SPARSE_ENTRIES};
 pub use parse::{MAX_EXTENSIONS, MAX_PAX, MAX_SPARSE_TOTAL};
 pub use stream::{POOL_MAX_MEMORY, POOL_SIZE};
 
+use crate::solid::budget::NoMemory;
 pub use crate::solid::budget::{MOUNT_DECODER_MEMORY, MemBudget};
 pub use crate::solid::spill::{RING_START, SpillConfig, TailRing};
 
@@ -90,7 +92,7 @@ use crate::index::{ArchiveIndex, FileMember, IndexBuilder, NodeId};
 use crate::io::RangeReader;
 use crate::registry::has_extension;
 use crate::solid::spill::{MemberSpills, RingWriter};
-use codec::{Decode, Recorder};
+use codec::{Awaited, Decode, Recorder};
 use parse::{TarInput, Walk};
 use stream::{Ctx, Layout, MemberStream, Pool};
 
@@ -140,9 +142,9 @@ impl Default for TarState {
 impl TarState {
     fn new(decoder_memory: u64, spills: MemberSpills) -> Self {
         let pool = Arc::new(Pool::default());
-        let budget = Arc::new(MemBudget::new(decoder_memory));
+        let budget = MemBudget::new(decoder_memory);
         let weak = Arc::downgrade(&pool);
-        budget.set_reclaimer(move || weak.upgrade().is_some_and(|p| p.evict_one()));
+        budget.set_reclaimer(move |which| weak.upgrade().is_some_and(|p| p.evict_one(which)));
         TarState {
             pool,
             budget,
@@ -173,6 +175,12 @@ impl TarState {
     /// Member spill files held.
     pub fn spill_files(&self) -> usize {
         self.spills.files()
+    }
+
+    /// Test hook: what the budget does when it needs room.
+    #[doc(hidden)]
+    pub fn evict_one(&self, which: &dyn Fn(u64) -> bool) -> bool {
+        self.pool.evict_one(which)
     }
 
     /// Test hook: makes member spill writes fail (as a full disk).
@@ -212,13 +220,13 @@ fn looks_like_tar(block: &[u8]) -> bool {
 }
 
 /// The plain container, data skipped by seeking.
-struct PlainInput<'a> {
-    r: BufReader<&'a mut BlockingSource>,
+struct PlainInput<R> {
+    r: BufReader<R>,
     pos: u64,
     size: u64,
 }
 
-impl TarInput for PlainInput<'_> {
+impl<R: Read + Seek> TarInput for PlainInput<R> {
     fn read_full(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = read_full(&mut self.r, buf)?;
         self.pos += n as u64;
@@ -315,6 +323,9 @@ fn codec_error(codec: Codec, e: io::Error) -> Box<VfsError> {
     {
         return BlockingSource::io_error(e);
     }
+    if NoMemory::is(&e) {
+        return Box::new(VfsError::from_io(e));
+    }
     Box::new(VfsError::new(
         ErrorKind::Fatal,
         format!("cannot read the {} stream: {e}", codec.name()),
@@ -322,27 +333,50 @@ fn codec_error(codec: Codec, e: io::Error) -> Box<VfsError> {
 }
 
 impl TarFormat {
+    /// Indexes the tar, compressed or not, that is all of `input`: `size`
+    /// bytes of the container. Also for the tars other formats contain;
+    /// `shared` says where in the container theirs is.
+    pub(crate) fn index(
+        &self,
+        src: &MountSource,
+        input: &mut (impl Read + Seek + Send + Awaited),
+        size: u64,
+        out: &mut IndexBuilder<TarData>,
+        shared: &Arc<SeekShared>,
+    ) -> Result<()> {
+        let mut magic = [0u8; Codec::MAGIC_LEN];
+        let n = read_full(input, &mut magic).map_err(BlockingSource::io_error)?;
+        input
+            .seek(SeekFrom::Start(0))
+            .map_err(BlockingSource::io_error)?;
+        match Codec::detect(&magic[..n]) {
+            Codec::Plain => Self::walk_plain(src, input, size, out, shared),
+            c => self.walk_compressed(c, src, input, size, out, shared),
+        }
+    }
+
     fn walk_plain(
         src: &MountSource,
-        input: &mut BlockingSource,
+        input: &mut (impl Read + Seek),
+        size: u64,
         out: &mut IndexBuilder<TarData>,
         shared: &Arc<SeekShared>,
     ) -> Result<()> {
         let mut r = PlainInput {
             r: BufReader::with_capacity(64 * 1024, input),
             pos: 0,
-            size: src.size,
+            size,
         };
         Walk::new(
             &mut r,
             out,
             shared.clone(),
-            Some(src.size),
-            src.size,
+            Some(size),
+            size,
             &src.options.cancel,
         )
         .run()?;
-        shared.set(Recorder::default().finish(Codec::Plain, src.size));
+        shared.set(Recorder::default().finish(Codec::Plain, size));
         Ok(())
     }
 
@@ -350,13 +384,18 @@ impl TarFormat {
         &self,
         codec: Codec,
         src: &MountSource,
-        input: &mut BlockingSource,
+        input: &mut (impl Read + Send + Awaited),
+        size: u64,
         out: &mut IndexBuilder<TarData>,
         shared: &Arc<SeekShared>,
     ) -> Result<()> {
         let mut rec = Recorder::default();
+        // Reading the list takes the same dictionaries as reading members.
+        let budget = MemBudget::new(self.decoder_memory);
+        budget.set_cancelled(input.abandoned());
         let ring = match &src.options.scratch {
-            Some(space) if self.spill.tail > 0 => Some(RingWriter::new(
+            // Nothing a password protects goes to the disk.
+            Some(space) if self.spill.tail > 0 && !src.confidential => Some(RingWriter::new(
                 space.clone(),
                 self.spill.tail,
                 rec.accepted.clone(),
@@ -364,8 +403,8 @@ impl TarFormat {
             _ => None,
         };
         let (total, ring) = {
-            let dec =
-                codec::indexer(codec, &mut *input, &mut rec).map_err(|e| codec_error(codec, e))?;
+            let dec = codec::indexer(codec, &mut *input, &mut rec, Some(budget))
+                .map_err(|e| codec_error(codec, e))?;
             let mut di = DecodedInput {
                 dec,
                 scratch: Vec::new(),
@@ -377,7 +416,7 @@ impl TarFormat {
                 out,
                 shared.clone(),
                 None,
-                src.size,
+                size,
                 &src.options.cancel,
             );
             walk.run()?;
@@ -430,11 +469,19 @@ impl ArchiveFormat for TarFormat {
             .filter_map(|f| f.data.sparse.as_deref())
             .map(std::mem::size_of_val)
             .sum();
-        // One seek index, shared by all members.
-        let seek = files().next().and_then(|f| f.data.seek.index());
-        let seek = seek.map_or(0, |s| {
-            s.window_bytes() + s.points.capacity() * size_of::<codec::Checkpoint>()
-        });
+        // One seek index, shared by all members of a stream (a `.deb` has
+        // a few streams).
+        let mut streams: Vec<&Arc<SeekShared>> = Vec::new();
+        for f in files() {
+            if !streams.iter().any(|s| Arc::ptr_eq(s, &f.data.seek)) {
+                streams.push(&f.data.seek);
+            }
+        }
+        let seek: usize = streams
+            .iter()
+            .filter_map(|s| s.index())
+            .map(|s| s.window_bytes() + s.points.capacity() * size_of::<codec::Checkpoint>())
+            .sum();
         (sparse + seek) as u64
     }
 
@@ -466,17 +513,8 @@ impl ArchiveFormat for TarFormat {
         input: &mut BlockingSource,
         out: &mut IndexBuilder<Self::Locator>,
     ) -> Result<()> {
-        let mut magic = [0u8; Codec::MAGIC_LEN];
-        let n = read_full(input, &mut magic).map_err(BlockingSource::io_error)?;
-        input
-            .seek(SeekFrom::Start(0))
-            .map_err(BlockingSource::io_error)?;
-        let codec = Codec::detect(&magic[..n]);
         let shared = Arc::new(SeekShared::default());
-        match codec {
-            Codec::Plain => Self::walk_plain(src, input, out, &shared),
-            c => self.walk_compressed(c, src, input, out, &shared),
-        }
+        self.index(src, input, src.size, out, &shared)
     }
 
     fn member_caps(&self, parent: Caps) -> Caps {
@@ -510,7 +548,8 @@ impl ArchiveFormat for TarFormat {
         })?;
         if index.codec == Codec::Plain && d.sparse.is_none() {
             let inner = open_container(src).await?;
-            let r = RangeReader::new(inner, d.offset, member.size)
+            let base = d.seek.window().map_or(0, |w| w.base);
+            let r = RangeReader::new(inner, base.saturating_add(d.offset), member.size)
                 .await
                 .map_err(|e| Box::new(VfsError::from_io(e)))?;
             return Ok(Box::new(r));
@@ -556,4 +595,28 @@ pub fn seek_index_of(index: &ArchiveIndex<TarData>) -> Option<Arc<SeekShared>> {
     (0..index.node_count())
         .filter_map(|i| u32::try_from(i).ok())
         .find_map(|id| index.file(id).map(|f| f.data.seek.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lack_of_memory_keeps_its_kind() {
+        let e = || io::Error::new(io::ErrorKind::OutOfMemory, NoMemory("close one".into()));
+        let damage = || io::Error::new(io::ErrorKind::InvalidData, "bad");
+        for (none, bad) in [
+            (
+                codec_error(Codec::Plain, e()),
+                codec_error(Codec::Plain, damage()),
+            ),
+            (parse::io_fatal(7, e()), parse::io_fatal(7, damage())),
+        ] {
+            assert_eq!(
+                (none.kind(), none.message()),
+                (ErrorKind::Memory, "close one")
+            );
+            assert_eq!(bad.kind(), ErrorKind::Fatal);
+        }
+    }
 }
