@@ -2295,10 +2295,6 @@ that does not do yet is the next section.
   not on the archive, so that a key pressed at that moment hits no file.
   The same when the history leads to an archive that cannot be opened (any
   more). Leaving with Backspace puts the cursor on the archive.
-- **If the archive (or folder) shown goes away while another place is being
-  opened,** the panel goes up as above and the opening is dropped without a
-  word: the place has to be opened again. Found 2026-12-25 by a test that
-  failed now and then; not fixed yet.
 - **When an archive is replaced by another version, its marked files are
   unmarked,** also those that did not change: only the names could be
   compared. A notice says so. The cursor stays on its name. A new mode or
@@ -2741,8 +2737,12 @@ is not registered yet, so none of this reaches a user so far.
   offers a crashed program's dump to a handler such as `systemd-coredump`.
   Duet has the kernel leave all memory out of it; processor registers stay in.
   Elsewhere Duet sets a limit (1) that keeps the kernel from offering a dump.
-- **At most four such programs run at once,** each with up to 1 GiB of memory
-  by default. A fifth waits five seconds and then says so.
+- **At most four such programs run at once,** for all archives together. A
+  file being read that nobody has read from for five seconds gives its
+  program up (and starts another when it is read on). A fifth waits while
+  the others get on, and fails once nothing has moved for ten seconds;
+  trying again helps. The same goes for memory: of files from RAR 4
+  archives, two are unpacked at a time.
 - **Members whose dictionary is over 1 GiB do not open** (RAR 5 can write up
   to 4 GiB, RAR 7 more).
 - **A stored member with neither a CRC-32 nor a BLAKE2 checksum is read
@@ -2752,6 +2752,53 @@ is not registered yet, so none of this reaches a user so far.
   here.** Duet takes 0 as "not given" and leaves a link out whose size or
   CRC-32 is not that of its file. If RAR writes something else there, such
   links are missing from the listing (counted with the hidden members).
+
+## T-6.1.5 (read): what unpacking RAR costs, and what was not tried
+
+**Found during:** T-6.1.5 read part, the driver for RAR's packed members
+(branch `feature/phase-6-rar-driver`, 2026-12-25). RAR is not registered
+yet, so none of this reaches a user so far.
+
+- **No archive made by RAR has been unpacked with it.** There was none to
+  test with. The real programs were tried on stored members only.
+- **Reading from the middle of a compressed file starts at its beginning,**
+  in a solid archive at the beginning of the archive. Reading on is free.
+  A file read a second time is kept on the disk as it is unpacked (up to
+  256 MiB each and 512 MiB an archive); one that a password protects is
+  not, and is unpacked again for every step back.
+- **Each compressed file of an ordinary archive is copied first,** as the
+  programs are given an archive with nothing else in it: up to 16 MiB in
+  memory, more in Duet's cache folder, where it needs that much room.
+  Inside an encrypted archive nothing goes to the disk, so there a
+  compressed file over 16 MiB does not open, nor does a solid archive over
+  16 MiB. The message says so.
+- **A solid archive that is not an ordinary file** (on a server, in another
+  archive) is copied to the cache folder as a whole, once per opening.
+- **In a solid archive one file can stand in the way of all others:** if one
+  is encrypted, of unknown size or needs more than 1 GiB of memory, none of
+  the compressed ones opens. Behind a damaged file none does either. If the
+  program breaks off or hangs instead, which can be an accident, that is
+  taken for damage too, for a minute; then it is tried again.
+- **Copies pile up when many files are read at once:** a compressed file
+  over 16 MiB in an ordinary archive is copied to the cache folder before it
+  waits for its turn, so there can be as many copies as readers, within the
+  room mounts may take there. (Copying to a folder reads four at a time.)
+- **`bsdtar` is not used for RAR,** though it reads some: it goes by what
+  the whole file looks like most, so a disk image or zip stored inside can
+  be read in the archive's place, and that cannot be turned off. Duet asks
+  for `unrar` or 7-Zip.
+- **7-Zip prints copies of a file (`rar -oi`) once more, `unrar` does not.**
+  Where such a copy in a solid archive has no size or checksum, only `unrar`
+  is used. Copies that 7-Zip leaves out (it finds no file of that name and
+  size) make everything behind them look damaged; with `unrar` it opens.
+- **There is no limit to how long a read waits for its turn** while anything
+  else gets on: also for a long copy of another archive from a server, or a
+  slow program that keeps printing. Cancelling works at any time.
+- **Data in memory can be swapped out,** as that of any program: the copy a
+  program is given and what it unpacks, also from archives that a password
+  protects. Without encrypted swap space it can then be found on the disk.
+- **After reading in a solid archive its file is held open for a minute,** so
+  another program's unmount of that drive can be refused.
 
 ## T-6.1.4: what the tar family does not do yet
 

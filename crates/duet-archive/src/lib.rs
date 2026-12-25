@@ -50,6 +50,7 @@ pub mod sandbox;
 pub mod sevenz;
 mod sfx;
 mod solid;
+mod sum;
 pub mod tar;
 pub mod zip;
 

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! RAR archives (T-6.1.5, read only): the headers, and [`RarFormat`] over
-//! them for members that are stored. Not in the registry yet: the packed
-//! ones, which is most, come next.
+//! them. Stored members are read in place; packed ones are unpacked by an
+//! installed program (`unpack`), confined by [`crate::sandbox`]. Not in the
+//! registry yet: no archive made by RAR has been through it.
 //!
 //! Two unrelated layouts share the name: that of RAR 1.5 to 4 (`v4`) and
 //! that of RAR 5 and later (`v5`). Both are a chain of blocks, each a
@@ -24,6 +25,9 @@
 //! that contradicts itself, refuses the archive.
 
 mod format;
+mod run;
+mod single;
+mod unpack;
 mod v4;
 mod v5;
 
@@ -32,8 +36,10 @@ use std::io::{Read, Seek, SeekFrom};
 use duet_types::{ErrorKind, Result, Timestamp, VfsError};
 use duet_vfs::mount::BlockingSource;
 
+use crate::index::CHARGE_STEP;
 use crate::limits::{ArchiveLimits, ratio_exceeded};
 pub use format::{EXTENSIONS, RarData, RarFormat};
+pub use unpack::{Program, RarState, programs};
 
 pub const MAGIC_V4: &[u8] = b"Rar!\x1a\x07\x00";
 pub const MAGIC_V5: &[u8] = b"Rar!\x1a\x07\x01\x00";
@@ -100,9 +106,10 @@ pub enum Kind {
     Dir,
     /// `None` for one whose target is its data.
     Symlink(Option<Vec<u8>>),
-    /// The same file as an earlier member of that name: a hard link, or a
-    /// copy stored once.
+    /// The same file as an earlier member of that name: a hard link.
     SameAs(Vec<u8>),
+    /// A copy of an earlier member of that name, stored once.
+    CopyOf(Vec<u8>),
     /// A pipe, device or socket.
     Special,
 }
@@ -122,6 +129,19 @@ pub enum Method {
     Unknown,
     /// With a dictionary of so many bytes, more than [`MAX_DICTIONARY`].
     TooLarge(u64),
+}
+
+/// The same as its header has it, but for whether it builds on another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Packing {
+    V4 {
+        /// Of RAR, times ten, that is needed to unpack it.
+        version: u8,
+        method: u8,
+        /// The dictionary's size, as three bits.
+        window: u8,
+    },
+    V5(u32),
 }
 
 /// The largest dictionary a member may ask an unpacker for. RAR 5 can write
@@ -153,6 +173,7 @@ pub struct Member {
     /// `None` if whoever packed it did not know.
     pub size: Option<u64>,
     pub method: Method,
+    pub packing: Packing,
     pub crc: Option<u32>,
     /// BLAKE2sp, instead of the CRC.
     pub blake2: Option<[u8; 32]>,
@@ -179,12 +200,14 @@ fn cut() -> Box<VfsError> {
 
 /// Reads the headers of the archive of `size` bytes in `input`. Blocking,
 /// at most two small reads per block, fewer where files are small.
-/// `cancelled` is asked every so often.
+/// `cancelled` is asked every so often. `hold` is told how many bytes the
+/// members take in all, before they do, and may refuse.
 pub fn read<R: Read + Seek>(
     input: &mut R,
     size: u64,
     limits: &ArchiveLimits,
     cancelled: &dyn Fn() -> Result<()>,
+    hold: &mut dyn FnMut(u64) -> Result<()>,
 ) -> Result<Headers> {
     let mut chain = Chain {
         input,
@@ -193,6 +216,9 @@ pub fn read<R: Read + Seek>(
         size,
         limits,
         cancelled,
+        hold,
+        held: 0,
+        text: 0,
         blocks: 0,
         names: 0,
         run: (0, 0),
@@ -226,6 +252,11 @@ struct Chain<'a, R> {
     size: u64,
     limits: &'a ArchiveLimits,
     cancelled: &'a dyn Fn() -> Result<()>,
+    hold: &'a mut dyn FnMut(u64) -> Result<()>,
+    /// What it was told last.
+    held: u64,
+    /// Bytes the names and link targets take.
+    text: u64,
     blocks: u64,
     names: u64,
     /// The declared sizes of the packed members that build on each other,
@@ -314,15 +345,29 @@ impl<R: Read + Seek> Chain<'_, R> {
             }
         }
         let target = match &m.kind {
-            Kind::Symlink(Some(t)) | Kind::SameAs(t) => t.len(),
-            _ => 0,
+            Kind::Symlink(Some(t)) | Kind::SameAs(t) | Kind::CopyOf(t) => (t.len(), t.capacity()),
+            _ => (0, 0),
         };
-        self.names += (m.name.len() + target) as u64;
+        self.names += (m.name.len() + target.0) as u64;
         if self.names > self.limits.max_name_bytes {
             return Err(refused(format!(
                 "its names take more than {} MiB",
                 self.limits.max_name_bytes >> 20
             )));
+        }
+        self.text += (m.name.capacity() + target.1) as u64;
+        let table = |n: usize| (n * size_of::<Member>()) as u64;
+        let had = members.capacity();
+        if members.len() == had {
+            // While it moves there are two.
+            let more = had.max(64);
+            (self.hold)(table(had) + table(had + more) + self.text)?;
+            members.reserve_exact(more);
+            self.held = table(members.capacity()) + self.text;
+            (self.hold)(self.held)?;
+        } else if table(had) + self.text >= self.held + CHARGE_STEP {
+            self.held = table(had) + self.text;
+            (self.hold)(self.held)?;
         }
         members.push(m);
         Ok(())

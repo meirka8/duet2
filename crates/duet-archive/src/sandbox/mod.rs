@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Runs an installed unpacking program (`unrar`, `bsdtar`, ...) on one
+//! Runs an installed unpacking program (`unrar`, `7z`, ...) on one
 //! archive and gives its standard output, for formats Duet has no decoder
 //! for (T-6.1.5, RAR).
 //!
@@ -43,7 +43,7 @@ mod confine;
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, PipeWriter, Read};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -107,7 +107,10 @@ pub enum RunError {
     TooLittle { got: u64, status: ExitStatus },
     /// It wrote as much as it should, and then reported a failure.
     Failed(ExitStatus),
-    /// Stopped by a [`Stopper`].
+    /// Something else ended it before it had written everything: the kernel,
+    /// for want of memory, or a user.
+    Killed,
+    /// Stopped by a [`Stopper`], or no longer wanted.
     Stopped,
 }
 
@@ -123,6 +126,10 @@ impl std::fmt::Display for RunError {
                 )
             }
             RunError::Failed(status) => write!(f, "the unpacking program failed ({status})"),
+            RunError::Killed => f.write_str(
+                "the unpacking program was ended from outside, perhaps because memory was \
+                 short. Try again",
+            ),
             RunError::Stopped => f.write_str("the read was abandoned"),
         }
     }
@@ -138,7 +145,8 @@ impl RunError {
 
     fn io(self) -> io::Error {
         let kind = match self {
-            RunError::Silent => io::ErrorKind::TimedOut,
+            // What is worth another try.
+            RunError::Silent | RunError::Killed => io::ErrorKind::TimedOut,
             // Not `Interrupted`: readers try again after that.
             RunError::Stopped => io::ErrorKind::ConnectionAborted,
             _ => io::ErrorKind::InvalidData,
@@ -287,26 +295,32 @@ pub const RATE: u64 = 4096;
 /// Programs running at the same time. Each may take [`Limits::memory`].
 pub const MOST_AT_ONCE: usize = 4;
 
+/// How often a read that waits asks whether it is still wanted.
+pub const LOOK: Duration = Duration::from_millis(100);
+
 /// How long [`start`] waits for one of the others to end.
 const TURN: Duration = Duration::from_secs(5);
 
 static RUNNING: Mutex<usize> = Mutex::new(0);
 static ENDED: Condvar = Condvar::new();
 
-/// The right to run a program.
-struct Turn;
+/// The right to run a program: one of [`MOST_AT_ONCE`].
+#[derive(Debug)]
+pub struct Turn(());
 
 impl Turn {
-    fn wait() -> Result<Turn, StartError> {
+    /// Waits for one for at most `at_most`. Blocking.
+    pub fn wait(at_most: Duration) -> Option<Turn> {
+        assert_not_ui_thread();
         let running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
         let (mut running, _) = ENDED
-            .wait_timeout_while(running, TURN, |n| *n >= MOST_AT_ONCE)
+            .wait_timeout_while(running, at_most, |n| *n >= MOST_AT_ONCE)
             .unwrap_or_else(PoisonError::into_inner);
         if *running >= MOST_AT_ONCE {
-            return Err(StartError::Busy);
+            return None;
         }
         *running += 1;
-        Ok(Turn)
+        Some(Turn(()))
     }
 }
 
@@ -332,7 +346,8 @@ pub fn available() -> bool {
 /// Starts `tool` on `archive`, to write exactly `size` bytes. Blocking:
 /// briefly, unless [`MOST_AT_ONCE`] are running; then up to five seconds.
 ///
-/// `archive` has to be a regular file. The program gets a descriptor of its
+/// `archive` has to be a regular file, or a memfd that is sealed in every
+/// way and not executable. The program gets a descriptor of its
 /// own, opened for reading.
 pub fn start(
     tool: &Tool,
@@ -342,11 +357,23 @@ pub fn start(
     limits: Limits,
 ) -> Result<Output, StartError> {
     // Messages are text by the archive, of any length. Nobody reads them.
-    start_heard(tool, args, archive, size, limits, Stdio::null())
+    start_heard(tool, args, archive, size, limits, None)
 }
 
-/// [`start`] with the program's standard error going to `messages`, a pipe:
-/// for tests, to say why a program did not do what it should. It is as
+/// [`start`] for one who has waited for a turn already.
+pub fn start_in(
+    turn: Turn,
+    tool: &Tool,
+    args: &[Arg],
+    archive: &File,
+    size: u64,
+    limits: Limits,
+) -> Result<Output, StartError> {
+    run(turn, tool, args, archive, size, limits, None)
+}
+
+/// [`start`] with the program's standard error going to `messages`: for
+/// tests, to say why a program did not do what it should. It is as
 /// confined as ever, with one more pipe to write to.
 #[doc(hidden)]
 pub fn start_heard(
@@ -355,13 +382,25 @@ pub fn start_heard(
     archive: &File,
     size: u64,
     limits: Limits,
-    messages: Stdio,
+    messages: Option<PipeWriter>,
+) -> Result<Output, StartError> {
+    let turn = Turn::wait(TURN).ok_or(StartError::Busy)?;
+    run(turn, tool, args, archive, size, limits, messages)
+}
+
+fn run(
+    turn: Turn,
+    tool: &Tool,
+    args: &[Arg],
+    archive: &File,
+    size: u64,
+    limits: Limits,
+    messages: Option<PipeWriter>,
 ) -> Result<Output, StartError> {
     assert_not_ui_thread();
     if !archive.metadata()?.is_file() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
     }
-    let turn = Turn::wait()?;
     // A new open file description: neither write access nor the position is
     // shared. Number 3 at least, out of the way of the standard streams.
     let by_number = |fd: i32| format!("/proc/self/fd/{fd}");
@@ -389,7 +428,7 @@ pub fn start_heard(
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(messages);
+        .stderr(messages.map_or_else(Stdio::null, Stdio::from));
     // SAFETY: between fork and exec only calls that are safe in a child of
     // a program with several threads are allowed. `enter` makes system
     // calls on values made before the fork, and neither allocates nor locks.
@@ -562,6 +601,52 @@ impl Output {
         self.pid
     }
 
+    /// Waits until there is something to read or the end, for at most
+    /// `at_most`; `false` if there is not. It counts as silence, like
+    /// waiting in [`Read::read`], and fails once there was too much of it.
+    /// For a reader that has to look at something else now and then.
+    pub fn wait(&mut self, at_most: Duration) -> io::Result<bool> {
+        assert_not_ui_thread();
+        if self.done.is_some() {
+            return Ok(true);
+        }
+        let begun = Instant::now();
+        let ready = readable(&self.stdout, at_most.min(self.credit))?;
+        self.credit = self.credit.saturating_sub(begun.elapsed());
+        if !ready && self.credit.is_zero() {
+            return Err(self.give_up(RunError::Silent).io());
+        }
+        Ok(ready)
+    }
+
+    /// [`Read::read`] that ends the program once `wanted` says no: asked
+    /// every [`LOOK`] while there is nothing to read, and while a program
+    /// that has closed its output does not exit.
+    pub fn read_while(&mut self, buf: &mut [u8], wanted: &dyn Fn() -> bool) -> io::Result<usize> {
+        assert_not_ui_thread();
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(done) = self.done {
+            return done.map(|()| 0).map_err(RunError::io);
+        }
+        let left = self.size - self.got;
+        if left == 0 {
+            // Is there more?
+            return match self.next(&mut [0u8; 1], wanted)? {
+                0 => self.finish(wanted).map(|()| 0).map_err(RunError::io),
+                _ => Err(self.give_up(RunError::TooMuch).io()),
+            };
+        }
+        let n = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
+        let n = self.next(&mut buf[..n], wanted)?;
+        if n == 0 {
+            return self.finish(wanted).map(|()| 0).map_err(RunError::io);
+        }
+        self.got += n as u64;
+        Ok(n)
+    }
+
     fn give_up(&mut self, why: RunError) -> RunError {
         let _ = self.orders.send(Order::Kill);
         self.done = Some(Err(why));
@@ -569,7 +654,7 @@ impl Output {
     }
 
     /// The next of its output, waited for while there is patience left.
-    fn next(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn next(&mut self, buf: &mut [u8], wanted: &dyn Fn() -> bool) -> io::Result<usize> {
         loop {
             match self.stdout.read(buf) {
                 Ok(n) => {
@@ -583,21 +668,37 @@ impl Output {
             }
             let begun = Instant::now();
             // Also ends one that takes its output back again and again.
-            if self.credit.is_zero() || !readable(&self.stdout, self.credit)? {
+            if self.credit.is_zero() {
                 return Err(self.give_up(RunError::Silent).io());
+            }
+            if !readable(&self.stdout, LOOK.min(self.credit))? && !wanted() {
+                return Err(self.give_up(RunError::Stopped).io());
             }
             self.credit = self.credit.saturating_sub(begun.elapsed());
         }
     }
 
     /// Its output is at an end; is it all, and what does it say itself?
-    fn finish(&mut self) -> Result<(), RunError> {
+    fn finish(&mut self, wanted: &dyn Fn() -> bool) -> Result<(), RunError> {
         let _ = self.orders.send(Order::Finish);
-        let result = match self.end.recv() {
+        let ended = loop {
+            match self.end.recv_timeout(LOOK) {
+                Err(mpsc::RecvTimeoutError::Timeout) if wanted() => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(self.give_up(RunError::Stopped));
+                }
+                ended => break ended,
+            }
+        };
+        let killed = |s: ExitStatus| matches!(s.signal(), Some(libc::SIGKILL | libc::SIGTERM));
+        let result = match ended {
             Err(_) => Err(RunError::Stopped),
             Ok(Ended {
                 killed: Some(why), ..
             }) => Err(why),
+            Ok(Ended { status, .. }) if self.got < self.size && killed(status) => {
+                Err(RunError::Killed)
+            }
             Ok(Ended { status, .. }) if self.got < self.size => Err(RunError::TooLittle {
                 got: self.got,
                 status,
@@ -622,27 +723,6 @@ impl Read for Output {
     /// Up to `size` bytes; then `Ok(0)` if the program wrote no more and
     /// exited with success, else an error.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        assert_not_ui_thread();
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if let Some(done) = self.done {
-            return done.map(|()| 0).map_err(RunError::io);
-        }
-        let left = self.size - self.got;
-        if left == 0 {
-            // Is there more?
-            return match self.next(&mut [0u8; 1])? {
-                0 => self.finish().map(|()| 0).map_err(RunError::io),
-                _ => Err(self.give_up(RunError::TooMuch).io()),
-            };
-        }
-        let n = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
-        let n = self.next(&mut buf[..n])?;
-        if n == 0 {
-            return self.finish().map(|()| 0).map_err(RunError::io);
-        }
-        self.got += n as u64;
-        Ok(n)
+        self.read_while(buf, &|| true)
     }
 }
