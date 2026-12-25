@@ -7,6 +7,8 @@
 //! and on their way elsewhere. Esc gives up all that are not in the queue.
 //!
 //! The cut files stay cut, and on the clipboard, until their move is queued.
+//! If another program has the focus by then, the clipboard is neither ours to
+//! change nor known to us: it is emptied once Duet is active again.
 
 use duet_platform::clipboard::FileClipboard;
 use tokio::sync::oneshot;
@@ -23,6 +25,9 @@ pub(super) struct StartingPaste {
     said: bool,
     /// The same was pasted again, and the user was told.
     refused: bool,
+    /// Esc came when the job had been handed over: how many pastes it gave
+    /// up. What became of this one is not known yet.
+    given_up: Option<usize>,
     handover: Handover,
     /// The work stops once this is gone, if it is waiting for something.
     _wanted: oneshot::Sender<()>,
@@ -34,9 +39,13 @@ impl StartingPaste {
     /// Whether a paste of `sources` into `dest` cannot go on beside this one.
     fn is_in_the_way_of(&self, kind: JobKind, sources: &[VPath], dest: &VPath) -> bool {
         if self.kind == JobKind::Move {
+            // Given up too: its job may be moving them.
             return sources.iter().any(|path| self.sources.contains(path));
         }
-        self.kind == kind && self.dest == *dest && self.sources == sources
+        self.given_up.is_none()
+            && self.kind == kind
+            && self.dest == *dest
+            && self.sources == sources
     }
 }
 
@@ -46,16 +55,20 @@ struct PreparingPasteNotice;
 /// Marks the notice that the same is being pasted already.
 struct PastedAlreadyNotice;
 
-/// What is said about `pastes`, which Esc gave up in time.
-fn cancelled(pastes: &[JobKind]) -> Option<String> {
-    Some(match pastes {
-        [] => return None,
-        [JobKind::Move] => "Move cancelled; nothing was moved.".into(),
-        [_] => "Copy cancelled; nothing was copied.".into(),
-        _ => format!(
+/// What is said about `pastes`, which were given up in time. `all` that Esc
+/// gave up at once: otherwise another one may have copied or moved something.
+fn cancelled(pastes: &[JobKind], all: bool) -> Option<String> {
+    Some(match (pastes, all) {
+        ([], _) => return None,
+        ([JobKind::Move], true) => "Move cancelled; nothing was moved.".into(),
+        ([JobKind::Move], false) => "Move cancelled.".into(),
+        ([_], true) => "Copy cancelled; nothing was copied.".into(),
+        ([_], false) => "Copy cancelled.".into(),
+        (_, true) => format!(
             "{} pastes cancelled; nothing was copied or moved.",
             pastes.len()
         ),
+        (_, false) => format!("{} pastes cancelled.", pastes.len()),
     })
 }
 
@@ -76,7 +89,9 @@ impl Workspace {
         if let Some(paste) = starting.find(|p| p.is_in_the_way_of(kind, &sources, &dest)) {
             // Once for a key held down.
             if !std::mem::replace(&mut paste.refused, true) {
-                let message = if paste.kind == JobKind::Move {
+                let message = if paste.given_up.is_some() {
+                    "Duet may be moving these files already; nothing more was done."
+                } else if paste.kind == JobKind::Move {
                     "The move of these files is still being prepared; nothing more was done. Esc \
                      cancels it."
                 } else {
@@ -129,6 +144,7 @@ impl Workspace {
             dest,
             said: false,
             refused: false,
+            given_up: None,
             _wanted: wanted,
             _timer: timer,
             _quit: handover.given_up_at_quit(cx),
@@ -141,13 +157,15 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let outcome = rx.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let before = this.starting_pastes.len();
-                this.starting_pastes.retain(|paste| paste.seq != seq);
-                let given_up = this.starting_pastes.len() == before;
+                // Those given up in time are gone already.
+                let mut starting = this.starting_pastes.iter();
+                let Some(at) = starting.position(|paste| paste.seq == seq) else {
+                    return;
+                };
+                let given_up = this.starting_pastes.remove(at).given_up;
                 this.show_paste_notice(window, cx);
                 let job = match outcome {
                     Ok(Ok(job)) => job,
-                    _ if given_up => return,
                     Ok(Err(message)) => {
                         let message = format!("Couldn't paste: {message}");
                         this.push_pending_notice(NoticeLevel::Error, message, cx);
@@ -160,10 +178,10 @@ impl Workspace {
                     }
                 };
                 // Esc came after the job was handed over.
-                if given_up {
+                if let Some(pastes) = given_up {
                     let Some((level, message)) = stop_late(&this.queue, job) else {
                         // It never ran.
-                        if let Some(message) = cancelled(&[kind]) {
+                        if let Some(message) = cancelled(&[kind], pastes == 1) {
                             this.push_pending_notice(NoticeLevel::Warning, message, cx);
                         }
                         return;
@@ -171,7 +189,7 @@ impl Workspace {
                     this.push_pending_notice(level, message, cx);
                 }
                 if files.cut {
-                    this.cut_is_pasted(&files, marks, cx);
+                    this.cut_is_pasted(files, marks, window, cx);
                 }
             });
         })
@@ -181,26 +199,63 @@ impl Workspace {
     /// The move of the cut `files` is queued: they are not cut any more, and
     /// off the clipboard, unless the user has put something else there since
     /// the marks were `marks`.
-    fn cut_is_pasted(&mut self, files: &FileClipboard, marks: u64, cx: &mut Context<Self>) {
-        if clipboard::read_files(cx).as_ref() == Some(files) {
-            clipboard::clear(cx);
-        } else if CutMarks::generation(cx) == marks {
+    fn cut_is_pasted(
+        &mut self,
+        files: FileClipboard,
+        marks: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if CutMarks::generation(cx) == marks {
             CutMarks::clear(cx);
         }
+        self.pasted_cuts.push(files);
+        self.take_pasted_cuts_off_the_clipboard(window, cx);
         cx.notify();
+    }
+
+    /// Only while the window is active: without the focus, Wayland ignores
+    /// what we put on the clipboard and doesn't tell us what others do, and
+    /// asking them for it holds up the UI thread. Called again when the
+    /// window becomes active.
+    pub(super) fn take_pasted_cuts_off_the_clipboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pasted_cuts.is_empty() || !window.is_window_active() {
+            return;
+        }
+        let pasted = std::mem::take(&mut self.pasted_cuts);
+        if clipboard::read_files(cx).is_some_and(|files| pasted.contains(&files)) {
+            clipboard::clear(cx);
+            cx.notify();
+        }
     }
 
     /// Esc with nothing else to do: no paste that is still being prepared
     /// goes into the queue. Whether there was one.
     pub(crate) fn give_up_pastes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let pastes = std::mem::take(&mut self.starting_pastes);
-        if pastes.is_empty() {
+        let going_on = |paste: &&StartingPaste| paste.given_up.is_none();
+        let pastes = self.starting_pastes.iter().filter(going_on).count();
+        if pastes == 0 {
             return false;
         }
-        let in_time = pastes.iter().filter(|paste| paste.handover.give_up());
-        let in_time: Vec<JobKind> = in_time.map(|paste| paste.kind).collect();
-        // What becomes of the others is said once it is known.
-        if let Some(message) = cancelled(&in_time) {
+        let mut in_time = Vec::new();
+        self.starting_pastes.retain_mut(|paste| {
+            if paste.given_up.is_some() {
+                return true;
+            }
+            if paste.handover.give_up() {
+                in_time.push(paste.kind);
+                return false;
+            }
+            // What becomes of it is said once that is known.
+            paste.given_up = Some(pastes);
+            paste.refused = false;
+            true
+        });
+        if let Some(message) = cancelled(&in_time, in_time.len() == pastes) {
             self.push_pending_notice(NoticeLevel::Warning, message, cx);
         }
         self.show_paste_notice(window, cx);
@@ -210,7 +265,8 @@ impl Workspace {
     /// Says that a paste is being prepared, if that has taken a while, or
     /// takes the notice down.
     fn show_paste_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pastes = &self.starting_pastes;
+        let pastes = self.starting_pastes.iter();
+        let pastes: Vec<_> = pastes.filter(|paste| paste.given_up.is_none()).collect();
         let text = pastes
             .iter()
             .any(|paste| paste.said)

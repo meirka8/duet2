@@ -20,6 +20,8 @@ fn focus(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext, side: Panel
 
 /// Copies or cuts `a.txt` in the left panel, and goes to the right one.
 fn take(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext, cut: bool) {
+    vcx.update(|window, _| window.activate_window());
+    vcx.run_until_parked();
     focus(workspace, vcx, PanelSide::Left);
     vcx.simulate_keystrokes(if cut { "ctrl-x" } else { "ctrl-c" });
     focus(workspace, vcx, PanelSide::Right);
@@ -151,18 +153,21 @@ fn esc_stops_a_paste_last(cx: &mut TestAppContext) {
         assert_eq!(typed(vcx), "");
         goes_on(vcx);
 
-        told(&workspace, vcx);
-        vcx.simulate_keystrokes("escape");
-        assert_eq!(notice(&workspace, vcx), None);
-        let said = told(&workspace, vcx);
-        assert_eq!(said, ["Copy cancelled; nothing was copied."]);
         // Then it leads back to the panel, as ever.
         let in_the_panel = |vcx: &mut VisualTestContext| {
             vcx.update(|window, cx| table.read(cx).focus_handle(cx).is_focused(window))
         };
+        told(&workspace, vcx);
         assert!(!in_the_panel(vcx));
         vcx.simulate_keystrokes("escape");
         assert!(in_the_panel(vcx));
+        goes_on(vcx);
+        assert_eq!(told(&workspace, vcx), Vec::<String>::new());
+
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(notice(&workspace, vcx), None);
+        let said = told(&workspace, vcx);
+        assert_eq!(said, ["Copy cancelled; nothing was copied."]);
         let_go(vcx, held);
         assert_eq!(jobs(&workspace, vcx), 0);
         assert!(!right.path().join("a.txt").exists());
@@ -325,5 +330,213 @@ fn closing_the_window_gives_a_paste_up(cx: &mut TestAppContext) {
         assert_eq!(queue.snapshot().len(), 0);
         assert!(left.path().join("a.txt").exists());
         assert!(!right.path().join("a.txt").exists());
+    });
+}
+
+fn is_over(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> bool {
+    vcx.run_until_parked();
+    workspace.read_with(vcx, |ws, _| ws.starting_pastes.is_empty())
+}
+
+/// Another program has the focus when the move gets into the queue: the
+/// clipboard can't be emptied then, and the cut is still not pasted again.
+#[gpui::test]
+fn a_cut_pasted_while_another_program_has_the_focus(cx: &mut TestAppContext) {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Then {
+        Nothing,
+        /// The other program puts something on the clipboard.
+        Newer,
+        /// The same file is back, and cut in Duet.
+        CutAgain,
+    }
+    with_workspace(cx, |workspace, vcx| {
+        for then in [Then::Nothing, Then::Newer, Then::CutAgain] {
+            let (left, right) = two_folders(&workspace, vcx);
+            let source = left.path().join("a.txt");
+            take(&workspace, vcx, true);
+            let taken = on_the_clipboard(vcx);
+            let held = hold(Where::Waiting);
+            vcx.simulate_keystrokes("ctrl-v");
+            vcx.deactivate_window();
+            drop(held);
+            wait_until(vcx, |vcx| is_over(&workspace, vcx) && !source.exists());
+            assert!(right.path().join("a.txt").exists());
+            assert!(!is_marked_cut(vcx, left.path()), "at once");
+            assert_eq!(on_the_clipboard(vcx), taken, "not ours to change");
+
+            // A new file has the old name. It was not cut.
+            let had = jobs(&workspace, vcx);
+            std::fs::write(&source, b"new").unwrap();
+            told(&workspace, vcx);
+            vcx.simulate_keystrokes("ctrl-v");
+            assert!(is_over(&workspace, vcx));
+            assert_eq!(
+                told(&workspace, vcx),
+                ["These files were cut and pasted already; nothing more was done."]
+            );
+            assert_eq!(jobs(&workspace, vcx), had);
+
+            let newer = "newer".to_string();
+            match then {
+                Then::Nothing => {}
+                Then::Newer => vcx.update(|_, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(newer.clone()));
+                }),
+                Then::CutAgain => {
+                    let table = left_active_table(&workspace, vcx);
+                    navigate_panel_to(vcx, &table, left.path().to_path_buf());
+                    table.update(vcx, |t, cx| t.select_file_by_name("a.txt", cx));
+                    focus(&workspace, vcx, PanelSide::Left);
+                    vcx.simulate_keystrokes("ctrl-x");
+                }
+            }
+            vcx.update(|window, _| window.activate_window());
+            vcx.run_until_parked();
+            let files = on_the_clipboard(vcx);
+            let text = vcx.update(|_, cx| cx.read_from_clipboard()?.text());
+            match then {
+                Then::Nothing => assert_eq!(files, None),
+                Then::Newer => assert_eq!(text, Some(newer)),
+                Then::CutAgain => {
+                    assert_eq!(files, taken);
+                    assert!(is_marked_cut(vcx, left.path()));
+                }
+            }
+            assert!(source.exists());
+        }
+    });
+}
+
+/// Esc came too late for a move: until it is known what became of it, the
+/// same files are not moved elsewhere, and there is nothing more to give up.
+#[gpui::test]
+fn a_move_given_up_too_late_is_not_pasted_again(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_left, _right) = two_folders(&workspace, vcx);
+        let other = tempfile::tempdir().unwrap();
+        take(&workspace, vcx, true);
+        // Now: no folder is read while the job is held.
+        let table = left_active_table(&workspace, vcx);
+        navigate_panel_to(vcx, &table, other.path().to_path_buf());
+        let held = hold(Where::HandedOver);
+        vcx.simulate_keystrokes("ctrl-v");
+        wait_until(vcx, |_| held.reached());
+        wait_for_the_notice(vcx);
+        assert_eq!(notice(&workspace, vcx).as_deref(), Some(MOVE));
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(notice(&workspace, vcx), None);
+
+        focus(&workspace, vcx, PanelSide::Left);
+        told(&workspace, vcx);
+        vcx.simulate_keystrokes("ctrl-v ctrl-v");
+        assert_eq!(
+            told(&workspace, vcx),
+            ["Duet may be moving these files already; nothing more was done."]
+        );
+        assert_eq!(notice(&workspace, vcx), None);
+        let again = workspace.update_in(vcx, |ws, window, cx| ws.give_up_pastes(window, cx));
+        assert!(!again);
+        let_go(vcx, held);
+        wait_until(vcx, |vcx| is_over(&workspace, vcx));
+        assert_eq!(told(&workspace, vcx).len(), 1);
+        assert!(jobs(&workspace, vcx) <= 1);
+        assert!(!other.path().join("a.txt").exists());
+    });
+}
+
+/// Esc in time for one paste and too late for another: what it says of the
+/// first is not that nothing was copied.
+#[gpui::test]
+fn esc_too_late_for_one_of_two_pastes(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_left, _right) = two_folders(&workspace, vcx);
+        let other = tempfile::tempdir().unwrap();
+        take(&workspace, vcx, false);
+        // Now: no folder is read while the job is held.
+        let table = left_active_table(&workspace, vcx);
+        navigate_panel_to(vcx, &table, other.path().to_path_buf());
+        let late = hold(Where::HandedOver);
+        vcx.simulate_keystrokes("ctrl-v");
+        wait_until(vcx, |_| late.reached());
+        focus(&workspace, vcx, PanelSide::Left);
+        let in_time = hold(Where::Waiting);
+        vcx.simulate_keystrokes("ctrl-v");
+        assert_eq!(in_time.waiting(), 1);
+        told(&workspace, vcx);
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(told(&workspace, vcx), ["Copy cancelled."]);
+        let_go(vcx, late);
+        let_go(vcx, in_time);
+        wait_until(vcx, |vcx| is_over(&workspace, vcx));
+        let said = told(&workspace, vcx);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(!said[0].contains("nothing"), "{said:?}");
+        assert!(!other.path().join("a.txt").exists());
+    });
+}
+
+/// The same copy again once the first is in the queue is a job of its own,
+/// which asks about the file that is there now.
+#[gpui::test]
+fn the_same_copy_twice_in_a_row(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_left, right) = two_folders(&workspace, vcx);
+        take(&workspace, vcx, false);
+        vcx.simulate_keystrokes("ctrl-v");
+        wait_until(vcx, |vcx| {
+            is_over(&workspace, vcx) && right.path().join("a.txt").exists()
+        });
+        vcx.simulate_keystrokes("ctrl-v");
+        wait_until(vcx, |vcx| {
+            is_over(&workspace, vcx)
+                && workspace.read_with(vcx, |ws, _| ws.conflict_dialog.is_some())
+        });
+        assert_eq!(jobs(&workspace, vcx), 2);
+        assert_eq!(told(&workspace, vcx), Vec::<String>::new());
+    });
+}
+
+/// The tab a paste was started in is closed while it is prepared: it goes on,
+/// to the folder it was for, and Esc still stops it.
+#[gpui::test]
+fn the_tab_is_closed_while_a_paste_is_prepared(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        for esc in [true, false] {
+            let (_left, right) = two_folders(&workspace, vcx);
+            let had = jobs(&workspace, vcx);
+            take(&workspace, vcx, false);
+            let table = |vcx: &mut VisualTestContext| {
+                workspace.read_with(vcx, |ws, cx| ws.table_on(PanelSide::Right, cx))
+            };
+            let first = table(vcx);
+            vcx.simulate_keystrokes("ctrl-t");
+            let tab = table(vcx);
+            assert_ne!(tab, first);
+            focus(&workspace, vcx, PanelSide::Right);
+            let held = hold(Where::Waiting);
+            vcx.simulate_keystrokes("ctrl-v");
+            assert_eq!(held.waiting(), 1);
+            vcx.simulate_keystrokes("ctrl-w");
+            assert_eq!(table(vcx), first);
+            let elsewhere = tempfile::tempdir().unwrap();
+            navigate_panel_to(vcx, &first, elsewhere.path().to_path_buf());
+            wait_for_the_notice(vcx);
+            assert_eq!(notice(&workspace, vcx).as_deref(), Some(COPY));
+            if esc {
+                vcx.simulate_keystrokes("escape");
+                let said = told(&workspace, vcx);
+                assert_eq!(said, ["Copy cancelled; nothing was copied."]);
+                let_go(vcx, held);
+                assert_eq!(jobs(&workspace, vcx), had);
+                assert!(!right.path().join("a.txt").exists());
+            } else {
+                drop(held);
+                wait_until(vcx, |_| right.path().join("a.txt").exists());
+                wait_until(vcx, |vcx| notice(&workspace, vcx).is_none());
+                assert_eq!(jobs(&workspace, vcx), had + 1);
+                assert!(!elsewhere.path().join("a.txt").exists());
+            }
+        }
     });
 }

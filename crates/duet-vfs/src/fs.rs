@@ -3,7 +3,7 @@
 //! anything above `duet-vfs` addresses files through.
 
 use async_trait::async_trait;
-use duet_types::{Caps, MetaPatch, Metadata, Result, VPath};
+use duet_types::{Caps, MetaPatch, Metadata, Result, Timestamp, VPath};
 use futures_core::stream::BoxStream;
 
 use crate::{AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry};
@@ -45,6 +45,15 @@ impl PartialEq for EntryIdentity {
 }
 
 impl Eq for EntryIdentity {}
+
+/// What [`FileSystem::file_identity`] reports: device, number, and time of birth
+/// if there is one, since numbers are used again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub created: Option<Timestamp>,
+}
 
 /// One of the roots of [`FileSystem::confined`]: a folder a job's paths
 /// were listed from or write into, and, when known, the folder its path
@@ -592,6 +601,8 @@ pub trait FileSystem: Send + Sync {
     /// because some filesystems (FAT) keep a file's size and first block in
     /// its directory entry and write them there only when the *file* is
     /// flushed: after a rename the folder's own flush stores an empty one.
+    /// For a symlink, every other one in the same folder is durable as well
+    /// afterwards.
     /// A backend whose filesystem does not need all of that may do less.
     ///
     /// The folders above are not covered: a caller that created those
@@ -630,6 +641,33 @@ pub trait FileSystem: Send + Sync {
     async fn confirm_flushed(&self, p: &VPath) -> Result<()> {
         let _ = p;
         Ok(())
+    }
+
+    /// Whether, on the filesystem the folder `dir` is on, an entry is a
+    /// name and nothing else, so that a file flushed *before* it got its
+    /// final name needs only its folder flushed after. `false` (the
+    /// provided answer, and the safe one): the file has to be flushed once
+    /// more under its final name, as [`Self::sync_published`] does. Lets a
+    /// caller that flushes many entries together do no more than needed.
+    async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
+        let _ = dir;
+        false
+    }
+
+    /// Whether the filesystem `p` is on is certain to keep a journal, or to
+    /// write nothing in place (btrfs, F2FS), so that it takes no further
+    /// change once it failed to write one of its own blocks, and is
+    /// consistent when it is mounted again after a power cut. `false`: that is
+    /// not so (FAT, NTFS, `ext4` made without a journal), or cannot be told.
+    ///
+    /// Without that, a write that failed once can leave something missing
+    /// that no later flush speaks of, and after a cut the list of used blocks
+    /// can be out of date, so that new files are written over finished ones:
+    /// `duet_ops` then keeps the sources of a move (`duet_ops`'s `drives`).
+    /// The provided implementation answers `false`, the safe one.
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        let _ = p;
+        false
     }
 
     /// Makes everything written so far to the filesystem containing `p`
@@ -742,6 +780,26 @@ pub trait FileSystem: Send + Sync {
             ino: meta.ino,
             is_dir: Some(meta.is_dir()),
             made: meta.created.map(|created| (meta.kind, created)),
+        })
+    }
+
+    /// Which regular file `p` itself is (a symlink is not followed), so that
+    /// it can be recognised for as long as the drive is mounted: `None` if it is
+    /// something else, or the backend cannot say. Asked for every file a job
+    /// flushes; `LocalFs` answers it with one bare `statx`. The provided
+    /// implementation takes it from `stat(p, false)`.
+    ///
+    /// # Errors
+    /// As for [`Self::stat`].
+    async fn file_identity(&self, p: &VPath) -> Result<Option<FileIdentity>> {
+        let meta = self.stat(p, false).await?;
+        Ok(match (meta.kind.is_file(), meta.dev, meta.ino) {
+            (true, Some(dev), Some(ino)) => Some(FileIdentity {
+                dev,
+                ino,
+                created: meta.created,
+            }),
+            _ => None,
         })
     }
 

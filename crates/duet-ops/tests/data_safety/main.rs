@@ -41,6 +41,8 @@
 //!   outside the tree changes.
 //! - [`unmount`] -- a drive unmounted under a job: the device guard stops
 //!   it, and nothing lands on the filesystem underneath the mount point.
+//! - [`drives`] -- a drive without a journal that failed a write once, or was
+//!   mounted again since the job began: copies are made, sources stay.
 //! - [`linked_folder`] -- moves into and trashing from folders reached
 //!   through a symbolic link, to the same and to another drive.
 //! - [`checklist`] -- keeps the table in `docs/crash-safety.md` and the
@@ -52,6 +54,7 @@
 mod checklist;
 mod conflicts;
 mod drive_trash;
+mod drives;
 mod enospc;
 mod faults;
 mod foreign;

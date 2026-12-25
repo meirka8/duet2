@@ -30,6 +30,10 @@
 //! pause's generation, so one that lands after the queue was resumed (or
 //! in a later pause) is dropped.
 //!
+//! A drive can say that it is full and show free space all the same (a quota,
+//! FAT's top folder); then the notice says that too, because freeing space may
+//! not be what helps (`QueuePausedForSpace::shows_free`).
+//!
 //! Limitation: `st_dev` changes at every btrfs subvolume (and is shared by
 //! a bind mount and its source), so on btrfs the name is the subvolume's
 //! root, which may sit below the mount point.
@@ -40,6 +44,8 @@ use duet_types::VPath;
 use duet_widgets::layout::WindowExt as _;
 use duet_widgets::toast;
 use gpui::{App, Window};
+
+use crate::file_table::write_byte_count;
 
 /// The type whose `TypeId` identifies the one out-of-space toast, so it
 /// can be replaced and removed by id (`Notification::id`).
@@ -56,6 +62,8 @@ pub(crate) struct SpacePause {
     /// ran out of space during this pause, in the order they were
     /// resolved, without duplicates.
     filesystems: Vec<String>,
+    /// Those of them that show enough free space all the same, and how much.
+    showing_room: Vec<(String, u64)>,
     /// The toast does not say what it should (or is not shown yet).
     outdated: bool,
     /// The toast was put up and not taken down since.
@@ -85,23 +93,50 @@ impl SpacePause {
 
     /// The off-thread lookup started by [`Self::begin`] came back. Ignored
     /// if the queue was resumed since (`generation` is stale). `None` (no
-    /// path was reported) keeps the generic wording.
-    pub(crate) fn resolved(&mut self, generation: u64, filesystem: Option<String>) {
+    /// path was reported) keeps the generic wording. `shows_free`: as the
+    /// event has it.
+    pub(crate) fn resolved(
+        &mut self,
+        generation: u64,
+        filesystem: Option<String>,
+        shows_free: Option<u64>,
+    ) {
         if !self.paused || generation != self.generation {
             return;
         }
-        if let Some(name) = filesystem
-            && !self.filesystems.contains(&name)
+        let Some(name) = filesystem else {
+            return;
+        };
+        if let Some(bytes) = shows_free
+            && !self.showing_room.iter().any(|(known, _)| *known == name)
         {
+            self.showing_room.push((name.clone(), bytes));
+            self.outdated = true;
+        }
+        if !self.filesystems.contains(&name) {
             self.filesystems.push(name);
             self.outdated = true;
         }
+    }
+
+    /// What to add to the names: a sentence for each drive with room.
+    fn room_text(&self) -> String {
+        let room = self.showing_room.iter().map(|(name, bytes)| {
+            let mut free = String::new();
+            write_byte_count(&mut free, *bytes);
+            format!(
+                " {name} shows {free} free all the same: there may be a quota, or a folder there \
+                 may take no more entries."
+            )
+        });
+        room.collect()
     }
 
     /// The queue was resumed: forget the pause and take the toast down.
     pub(crate) fn clear(&mut self) {
         self.paused = false;
         self.filesystems.clear();
+        self.showing_room.clear();
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -113,9 +148,10 @@ impl SpacePause {
                 .to_string()
         } else {
             format!(
-                "No space left on {}. All operations are paused: free some space, then press \
+                "No space left on {}.{} All operations are paused: free some space, then press \
                  Shift+R in the operation manager (Ctrl+O) to resume them.",
-                self.filesystems.join(", ")
+                self.filesystems.join(", "),
+                self.room_text()
             )
         }
     }
@@ -132,9 +168,10 @@ impl SpacePause {
                 .to_string()
         } else {
             format!(
-                "Paused: no space left on {}. Free some space, then press Shift+R to resume \
+                "Paused: no space left on {}.{} Free some space, then press Shift+R to resume \
                  the queue.",
-                self.filesystems.join(", ")
+                self.filesystems.join(", "),
+                self.room_text()
             )
         })
     }
@@ -268,9 +305,9 @@ mod tests {
         assert_eq!(pause.begin(), generation);
         // A second report does not show it again.
         assert_eq!(pause.notice_change(false), None);
-        pause.resolved(generation, Some("/mnt/a".to_string()));
-        pause.resolved(generation, Some("/mnt/a".to_string()));
-        pause.resolved(generation, Some("/mnt/b".to_string()));
+        pause.resolved(generation, Some("/mnt/a".to_string()), None);
+        pause.resolved(generation, Some("/mnt/a".to_string()), None);
+        pause.resolved(generation, Some("/mnt/b".to_string()), None);
         assert!(
             pause
                 .notice_text()
@@ -288,19 +325,46 @@ mod tests {
     }
 
     #[test]
+    fn a_full_drive_that_shows_room_is_said_to() {
+        let mut pause = SpacePause::default();
+        let generation = pause.begin();
+        pause.resolved(generation, Some("/mnt/a".to_string()), None);
+        assert!(!pause.notice_text().contains("quota"));
+        assert_eq!(pause.notice_change(false), Some(true));
+        // Another job there needs less.
+        pause.resolved(generation, Some("/mnt/a".to_string()), Some(40 << 20));
+        assert_eq!(pause.notice_change(false), Some(true));
+        for text in [pause.notice_text(), pause.banner_text().unwrap()] {
+            assert!(
+                text.contains("on /mnt/a. /mnt/a shows 40.0 MB free"),
+                "{text}"
+            );
+            assert!(text.contains("quota") && text.contains("Shift+R"), "{text}");
+        }
+        pause.clear();
+        assert!(
+            !{
+                pause.begin();
+                pause.notice_text()
+            }
+            .contains("quota")
+        );
+    }
+
+    #[test]
     fn a_lookup_that_lands_after_resume_shows_nothing() {
         let mut pause = SpacePause::default();
         let stale = pause.begin();
         pause.clear();
-        pause.resolved(stale, Some("/mnt/a".to_string()));
+        pause.resolved(stale, Some("/mnt/a".to_string()), None);
         assert_eq!(pause.notice_change(false), None);
         assert!(pause.filesystems.is_empty());
         // Nor in a later pause.
         let current = pause.begin();
         assert_ne!(current, stale);
-        pause.resolved(stale, Some("/mnt/a".to_string()));
+        pause.resolved(stale, Some("/mnt/a".to_string()), None);
         assert!(pause.filesystems.is_empty());
-        pause.resolved(current, Some("/mnt/b".to_string()));
+        pause.resolved(current, Some("/mnt/b".to_string()), None);
         assert_eq!(pause.filesystems, vec!["/mnt/b".to_string()]);
     }
 }

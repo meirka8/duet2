@@ -315,6 +315,30 @@ pub fn entry_identity(
     })
 }
 
+/// See [`crate::FileSystem::file_identity`]: one `statx` that asks for nothing
+/// else.
+pub fn file_identity(
+    dir_fd: impl AsFd,
+    name: impl rustix::path::Arg,
+) -> Result<Option<crate::FileIdentity>, Errno> {
+    guard::assert_not_ui_thread();
+    let st = fs::statx(
+        dir_fd.as_fd(),
+        name,
+        AtFlags::SYMLINK_NOFOLLOW,
+        fs::StatxFlags::INO | fs::StatxFlags::TYPE | fs::StatxFlags::BTIME,
+    )?;
+    let got = |mask: fs::StatxFlags| st.stx_mask & mask.bits() != 0;
+    let is_file = got(fs::StatxFlags::TYPE)
+        && fs::FileType::from_raw_mode(u32::from(st.stx_mode)) == fs::FileType::RegularFile;
+    let ino = number(got(fs::StatxFlags::INO), st.stx_ino).filter(|_| is_file);
+    Ok(ino.map(|ino| crate::FileIdentity {
+        dev: fs::makedev(st.stx_dev_major, st.stx_dev_minor),
+        ino,
+        created: got(fs::StatxFlags::BTIME).then(|| statx_ts(st.stx_btime)),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
