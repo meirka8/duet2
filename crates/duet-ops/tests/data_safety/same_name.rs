@@ -429,8 +429,10 @@ impl FileSystem for FoldCaseFs {
             && (self.claim_exchange || self.renumber_after_renames.is_none())
             && LocalFs.exchange_replace_supported(&fold(p)).await
     }
+    /// (Of the folder that is there: no answer is a no, and then a failure
+    /// that another test simulates on the same drive counts for this one.)
     async fn journal_is_certain(&self, p: &VPath) -> bool {
-        LocalFs.journal_is_certain(p).await
+        LocalFs.journal_is_certain(&fold(p)).await
     }
 }
 

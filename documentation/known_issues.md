@@ -25,12 +25,20 @@ journal (FAT, exFAT, NTFS, `ext4` or `ext2` made without one):
   are made, sources stay, and the report asks to mount the drive again.
   What is left: a copy whose source was removed in the moments before the
   failure was reported; a failure only another program was told of, because it
-  flushed the drive first (Duet's own flush of a *file* still finds out on most
-  drives, that of a folder does not, and on NTFS with `ntfs3` neither does: with
-  a program calling `syncfs` all the time, 1 of 33 rounds of an audit ended with
-  the source removed and a copy of 2,000 bytes that was all zeroes, and nothing
-  said so); and Duet killed between the kernel's answer and its note in the
-  journal;
+  flushed the drive at the same moment (below); and Duet killed between the
+  kernel's answer and its note in the journal;
+- another program flushes the drive (`sync`, `syncfs`) in the moment a write
+  fails, and is told of it instead of Duet. On FAT and exFAT Duet still finds
+  out through the flushes of its files: in an experiment on Linux 6.18 with a
+  program that flushed all the time, one of them had failed by the time any
+  lost file was done, though not always that file's own. On `ext2` too, except
+  that in some runs up to 8 of 245 lost files were known only from a later
+  flush. On NTFS (`ntfs3`) it may not find out: 1 of 33 rounds of an audit
+  ended with the source removed and a small copy of nothing but zeroes, and
+  nothing said so; a copy can also be empty after the next mount. It takes a
+  drive that fails writes. Neither a descriptor held open from the start of the
+  job (35 of 269 losses not reported in time, 6 never) nor reading the file back
+  past the page cache (it looks right) finds these losses;
 - another program that deletes or changes the copy after it was flushed, and
   before or after the source is removed: Duet looks once more just before the
   removal, on every kind of drive, and not after it;
@@ -55,6 +63,9 @@ although something can be missing, if
   open there, and it is then mounted again;
 - it is still mounted in another mount namespace (a container, a sandboxed
   program, a service with a view of its own) and is mounted again in Duet's;
+- the same storage is mounted a second time under another device number (two
+  `sshfs` or rclone mounts of one folder, overlayfs over the drive): a failure
+  seen through one of them is not known for the other;
 - the second place appears and the first goes within the same instant, or
   while Duet is not running, or Duet ends, or cannot write to its state folder,
   right after the second place appeared;
@@ -1261,10 +1272,12 @@ or resumed, or if another job wrote it; it describes a file that is not in the t
 
 **Behavior:** every abandoned attempt removes its `.duet-partial-*`
 staging file, and a retry now removes the ones an earlier attempt could
-not. But when a step *fails for good* and the removal of its staging
-file fails too -- the device is gone, not merely slow -- the file stays
-on that device. It is marked (`.duet-partial-*`), never under a real
-name, and holds only a prefix of its source; nothing is lost. But the
+not. A step that fails for good, or is skipped, tries twice, and if the
+file is still there after that the job's report names it. But when the
+device is gone, not merely slow, nobody can say whether it is there, and it
+stays on that device. So does one that an earlier attempt of a step left, if
+the step then succeeds and it still cannot be removed. It is marked (`.duet-partial-*`), never under a real
+name, and holds a copy of its source or the beginning of one; nothing is lost. But the
 job has finished (with an error), so its journal no longer lists the
 file as an orphan and no later recovery pass offers to discard it.
 
@@ -1303,6 +1316,19 @@ compares that.)
   from before do not have that name: of two such jobs, resume only the newer
   one and discard the other. The same after going back to an older Duet, which
   does not look at the name and offers a job left out here again.
+
+- **Two Duets at once: an older one, or a filesystem without locks.** Since
+  2026-12-25 a journal is locked while its job runs or is resumed, so that a
+  second Duet neither offers the job nor touches the journal. An older Duet
+  does not know the lock: started beside a newer one it still offers a running
+  job as interrupted, and resuming or discarding it there can damage that
+  job's journal and do the work twice. Where the folder with the journals
+  (`~/.local/state/duet`) is on a filesystem that has no locks, two Duets are
+  not kept apart at all, as before; the log says so. The same for a home
+  folder used from two computers through a network filesystem whose locks are
+  only local (`nolock`).
+- **A second Duet does not say that it left a job out**: a job another Duet
+  runs or resumes is not in its list, and not mentioned.
 
 ## FR-OPS-07 / T-5.2.5: what a resumed job leaves to the user
 

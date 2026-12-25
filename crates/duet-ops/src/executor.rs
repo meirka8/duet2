@@ -2481,6 +2481,7 @@ pub async fn execute(
         // observable side effect" applies to `JobStarted` too, in spirit)
         // -- fail the whole job up front rather than run steps a crash
         // right now could never recover context for.
+        journal.let_go().await;
         let finished_at = Timestamp::from(SystemTime::now());
         let report = JobReport {
             files_completed: 0,
@@ -2787,6 +2788,7 @@ pub async fn execute(
             message: format!("failed to journal JobFinished: {e}"),
         });
     }
+    ctx.journal.let_go().await;
     let _ = ctx.events.send(JobEvent::Finished {
         job_id,
         outcome: job_outcome,
@@ -3147,6 +3149,10 @@ async fn run_step_with_retry(
                 Ok(()) => dispatch(ctx, step_index, step, partial_name.as_deref(), lane).await,
                 Err(e) => Err(e),
             };
+            let say_staged = async || match &partial_name {
+                Some(name) => say_if_still_staged(ctx, step, name).await,
+                None => String::new(),
+            };
             match attempt {
                 // Several `StepFailure`s built deep inside `dispatch` (e.g.
                 // a `RenameTarget` conflict with no alternate name, or a
@@ -3155,6 +3161,15 @@ async fn run_step_with_retry(
                 // `step_index: 0` -- fixed up here, once, in the one place
                 // that actually knows it, rather than threading the real
                 // index through every failure-construction site.
+                Ok(StepAttempt::Refused(mut failure)) => {
+                    failure.step_index = step_index;
+                    failure.message.push_str(&say_staged().await);
+                    StepOutcome::Failed(failure)
+                }
+                Ok(StepAttempt::Done(StepOutcome::Skipped { mut reason })) => {
+                    reason.push_str(&say_staged().await);
+                    StepOutcome::Skipped { reason }
+                }
                 Ok(StepAttempt::Done(StepOutcome::Failed(mut failure))) => {
                     failure.step_index = step_index;
                     StepOutcome::Failed(failure)
@@ -3198,12 +3213,16 @@ async fn run_step_with_retry(
                     }
                     continue;
                 }
-                Err(e) => StepOutcome::Failed(StepFailure {
-                    step_index,
-                    path: step_primary_path(step),
-                    kind: e.kind(),
-                    message: permission_hint(e.kind(), &e.to_string()),
-                }),
+                Err(e) => {
+                    let mut message = permission_hint(e.kind(), &e.to_string());
+                    message.push_str(&say_staged().await);
+                    StepOutcome::Failed(StepFailure {
+                        step_index,
+                        path: step_primary_path(step),
+                        kind: e.kind(),
+                        message,
+                    })
+                }
             }
         };
         // Progress only: a copy decided any way but `Succeeded` is never
@@ -3268,6 +3287,27 @@ async fn run_step_with_retry(
     }
 }
 
+/// Tries once more to remove what the last attempt of `step` staged as `name`,
+/// for an attempt that has published nothing: its own removal is one more call
+/// to a backend that may just have failed. What to add to the report if the
+/// file is certainly still there: the journal names it no longer once the step
+/// is over.
+async fn say_if_still_staged(ctx: &ExecutorContext, step: &Step, name: &str) -> String {
+    let (Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } | Step::Link { dest, .. }) = step
+    else {
+        return String::new();
+    };
+    let Some(path) = dest.parent().and_then(|dir| dir.join(name).ok()) else {
+        return String::new();
+    };
+    match ctx.fs.remove(&path, RemoveKind::File).await {
+        Err(e) if e.kind() != ErrorKind::NotFound && ctx.fs.stat(&path, false).await.is_ok() => {
+            format!(". An unfinished copy is still there and can be deleted: {path} ({e})")
+        }
+        _ => String::new(),
+    }
+}
+
 /// Best-effort removal of the staging files `step`'s earlier attempts
 /// could not clean up themselves (see `run_step_with_retry`'s
 /// `abandoned_partials`). A name is forgotten once its file is known to be
@@ -3276,7 +3316,9 @@ async fn remove_abandoned_partials(ctx: &ExecutorContext, step: &Step, names: &m
     if names.is_empty() {
         return;
     }
-    let (Step::CopyFile { dest, .. } | Step::Reflink { dest, .. }) = step else {
+    // (A link that had to copy: `sources::copy_instead`.)
+    let (Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } | Step::Link { dest, .. }) = step
+    else {
         names.clear();
         return;
     };
@@ -3542,6 +3584,10 @@ fn partial_file_name(original: &str) -> String {
 /// from scratch by the caller.
 enum StepAttempt {
     Done(StepOutcome),
+    /// Failed before anything was renamed or replaced: what a copy staged is
+    /// still under its scratch name, and nobody wants it. ([`left_at`] is a
+    /// failure where that name can have what was at the destination.)
+    Refused(StepFailure),
     Interrupted,
 }
 
@@ -4287,14 +4333,7 @@ async fn rename_to_alternate(
     .await
     {
         Ok(()) => Ok(StepAttempt::Done(StepOutcome::Succeeded)),
-        Err(e) if e.kind() == ErrorKind::Conflict => {
-            Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {
-                step_index: 0, // overwritten by the caller
-                path: Some(alt.clone()),
-                kind: ErrorKind::Conflict,
-                message: format!("{alt} also already exists; refusing to guess another name"),
-            })))
-        }
+        Err(e) if e.kind() == ErrorKind::Conflict => Ok(alternate_is_taken(alt)),
         Err(e) => Err(e),
     }
 }
@@ -4372,8 +4411,17 @@ fn skip_attempt(dest: &VPath, reason: &str) -> StepAttempt {
     })
 }
 
+fn alternate_is_taken(alt: &VPath) -> StepAttempt {
+    StepAttempt::Refused(StepFailure {
+        step_index: 0, // overwritten by the caller
+        path: Some(alt.clone()),
+        kind: ErrorKind::Conflict,
+        message: format!("{alt} also already exists; refusing to guess another name"),
+    })
+}
+
 fn rename_target_needs_a_name(dest: &VPath) -> StepAttempt {
-    StepAttempt::Done(StepOutcome::Failed(StepFailure {
+    StepAttempt::Refused(StepFailure {
         step_index: 0, // overwritten by the caller
         path: Some(dest.clone()),
         kind: ErrorKind::Fatal,
@@ -4382,7 +4430,7 @@ fn rename_target_needs_a_name(dest: &VPath) -> StepAttempt {
              resolver didn't supply one (ConflictResolution::alternate was None) -- use \
              AutoRename for an engine-chosen name, or have the resolver provide one"
         ),
-    }))
+    })
 }
 
 /// The number of `name (N).ext` candidates found *already on disk* after
@@ -4738,14 +4786,7 @@ async fn link_to_alternate(
     .await
     {
         Ok(()) => Ok(StepAttempt::Done(StepOutcome::Succeeded)),
-        Err(e) if e.kind() == ErrorKind::Conflict => {
-            Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {
-                step_index: 0, // overwritten by the caller
-                path: Some(alt.clone()),
-                kind: ErrorKind::Conflict,
-                message: format!("{alt} also already exists; refusing to guess another name"),
-            })))
-        }
+        Err(e) if e.kind() == ErrorKind::Conflict => Ok(alternate_is_taken(alt)),
         Err(e) => Err(e),
     }
 }
@@ -4927,14 +4968,7 @@ async fn symlink_to_alternate(
     .await
     {
         Ok(()) => Ok(StepAttempt::Done(StepOutcome::Succeeded)),
-        Err(e) if e.kind() == ErrorKind::Conflict => {
-            Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {
-                step_index: 0, // overwritten by the caller
-                path: Some(alt.clone()),
-                kind: ErrorKind::Conflict,
-                message: format!("{alt} also already exists; refusing to guess another name"),
-            })))
-        }
+        Err(e) if e.kind() == ErrorKind::Conflict => Ok(alternate_is_taken(alt)),
         Err(e) => Err(e),
     }
 }
@@ -5677,6 +5711,12 @@ async fn copy_file_step(
         Err(e) => Err(e),
     };
     let (attempt, published_at) = match publish {
+        Ok((StepAttempt::Refused(failure), _)) => {
+            // The name the user chose is taken as well, say.
+            take_back_credit();
+            let _ = ctx.fs.remove(&partial, RemoveKind::File).await;
+            return Ok(StepAttempt::Refused(failure));
+        }
         Ok(attempt) => attempt,
         Err(e) => {
             // The publish itself failed (an I/O error on the rename, or on
@@ -5797,8 +5837,9 @@ async fn copy_file_step(
             take_back_credit();
             let _ = ctx.fs.remove(&partial, RemoveKind::File).await;
         }
-        // Failed (a conflict answer that could not be applied) or
-        // interrupted during the publish: nothing of this attempt counts.
+        // Interrupted during the publish (the caller removes what was staged),
+        // or failed with something else than the copy under the scratch name
+        // (`left_at`), which stays: nothing of this attempt counts.
         _ => take_back_credit(),
     }
     Ok(attempt)
@@ -6074,6 +6115,10 @@ async fn naive_copy(
     if let Err(e) = committed {
         // Nothing was published; take this attempt's credit back so a
         // retry does not count the file twice.
+        if e.kind() != ErrorKind::Conflict {
+            // Unless its answer was lost: the name is this attempt's alone.
+            let _ = ctx.fs.remove(to, RemoveKind::File).await;
+        }
         ctx.counters.bytes_done.fetch_sub(copied, Ordering::Relaxed);
         if !is_small_file(expected_size) {
             ctx.counters
@@ -6109,7 +6154,14 @@ struct JournalHandle {
 /// One queued journal write: the record, plus -- for an awaited append --
 /// the channel to answer once it is durable. `None` is fire-and-forget
 /// ([`JournalHandle::append_nowait`]).
-type JournalMessage = (JournalRecord, Option<oneshot::Sender<Result<()>>>);
+type JournalWrite = (JournalRecord, Option<oneshot::Sender<Result<()>>>);
+
+#[allow(clippy::large_enum_variant)] // Nearly every one is a `Write`.
+enum JournalMessage {
+    Write(JournalWrite),
+    /// [`JournalHandle::let_go`], to be answered when that is done.
+    LetGo(oneshot::Sender<()>),
+}
 
 /// Cap on records folded into one `write`+`fsync`. Bounds both the single
 /// buffer a power loss can tear (see `journal.rs`'s "Wire format") and how
@@ -6127,13 +6179,34 @@ impl JournalHandle {
             // hole. `execute` surfaces it when the awaited `JobFinished`
             // append fails.
             let mut poisoned: Option<(ErrorKind, String)> = None;
-            while let Some(first) = rx.blocking_recv() {
-                let mut batch = vec![first];
+            let mut has_ended = false;
+            let mut next = None;
+            while let Some(first) = next.take().or_else(|| rx.blocking_recv()) {
+                let mut batch = match first {
+                    JournalMessage::Write(first) => vec![first],
+                    JournalMessage::LetGo(done) => {
+                        journal.let_go();
+                        has_ended = true;
+                        let _ = done.send(());
+                        continue;
+                    }
+                };
                 while batch.len() < JOURNAL_GROUP_COMMIT_MAX {
                     match rx.try_recv() {
-                        Ok(message) => batch.push(message),
+                        Ok(JournalMessage::Write(write)) => batch.push(write),
+                        Ok(other) => {
+                            next = Some(other);
+                            break;
+                        }
                         Err(_) => break,
                     }
+                }
+                if has_ended && let Err(e) = journal.take_back() {
+                    // (Dropped, the others are answered as well.)
+                    for reply in batch.into_iter().filter_map(|(_, reply)| reply) {
+                        let _ = reply.send(Err(Box::new(VfsError::new(e.kind(), e.to_string()))));
+                    }
+                    continue;
                 }
                 let (records, replies): (Vec<JournalRecord>, Vec<_>) = batch.into_iter().unzip();
                 journal_failpoints(&records, JournalMoment::BeforeWrite);
@@ -6151,9 +6224,23 @@ impl JournalHandle {
                         }
                     });
                 }
+                if has_ended {
+                    journal.let_go();
+                }
             }
         });
         JournalHandle { tx }
+    }
+
+    /// The job has ended. What is left of it can go on for as long as a drive
+    /// does not answer ([`one_folder::find`]), and keeps this handle: whoever
+    /// wants the journal must not find it in use until then. A record that
+    /// still comes is written all the same.
+    async fn let_go(&self) {
+        let (done, when_done) = oneshot::channel();
+        if self.tx.send(JournalMessage::LetGo(done)).is_ok() {
+            let _ = when_done.await;
+        }
     }
 
     /// For [`Watched`]. It does not keep the writer going: a flush that
@@ -6186,11 +6273,12 @@ impl JournalHandle {
             return Ok(());
         };
         for record in records {
-            self.tx.send((record, None)).map_err(|_| writer_gone())?;
+            let write = JournalMessage::Write((record, None));
+            self.tx.send(write).map_err(|_| writer_gone())?;
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send((last, Some(reply_tx)))
+            .send(JournalMessage::Write((last, Some(reply_tx))))
             .map_err(|_| writer_gone())?;
         reply_rx.await.map_err(|_| {
             Box::new(VfsError::new(
@@ -6209,7 +6297,7 @@ impl JournalHandle {
     fn append_nowait(&self, record: JournalRecord) {
         // A dead writer is reported by the next awaited append; nothing to
         // do about it from here.
-        let _ = self.tx.send((record, None));
+        let _ = self.tx.send(JournalMessage::Write((record, None)));
     }
 }
 
@@ -11860,6 +11948,10 @@ mod tests {
         taken: Arc<std::sync::atomic::AtomicBool>,
         /// Files with a scratch name cannot be removed.
         fail_partial_remove: bool,
+        /// The next one cannot.
+        fail_first_remove: Arc<std::sync::atomic::AtomicBool>,
+        /// Declines `server_side_copy`.
+        buffered: bool,
         /// Flushes of folders do not return while this is set.
         hold: Arc<std::sync::atomic::AtomicBool>,
     }
@@ -11877,6 +11969,8 @@ mod tests {
                 replaced_late: None,
                 taken: Arc::default(),
                 fail_partial_remove: false,
+                fail_first_remove: Arc::default(),
+                buffered: false,
                 hold: Arc::default(),
             }
         }
@@ -11971,7 +12065,10 @@ mod tests {
             LocalFs.create_dir(p, mode).await
         }
         async fn remove(&self, p: &VPath, kind: RemoveKind) -> Result<()> {
-            if self.fail_partial_remove && is_partial(p) {
+            if is_partial(p)
+                && (self.fail_partial_remove
+                    || self.fail_first_remove.swap(false, Ordering::SeqCst))
+            {
                 return Err(injected(p));
             }
             LocalFs.remove(p, kind).await
@@ -12019,7 +12116,7 @@ mod tests {
             to: &VPath,
             on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
         ) -> Result<duet_vfs::CopyOutcome> {
-            if self.fail_commit {
+            if self.fail_commit || self.buffered {
                 return Ok(duet_vfs::CopyOutcome::Unsupported);
             }
             LocalFs.server_side_copy(from, to, on_progress).await
@@ -12036,6 +12133,12 @@ mod tests {
                 std::fs::write(self.dest_dir.join("big.bin"), b"theirs").unwrap();
             }
             LocalFs.sync(p).await
+        }
+        async fn entry_identity(&self, p: &VPath) -> Result<duet_vfs::EntryIdentity> {
+            LocalFs.entry_identity(p).await
+        }
+        async fn exchange_replace_supported(&self, dir: &VPath) -> bool {
+            LocalFs.exchange_replace_supported(dir).await
         }
         async fn entry_is_only_a_name(&self, _: &VPath) -> bool {
             !self.like_fat
@@ -12180,6 +12283,131 @@ mod tests {
             "{:?}",
             names_in(dst.path())
         );
+    }
+
+    /// A copy meets a file, and the answer is a name that is taken as well, or
+    /// none: the step fails and leaves nothing behind, whether or not the job is
+    /// cancelled while the user is asked. If what it staged cannot be removed,
+    /// the report names it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_name_leaves_no_staged_copy() {
+        struct Answers {
+            answer: ConflictResolution,
+            cancels: Option<ExecutionControl>,
+        }
+        impl ConflictResolver for Answers {
+            fn resolve(&self, _: &ConflictPrompt) -> ConflictResolution {
+                if let Some(control) = &self.cancels {
+                    control.cancel();
+                }
+                self.answer.clone()
+            }
+        }
+        for case in 0..64 {
+            let is = |bit: u32| case & (1 << bit) != 0;
+            let (large, named, cancelled, buffered, stuck) = (is(0), is(1), is(2), is(3), is(4));
+            let (src, dst, state) = (
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+            );
+            let mut step = large_copy_step(src.path(), dst.path());
+            if !large {
+                std::fs::write(src.path().join("big.bin"), b"small").unwrap();
+                let Step::CopyFile { size, .. } = &mut step else {
+                    unreachable!()
+                };
+                *size = 5;
+            }
+            for taken in ["big.bin", "taken"] {
+                std::fs::write(dst.path().join(taken), taken).unwrap();
+            }
+            let mut fs = FaultFs::new(dst.path());
+            fs.buffered = buffered;
+            fs.fail_partial_remove = stuck;
+            let (mut ctx, counters) =
+                step_context(Arc::new(fs), state.path(), ConflictPolicy::Skip, is(5));
+            let mut answer = ConflictResolution::rename_to(vpath_for(&dst.path().join("taken")));
+            if !named {
+                answer.alternate = None;
+            }
+            ctx.resolver = Some(Arc::new(Answers {
+                answer,
+                cancels: cancelled.then(|| ctx.control.clone()),
+            }));
+            let run = run_step_with_retry(&ctx, 0, &step, None, None).await;
+            let context = format!("{case:06b}: {run:?}");
+            let StepRun::Done(StepOutcome::Failed(failure)) = run else {
+                panic!("{context}");
+            };
+            assert_counters_returned(&counters, 1);
+            let mut names = names_in(dst.path());
+            let staged = names.iter().position(|n| n.starts_with(".duet-partial-"));
+            assert_eq!(staged.is_some(), stuck, "{context}");
+            if let Some(staged) = staged {
+                assert!(failure.message.contains(&names.remove(staged)), "{context}");
+            }
+            assert_eq!(names, ["big.bin", "taken"], "{context}");
+            for name in names {
+                let content = std::fs::read(dst.path().join(&name)).unwrap();
+                assert_eq!(content, name.as_bytes(), "{context}");
+            }
+        }
+    }
+
+    /// Something else than the copy can have the scratch name when a step fails:
+    /// what the copy has replaced, if it could not be removed. That stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_a_failed_copy_replaced_is_not_taken_for_its_staged_copy() {
+        let (src, dst, state) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let step = large_copy_step(src.path(), dst.path());
+        std::fs::write(dst.path().join("big.bin"), b"theirs").unwrap();
+        let mut fs = FaultFs::new(dst.path());
+        // Once: it could be removed the next time.
+        fs.fail_first_remove = Arc::new(true.into());
+        let (ctx, _) = step_context(Arc::new(fs), state.path(), ConflictPolicy::Overwrite, false);
+        let run = run_step_with_retry(&ctx, 0, &step, None, None).await;
+        let StepRun::Done(StepOutcome::Failed(failure)) = run else {
+            panic!("{run:?}");
+        };
+        let names = names_in(dst.path());
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(failure.message.contains(&names[0]), "{failure:?}");
+        let kept = std::fs::read(dst.path().join(&names[0])).unwrap();
+        assert_eq!(kept, b"theirs");
+    }
+
+    /// The removal that follows a failure fails too, once: the file goes all the
+    /// same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_staged_copy_that_could_not_be_removed_at_once_is_removed_later() {
+        for skipped in [false, true] {
+            let (src, dst, state) = (
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+            );
+            let step = large_copy_step(src.path(), dst.path());
+            let mut fs = FaultFs::new(dst.path());
+            fs.fail_first_remove = Arc::new(true.into());
+            if skipped {
+                std::fs::write(dst.path().join("big.bin"), b"theirs").unwrap();
+            } else {
+                fs.fail_partial_sync = true;
+            }
+            let (ctx, _) = step_context(Arc::new(fs), state.path(), ConflictPolicy::Skip, !skipped);
+            let run = run_step_with_retry(&ctx, 0, &step, None, None).await;
+            assert!(
+                matches!(run, StepRun::Done(StepOutcome::Skipped { .. })) == skipped,
+                "{run:?}"
+            );
+            let names = names_in(dst.path());
+            assert!(!names.iter().any(|n| n.starts_with(".duet")), "{names:?}");
+        }
     }
 
     /// The buffered path's commit fails: same.

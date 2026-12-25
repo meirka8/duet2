@@ -82,7 +82,7 @@ use crate::conflict::ConflictPolicy;
 use crate::drives::Watched;
 use crate::executor::sources::{Asked, Look, Looks};
 use crate::job::JobKind;
-use crate::journal::{Journal, RecoveryReport};
+use crate::journal::{Interrupted, Journal, RecoveryReport};
 use crate::plan::Plan;
 use crate::step::{Step, StepKind};
 
@@ -151,35 +151,97 @@ impl std::fmt::Display for ResumeError {
 
 impl std::error::Error for ResumeError {}
 
-/// Turns a crash-recovered [`RecoveryReport`] into the plan that finishes
-/// the job, doing the three things the module doc comment's "Resuming is
-/// more than..." section lists: removes the orphaned partials, drops the
-/// dangling steps whose effect is already on disk, and re-gates anything
-/// that depended on a step the journal records as failed or skipped.
-///
-/// This touches the filesystem (it removes the orphaned partials and
-/// `stat`s/reads the paths the dangling steps name), so it runs wherever
-/// the executor would -- never on a UI thread.
-///
-/// The caller still owns the two steps around it: enqueueing
-/// [`ResumePlan::plan`] as a fresh job (when it has any steps) and then
-/// closing the interrupted job's journal, once the new job is in one of its own
-/// ([`crate::QueueManager::enqueue_resumed`]). `state_dir`: where that journal
-/// is. A write or flush that fails here is noted in it.
-///
-/// # Errors
-/// [`ResumeError`]; the caller must then leave the journal as it is.
-/// Inspection failures while deciding whether a step already took effect
-/// are never errors: an unanswerable question means "redo it", and the
-/// executor reports whatever is really wrong when it tries -- except about
-/// a finished copy, which is then left alone, and its source with it.
+/// [`Interrupted::prepare_resume`] for a report a test made up: nobody is kept
+/// from the journal, which is under `state_dir` if there is one.
+#[doc(hidden)]
 pub async fn prepare_resume(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
     state_dir: &Path,
 ) -> std::result::Result<ResumePlan, ResumeError> {
-    let watched = watched(fs, report, state_dir);
-    let fs: &dyn FileSystem = &watched;
+    decide(&watched(fs, report, tell(report, state_dir)), report).await
+}
+
+impl Interrupted {
+    /// Turns a crash-recovered [`RecoveryReport`] into the plan that finishes
+    /// the job, doing the three things the module doc comment's "Resuming is
+    /// more than..." section lists: removes the orphaned partials, drops the
+    /// dangling steps whose effect is already on disk, and re-gates anything
+    /// that depended on a step the journal records as failed or skipped.
+    ///
+    /// This touches the filesystem (it removes the orphaned partials and
+    /// `stat`s/reads the paths the dangling steps name), so it runs wherever
+    /// the executor would -- never on a UI thread.
+    ///
+    /// The caller still owns what comes after it: enqueueing
+    /// [`ResumePlan::plan`] as a fresh job, which closes the interrupted one's
+    /// journal once it has one of its own
+    /// ([`crate::QueueManager::enqueue_resumed`]), or, if it has no steps,
+    /// [`Interrupted::resolve`]. A write or flush that fails here is noted in
+    /// that journal.
+    ///
+    /// # Errors
+    /// [`ResumeError`]; the caller must then leave the journal as it is.
+    /// Inspection failures while deciding whether a step already took effect
+    /// are never errors: an unanswerable question means "redo it", and the
+    /// executor reports whatever is really wrong when it tries -- except about
+    /// a finished copy, which is then left alone, and its source with it.
+    pub async fn prepare_resume(
+        &self,
+        fs: &dyn FileSystem,
+    ) -> std::result::Result<ResumePlan, ResumeError> {
+        let report = self.report();
+        decide(&watched(fs, report, self.tell_of_drives()), report).await
+    }
+
+    /// Removes every scratch file the interrupted job left behind -- the whole
+    /// of the "discard" action's filesystem work, and the first thing a resume
+    /// does. Two kinds:
+    ///
+    /// - the `.duet-partial-*` files `report.orphaned_partials` names (the
+    ///   executor's own staging name for each dangling `CopyFile`/`Reflink`,
+    ///   recorded in the `Intent`);
+    /// - the *backend's* staging siblings of a dangling step's output.
+    ///   `FileSystem::open_write` stages through a `.duet-partial-<rand>-<name>`
+    ///   sibling of its own that no journal record names, so a kill between
+    ///   its creation and its publishing rename -- the buffered-copy fallback
+    ///   mid-write, or a `WriteTrashInfo` mid-write -- leaves a file only a
+    ///   directory listing can find. Only names of exactly that shape, for
+    ///   exactly the dangling steps' own outputs, are touched.
+    ///
+    /// A file in another mount (inside an archive, on a remote) is left alone
+    /// when `fs` is the local backend: that backend refuses such a path, so no
+    /// job of its ever staged anything there, and refusing here as well would
+    /// bring the journal back at every start. The local file its inner path
+    /// spells is somebody else's.
+    ///
+    /// A file that is already gone is success (a previous, interrupted discard
+    /// got that far).
+    ///
+    /// Returns, as [`Discarded::left`], the files it left although Duet named
+    /// them: what was at the old
+    /// name of a rename cut short, where that takes several steps (`LocalFs` on a
+    /// drive without rename flags), and is not certainly a second name of the
+    /// moved file. It can be something another program saved in that moment, so
+    /// it is neither removed nor renamed; the user has to be told. A folder where
+    /// such a file may be but that cannot be looked at (its drive is away, or no
+    /// longer recognised) does not stop the discard: the job would come back at
+    /// every start. It is named in [`Discarded::unseen`].
+    ///
+    /// # Errors
+    /// The first removal that fails for any reason other than `NotFound`. The
+    /// caller must then *not* close the job's journal: a partial still on
+    /// disk, unaccounted for, would never be offered for cleanup again.
+    pub async fn discard_orphaned_partials(&self, fs: &dyn FileSystem) -> Result<Discarded> {
+        let report = self.report();
+        discard(&watched(fs, report, self.tell_of_drives()), report).await
+    }
+}
+
+async fn decide(
+    fs: &dyn FileSystem,
+    report: &RecoveryReport,
+) -> std::result::Result<ResumePlan, ResumeError> {
     let report = &RecoveryReport {
         plan: report.plan.clone().with_roots_as_numbered_now(fs).await,
         ..report.clone()
@@ -569,16 +631,18 @@ pub async fn prepare_resume(
 fn watched<'a>(
     fs: &'a dyn FileSystem,
     report: &RecoveryReport,
-    state_dir: &Path,
+    tell: crate::drives::Tell,
 ) -> Watched<&'a dyn FileSystem> {
+    Watched::new(fs, tell, report.plan.drives.failed.clone())
+}
+
+/// [`Interrupted::tell_of_drives`], for a journal that is not held.
+fn tell(report: &RecoveryReport, state_dir: &Path) -> crate::drives::Tell {
     let (job_id, state_dir) = (report.job_id, state_dir.to_path_buf());
-    let tell = move |mount| {
-        // If it can't be written, the next failure is told again; and the job
-        // that goes on cannot begin without a journal either.
+    Box::new(move |mount| {
         let told = Journal::drive_failed(job_id, &state_dir, mount).is_ok();
         Box::pin(async move { told }) as BoxFuture<'static, bool>
-    };
-    Watched::new(fs, Box::new(tell), report.plan.drives.failed.clone())
+    })
 }
 
 /// `Err` unless the job's folders can be looked at and are the ones it was
@@ -847,50 +911,18 @@ async fn same_entry(fs: &dyn FileSystem, a: &VPath, b: &VPath) -> Same {
     if same { Same::Yes } else { Same::No }
 }
 
-/// Removes every scratch file the interrupted job left behind -- the whole
-/// of the "discard" action's filesystem work, and the first thing a resume
-/// does. Two kinds:
-///
-/// - the `.duet-partial-*` files `report.orphaned_partials` names (the
-///   executor's own staging name for each dangling `CopyFile`/`Reflink`,
-///   recorded in the `Intent`);
-/// - the *backend's* staging siblings of a dangling step's output.
-///   `FileSystem::open_write` stages through a `.duet-partial-<rand>-<name>`
-///   sibling of its own that no journal record names, so a kill between
-///   its creation and its publishing rename -- the buffered-copy fallback
-///   mid-write, or a `WriteTrashInfo` mid-write -- leaves a file only a
-///   directory listing can find. Only names of exactly that shape, for
-///   exactly the dangling steps' own outputs, are touched.
-///
-/// A file in another mount (inside an archive, on a remote) is left alone
-/// when `fs` is the local backend: that backend refuses such a path, so no
-/// job of its ever staged anything there, and refusing here as well would
-/// bring the journal back at every start. The local file its inner path
-/// spells is somebody else's.
-///
-/// A file that is already gone is success (a previous, interrupted discard
-/// got that far).
-///
-/// Returns, as [`Discarded::left`], the files it left although Duet named
-/// them: what was at the old
-/// name of a rename cut short, where that takes several steps (`LocalFs` on a
-/// drive without rename flags), and is not certainly a second name of the
-/// moved file. It can be something another program saved in that moment, so
-/// it is neither removed nor renamed; the user has to be told. A folder where
-/// such a file may be but that cannot be looked at (its drive is away, or no
-/// longer recognised) does not stop the discard: the job would come back at
-/// every start. It is named in [`Discarded::unseen`].
-///
-/// # Errors
-/// The first removal that fails for any reason other than `NotFound`. The
-/// caller must then *not* close the job's journal: a partial still on
-/// disk, unaccounted for, would never be offered for cleanup again.
+/// [`Interrupted::discard_orphaned_partials`], as [`prepare_resume`] is of its.
+#[doc(hidden)]
 pub async fn discard_orphaned_partials(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
     state_dir: &Path,
 ) -> Result<Discarded> {
-    let cleared = clear_up(&watched(fs, report, state_dir), report).await?;
+    discard(&watched(fs, report, tell(report, state_dir)), report).await
+}
+
+async fn discard(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Discarded> {
+    let cleared = clear_up(fs, report).await?;
     Ok(Discarded {
         left: cleared.left,
         unseen: cleared.unseen.into_iter().map(|(dir, _)| dir).collect(),

@@ -295,10 +295,13 @@ impl AsyncWriteCommit for LocalWriteHandle {
     async fn commit(self: Box<Self>) -> Result<CommitOutcome> {
         guard::assert_not_ui_thread();
         let this = *self;
-        this.file
-            .sync_all()
-            .map_err(|e| io_err("fsync(temp)", &this.dest_vpath, e))?;
+        let flushed = this.file.sync_all();
         drop(this.file);
+        if let Err(e) = flushed {
+            // As below: nothing names it.
+            let _ = fs::unlinkat(&*this.dir, &this.temp_name, AtFlags::empty());
+            return Err(io_err("fsync(temp)", &this.dest_vpath, e));
+        }
         // T-10.2.1 crash point: the staged sibling is complete and durable
         // but not yet published under the destination name.
         crate::failpoint::hit("vfs.write.before_publish", 0);

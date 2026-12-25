@@ -895,6 +895,7 @@ fn a_failure_on_an_unknown_drive_counts_for_every_drive_without_a_journal() {
     journal
         .append(&JournalRecord::DriveFailed { mount })
         .unwrap();
+    drop(journal);
     old.world.scan(JOB).expect("its journal is kept");
 
     let other = Drive {

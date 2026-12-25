@@ -108,10 +108,11 @@
 //! close variant here
 //!
 //! Both actions run their real work — `queue.enqueue`/`fs.remove` plus the
-//! `Journal::open`/`resolve` call that makes it durable — inside one
+//! `Interrupted::resolve` call that makes it durable — inside one
 //! `tokio_handle.spawn`'d task on `duet-ui`'s real multi-threaded Tokio
 //! runtime, with no `spawn_blocking` wrapper around the blocking journal/FS
-//! calls. That is not an oversight: `duet_ops::executor`'s own `execute()`
+//! calls (but for `Interrupted::take`, which reads every journal). That is
+//! not an oversight: `duet_ops::executor`'s own `execute()`
 //! doc comment (its "Operational requirement: needs a genuinely
 //! multi-threaded runtime" section) documents this codebase's actual
 //! convention — blocking local-FS/journal calls run inline on a runtime
@@ -134,12 +135,12 @@
 //! all in `workspace.rs`: there is no "no live `Window`" gap here for one
 //! to bridge.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use duet_ops::{
-    AnchorRole, ConflictResolver, Discarded, JobId, Journal, QueueManager, RecoveryReport,
-    ResumeError, Step, discard_orphaned_partials, prepare_resume,
+    AnchorRole, ConflictResolver, Discarded, Interrupted, JobId, NotTaken, QueueManager,
+    RecoveryReport, ResumeError, Step,
 };
 use duet_types::VPath;
 use duet_vfs::{FileSystem, LocalFs};
@@ -316,7 +317,7 @@ impl RecoveryDialogState {
     }
 
     /// Enter: hands the cursor report's still-dangling steps to a fresh job
-    /// (`duet_ops::prepare_resume` -> `QueueManager::enqueue_resumed`). The
+    /// (`Interrupted::prepare_resume` -> `QueueManager::enqueue_resumed`). The
     /// queue durably resolves the *original* job's journal, so that it stops
     /// being reported by a future scan, once the fresh job has a journal of its
     /// own: if that one is cancelled while it waits, or Duet is closed, the
@@ -326,7 +327,7 @@ impl RecoveryDialogState {
         if self.busy {
             return;
         }
-        let Some(report) = self.reports.get(self.cursor).cloned() else {
+        let Some(job_id) = self.reports.get(self.cursor).map(|report| report.job_id) else {
             return;
         };
         self.busy = true;
@@ -335,7 +336,6 @@ impl RecoveryDialogState {
         let state_dir = self.state_dir.clone();
         let queue = self.queue.clone();
         let resolver = self.conflict_resolver.clone();
-        let job_id = report.job_id;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (later_tx, later) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
@@ -349,7 +349,14 @@ impl RecoveryDialogState {
             // of the job that is away, or a partial that cannot be removed,
             // aborts before anything is enqueued or resolved: the job stays
             // in the list.
-            let resume = match prepare_resume(&*fs, &report, &state_dir).await {
+            let interrupted = match take(job_id, &state_dir).await {
+                Ok(interrupted) => interrupted,
+                Err(e) => {
+                    let _ = tx.send(not_taken(&e));
+                    return;
+                }
+            };
+            let resume = match interrupted.prepare_resume(&*fs).await {
                 Ok(resume) => resume,
                 Err(e) => {
                     let _ = tx.send(Err(not_resumed(&e)));
@@ -361,15 +368,15 @@ impl RecoveryDialogState {
                 // `Completion` record was lost with the process.
                 let reason =
                     "nothing left to resume: every interrupted step had already taken effect";
-                let resolved = Journal::open(job_id, &state_dir)
-                    .and_then(|journal| journal.resolve(&report, reason))
+                let resolved = interrupted
+                    .resolve(reason)
                     .map(|()| None)
                     .map_err(|e| not_resolved(&e));
                 let _ = tx.send(resolved);
                 return;
             }
             let (_, closed) = queue.enqueue_resumed(
-                report,
+                interrupted,
                 resume.plan,
                 0,
                 fs,
@@ -407,26 +414,32 @@ impl RecoveryDialogState {
         if self.busy {
             return;
         }
-        let Some(report) = self.reports.get(self.cursor).cloned() else {
+        let Some(job_id) = self.reports.get(self.cursor).map(|report| report.job_id) else {
             return;
         };
         self.busy = true;
         cx.notify();
 
         let state_dir = self.state_dir.clone();
-        let job_id = report.job_id;
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
             let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-            let discarded = match discard_orphaned_partials(&*fs, &report, &state_dir).await {
+            let interrupted = match take(job_id, &state_dir).await {
+                Ok(interrupted) => interrupted,
+                Err(e) => {
+                    let _ = tx.send(not_taken(&e));
+                    return;
+                }
+            };
+            let discarded = match interrupted.discard_orphaned_partials(&*fs).await {
                 Ok(discarded) => discarded,
                 Err(e) => {
                     let _ = tx.send(Err(not_resolved(&e)));
                     return;
                 }
             };
-            let resolved = Journal::open(job_id, &state_dir)
-                .and_then(|journal| journal.resolve(&report, "discarded at startup recovery"))
+            let resolved = interrupted
+                .resolve("discarded at startup recovery")
                 .map(|()| left_behind(&discarded))
                 .map_err(|e| not_resolved(&e));
             let _ = tx.send(resolved);
@@ -778,6 +791,37 @@ fn left_behind(discarded: &Discarded) -> Option<String> {
     }
 }
 
+/// Takes a job that was offered when Duet started, so that no other Duet goes
+/// on with it too. Blocking I/O.
+async fn take(job_id: JobId, state_dir: &Path) -> Result<Interrupted, NotTaken> {
+    let state_dir = state_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || Interrupted::take(job_id, &state_dir))
+        .await
+        .expect("a look at the journals does not panic")
+}
+
+/// How an action on a job ends that is not this Duet's (any more). One that
+/// another Duet has done leaves the list, as if it had been done here; one that
+/// it is busy with stays: it may be there again later.
+fn not_taken(why: &NotTaken) -> Result<Option<String>, String> {
+    match why {
+        NotTaken::Closed => Ok(Some(
+            "Another Duet has already resumed or discarded this operation. Nothing was changed \
+             here."
+                .to_string(),
+        )),
+        NotTaken::InUse => Err(
+            "Another Duet is working on this operation just now. Nothing was changed; if it is \
+             offered again when you next start Duet, you can resume it then."
+                .to_string(),
+        ),
+        NotTaken::Journal(error) => Err(format!(
+            "The record of this operation can't be used ({error}). Nothing was changed; you can \
+             try again later."
+        )),
+    }
+}
+
 /// What the user is told when a resume was refused and nothing was run.
 fn not_resumed(error: &ResumeError) -> String {
     match error {
@@ -819,6 +863,20 @@ mod tests {
 
     fn vpath(p: &str) -> VPath {
         VPath::new(MountId::local(), UnixPathBuf::new(p).unwrap())
+    }
+
+    /// What another Duet has done leaves the list; what it is busy with stays.
+    #[test]
+    fn a_job_of_another_duet_leaves_the_list_only_when_it_is_done() {
+        let done = not_taken(&NotTaken::Closed).unwrap().unwrap();
+        let busy = not_taken(&NotTaken::InUse).unwrap_err();
+        for said in [done, busy] {
+            assert!(said.contains("Another Duet"), "{said}");
+            assert!(said.contains("Nothing was changed"), "{said}");
+        }
+        let error = duet_types::VfsError::new(duet_types::ErrorKind::Permission, "no access");
+        let unread = not_taken(&NotTaken::Journal(Box::new(error))).unwrap_err();
+        assert!(unread.contains("no access"), "{unread}");
     }
 
     #[test]

@@ -59,6 +59,12 @@
 //! per job, not per record) and closes a real gap `crash-safety.md`
 //! doesn't test for but design.md's own NFR-08 scope covers.
 //!
+//! # One writer
+//!
+//! A [`Journal`] holds a lock on its file for as long as it is open ([`lock`]).
+//! Whoever wants to append to one another job left behind has to take it
+//! first ([`Interrupted::take`]), and only then looks at its end.
+//!
 //! # Scope: what this module does *not* do
 //!
 //! Per `documentation/task.md`'s own sequencing note ("the data-safety
@@ -79,8 +85,12 @@
 //! block-device fault injection is explicitly T-10.2.1's own tool for that,
 //! not this module's.
 
-use std::io::Write as _;
+mod lock;
+
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use duet_types::{ErrorKind, Result, Timestamp, VPath, VfsError};
 use serde::{Deserialize, Serialize};
@@ -88,6 +98,7 @@ use serde::{Deserialize, Serialize};
 use crate::job::{JobId, JobKind, JobOutcome, StepFailure};
 use crate::plan::Plan;
 use crate::step::Step;
+use lock::Lock;
 
 /// One line in a job's append-only journal file.
 ///
@@ -294,6 +305,12 @@ pub struct Journal {
     file: std::fs::File,
 }
 
+impl Drop for Journal {
+    fn drop(&mut self) {
+        lock::give_back(&self.file);
+    }
+}
+
 /// `state_dir/jobs` — the one place both [`Journal::open`] and
 /// [`JournalReader::scan`] need to agree on, kept as a single private
 /// helper so the two can't drift apart.
@@ -334,6 +351,19 @@ impl Line {
     }
 }
 
+/// A journal someone else has open.
+fn in_use(path: &Path) -> Box<VfsError> {
+    let path = path.display();
+    Box::new(VfsError::new(
+        ErrorKind::Retryable,
+        format!("{path}: another job, or another Duet, is writing to it"),
+    ))
+}
+
+/// How long the journal of a job that has ended is waited for, to note
+/// something in it ([`Journal::take_back`]).
+const TAKES_BACK: Duration = Duration::from_secs(2);
+
 /// [`corrupt`] for [`Line::Unknown`].
 fn unknown(path: &Path) -> Box<VfsError> {
     corrupt(
@@ -349,7 +379,10 @@ impl Journal {
     /// call to [`Journal::append`], keeping "what the first record is" a
     /// visible decision at the call site rather than implicit in `open`.
     ///
+    /// It is this one's alone until it is dropped (module docs, "One writer").
+    ///
     /// # Errors
+    /// - `Retryable`: someone else has it. Nothing was touched.
     /// - `Permission`/`Space`/`Fatal` — as for any local file creation,
     ///   classified via [`duet_types::ErrorKind::from_io_error`].
     pub fn open(job_id: JobId, state_dir: &Path) -> Result<Self> {
@@ -359,14 +392,17 @@ impl Journal {
 
         crate::drives::journals_are_in(state_dir);
         let existed = path.exists();
-        if existed {
-            Self::repair_torn_tail(&path)?;
-        }
         let file = std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&path)
             .map_err(io_error)?;
+        let mut journal = Journal { job_id, path, file };
+        if !journal.lock()? {
+            return Err(in_use(&journal.path));
+        }
+        journal.repair_torn_tail()?;
         if !existed {
             // See the module doc comment's "Directory-entry durability"
             // section: only needed once, the first time this job's journal
@@ -375,7 +411,44 @@ impl Journal {
             dir_handle.sync_all().map_err(io_error)?;
         }
 
-        Ok(Journal { job_id, path, file })
+        Ok(journal)
+    }
+
+    /// Before anything else is done with the file. `false`: someone else has it.
+    fn lock(&self) -> Result<bool> {
+        match lock::take(&self.file).map_err(io_error)? {
+            Lock::Taken => Ok(true),
+            Lock::Held => Ok(false),
+            Lock::NoLocks => {
+                tracing::warn!(
+                    "{:?} cannot be locked: another Duet could take this job for an interrupted one",
+                    self.path
+                );
+                Ok(true)
+            }
+        }
+    }
+
+    /// The job has ended: whoever wants the journal can have it, although
+    /// something of the job may live on (a call to a drive that does not
+    /// answer) and have something to add ([`Journal::take_back`]).
+    pub(crate) fn let_go(&self) {
+        lock::give_back(&self.file);
+    }
+
+    /// Undoes [`Journal::let_go`].
+    ///
+    /// # Errors
+    /// `Retryable`: someone else has had it for [`TAKES_BACK`].
+    pub(crate) fn take_back(&mut self) -> Result<()> {
+        let began = std::time::Instant::now();
+        while !self.lock()? {
+            if began.elapsed() > TAKES_BACK {
+                return Err(in_use(&self.path));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.repair_torn_tail()
     }
 
     /// Makes the journal of a new job. One of that number that is there already
@@ -392,7 +465,7 @@ impl Journal {
         let (path, file) = loop {
             let path = dir.join(format!("{number}.journal"));
             let mut options = std::fs::OpenOptions::new();
-            match options.append(true).create_new(true).open(&path) {
+            match options.read(true).append(true).create_new(true).open(&path) {
                 Ok(file) => break (path, file),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
                 Err(e) => return Err(io_error(e)),
@@ -402,7 +475,10 @@ impl Journal {
         let dir_handle = std::fs::File::open(&dir).map_err(io_error)?;
         dir_handle.sync_all().map_err(io_error)?;
         let job_id = JobId(number);
-        Ok(Journal { job_id, path, file })
+        let journal = Journal { job_id, path, file };
+        // (Nobody has a reason to have it: it was made just now.)
+        journal.lock()?;
+        Ok(journal)
     }
 
     /// One whose file takes nothing.
@@ -414,7 +490,8 @@ impl Journal {
     }
 
     /// Notes in the journal of `job_id`, which is not running, that a write to
-    /// `mount` failed while Duet dealt with what the job had left.
+    /// `mount` failed while Duet dealt with what the job had left. For who has
+    /// no [`Interrupted`].
     ///
     /// # Errors
     /// As for [`Journal::append`]; `NotFound` if there is no such journal: one
@@ -450,8 +527,14 @@ impl Journal {
     /// already has valid records after it is real corruption, not a crash
     /// artifact, and is left exactly as found for the reader to report. A
     /// record of a newer version is an error: such a journal is not written to.
-    fn repair_torn_tail(path: &Path) -> Result<()> {
-        let contents = std::fs::read(path).map_err(io_error)?;
+    ///
+    /// Only under the lock: what someone is writing just now looks like a torn
+    /// tail too.
+    fn repair_torn_tail(&mut self) -> Result<()> {
+        use std::io::Seek as _;
+        let mut contents = Vec::new();
+        self.file.rewind().map_err(io_error)?;
+        self.file.read_to_end(&mut contents).map_err(io_error)?;
         let mut valid_end = 0usize;
         let mut offset = 0usize;
         let mut unparseable_from: Option<usize> = None;
@@ -466,7 +549,7 @@ impl Journal {
             let parses = body.is_empty()
                 || match Line::parse(body) {
                     Line::Record(_) => true,
-                    Line::Unknown => return Err(unknown(path)),
+                    Line::Unknown => return Err(unknown(&self.path)),
                     Line::Torn => false,
                 };
             if parses {
@@ -484,17 +567,11 @@ impl Journal {
         if unparseable_from.is_none() && !missing_newline {
             return Ok(());
         }
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .map_err(io_error)?;
-        file.set_len(valid_end as u64).map_err(io_error)?;
+        self.file.set_len(valid_end as u64).map_err(io_error)?;
         if missing_newline {
-            use std::io::Seek as _;
-            file.seek(std::io::SeekFrom::End(0)).map_err(io_error)?;
-            file.write_all(b"\n").map_err(io_error)?;
+            self.file.write_all(b"\n").map_err(io_error)?;
         }
-        file.sync_all().map_err(io_error)
+        self.file.sync_all().map_err(io_error)
     }
 
     /// The path this journal is (or will be) written at.
@@ -580,6 +657,10 @@ impl Journal {
     /// assume the job was actually closed out; re-scanning is the only way
     /// to know how far this call got.
     pub fn resolve(mut self, report: &RecoveryReport, reason: &str) -> Result<()> {
+        self.close(report, reason)
+    }
+
+    fn close(&mut self, report: &RecoveryReport, reason: &str) -> Result<()> {
         for &step_index in &report.incomplete_steps {
             self.append(&JournalRecord::Completion {
                 step_index,
@@ -595,6 +676,102 @@ impl Journal {
     }
 }
 
+/// An interrupted job that is this process' to go on with or to discard: its
+/// journal is held from the first look at what it left until it is closed, so
+/// that no other Duet does the same meanwhile.
+#[derive(Debug)]
+pub struct Interrupted {
+    report: RecoveryReport,
+    journal: Arc<Mutex<Journal>>,
+}
+
+/// Why an interrupted job is not this process' ([`Interrupted::take`]).
+/// Nothing was touched.
+#[derive(Debug)]
+pub enum NotTaken {
+    /// Another Duet runs it, or goes on with it or discards it just now.
+    InUse,
+    /// Nothing is left of it to do: another Duet did it, or it is a later
+    /// job's.
+    Closed,
+    /// Its journal, or the folder with the journals, cannot be read or written.
+    Journal(Box<VfsError>),
+}
+
+impl std::fmt::Display for NotTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotTaken::InUse => f.write_str("another Duet is working on it"),
+            NotTaken::Closed => f.write_str("another Duet has taken care of it"),
+            NotTaken::Journal(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for NotTaken {}
+
+impl Interrupted {
+    /// Takes the interrupted job `job_id`, whose journal is under `state_dir`,
+    /// and looks at it again: what was offered may be long ago.
+    ///
+    /// # Errors
+    /// [`NotTaken`].
+    pub fn take(job_id: JobId, state_dir: &Path) -> std::result::Result<Self, NotTaken> {
+        let path = jobs_dir(state_dir).join(format!("{}.journal", job_id.0));
+        let io = |e| NotTaken::Journal(io_error(e));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path)
+            .map_err(io)?;
+        let mut journal = Journal { job_id, path, file };
+        if !journal.lock().map_err(NotTaken::Journal)? {
+            return Err(NotTaken::InUse);
+        }
+        journal.repair_torn_tail().map_err(NotTaken::Journal)?;
+        // All of them: one of the others can be going on with this job.
+        let mut found =
+            JournalReader::look(state_dir, Some(&journal)).map_err(NotTaken::Journal)?;
+        let unreadable = |(path, _): &(PathBuf, _)| *path == journal.path;
+        if let Some(at) = found.unreadable.iter().position(unreadable) {
+            return Err(NotTaken::Journal(found.unreadable.swap_remove(at).1));
+        }
+        let mut reports = found.reports.into_iter();
+        let report = reports
+            .find(|report| report.job_id == job_id && report.needs_attention())
+            .ok_or(NotTaken::Closed)?;
+        Ok(Interrupted {
+            report,
+            journal: Arc::new(Mutex::new(journal)),
+        })
+    }
+
+    /// What it left, as its journal says now.
+    pub fn report(&self) -> &RecoveryReport {
+        &self.report
+    }
+
+    /// Closes it for good ([`Journal::resolve`]).
+    ///
+    /// # Errors
+    /// As there.
+    pub fn resolve(self, reason: &str) -> Result<()> {
+        self.journal.lock().unwrap().close(&self.report, reason)
+    }
+
+    /// For [`crate::drives::Watched`].
+    pub(crate) fn tell_of_drives(&self) -> crate::drives::Tell {
+        let journal = Arc::clone(&self.journal);
+        Box::new(move |mount| {
+            let record = JournalRecord::DriveFailed { mount };
+            // If it can't be written, the next failure is told again; and the
+            // job that goes on cannot begin without a journal either.
+            let told = journal.lock().unwrap().append(&record).is_ok();
+            Box::pin(std::future::ready(told))
+        })
+    }
+}
+
 /// What [`JournalReader::scan_each`] found.
 #[derive(Debug, Default)]
 pub struct Scanned {
@@ -602,6 +779,9 @@ pub struct Scanned {
     /// The journals that could not be read, and why. Nothing is known of their
     /// jobs, not even whether they were finished.
     pub unreadable: Vec<(PathBuf, Box<VfsError>)>,
+    /// The journals somebody is writing to: jobs that run, or that another Duet
+    /// goes on with. In neither of the others.
+    pub running: Vec<PathBuf>,
     /// The file that says where else failed drives are mounted could not be
     /// read, and why: a move can trust such a drive until the computer is
     /// restarted.
@@ -630,7 +810,8 @@ impl JournalReader {
     /// yields an empty `Vec`, not an error.
     ///
     /// An interrupted job that another one goes on with ([`Plan::goes_on_with`])
-    /// is left out if its own journal was never closed.
+    /// is left out if its own journal was never closed. So is a job that is not
+    /// interrupted but runs ([`Scanned::running`]).
     ///
     /// What is not a regular file is no journal, whatever its name: opening a
     /// pipe would wait for ever.
@@ -643,6 +824,11 @@ impl JournalReader {
     /// # Errors
     /// `Permission`/`Fatal`: `state_dir` itself could not be read.
     pub fn scan_each(state_dir: &Path) -> Result<Scanned> {
+        Self::look(state_dir, None)
+    }
+
+    /// `mine`: held by who asks.
+    fn look(state_dir: &Path, mine: Option<&Journal>) -> Result<Scanned> {
         let dir = jobs_dir(state_dir);
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -655,6 +841,7 @@ impl JournalReader {
         if let Err((path, e)) = crate::drives::remember_learned(state_dir) {
             scanned.unreadable_drives = Some((path, io_error(e)));
         }
+        let mut taken_over = Vec::new();
         for entry in entries {
             let entry = entry.map_err(io_error)?;
             let path = entry.path();
@@ -669,13 +856,22 @@ impl JournalReader {
                     continue;
                 }
             }
-            match Self::replay_one(&path) {
+            let is_mine = mine.is_some_and(|mine| mine.path == path);
+            // Asked on both sides of the reading: it can begin or end meanwhile.
+            let runs = || !is_mine && std::fs::File::open(&path).is_ok_and(|f| lock::is_held(&f));
+            let mut running = runs();
+            let read = Self::replay_one(&path);
+            running = running || runs();
+            taken_over.extend(match &read {
+                Ok(Some(report)) => report.plan.goes_on_with,
+                _ => None,
+            });
+            match read {
+                _ if running => scanned.running.push(path),
                 Ok(report) => scanned.reports.extend(report),
                 Err(e) => scanned.unreadable.push((path, e)),
             }
         }
-        let taken_over = |report: &RecoveryReport| report.plan.goes_on_with;
-        let taken_over: Vec<_> = scanned.reports.iter().filter_map(taken_over).collect();
         scanned
             .reports
             .retain(|report| !taken_over.contains(&report.job_id) || !report.needs_attention());
@@ -918,6 +1114,7 @@ mod tests {
         }
         let mut other = Journal::open(JobId(4), dir.path()).unwrap();
         other.append(&started(4)).unwrap();
+        drop((journal, other));
         let reports = JournalReader::scan(dir.path()).unwrap();
         let landed = |job: u64| {
             reports
@@ -1112,6 +1309,7 @@ mod tests {
             })
             .unwrap();
 
+        drop(journal);
         let reports = JournalReader::scan(dir.path()).unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].job_id, JobId(3));
@@ -1180,6 +1378,7 @@ mod tests {
             .unwrap();
         // No JobFinished -- the job never reached a terminal state.
 
+        drop(journal);
         let reports = JournalReader::scan(dir.path()).unwrap();
         assert_eq!(reports.len(), 1);
         let report = &reports[0];
@@ -1235,6 +1434,7 @@ mod tests {
             .unwrap();
         // No JobFinished.
 
+        drop(journal);
         let reports = JournalReader::scan(dir.path()).unwrap();
         assert_eq!(reports.len(), 1);
         let report = &reports[0];
@@ -1247,12 +1447,14 @@ mod tests {
 
         // The same journal with `JobFinished`: the job said what it had
         // to say and ended; nothing is owed.
+        let mut journal = Journal::open(JobId(9), dir.path()).unwrap();
         journal
             .append(&JournalRecord::JobFinished {
                 outcome: JobOutcome::CompletedWithSkips,
                 finished_at: Timestamp::EPOCH,
             })
             .unwrap();
+        drop(journal);
         let reports = JournalReader::scan(dir.path()).unwrap();
         let report = &reports[0];
         assert!(!report.was_interrupted());
@@ -1318,6 +1520,7 @@ mod tests {
             })
             .unwrap();
 
+        drop(journal);
         let reports = JournalReader::scan(dir.path()).unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].kind, JobKind::Move);
@@ -1379,6 +1582,7 @@ mod tests {
             })
             .unwrap();
 
+        drop(journal);
         let reports_before = JournalReader::scan(dir.path()).unwrap();
         assert_eq!(reports_before.len(), 1);
         assert_eq!(reports_before[0].incomplete_steps, vec![1]);
@@ -1429,6 +1633,7 @@ mod tests {
             .collect();
         journal.append_batch(&completions).unwrap();
 
+        drop(journal);
         let reports = JournalReader::scan(dir.path()).unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].incomplete_steps, vec![197, 198, 199]);
@@ -1510,6 +1715,7 @@ mod tests {
                 outcome: StepOutcome::Succeeded,
             })
             .unwrap();
+        drop(journal);
 
         let err = JournalReader::scan(dir.path()).unwrap_err();
         assert!(
@@ -1533,6 +1739,7 @@ mod tests {
             let mut text = std::fs::read(&path).unwrap();
             text.extend_from_slice(tail);
             std::fs::write(&path, text).unwrap();
+            drop(journal);
 
             let report = JournalReader::scan(dir.path()).unwrap().remove(0);
             assert!(report.was_interrupted(), "{tail:?}");
@@ -1562,6 +1769,7 @@ mod tests {
         .unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let state = dir.path().to_path_buf();
+        drop(journal);
         std::thread::spawn(move || tx.send(JournalReader::scan_each(&state)));
         let scanned = rx.recv_timeout(Duration::from_secs(20));
         let scanned = scanned.expect("it does not wait for the pipe").unwrap();
@@ -1583,9 +1791,37 @@ mod tests {
         assert!(!dir.path().join("jobs").exists());
         let mut journal = Journal::open(JobId(1), dir.path()).unwrap();
         journal.append(&started(1)).unwrap();
+        drop(journal);
         note(1).unwrap();
         let report = JournalReader::scan(dir.path()).unwrap().remove(0);
         assert_eq!(report.plan.drives.failed, [mount]);
+    }
+
+    /// A job that has ended lets its journal go; what comes late is still
+    /// written, unless someone else has the journal by then, and never into
+    /// what that one is writing.
+    #[test]
+    fn a_late_record_waits_for_its_turn() {
+        let dir = TempDir::new().unwrap();
+        let mut journal = Journal::open(JobId(1), dir.path()).unwrap();
+        journal.append(&started(1)).unwrap();
+        Journal::open(JobId(1), dir.path()).unwrap_err();
+        journal.let_go();
+        let mut other = Journal::open(JobId(1), dir.path()).unwrap();
+        let refused = journal.take_back().unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Retryable, "{refused}");
+        other.file.write_all(b"{\"half").unwrap();
+        drop(other);
+        journal.take_back().unwrap();
+        journal.append(&finished()).unwrap();
+        journal.let_go();
+        // Dropped, it gives back nothing that is someone else's.
+        let other = Journal::open(JobId(1), dir.path()).unwrap();
+        drop(journal);
+        Journal::open(JobId(1), dir.path()).unwrap_err();
+        drop(other);
+        let report = JournalReader::scan(dir.path()).unwrap().remove(0);
+        assert_eq!(report.last_outcome, Some(JobOutcome::Cancelled));
     }
 
     /// A new job never writes into another one's journal.
