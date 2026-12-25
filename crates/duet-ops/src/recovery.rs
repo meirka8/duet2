@@ -77,7 +77,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::anchor::AnchorRole;
 use crate::conflict::ConflictPolicy;
-use crate::executor::sources::{Look, Looks};
+use crate::executor::sources::{Asked, Look, Looks};
 use crate::job::JobKind;
 use crate::journal::RecoveryReport;
 use crate::plan::Plan;
@@ -184,6 +184,7 @@ pub async fn prepare_resume(
     let confined = report.plan.confined(fs);
     let fs: &dyn FileSystem = confined.as_deref().unwrap_or(fs);
     let mut looks = Looks::new();
+    let asked = Asked::default();
 
     // A job that removes sources: a step left out as done takes the gate
     // off the removal that depends on it, so it must be on disk, not merely
@@ -344,7 +345,10 @@ pub async fn prepare_resume(
                 }
                 continue;
             }
-            let before = (Look::take(fs, target).await, Look::take(fs, at).await);
+            let before = (
+                Look::take_to_read(fs, target, &asked).await,
+                Look::take(fs, at).await,
+            );
             if let Some(why) = same_entry(fs, target, at).await.objection() {
                 kept.insert(producer, Kept::new(why, at, true));
             } else if !is_absent(fs, at).await && is_durable(&step).await {

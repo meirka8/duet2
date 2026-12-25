@@ -3362,12 +3362,14 @@ async fn dispatch_step(
             mode,
             depends_on,
         } => {
-            if *mode != RemoveMode::EmptyDir
-                && let Some(kept) =
-                    sources::before_removal(ctx, step_index, target, *depends_on).await?
-            {
-                return Ok(kept);
+            let mut _hold = None;
+            if *mode != RemoveMode::EmptyDir {
+                match sources::before_removal(ctx, step_index, target, *depends_on).await? {
+                    sources::Removal::Kept(attempt) => return Ok(attempt),
+                    sources::Removal::Now(hold) => _hold = hold,
+                }
             }
+            // (Until the end of it.)
             remove_step(&*ctx.fs, target, *mode).await
         }
         Step::Link {

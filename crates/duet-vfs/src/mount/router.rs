@@ -8,11 +8,11 @@ use futures_core::stream::BoxStream;
 use futures_util::StreamExt;
 
 use super::canon::canonical_path;
-use super::leased::{LeasedReader, LeasedSyncHandle, LeasedWriter, drive};
+use super::leased::{LeasedHold, LeasedReader, LeasedSyncHandle, LeasedWriter, drive};
 use super::table::{MountLease, MountTable};
 use crate::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
-    Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle, VolumeStats, WriteOpts,
+    Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle, VolumeStats, WriteOpts, Writers,
 };
 
 /// Label of the leases the router takes for the duration of one call.
@@ -235,6 +235,17 @@ impl FileSystem for Vfs {
                 _lease: lease,
             }) as Box<dyn AsyncReadSeek>
         }))
+    }
+
+    async fn hold_off_writers(&self, p: &VPath) -> Result<Writers> {
+        let (p, lease) = self.lease(p).await?;
+        Ok(match self.on(&lease).hold_off_writers(&p).await? {
+            Writers::HeldOff(inner) => Writers::HeldOff(Box::new(LeasedHold {
+                inner,
+                _lease: lease,
+            })),
+            other => other,
+        })
     }
 
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {
