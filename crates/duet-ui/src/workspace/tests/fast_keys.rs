@@ -585,7 +585,7 @@ fn a_filter_ends_with_the_archive_folder_it_was_typed_in(cx: &mut TestAppContext
         let table = left_in(&workspace, vcx, &file.join("in"));
         let slow = SlowLocalFs {
             inner: LocalFs,
-            delay: Duration::from_millis(300),
+            delay: Duration::from_millis(2_000),
         };
         archives(&workspace, vcx)
             .table()
