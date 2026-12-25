@@ -245,6 +245,10 @@ impl FileSystem for VerifyingFs {
         self.inner.entry_is_only_a_name(dir).await
     }
 
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        self.inner.journal_is_certain(p).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         self.inner.sync_fs(p).await
     }

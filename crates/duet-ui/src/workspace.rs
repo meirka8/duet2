@@ -7857,37 +7857,40 @@ fn load_session_with_notice(path: &Path) -> (Option<duet_config::Session>, Optio
 /// `JournalReader::scan`'s own module doc comment says this method exists
 /// to rule out.
 ///
-/// Same "no file/dir yet is silent, a real read/parse failure becomes a
-/// notice" split as [`load_session_with_notice`]: a `state_dir` with no
-/// `jobs/` directory at all (nothing has ever run) is the ordinary case
-/// and returns an empty list with no notice; a `state_dir` that exists but
-/// whose scan genuinely failed (a corrupt journal -- a parse failure
-/// anywhere but a torn trailing record, which `JournalReader::scan` itself
-/// already tolerates) is a real "we couldn't check for interrupted
-/// operations" event, meant for `Workspace::pending_notice`. A pure
-/// wrapper around `JournalReader::scan` (aside from the filter) so this
-/// branching is unit-testable without a real `Window`/`Workspace`, same
-/// reasoning as [`load_session_with_notice`]/[`resolve_panel_session`].
+/// A `state_dir` with no `jobs/` directory (nothing has ever run) is the
+/// ordinary case: an empty list, no notice. A journal that cannot be read hides
+/// none of the others, and is named in the notice, meant for
+/// `Workspace::pending_notice`: nobody can say whether its operation was
+/// finished. Nothing is done to it.
 fn scan_startup_recovery_reports(dir: &Path) -> (Vec<RecoveryReport>, Option<String>) {
-    match JournalReader::scan(dir) {
-        Ok(reports) => {
-            let needing_attention = reports
-                .into_iter()
-                .filter(RecoveryReport::needs_attention)
-                .collect();
-            (needing_attention, None)
-        }
+    let scanned = match JournalReader::scan_each(dir) {
+        Ok(scanned) => scanned,
         Err(err) => {
             tracing::warn!(
                 target: "duet_ui::workspace",
                 "startup recovery scan failed ({dir:?}): {err}"
             );
-            (
-                Vec::new(),
-                Some(format!("Couldn't check for interrupted operations: {err}")),
-            )
+            let notice = format!("Couldn't check for interrupted operations: {err}");
+            return (Vec::new(), Some(notice));
         }
+    };
+    for (path, err) in &scanned.unreadable {
+        tracing::warn!(target: "duet_ui::workspace", "unreadable journal {path:?}: {err}");
     }
+    let notice = scanned.unreadable.first().map(|(path, _)| {
+        let more = match scanned.unreadable.len() - 1 {
+            0 => String::new(),
+            more => format!(" (and {more} more in that folder)"),
+        };
+        format!(
+            "Couldn't read the record of an earlier operation, so it isn't known whether it was \
+             finished: {}{more}. It was left as it is.",
+            path.display()
+        )
+    });
+    let mut reports = scanned.reports;
+    reports.retain(RecoveryReport::needs_attention);
+    (reports, notice)
 }
 
 /// Resolves one panel's initial tab list at startup: `session`'s saved
@@ -17662,7 +17665,7 @@ mod tests {
                 workspace.read_with(vcx, |ws, _| {
                     assert!(
                         ws.recovery_dialog.is_none(),
-                        "a scan that fails outright must not open the dialog"
+                        "nothing is known of that journal's operation to show"
                     );
                 });
                 let notification_count = vcx.update(|window, cx| window.notifications(cx).len());

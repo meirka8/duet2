@@ -43,7 +43,8 @@
 //! after it: [`JournalReader::scan`] treats an unparseable line
 //! *followed by a valid one* as real corruption (a hard error), never as a
 //! recoverable gap, because an append-only file cannot produce that shape
-//! by crashing.
+//! by crashing. Nor a whole JSON value that is no record: that was written by
+//! a newer Duet, and is neither passed over nor cut off, wherever it is.
 //!
 //! # Directory-entry durability
 //!
@@ -161,6 +162,11 @@ pub enum JournalRecord {
     /// without comparing it ([`RecoveryReport::withdrawn`]). A new `Intent`
     /// of the step ends that.
     Withdrawing { step_index: u32 },
+    /// A write to a drive that is not certain to have a journal failed, or a
+    /// flush of it: no copy there is evidence enough to remove its source, in
+    /// this job or another, until the drive is mounted again (`crate::drives`).
+    /// Not of a step, and it can come after a [`JournalRecord::JobFinished`].
+    DriveFailed { mount: crate::drives::Mount },
     /// The job reached a terminal state; no further records follow for
     /// this job id (the journal file itself is retained for audit/undo
     /// history per FR-OPS-14, not deleted).
@@ -310,6 +316,32 @@ fn corrupt(path: &Path, detail: impl std::fmt::Display) -> Box<VfsError> {
     ))
 }
 
+/// What a line of a journal is.
+enum Line {
+    Record(Box<JournalRecord>),
+    /// Whole, but not of this version's: no crash leaves that.
+    Unknown,
+    Torn,
+}
+
+impl Line {
+    fn parse(line: &[u8]) -> Line {
+        match serde_json::from_slice(line) {
+            Ok(record) => Line::Record(Box::new(record)),
+            Err(_) if serde_json::from_slice::<serde_json::Value>(line).is_ok() => Line::Unknown,
+            Err(_) => Line::Torn,
+        }
+    }
+}
+
+/// [`corrupt`] for [`Line::Unknown`].
+fn unknown(path: &Path) -> Box<VfsError> {
+    corrupt(
+        path,
+        "it holds a record this version of Duet does not know (a newer one wrote it)",
+    )
+}
+
 impl Journal {
     /// Opens (creating if necessary) the journal file for `job_id` under
     /// `state_dir`, positioned to append. Does not itself write a
@@ -364,7 +396,8 @@ impl Journal {
     /// it belonged to never got its reply), and a final record that is
     /// whole but lost only its newline gets the newline. A bad line that
     /// already has valid records after it is real corruption, not a crash
-    /// artifact, and is left exactly as found for the reader to report.
+    /// artifact, and is left exactly as found for the reader to report. A
+    /// record of a newer version is an error: such a journal is not written to.
     fn repair_torn_tail(path: &Path) -> Result<()> {
         let contents = std::fs::read(path).map_err(io_error)?;
         let mut valid_end = 0usize;
@@ -378,7 +411,12 @@ impl Journal {
             } else {
                 line
             };
-            let parses = body.is_empty() || serde_json::from_slice::<JournalRecord>(body).is_ok();
+            let parses = body.is_empty()
+                || match Line::parse(body) {
+                    Line::Record(_) => true,
+                    Line::Unknown => return Err(unknown(path)),
+                    Line::Torn => false,
+                };
             if parses {
                 if unparseable_from.is_some() {
                     // Valid data after bad data: not a torn tail.
@@ -505,6 +543,15 @@ impl Journal {
     }
 }
 
+/// What [`JournalReader::scan_each`] found.
+#[derive(Debug, Default)]
+pub struct Scanned {
+    pub reports: Vec<RecoveryReport>,
+    /// The journals that could not be read, and why. Nothing is known of their
+    /// jobs, not even whether they were finished.
+    pub unreadable: Vec<(PathBuf, Box<VfsError>)>,
+}
+
 /// Reads journal files back for crash recovery. A separate type from
 /// [`Journal`] (rather than a method on it) because a startup recovery scan
 /// is read-only and needs no write access to the state directory — it runs
@@ -526,32 +573,46 @@ impl JournalReader {
     /// A `state_dir` with no `jobs/` directory yet (nothing has ever run)
     /// yields an empty `Vec`, not an error.
     ///
+    /// A journal that cannot be read is left as it is, and the others are
+    /// reported all the same: see [`Scanned::unreadable`]. (One merely
+    /// truncated mid-record, the *expected* SIGKILL artifact, is read; the
+    /// partial record at its end counts as absent.)
+    ///
     /// # Errors
-    /// - `Permission`/`Fatal` — reading `state_dir` or a journal file
-    ///   failed outright (as opposed to a journal being merely truncated
-    ///   mid-record, which is an *expected* SIGKILL artifact this method
-    ///   must handle by treating the trailing partial record as absent, not
-    ///   erroring the whole scan).
-    pub fn scan(state_dir: &Path) -> Result<Vec<RecoveryReport>> {
+    /// `Permission`/`Fatal`: `state_dir` itself could not be read.
+    pub fn scan_each(state_dir: &Path) -> Result<Scanned> {
         let dir = jobs_dir(state_dir);
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Scanned::default()),
             Err(e) => return Err(io_error(e)),
         };
 
-        let mut reports = Vec::new();
+        let mut scanned = Scanned::default();
         for entry in entries {
             let entry = entry.map_err(io_error)?;
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("journal") {
                 continue;
             }
-            if let Some(report) = Self::replay_one(&path)? {
-                reports.push(report);
+            match Self::replay_one(&path) {
+                Ok(report) => scanned.reports.extend(report),
+                Err(e) => scanned.unreadable.push((path, e)),
             }
         }
-        Ok(reports)
+        Ok(scanned)
+    }
+
+    /// [`JournalReader::scan_each`] for a caller that wants all or nothing.
+    ///
+    /// # Errors
+    /// Also if one of the journals could not be read.
+    pub fn scan(state_dir: &Path) -> Result<Vec<RecoveryReport>> {
+        let mut scanned = Self::scan_each(state_dir)?;
+        match scanned.unreadable.pop() {
+            Some((_, e)) => Err(e),
+            None => Ok(scanned.reports),
+        }
     }
 
     /// Replays a single journal file. `None` means the file contained no
@@ -576,8 +637,8 @@ impl JournalReader {
         let mut records = Vec::with_capacity(lines.len());
         let mut torn_from: Option<usize> = None;
         for (i, line) in lines.iter().enumerate() {
-            match serde_json::from_str::<JournalRecord>(line) {
-                Ok(record) => {
+            match Line::parse(line.as_bytes()) {
+                Line::Record(record) => {
                     if let Some(first_bad) = torn_from {
                         return Err(corrupt(
                             path,
@@ -587,9 +648,10 @@ impl JournalReader {
                             ),
                         ));
                     }
-                    records.push(record);
+                    records.push(*record);
                 }
-                Err(_) => {
+                Line::Unknown => return Err(unknown(path)),
+                Line::Torn => {
                     torn_from.get_or_insert(i);
                 }
             }
@@ -628,6 +690,7 @@ impl JournalReader {
         let mut last_outcome = None;
         let mut landed: Vec<crate::plan::Landing> = Vec::new();
         let mut withdrawn: Vec<u32> = Vec::new();
+        let mut drives_failed = Vec::new();
 
         for record in &records[1..] {
             match record {
@@ -655,6 +718,7 @@ impl JournalReader {
                         dest: dest.clone(),
                     });
                 }
+                JournalRecord::DriveFailed { mount } => drives_failed.push(mount.clone()),
                 JournalRecord::JobFinished { outcome, .. } => {
                     last_outcome = Some(*outcome);
                 }
@@ -692,6 +756,11 @@ impl JournalReader {
         let mut plan = plan.clone();
         landed.sort_by_key(|landing| landing.step_index);
         plan.landed = landed;
+        plan.drives.failed.append(&mut drives_failed);
+        // For every job of this process, a new one too.
+        crate::drives::remember(&plan.drives.failed);
+        // (From before the field: not to be taken for a plan of this process.)
+        plan.drives.began_on.get_or_insert_default();
         Ok(Some(RecoveryReport {
             job_id: *job_id,
             kind: *kind,
@@ -962,7 +1031,9 @@ mod tests {
         let reports = JournalReader::scan(dir.path()).unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].job_id, JobId(3));
-        assert_eq!(reports[0].plan, plan);
+        // (With what a later job has to know of an old journal's: nothing.)
+        assert_eq!(reports[0].plan.steps, plan.steps);
+        assert!(!reports[0].plan.drives.is_empty());
         assert!(reports[0].incomplete_steps.is_empty());
         assert!(reports[0].orphaned_partials.is_empty());
         assert_eq!(reports[0].last_outcome, Some(JobOutcome::Completed));
@@ -1360,6 +1431,42 @@ mod tests {
         assert!(
             err.to_string().contains("followed by a valid one"),
             "unexpected error: {err}"
+        );
+    }
+
+    /// One journal nobody can read hides none of the others; and it is not
+    /// written to, nor cut, nor taken for finished.
+    #[test]
+    fn an_unreadable_journal_is_reported_and_left_and_the_others_are_read() {
+        let dir = TempDir::new().unwrap();
+        for job in 1..=4 {
+            let mut journal = Journal::open(JobId(job), dir.path()).unwrap();
+            journal.append(&started(job)).unwrap();
+        }
+        let path = |job: u64| dir.path().join(format!("jobs/{job}.journal"));
+        let add = |job, bytes: &[u8]| {
+            let file = std::fs::OpenOptions::new().append(true).open(path(job));
+            file.unwrap().write_all(bytes).unwrap();
+        };
+        let whole = serde_json::to_string(&finished()).unwrap();
+        add(2, format!("garbage\n{whole}\n").as_bytes());
+        // The last line of a newer Duet's: no crash leaves a whole one.
+        add(3, b"{\"RecordOfTomorrow\":{\"step_index\":0}}\n");
+        add(4, b"\xff\xfe\n");
+        let before = [2, 3, 4].map(|job| std::fs::read(path(job)).unwrap());
+
+        let scanned = JournalReader::scan_each(dir.path()).unwrap();
+        assert_eq!(scanned.reports.len(), 1);
+        assert_eq!(scanned.reports[0].job_id, JobId(1));
+        let mut named: Vec<_> = scanned.unreadable.iter().map(|(path, _)| path).collect();
+        named.sort();
+        assert_eq!(named, [&path(2), &path(3), &path(4)]);
+        JournalReader::scan(dir.path()).unwrap_err();
+        let refused = Journal::open(JobId(3), dir.path()).unwrap_err();
+        assert!(refused.to_string().contains("newer"), "{refused}");
+        assert_eq!(
+            before,
+            [2, 3, 4].map(|job| std::fs::read(path(job)).unwrap())
         );
     }
 

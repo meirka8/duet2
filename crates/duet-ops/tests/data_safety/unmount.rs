@@ -295,6 +295,9 @@ impl FileSystem for DeviceFs {
             },
         })
     }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
+    }
 }
 
 /// The source tree of `scenarios::build_source_tree`, at `src`, planned for

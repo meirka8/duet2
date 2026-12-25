@@ -259,6 +259,9 @@ impl FileSystem for MeanwhileFs {
         self.slow("flush the drive of", p);
         LocalFs.sync_fs(p).await
     }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
+    }
 }
 
 /// How another program changes a file. The new content is as long as the

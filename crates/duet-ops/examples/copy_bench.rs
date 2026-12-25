@@ -349,4 +349,7 @@ impl FileSystem for NoSyncFs {
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         LocalFs.exchange_replace_supported(p).await
     }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
+    }
 }

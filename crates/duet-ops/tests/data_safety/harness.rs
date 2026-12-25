@@ -194,6 +194,9 @@ pub enum Backend {
     /// `LocalFs` with a drive mounted at every `duet-mnt` folder, doing
     /// what [`crate::unmount::Device`] says.
     Device(crate::unmount::Device),
+    /// `LocalFs` with a drive that keeps no journal at every `duet-drive`
+    /// folder ([`crate::drives::DriveFs`]).
+    Drive(crate::drives::Drive),
     /// `LocalFs` that ignores case below every `nocase` folder, like a
     /// vfat or exFAT stick ([`crate::same_name::FoldCaseFs`]).
     FoldCase,
@@ -213,6 +216,7 @@ impl Backend {
             Backend::Buffered => Arc::new(BufferedOnly { stick: false }),
             Backend::Stick => Arc::new(BufferedOnly { stick: true }),
             Backend::Device(device) => Arc::new(crate::unmount::DeviceFs::new(device)),
+            Backend::Drive(drive) => Arc::new(crate::drives::DriveFs::new(drive)),
             Backend::FoldCase => Arc::new(crate::same_name::FoldCaseFs::default()),
             Backend::Interloper => Arc::new(Interloper),
         }
@@ -587,6 +591,9 @@ impl FileSystem for BufferedOnly {
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         LocalFs.exchange_replace_supported(p).await
     }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
+    }
 }
 
 /// `LocalFs` where, just before a copy is swapped into its destination
@@ -670,5 +677,8 @@ impl FileSystem for Interloper {
     }
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         LocalFs.exchange_replace_supported(p).await
+    }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
     }
 }

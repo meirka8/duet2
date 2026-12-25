@@ -119,6 +119,8 @@ impl Shared {
 pub struct FaultFs {
     shared: Arc<Shared>,
     buffered: bool,
+    /// The drive has one, so that what failed once shows for good.
+    has_a_journal: bool,
     /// `Some`: this backend has a whole-filesystem flush (`LocalFs`'s),
     /// and its first `failing` calls fail with `errno`. `None`: it has
     /// none, as for the sweeps.
@@ -142,6 +144,7 @@ impl FaultFs {
                 dir_syncs: AtomicU64::new(0),
             }),
             buffered,
+            has_a_journal: true,
             flush_faults: None,
         })
     }
@@ -158,6 +161,7 @@ impl FaultFs {
                 dir_syncs: AtomicU64::new(0),
             }),
             buffered: false,
+            has_a_journal: true,
             flush_faults: Some(FlushFaults {
                 failing,
                 errno,
@@ -410,6 +414,9 @@ impl FileSystem for FaultFs {
             ));
         }
         LocalFs.sync_fs(p).await
+    }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        self.has_a_journal && LocalFs.journal_is_certain(p).await
     }
 }
 

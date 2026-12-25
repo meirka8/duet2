@@ -129,6 +129,7 @@ struct JobEntry {
 #[derive(Default)]
 struct QueueState {
     jobs: HashMap<JobId, JobEntry>,
+    /// Never the number of an earlier session's job ([`first_id`]).
     next_id: u64,
     next_seq: u64,
     running: usize,
@@ -145,6 +146,16 @@ struct QueueState {
     /// operator's decision to hold a job never gets silently overridden by
     /// an unrelated space-recovery action.
     space_paused_jobs: HashSet<JobId>,
+}
+
+/// The number of the first job of a queue: the time in microseconds. A job's
+/// number names its journal, journals are kept, and one that exists is
+/// appended to: counted from 0 in every session, a new job would write into the
+/// journal of an earlier one, perhaps interrupted, which nobody could read
+/// after that.
+fn first_id() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |now| u64::try_from(now.as_micros()).unwrap_or(0))
 }
 
 /// Which way [`QueueManager::move_queued`] moves a waiting job.
@@ -187,7 +198,10 @@ impl QueueManager {
         runtime: Handle,
     ) -> Self {
         QueueManager {
-            state: Arc::new(Mutex::new(QueueState::default())),
+            state: Arc::new(Mutex::new(QueueState {
+                next_id: first_id(),
+                ..QueueState::default()
+            })),
             max_concurrent: max_concurrent.max(1),
             events,
             runtime,
@@ -804,6 +818,9 @@ mod tests {
             // `space_failing` above are actually reached.
             Ok(duet_vfs::CopyOutcome::Unsupported)
         }
+        async fn journal_is_certain(&self, p: &VPath) -> bool {
+            LocalFs.journal_is_certain(p).await
+        }
     }
 
     fn slow_fs(delay: Duration) -> Arc<dyn FileSystem> {
@@ -901,6 +918,27 @@ mod tests {
                 Some(&JobOutcome::Completed),
                 "job {id:?} did not complete cleanly"
             );
+        }
+    }
+
+    /// The next session's jobs do not write into the journals of this one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_session_has_journals_of_its_own() {
+        let state_dir = TempDir::new().unwrap();
+        for sessions in 1..=2 {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            QueueManager::new(1, tx).enqueue(
+                JobKind::Copy,
+                Plan::new(Vec::new(), crate::plan::PlanOptions::default()),
+                0,
+                Arc::new(duet_vfs::LocalFs),
+                state_dir.path().to_path_buf(),
+                1,
+                None,
+            );
+            while !matches!(rx.recv().await.unwrap(), JobEvent::Finished { .. }) {}
+            let reports = crate::JournalReader::scan(state_dir.path()).unwrap();
+            assert_eq!(reports.len(), sessions);
         }
     }
 

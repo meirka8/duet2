@@ -379,6 +379,13 @@ impl FileSystem for Vfs {
         }
     }
 
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        match self.lease(p).await {
+            Ok((p, lease)) => self.on(&lease).journal_is_certain(&p).await,
+            Err(_) => false,
+        }
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;

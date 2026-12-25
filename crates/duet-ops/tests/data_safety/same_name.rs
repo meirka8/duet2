@@ -428,6 +428,9 @@ impl FileSystem for FoldCaseFs {
             && (self.claim_exchange || self.renumber_after_renames.is_none())
             && LocalFs.exchange_replace_supported(&fold(p)).await
     }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
+    }
 }
 
 /// `LocalFs`, except that every read of `failing` fails with `EIO` while
@@ -510,6 +513,9 @@ impl FileSystem for FailReadsOf {
     }
     async fn device_of(&self, p: &VPath) -> VfsResult<DeviceIdentity> {
         LocalFs.device_of(p).await
+    }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
     }
 }
 
@@ -1869,6 +1875,9 @@ impl FileSystem for CountingFs {
         self.count();
         LocalFs.entry_identity(p).await
     }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
+    }
 }
 
 /// A file system on which the first alternate a copy is published under
@@ -1948,6 +1957,9 @@ impl FileSystem for FirstAlternateFails {
     }
     async fn device_of(&self, p: &VPath) -> VfsResult<DeviceIdentity> {
         LocalFs.device_of(p).await
+    }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
     }
 }
 

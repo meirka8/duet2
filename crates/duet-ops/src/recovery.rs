@@ -69,6 +69,7 @@
 //!    the "discard" action uses.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use duet_types::{ErrorKind, Result, VPath, VfsError};
 use duet_vfs::{FileSystem, ListOpts, RemoveKind};
@@ -77,6 +78,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::anchor::AnchorRole;
 use crate::conflict::ConflictPolicy;
+use crate::drives::Watched;
 use crate::executor::sources::{Asked, Look, Looks};
 use crate::job::JobKind;
 use crate::journal::RecoveryReport;
@@ -186,8 +188,15 @@ pub async fn prepare_resume(
     // Inspected under the job's own symlink-swap guard too, so a step is
     // never found done by looking through a folder swapped since: a
     // refused inspection means "redo it", and the executor refuses again.
-    let confined = report.plan.confined(fs);
-    let fs: &dyn FileSystem = confined.as_deref().unwrap_or(fs);
+    let guarded = report.plan.confined(fs);
+    let fs: &dyn FileSystem = guarded.as_deref().unwrap_or(fs);
+    // With failed flushes remembered (`crate::drives`).
+    let confined = guarded.clone().map(watched);
+    let watched = Watched::borrowed(fs);
+    let fs: &dyn FileSystem = match &confined {
+        Some(confined) => &**confined,
+        None => &watched,
+    };
     let mut looks = Looks::new();
     let asked = Asked::default();
 
@@ -554,6 +563,10 @@ pub async fn prepare_resume(
         redo: redo_list,
         already_applied,
     })
+}
+
+fn watched(fs: Arc<dyn FileSystem>) -> Arc<dyn FileSystem> {
+    Arc::new(Watched::unwritten(fs))
 }
 
 /// `Err` unless the job's folders can be looked at and are the ones it was

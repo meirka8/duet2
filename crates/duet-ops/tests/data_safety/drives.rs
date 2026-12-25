@@ -1,0 +1,747 @@
+// SPDX-License-Identifier: MIT
+//! Drives a moved file is not entrusted to (`duet_ops`'s `drives` module).
+//!
+//! The kernel reports a failed write once. On a drive without a journal what
+//! was lost with it can be a folder's list of names or the drive's list of used
+//! blocks, and every later flush says that all is well. [`DriveFs`] plays such a
+//! drive at [`World::far`]: one of its flushes, whichever call makes it, fails,
+//! and from then on no removal of a source is acceptable until the drive was
+//! mounted again. The real ones are in `privileged`.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use duet_ops::{
+    CancelToken, ConflictPolicy, JobKind, JobReport, JournalRecord, Plan, PlanOptions, plan_copy,
+    plan_from_report, plan_move,
+};
+use duet_types::{Caps, MetaPatch, Metadata, Result as VfsResult, VPath, VfsError};
+use duet_vfs::{
+    AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DeviceIdentity, DirEntry,
+    FileSystem, ListOpts, LocalFs, Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle,
+    VolumeStats, WriteOpts,
+};
+use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
+use serde::{Deserialize, Serialize};
+
+use crate::harness::{
+    Backend, ChildSpec, JOB, RESUME_JOB, World, block_on, crash_at, resume, run_job, run_to_end,
+    vp, write_file,
+};
+use crate::model::{check_no_content_lost, read_journal, real};
+
+/// Every path with a component that starts like this is on the drive.
+const MARKER: &str = "duet-drive";
+
+/// Linux gives out ids from here on once only (6.8); before, small ones, again
+/// and again.
+const UNIQUE: u64 = 1 << 31;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Drive {
+    /// Its mount id is this and `UNIQUE`, or, on an older Linux, this alone.
+    pub mounted: u64,
+    pub old_linux: bool,
+    /// The flush that fails (the first is 1).
+    pub failing: Option<u64>,
+    /// It has a flush for everything on it at once.
+    pub whole_flush: bool,
+    pub journal: bool,
+}
+
+impl Drive {
+    fn new() -> Drive {
+        Drive {
+            mounted: 1,
+            old_linux: false,
+            failing: None,
+            whole_flush: false,
+            journal: false,
+        }
+    }
+
+    fn mounted_again(self) -> Drive {
+        Drive {
+            mounted: self.mounted + 1,
+            failing: None,
+            ..self
+        }
+    }
+}
+
+struct Flushes {
+    failing: Option<u64>,
+    made: AtomicU64,
+    failed: AtomicBool,
+}
+
+impl Flushes {
+    fn next(&self) -> VfsResult<()> {
+        if Some(self.made.fetch_add(1, Ordering::SeqCst) + 1) != self.failing {
+            return Ok(());
+        }
+        self.failed.store(true, Ordering::SeqCst);
+        Err(Box::new(VfsError::from_io(
+            std::io::Error::from_raw_os_error(5),
+        )))
+    }
+}
+
+pub struct DriveFs {
+    drive: Drive,
+    flushes: Arc<Flushes>,
+    /// Sources cannot be removed.
+    sources_stuck: bool,
+    /// Removed elsewhere after the drive had failed.
+    gone_too_late: Mutex<Vec<String>>,
+    /// What the flush that failed was of, unless a held descriptor's.
+    failed_at: Mutex<Option<VPath>>,
+}
+
+fn on_drive(p: &VPath) -> bool {
+    p.inner().components().any(|c| c.starts_with(MARKER))
+}
+
+impl DriveFs {
+    pub fn new(drive: Drive) -> DriveFs {
+        DriveFs {
+            drive,
+            flushes: Arc::new(Flushes {
+                failing: drive.failing,
+                made: AtomicU64::new(0),
+                failed: AtomicBool::new(false),
+            }),
+            sources_stuck: false,
+            gone_too_late: Mutex::default(),
+            failed_at: Mutex::default(),
+        }
+    }
+
+    fn shift(&self, p: &VPath, meta: &mut Metadata) {
+        if on_drive(p) {
+            meta.dev = meta.dev.map(|dev| dev ^ 0x3c3c_0000_0000);
+        }
+    }
+
+    fn flush(&self, p: &VPath) -> VfsResult<()> {
+        match on_drive(p) {
+            true => self.flushes.next().inspect_err(|_| {
+                *self.failed_at.lock().unwrap() = Some(p.clone());
+            }),
+            false => Ok(()),
+        }
+    }
+}
+
+struct Handle {
+    inner: Box<dyn SyncHandle>,
+    flushes: Arc<Flushes>,
+}
+
+impl SyncHandle for Handle {
+    fn start_writeback(&self) {
+        self.inner.start_writeback();
+    }
+    fn sync_data(&self) -> VfsResult<()> {
+        self.flushes.next()?;
+        self.inner.sync_data()
+    }
+}
+
+#[async_trait]
+impl FileSystem for DriveFs {
+    fn scheme(&self) -> &'static str {
+        LocalFs.scheme()
+    }
+    fn caps(&self) -> Caps {
+        LocalFs.caps()
+    }
+    fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, VfsResult<Vec<DirEntry>>> {
+        let dir = p.clone();
+        Box::pin(LocalFs.read_dir(p, opts).map(move |chunk| {
+            chunk.map(|mut entries| {
+                for entry in &mut entries {
+                    self.shift(&dir, &mut entry.metadata);
+                }
+                entries
+            })
+        }))
+    }
+    async fn stat(&self, p: &VPath, follow: bool) -> VfsResult<Metadata> {
+        let mut meta = LocalFs.stat(p, follow).await?;
+        self.shift(p, &mut meta);
+        Ok(meta)
+    }
+    async fn volume_stats(&self, p: &VPath) -> VfsResult<VolumeStats> {
+        LocalFs.volume_stats(p).await
+    }
+    async fn open_read(&self, p: &VPath) -> VfsResult<Box<dyn AsyncReadSeek>> {
+        LocalFs.open_read(p).await
+    }
+    async fn open_write(&self, p: &VPath, o: WriteOpts) -> VfsResult<Box<dyn AsyncWriteCommit>> {
+        LocalFs.open_write(p, o).await
+    }
+    async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> VfsResult<()> {
+        LocalFs.create_dir(p, mode).await
+    }
+    async fn remove(&self, p: &VPath, kind: RemoveKind) -> VfsResult<()> {
+        if !on_drive(p) {
+            if self.sources_stuck {
+                let e = std::io::Error::from_raw_os_error(1);
+                return Err(Box::new(VfsError::from_io(e).with_path(p.clone())));
+            }
+            if !self.drive.journal && self.flushes.failed.load(Ordering::SeqCst) {
+                self.gone_too_late.lock().unwrap().push(p.to_string());
+            }
+        }
+        LocalFs.remove(p, kind).await
+    }
+    async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> VfsResult<()> {
+        LocalFs.rename(from, to, flags).await
+    }
+    async fn link(&self, source: &VPath, dest: &VPath) -> VfsResult<()> {
+        LocalFs.link(source, dest).await
+    }
+    async fn symlink(&self, target: &str, link_path: &VPath) -> VfsResult<()> {
+        LocalFs.symlink(target, link_path).await
+    }
+    async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> VfsResult<()> {
+        LocalFs.set_meta(p, m).await
+    }
+    fn watch(&self, p: &VPath) -> VfsResult<BoxStream<'_, ChangeEvent>> {
+        LocalFs.watch(p)
+    }
+    async fn server_side_copy(
+        &self,
+        from: &VPath,
+        to: &VPath,
+        on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
+    ) -> VfsResult<CopyOutcome> {
+        LocalFs.server_side_copy(from, to, on_progress).await
+    }
+    async fn sync(&self, p: &VPath) -> VfsResult<()> {
+        self.flush(p)?;
+        LocalFs.sync(p).await
+    }
+    async fn sync_published(&self, p: &VPath) -> VfsResult<()> {
+        self.flush(p)?;
+        LocalFs.sync_published(p).await
+    }
+    async fn confirm_flushed(&self, p: &VPath) -> VfsResult<()> {
+        self.flush(p)?;
+        LocalFs.confirm_flushed(p).await
+    }
+    async fn sync_handle(&self, p: &VPath) -> VfsResult<Option<Box<dyn SyncHandle>>> {
+        let inner = LocalFs.sync_handle(p).await?;
+        Ok(inner.map(|inner| -> Box<dyn SyncHandle> {
+            Box::new(Handle {
+                inner,
+                flushes: Arc::clone(&self.flushes),
+            })
+        }))
+    }
+    fn sync_handles_supported(&self) -> bool {
+        true
+    }
+    async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
+        if !self.drive.whole_flush {
+            return Ok(SyncFsOutcome::Unsupported);
+        }
+        self.flush(p)?;
+        LocalFs.sync_fs(p).await?;
+        let device = self.stat(p, true).await?.dev;
+        Ok(SyncFsOutcome::Synced { device })
+    }
+    async fn entry_identity(&self, p: &VPath) -> VfsResult<duet_vfs::EntryIdentity> {
+        let mut entry = LocalFs.entry_identity(p).await?;
+        if on_drive(p) {
+            entry.dev = entry.dev.map(|dev| dev ^ 0x3c3c_0000_0000);
+        }
+        Ok(entry)
+    }
+    async fn exchange_replace_supported(&self, p: &VPath) -> bool {
+        LocalFs.exchange_replace_supported(p).await
+    }
+    async fn entry_is_only_a_name(&self, p: &VPath) -> bool {
+        !on_drive(p)
+    }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        self.drive.journal || !on_drive(p)
+    }
+    async fn device_of(&self, p: &VPath) -> VfsResult<DeviceIdentity> {
+        let found = LocalFs.device_of(p).await?;
+        Ok(match on_drive(p) {
+            false => found,
+            true => DeviceIdentity {
+                dev: found.dev.map(|dev| dev ^ 0x3c3c_0000_0000),
+                mount_id: Some(match self.drive.old_linux {
+                    true => self.drive.mounted,
+                    false => UNIQUE + self.drive.mounted,
+                }),
+            },
+        })
+    }
+}
+
+/// Files, one of them empty, folders, links: every way a source can go.
+struct Moved {
+    world: World,
+    to: VPath,
+}
+
+const NAMES: [&str; 8] = [
+    "a.bin",
+    "d/b.bin",
+    "d/empty.bin",
+    "d/empty folder",
+    "d/link",
+    "d/hard",
+    "e/c.bin",
+    "e/hard too",
+];
+
+impl Moved {
+    fn new() -> Moved {
+        let world = World::with_second_device();
+        let src = world.root.join("src");
+        for (i, name) in ["a.bin", "d/b.bin", "e/c.bin"].iter().enumerate() {
+            write_file(
+                &src.join(name),
+                &crate::harness::pattern(i as u64 + 1, 9000),
+            );
+        }
+        write_file(&src.join("d/empty.bin"), b"");
+        std::fs::create_dir(src.join("d/empty folder")).unwrap();
+        std::os::unix::fs::symlink("nowhere", src.join("d/link")).unwrap();
+        write_file(&src.join("d/hard"), b"one file, two names");
+        std::fs::hard_link(src.join("d/hard"), src.join("e/hard too")).unwrap();
+        let to = world.far().join(MARKER);
+        std::fs::create_dir(&to).unwrap();
+        let to = vp(&to);
+        Moved { world, to }
+    }
+
+    fn plan(&self, drive: Drive) -> Plan {
+        let options = PlanOptions {
+            default_conflict: ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let from = [vp(&self.world.root.join("src"))];
+        let cancel = CancelToken::new();
+        let fs = DriveFs::new(Drive {
+            failing: None,
+            ..drive
+        });
+        block_on(plan_move(&fs, &from, &self.to, options, &cancel)).unwrap()
+    }
+
+    /// Runs `plan`; no source may go once the drive has failed.
+    fn run(&self, fs: DriveFs, job: u64, plan: &Plan, what: &str) -> (JobReport, bool, u64) {
+        let before = self.world.capture();
+        let fs = Arc::new(fs);
+        let shared = Arc::clone(&fs) as Arc<dyn FileSystem>;
+        let report = run_job(
+            shared,
+            &self.world.state,
+            job,
+            JobKind::Move,
+            plan.clone(),
+            1,
+        );
+        let late = fs.gone_too_late.lock().unwrap();
+        assert!(late.is_empty(), "{what}: removed all the same: {late:?}");
+        check_no_content_lost(&before, &self.world.capture(), &[])
+            .unwrap_or_else(|why| panic!("{what}: {why}"));
+        let failed = fs.flushes.failed.load(Ordering::SeqCst);
+        (report, failed, fs.flushes.made.load(Ordering::SeqCst))
+    }
+
+    fn sources(&self) -> Vec<&'static str> {
+        let there = |name: &&str| {
+            let at = self.world.root.join("src").join(name);
+            at.symlink_metadata().is_ok()
+        };
+        NAMES.into_iter().filter(there).collect()
+    }
+
+    fn all_arrived(&self) -> bool {
+        let to = real(&self.to).join("src");
+        NAMES
+            .iter()
+            .all(|name| to.join(name).symlink_metadata().is_ok())
+    }
+
+    fn spec(&self, drive: Drive) -> ChildSpec {
+        ChildSpec {
+            plan: self.plan(drive),
+            kind: JobKind::Move,
+            job_id: JOB,
+            state_dir: self.world.state.clone(),
+            concurrency: 1,
+            backend: Backend::Drive(drive),
+            linger: false,
+        }
+    }
+
+    fn drive_failed_is_recorded(&self, job: u64) -> bool {
+        read_journal(&self.world.state, job)
+            .iter()
+            .any(|record| matches!(record, JournalRecord::DriveFailed { .. }))
+    }
+}
+
+fn mentions(report: &JobReport, what: &str) -> bool {
+    report.skipped.iter().any(|skip| skip.reason.contains(what))
+}
+
+/// Every flush of the job fails once, the failure is over at once, and the job
+/// is run again on the same mount: from the failure on every source stays, in
+/// both jobs, and the user is told what helps. After the drive was plugged in
+/// again a new move takes them all.
+#[test]
+fn a_flush_that_failed_once_keeps_every_source_until_the_drive_is_mounted_again() {
+    for whole_flush in [false, true] {
+        let good = Drive {
+            whole_flush,
+            ..Drive::new()
+        };
+        let mut failing = 0;
+        loop {
+            failing += 1;
+            let what = format!("flush {failing} fails, whole flush: {whole_flush}");
+            let moved = Moved::new();
+            // A drive of its own each time: what failed is remembered.
+            let drive = Drive {
+                mounted: failing * 2 + u64::from(whole_flush) * 10_000,
+                failing: Some(failing),
+                ..good
+            };
+            let plan = moved.plan(drive);
+            let (report, failed, _) = moved.run(DriveFs::new(drive), JOB, &plan, &what);
+            if !failed {
+                assert!(failing > 10, "{failing} flushes: {report:?}");
+                assert!(moved.sources().is_empty(), "{what}: {report:?}");
+                break;
+            }
+            assert!(moved.drive_failed_is_recorded(JOB), "{what}");
+            let left = moved.sources();
+            let healthy = Drive {
+                failing: None,
+                ..drive
+            };
+            let rerun = plan_from_report(&plan, &report);
+            let (again, _, _) = moved.run(DriveFs::new(healthy), RESUME_JOB, &rerun, &what);
+            assert_eq!(moved.sources(), left, "{what}, re-run: {again:?}");
+            if !left.is_empty() {
+                assert!(mentions(&again, "plug it in again"), "{what}: {again:?}");
+            }
+            // By hand, too.
+            let (again, _, _) = moved.run(DriveFs::new(healthy), 990, &moved.plan(healthy), &what);
+            assert_eq!(moved.sources(), left, "{what}, by hand: {again:?}");
+            assert!(moved.all_arrived(), "{what}: {again:?}");
+
+            let new = drive.mounted_again();
+            let (last, _, _) = moved.run(DriveFs::new(new), 991, &moved.plan(new), &what);
+            assert!(moved.sources().is_empty(), "{what}, at last: {last:?}");
+            assert!(moved.all_arrived(), "{what}");
+        }
+    }
+}
+
+/// The same for a re-run that finds the copies there and only compares them
+/// with the sources: the flush of what was compared fails.
+#[test]
+fn a_flush_that_fails_after_a_comparison_keeps_the_sources_as_well() {
+    let mut failing = 0;
+    loop {
+        failing += 1;
+        let what = format!("flush {failing} of the re-run fails");
+        let moved = Moved::new();
+        let good = Drive {
+            mounted: 20_000 + failing,
+            ..Drive::new()
+        };
+        let plan = moved.plan(good);
+        let mut stuck = DriveFs::new(good);
+        stuck.sources_stuck = true;
+        let (report, _, _) = moved.run(stuck, JOB, &plan, &what);
+        assert_eq!(moved.sources(), NAMES, "{what}: {report:?}");
+        assert!(moved.all_arrived(), "{what}: {report:?}");
+
+        let rerun = plan_from_report(&plan, &report);
+        let bad = Drive {
+            failing: Some(failing),
+            ..good
+        };
+        let (again, failed, _) = moved.run(DriveFs::new(bad), RESUME_JOB, &rerun, &what);
+        if !failed {
+            assert!(failing > 5, "{failing} flushes");
+            assert!(moved.sources().is_empty(), "{again:?}");
+            break;
+        }
+        assert!(moved.drive_failed_is_recorded(RESUME_JOB), "{what}");
+        let left = moved.sources();
+        assert!(!left.is_empty(), "{what}: {again:?}");
+        let third = plan_from_report(&rerun, &again);
+        let (third, _, _) = moved.run(DriveFs::new(good), 990, &third, &what);
+        assert_eq!(moved.sources(), left, "{what}: {third:?}");
+    }
+}
+
+/// A plain copy flushes its files together, through descriptors it holds. What
+/// fails there counts for the next move as well.
+#[test]
+fn a_flush_that_failed_in_a_copy_keeps_the_sources_of_a_later_move() {
+    for whole_flush in [false, true] {
+        for failing in 1.. {
+            let what = format!("flush {failing} of the copy fails, whole flush: {whole_flush}");
+            let moved = Moved::new();
+            let drive = Drive {
+                mounted: 60_000 + failing * 2 + u64::from(whole_flush) * 10_000,
+                failing: Some(failing),
+                whole_flush,
+                ..Drive::new()
+            };
+            let healthy = Drive {
+                failing: None,
+                ..drive
+            };
+            let from = [vp(&moved.world.root.join("src"))];
+            let options = PlanOptions::default();
+            let cancel = CancelToken::new();
+            let sound = DriveFs::new(healthy);
+            let planned = block_on(plan_copy(&sound, &from, &moved.to, options, &cancel)).unwrap();
+            let fs = Arc::new(DriveFs::new(drive));
+            let shared = Arc::clone(&fs) as Arc<dyn FileSystem>;
+            let state = &moved.world.state;
+            let report = run_job(shared, state, JOB, JobKind::Copy, planned, 4);
+            let failed = fs.flushes.failed.load(Ordering::SeqCst);
+            let plan = moved.plan(healthy);
+            let (after, _, _) = moved.run(DriveFs::new(healthy), RESUME_JOB, &plan, &what);
+            if !failed {
+                assert!(failing > 3, "{failing} flushes: {report:?}");
+                assert!(moved.sources().is_empty(), "{what}: {after:?}");
+                break;
+            }
+            assert_eq!(moved.sources(), NAMES, "{what}: {after:?}");
+            assert!(mentions(&after, "plug it in again"), "{what}: {after:?}");
+        }
+    }
+}
+
+/// With a journal a failure says nothing about the rest. But a file whose own
+/// content could not be written is only in memory, and the next flush of it
+/// succeeds all the same: its source stays until there is another copy.
+#[test]
+fn a_file_that_could_not_be_written_is_no_copy_on_a_drive_with_a_journal_either() {
+    let (mut files, mut others) = (0, 0);
+    for failing in 1.. {
+        let what = format!("flush {failing} of the re-run fails");
+        let moved = Moved::new();
+        let good = Drive {
+            mounted: 80_000 + failing,
+            journal: true,
+            ..Drive::new()
+        };
+        let plan = moved.plan(good);
+        let mut stuck = DriveFs::new(good);
+        stuck.sources_stuck = true;
+        let (report, _, _) = moved.run(stuck, JOB, &plan, &what);
+        let rerun = plan_from_report(&plan, &report);
+        let bad = Arc::new(DriveFs::new(Drive {
+            failing: Some(failing),
+            ..good
+        }));
+        let shared = Arc::clone(&bad) as Arc<dyn FileSystem>;
+        let state = &moved.world.state;
+        let again = run_job(shared, state, RESUME_JOB, JobKind::Move, rerun.clone(), 1);
+        let Some(at) = bad.failed_at.lock().unwrap().clone() else {
+            assert!(moved.sources().is_empty(), "{again:?}");
+            break;
+        };
+        let third = plan_from_report(&rerun, &again);
+        let (third, _, _) = moved.run(DriveFs::new(good), 990, &third, &what);
+        if real(&at).is_file() {
+            files += 1;
+            assert!(!moved.sources().is_empty(), "{what}, {at}: {third:?}");
+            assert!(
+                mentions(&third, "Delete that copy"),
+                "{what}, {at}: {third:?}"
+            );
+        } else {
+            others += 1;
+            assert!(moved.sources().is_empty(), "{what}, {at}: {third:?}");
+        }
+        // A new move makes that other copy.
+        if !moved.sources().is_empty() {
+            let plan = moved.plan(good);
+            let (last, _, _) = moved.run(DriveFs::new(good), 991, &plan, &what);
+            assert!(moved.sources().is_empty(), "{what}, at last: {last:?}");
+        }
+    }
+    assert!(files > 2, "{files} files, {others} others");
+}
+
+/// Duet was closed (killed, or crashed) in between: the journal knows.
+#[test]
+fn a_drive_that_failed_is_still_known_after_a_restart() {
+    for old_linux in [false, true] {
+        let moved = Moved::new();
+        let drive = Drive {
+            mounted: 30_000,
+            failing: Some(1),
+            old_linux,
+            ..Drive::new()
+        };
+        crash_at(
+            &moved.world,
+            &moved.spec(drive),
+            "journal.drive_failed.after_fsync@0",
+        );
+        let report = moved.world.scan(JOB).expect("a journal was written");
+        let healthy = Drive {
+            failing: None,
+            ..drive
+        };
+        let resumed = resume(&moved.world, Backend::Drive(healthy), &report);
+        let resumed = resumed.report.expect("work was left");
+        assert_eq!(moved.sources(), NAMES, "{resumed:?}");
+        assert!(mentions(&resumed, "plug it in again"), "{resumed:?}");
+        assert!(moved.all_arrived(), "{resumed:?}");
+        // The resume's own journal passes it on.
+        let passed_on = read_journal(&moved.world.state, RESUME_JOB);
+        let JournalRecord::JobStarted { plan, .. } = &passed_on[0] else {
+            panic!("{passed_on:?}");
+        };
+        let plan = serde_json::to_string(plan).unwrap();
+        assert!(plan.contains("\"failed\""), "{plan}");
+    }
+}
+
+/// Also for a new move, whatever becomes of the old one: the look at the
+/// journals when Duet starts is enough.
+#[test]
+fn a_drive_that_failed_before_a_restart_keeps_the_sources_of_a_new_move() {
+    let moved = Moved::new();
+    let drive = Drive {
+        mounted: 35_000,
+        failing: Some(1),
+        ..Drive::new()
+    };
+    run_to_end(&moved.world, &moved.spec(drive));
+    let healthy = Drive {
+        failing: None,
+        ..drive
+    };
+    moved.world.scan(JOB).expect("its journal is kept");
+    let plan = moved.plan(healthy);
+    let (report, _, _) = moved.run(DriveFs::new(healthy), RESUME_JOB, &plan, "a new move");
+    assert_eq!(moved.sources(), NAMES, "{report:?}");
+    assert!(mentions(&report, "plug it in again"), "{report:?}");
+}
+
+/// A resume after the drive was mounted again finishes the copies and keeps
+/// every source; the same where it cannot be told (an older Linux, a journal
+/// from before this was recorded). On the same mount, and on a drive that has
+/// a journal, the move is finished.
+#[test]
+fn a_resume_on_a_drive_mounted_again_finishes_the_copies_and_keeps_the_sources() {
+    let first = Drive {
+        mounted: 40_000,
+        ..Drive::new()
+    };
+    let old = Drive {
+        old_linux: true,
+        ..first
+    };
+    let sure = Drive {
+        journal: true,
+        ..first
+    };
+    for (began, resumed_on, forget, finishes) in [
+        (first, first, false, true),
+        (first, first.mounted_again(), false, false),
+        (first, first, true, false),
+        (old, old, false, false),
+        (sure, sure.mounted_again(), false, true),
+        (sure, sure, true, true),
+    ] {
+        let case = format!("{began:?}, {resumed_on:?}, older journal: {forget}");
+        let moved = Moved::new();
+        let spec = moved.spec(began);
+        let step = spec.plan.steps.len() / 3;
+        crash_at(&moved.world, &spec, &format!("step.after_effect@{step}"));
+        if forget {
+            forget_the_drives(&moved.world.state);
+        }
+        let left = moved.sources();
+        assert!(!left.is_empty());
+        let report = moved.world.scan(JOB).expect("a journal was written");
+        let resumed = resume(&moved.world, Backend::Drive(resumed_on), &report);
+        let resumed = resumed.report.expect("work was left");
+        assert!(moved.all_arrived(), "{case}: {resumed:?}");
+        if finishes {
+            assert!(moved.sources().is_empty(), "{case}: {resumed:?}");
+            continue;
+        }
+        assert_eq!(moved.sources(), left, "{case}: {resumed:?}");
+        assert!(mentions(&resumed, "mounted again"), "{case}: {resumed:?}");
+        // And what goes on after that does not know better.
+        let rest = moved.world.scan(RESUME_JOB).expect("its journal is kept");
+        let rest = plan_from_report(&rest.plan, &resumed);
+        let (again, _, _) = moved.run(DriveFs::new(resumed_on), 990, &rest, &case);
+        assert_eq!(moved.sources(), left, "{case}: {again:?}");
+        // A new move does: it compares or copies all of it.
+        let plan = moved.plan(resumed_on);
+        let (last, _, _) = moved.run(DriveFs::new(resumed_on), 991, &plan, &case);
+        assert!(moved.sources().is_empty(), "{case}: {last:?}");
+    }
+}
+
+/// Makes the journals in `state` look as if from before `Plan::drives`.
+fn forget_the_drives(state: &Path) {
+    let mut found = false;
+    for entry in std::fs::read_dir(state.join("jobs")).unwrap().flatten() {
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let lines = text.lines().map(|line| {
+            let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+            found |= forget_in(&mut record);
+            format!("{record}\n")
+        });
+        let text: String = lines.collect();
+        std::fs::write(entry.path(), text).unwrap();
+    }
+    assert!(found, "no journal has them");
+}
+
+fn forget_in(value: &mut serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            let here = map.contains_key("steps") && map.remove("drives").is_some();
+            map.values_mut().fold(here, |found, v| forget_in(v) | found)
+        }
+        serde_json::Value::Array(all) => {
+            all.iter_mut().fold(false, |found, v| forget_in(v) | found)
+        }
+        _ => false,
+    }
+}
+
+/// No journal alone is no reason to keep anything.
+#[test]
+fn a_move_on_a_healthy_drive_without_a_journal_is_not_held_up() {
+    let moved = Moved::new();
+    let drive = Drive {
+        mounted: 50_000,
+        ..Drive::new()
+    };
+    let report = run_to_end(&moved.world, &moved.spec(drive));
+    assert!(report.skipped.is_empty(), "{report:?}");
+    assert!(moved.sources().is_empty(), "{report:?}");
+    assert!(moved.all_arrived());
+}

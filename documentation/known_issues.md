@@ -16,11 +16,24 @@ take. Not a place for design questions or TODOs with no confirmed impact
 flushed the copy and has then shown that it still works
 (`docs/crash-safety.md`, "Power loss"). On `ext4` with its journal, XFS,
 btrfs and F2FS that is asked of the filesystem itself. On one without a
-journal (FAT, exFAT, `ext4` or `ext2` made without one) two cases remain:
+journal (FAT, exFAT, NTFS, `ext4` or `ext2` made without one):
 
-- a drive that fails a single write, reports it to one of the two copies
-  running, and then works again: the other copy's flush succeeds and its
-  source is removed;
+- a drive that fails a write for a moment and then works again reports that
+  once, and no later flush says that something is missing. Since 2026-12-25
+  Duet remembers it for as long as the drive stays mounted, also after a
+  restart (`docs/crash-safety.md`, "Drives a source is not left to"): copies
+  are made, sources stay, and the report asks to plug the drive in again.
+  What is left: a copy whose source was removed in the moments before the
+  failure was reported; a failure only another program was told of (Duet's
+  own flush of a *file* still finds out, that of a folder does not); and Duet
+  killed between the kernel's answer and its note in the journal;
+- another program that deletes or changes the copy after it was flushed, and
+  before or after the source is removed: Duet looks once more just before the
+  removal, on every kind of drive, and not after it;
+- a destination folder that may be written to and not read (mode `-wx`)
+  cannot be opened to be flushed. The files in it are flushed and read back.
+  The name of a link or an empty folder there rests on the drive's answer
+  alone;
 - a drive pulled out in the instant an *empty* file, a hard link or a
   symlink is flushed: there is no content to read back, so its name can be
   lost. The same
@@ -49,6 +62,35 @@ drive was mounted. The resume can then call the job done, and a program that
 opens the file by name is told that there is none. The file is there; `chkdsk`
 is to mend the index. Run it on such a drive first, before resuming.
 
+**Sources that stay although nothing is wrong.** Two rules keep them on a
+drive that is not certain to have a journal, because Duet cannot tell:
+
+- After a failed write everything moved there stays at its source until the
+  drive was mounted again. Before Linux 6.8 a mount can get the number of the
+  one before it, so plugging it in again may not be enough; a restart of the
+  computer is. The same if it is still mounted in another place, or in
+  another mount namespace (a container), which Duet does not see at all.
+- A resume or re-run after the drive was mounted again makes the missing
+  copies and keeps all sources, and so does every one of a job started by an
+  earlier version, or before Linux 6.8. After a cut the drive's list of used
+  blocks can be out of date, and new files are then written over finished
+  ones. Check the drive (`fsck`, `chkdsk`), then start the move again: a new
+  move is not held up. (It does not know of the cut, so without the check it
+  can meet the same damage.)
+
+An `ext4` whose journal is on another drive, and any drive in a sandbox that
+hides `/proc/fs/jbd2`, count as without one. On a drive with a journal only
+a *file* whose own flush failed is remembered, and only until Duet is closed.
+
+**A symlink on `ext2`, `ext3` or `ext4` can cost a flush of the whole drive.**
+Without a journal nothing else writes the link itself. Where the kernel lists
+the drive's journal, and no "fast commit" was made since it was mounted, it is
+left out. Elsewhere (no journal, a journal on another drive, fast commits
+switched on and used, Linux before 5.10, a sandbox without `/proc/fs`) every
+symlink still costs a `syncfs`: it waits for what other programs have written
+there as well, has no time limit, and cannot be cancelled. On FAT and NTFS the
+same goes for the flush of a folder.
+
 And when a FAT or exFAT drive is pulled out during a copy or move, a file
 that had just got its final name can be unreadable when the drive comes
 back. The job reports that file as failed and its source is still there.
@@ -72,7 +114,7 @@ that comes after it can then be reported as failed too, with "an earlier
 write to this drive failed", although the drive is fine. Nothing is lost, and
 a move keeps those sources; run the job again.
 
-**Why deferred:** in the first two cases there is nothing on such a drive
+**Why deferred:** in these cases there is nothing on such a drive
 that could be asked, and it has to fail in the same milliseconds. (Where a
 file has content, it is read back: also on `ext2` and on `ext4` without a
 journal, which an earlier version of this entry said was not possible.)
@@ -828,8 +870,12 @@ keeps its source. What is left:
   file in a tree), and its first conflict identifies each of them once.
 - **Downgrading across this change.** A build from before the `Landed`
   journal record reads a journal holding one followed by further records
-  as corrupt ("not a torn tail") and does not offer it for recovery. Only
-  a downgrade with an interrupted job pending is affected.
+  as corrupt ("not a torn tail") and does not offer it for recovery. The
+  same goes for the records `Withdrawing` and `DriveFailed` (2026-12-25).
+  And a build from before 2026-12-25 then lists no interrupted job at all,
+  because one unreadable journal fails its whole check. Finished jobs count
+  as well: their journals are kept. To go back, move
+  `~/.local/state/duet/jobs` away first, once nothing is interrupted.
 
 **To close this out:** show the count in the F5/F6 dialog (plan before
 confirming, or after with a confirm step) and the renamed list in the job
@@ -1075,14 +1121,15 @@ target is reported as a skip", was closed on 2026-12-02 with FR-OPS-01:
 the VFS now reports a link's stored text as written, and recovery
 compares that.)
 
-- **One unreadable journal fails the whole startup scan.**
-  `JournalReader::scan` returns an error for a journal with real
-  corruption (not a torn tail, which it tolerates and which
-  `Journal::open` now repairs before appending), and the UI then shows
-  "couldn't check for interrupted operations" without listing the other
-  jobs. T-10.2.1 removed the way the product itself produced such a
-  journal; a journal damaged by something else still has this effect.
-  Closing it means returning per-journal results.
+- **An unreadable journal is reported at every start.** Until 2026-12-25
+  one of them failed the whole check, and no interrupted job was listed.
+  Now the others are, and a notice names the file
+  (`JournalReader::scan_each`). It is left as it is, not taken for finished,
+  and nobody can resume it, so the notice comes back until the file is moved
+  away. A newer version's journal, with records this one does not know, is
+  treated the same way. Duet made such files itself: until 2026-12-25 every
+  session numbered its jobs from 0, and wrote a second job into the journal
+  of an earlier session's that had the same number.
 - **A crash between enqueueing a resumed job and closing the old
   journal** (a window of microseconds) leaves both the old and the new
   job listed as interrupted at the next start. Resuming both is safe --

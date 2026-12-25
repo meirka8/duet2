@@ -155,6 +155,10 @@ impl FileSystem for LocalFs {
         UNCONFINED.entry_is_only_a_name(dir).await
     }
 
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        UNCONFINED.journal_is_certain(p).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         UNCONFINED.sync_fs(p).await
     }
@@ -445,7 +449,7 @@ impl FileSystem for Confined {
             self.sync(p).await?;
         }
         super::settle::flush(&dir, &parent)?;
-        if is_link && super::settle::a_link_needs_syncfs(statfs.f_type) {
+        if is_link && super::settle::a_link_needs_syncfs(statfs.f_type, before.st_dev) {
             rustix::fs::syncfs(&dir)
                 .map_err(|e| super::pathutil::rustix_err("syncfs", &parent, e))?;
         }
@@ -497,6 +501,22 @@ impl FileSystem for Confined {
                 rustix::fs::fstatfs(&fd)
                     .is_ok_and(|s| super::settle::entry_is_only_a_name(s.f_type))
             })
+    }
+
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        super::guard::assert_not_ui_thread();
+        let Ok(at) = self.roots.resolve(p) else {
+            return false;
+        };
+        // `O_PATH`: also of what the user may not read.
+        let flags = rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC;
+        let fd = rustix::fs::openat(at.dirfd(), at.name(), flags, RustixMode::empty());
+        fd.is_ok_and(|fd| {
+            let st = rustix::fs::fstat(&fd);
+            let statfs = rustix::fs::fstatfs(&fd);
+            matches!((st, statfs), (Ok(st), Ok(statfs))
+                if super::settle::journal_is_certain(statfs.f_type, st.st_dev))
+        })
     }
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {

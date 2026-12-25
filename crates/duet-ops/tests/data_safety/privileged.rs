@@ -56,14 +56,15 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use duet_ops::{
-    CancelToken, Durability, JobKind, JournalReader, PlanOptions, Step, plan_copy, plan_move,
+    CancelToken, Durability, JobKind, JournalReader, JournalRecord, PlanOptions, Step, plan_copy,
+    plan_from_report, plan_move,
 };
 use duet_vfs::{FileSystem, LocalFs};
 use tempfile::TempDir;
 
 use crate::harness::{
-    Backend, Child, ChildEnd, ChildSpec, JOB, World, block_on, crash_at, pattern, resume,
-    resume_in, vp, write_file,
+    Backend, Child, ChildEnd, ChildSpec, JOB, RESUME_JOB, World, block_on, crash_at, pattern,
+    resume, resume_in, run_job, vp, write_file,
 };
 use crate::model::{
     StepStatus, Tree, check_no_content_lost, is_partial, read_journal, real, step_statuses,
@@ -1323,13 +1324,20 @@ fn dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it() {
                 };
                 report
             };
+            // Before Linux 6.8 a resume cannot tell that this is still the same
+            // mount, and leaves every source of a move.
+            let mount = block_on(LocalFs.device_of(&vp(&fs.mnt))).unwrap().mount_id;
+            let stays = moves
+                && killed.is_some()
+                && !block_on(LocalFs.journal_is_certain(&vp(&fs.mnt)))
+                && mount.is_none_or(|id| id < 1 << 31);
             fs.mode("error");
             let mut found = |what: &str, lost: Vec<&String>| {
                 if !lost.is_empty() {
                     damage.push(format!("{what} {lost:?} ({}, {case})", fs.kind));
                 }
             };
-            if !report.errors.is_empty() || !report.skipped.is_empty() {
+            if !report.errors.is_empty() || report.skipped.is_empty() == stays {
                 found(&format!("{report:?}"), vec![&fs.kind]);
             }
             fs.remount();
@@ -1343,7 +1351,7 @@ fn dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it() {
                 !std::fs::read_link(dst.join(link)).is_ok_and(|to| to == Path::new("nowhere"))
             });
             found("links", lost.collect());
-            assert_eq!(src.exists(), !moves, "{case}");
+            assert_eq!(src.exists(), !moves || stays, "{case}");
         }
     }
     assert!(damage.is_empty(), "{}", damage.join("\n"));
@@ -1653,6 +1661,211 @@ fn dm_flakey_power_loss_mid_move_loses_no_file_and_leaves_a_recoverable_journal(
                 .unwrap_or_else(|e| panic!("{context}: journal unreadable after resume: {e}"));
         }
     }
+}
+
+/// The files and links of [`move_onto`]'s source, by name, with what is in
+/// them.
+fn files_and_links(world: &World) -> Vec<(String, Vec<u8>)> {
+    let src = world.root.join("src");
+    let mut found = Vec::new();
+    for i in 0..40u64 {
+        found.push(format!("d{}/f{i:02}.bin", i % 4));
+        if i % 10 == 0 {
+            found.push(format!("d{}/link{i:02}", i % 4));
+        }
+    }
+    let with_content = found.into_iter().map(|name| {
+        let content = content_of(&src.join(&name)).expect("the fixture made it");
+        (name, content)
+    });
+    with_content.collect()
+}
+
+fn content_of(at: &Path) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStringExt;
+    if let Ok(text) = std::fs::read_link(at) {
+        return Some(text.into_os_string().into_vec());
+    }
+    std::fs::read(at).ok()
+}
+
+/// Those of `wanted` that are whole neither at their source nor at their
+/// destination under `dst`. (Unlike [`assert_every_file_survives`] it can be
+/// used on a drive so damaged that it cannot be listed.)
+fn missing(
+    wanted: &[(String, Vec<u8>)],
+    world: &World,
+    dst: &Path,
+) -> impl Iterator<Item = String> {
+    let (from, to) = (world.root.join("src"), dst.join("src"));
+    wanted.iter().filter_map(move |(name, content)| {
+        let whole = |at: &Path| content_of(&at.join(name)).as_ref() == Some(content);
+        (!whole(&from) && !whole(&to)).then(|| name.clone())
+    })
+}
+
+/// Makes a drive, if the tools are installed.
+type Make = fn() -> Option<FlakeyFs>;
+
+/// Every kind of drive, and whether it is certain to keep a journal.
+fn every_drive() -> Vec<(Make, bool)> {
+    vec![
+        (|| Some(FlakeyFs::vfat(64)), false),
+        (|| Some(FlakeyFs::exfat(64)), false),
+        (|| Some(FlakeyFs::ext2(64)), false),
+        (|| Some(FlakeyFs::without_journal(64)), false),
+        (|| FlakeyFs::ntfs3(64), false),
+        (|| FlakeyFs::ntfs_3g(64), false),
+        // Its journal is listed under the other device's name.
+        (|| Some(FlakeyFs::with_external_journal(64)), false),
+        (|| Some(FlakeyFs::new(64)), true),
+        (|| FlakeyFs::big("xfs"), true),
+        (|| FlakeyFs::big("btrfs"), true),
+        (|| FlakeyFs::big("f2fs"), true),
+    ]
+}
+
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_flakey_a_drive_is_said_to_keep_a_journal_only_if_it_does() {
+    for (make, journal) in every_drive() {
+        let Some(fs) = make() else {
+            eprintln!("skipped: no tool to make this one");
+            continue;
+        };
+        let certain = block_on(LocalFs.journal_is_certain(&vp(&fs.mnt)));
+        assert_eq!(certain, journal, "{}", fs.kind);
+    }
+}
+
+/// A drive that fails its writes for a moment while it is moved to; what was
+/// left is run again at once, on the same mount; and then it is pulled out.
+/// Whatever the kernel reported to the first job, and not to the second, can be
+/// missing: nothing may be at neither place. (Until 2026-12-25: files lost in
+/// 18 of 43 rounds on FAT, and on every drive without a journal.)
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_flakey_a_move_run_again_after_a_short_failure_loses_no_file() {
+    let mut lost = Vec::new();
+    for (make, journal) in every_drive() {
+        let mut failures = 0;
+        for percent in [2, 5, 10, 20, 35, 50, 65, 80] {
+            let Some(fs) = make() else {
+                eprintln!("skipped: no tool to make this one");
+                break;
+            };
+            let world = World::new();
+            let (scenario, dst) = move_onto(&world, &fs.mnt);
+            fs.settle();
+            let wanted = files_and_links(&world);
+            let context = format!("{}, a short failure {percent}% in", fs.kind);
+            let run = |job, plan| {
+                let fs = std::sync::Arc::new(LocalFs);
+                run_job(fs, &world.state, job, JobKind::Move, plan, 2)
+            };
+            let records = (2 * scenario.plan.steps.len() * percent / 100).max(2);
+            let report = std::thread::scope(|scope| {
+                let first = scope.spawn(|| run(JOB, scenario.plan.clone()));
+                wait_for_journal(&world.state, records);
+                fs.mode("error_writes");
+                std::thread::sleep(Duration::from_millis(100));
+                fs.mode("allow");
+                first.join().expect("the job runs to its end")
+            });
+            let known = read_journal(&world.state, JOB)
+                .iter()
+                .any(|record| matches!(record, JournalRecord::DriveFailed { .. }));
+            failures += u32::from(known);
+            let again = run(RESUME_JOB, plan_from_report(&scenario.plan, &report));
+            if known {
+                let gone = again.errors.is_empty() && again.skipped.is_empty();
+                let nothing_left = report.errors.is_empty() && report.skipped.is_empty();
+                assert!(nothing_left || !gone, "{context}: {again:?}");
+            }
+            // And once more by hand, over what is there.
+            if world.root.join("src").exists() {
+                let options = PlanOptions {
+                    default_conflict: duet_ops::ConflictPolicy::Overwrite,
+                    ..PlanOptions::default()
+                };
+                let (from, to) = ([vp(&world.root.join("src"))], vp(&dst));
+                let cancel = CancelToken::new();
+                let plan = plan_move(&LocalFs, &from, &to, options, &cancel);
+                if let Ok(plan) = block_on(plan) {
+                    run(992, plan);
+                }
+            }
+            fs.mode("error");
+            fs.remount();
+            lost.extend(missing(&wanted, &world, &dst).map(|name| format!("{name}: {context}")));
+        }
+        eprintln!("journal: {journal}: {failures} of 8 rounds had a failure on record");
+    }
+    assert!(lost.is_empty(), "files lost: {lost:#?}");
+}
+
+/// Power goes in the middle of a move, the drive is mounted again as it is, the
+/// job is resumed, and power goes again. The first cut can leave the list of
+/// used blocks out of date, and what the resume writes is then written over
+/// copies that were finished: their sources must still be there.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_flakey_a_move_resumed_after_a_cut_and_cut_again_loses_no_file() {
+    let mut lost = Vec::new();
+    for (make, journal) in every_drive() {
+        for percent in [10, 25, 40, 55, 70, 85] {
+            let Some(fs) = make() else {
+                eprintln!("skipped: no tool to make this one");
+                break;
+            };
+            if fs.kind == "flakey-up-extjournal" {
+                // Only the data device can be cut off here: the unmounting then
+                // empties the journal for writes that were dropped, which no
+                // power cut does.
+                break;
+            }
+            let world = World::new();
+            let (scenario, dst) = move_onto(&world, &fs.mnt);
+            fs.settle();
+            let wanted = files_and_links(&world);
+            let context = format!("{}, cut {percent}% in", fs.kind);
+            let records = (2 * scenario.plan.steps.len() * percent / 100).max(2);
+            let spec = ChildSpec {
+                linger: true,
+                ..scenario.spec(&world, Backend::Local)
+            };
+            let mut child = Child::spawn(&world, &spec, None);
+            wait_for_journal(&world.state, records);
+            child.kill();
+            assert!(matches!(child.wait(), ChildEnd::Killed));
+            fs.mode("drop");
+            fs.remount();
+            let sources = || {
+                let there =
+                    |name: &str| world.root.join("src").join(name).symlink_metadata().is_ok();
+                wanted.iter().filter(|(name, _)| there(name)).count()
+            };
+            let left = sources();
+            let report = world.scan(JOB).expect("a journal was written");
+            // FAT numbers its folders anew each time it is mounted, so that
+            // the job's folder cannot be recognised: nothing is resumed.
+            let ready = block_on(duet_ops::prepare_resume(&LocalFs, &report));
+            if let Err(e) = &ready {
+                assert!(!journal, "{context}: {e}");
+                eprintln!("not resumed: {context}: {e}");
+            }
+            if report.needs_attention() && ready.is_ok() {
+                let resumed = resume(&world, Backend::Local, &report);
+                if !journal {
+                    assert_eq!(sources(), left, "{context}: {:?}", resumed.report);
+                }
+            }
+            fs.mode("error");
+            fs.remount();
+            lost.extend(missing(&wanted, &world, &dst).map(|name| format!("{name}: {context}")));
+        }
+    }
+    assert!(lost.is_empty(), "files lost: {lost:#?}");
 }
 
 /// Forty 256 KiB files in four directories, to be copied onto the device.

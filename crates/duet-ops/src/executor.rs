@@ -318,6 +318,7 @@ use crate::anchor::{DeviceGuard, Freshness};
 use crate::conflict::{
     ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ConflictScope,
 };
+use crate::drives::Watched;
 use crate::durability::{
     Durable, Folders, Participant, Published, SyncTarget, SyncWindow, folders_above,
     folders_with_copies, settle, settle_entries,
@@ -1191,7 +1192,7 @@ async fn flush_created(
     // Writing, not stalled, for the progress estimate.
     let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
     let made = make_published_durable(ctx, &at).await;
-    ctx.folders.published(&at, None, &made);
+    ctx.folders.published(&*ctx.fs, &at, None, &made).await;
     match made {
         Ok(()) => attempt,
         Err(e) => StepAttempt::Done(StepOutcome::Failed(StepFailure {
@@ -2447,6 +2448,14 @@ pub async fn execute(
     let started_at = Timestamp::from(SystemTime::now());
     let journal = JournalHandle::spawn(journal);
 
+    // For the journal, so that whoever goes on with the job knows.
+    let mut plan = plan;
+    let began_on = plan.drives.began_on.clone();
+    if began_on.is_none() {
+        plan.drives.began_on = Some(crate::drives::begins_on(&plan));
+    }
+    crate::drives::remember(&plan.drives.failed);
+    plan.drives.failed = crate::drives::known_to_have_failed();
     let _ = events.send(JobEvent::Started { job_id });
     if let Err(e) = journal
         .append(JournalRecord::JobStarted {
@@ -2489,9 +2498,14 @@ pub async fn execute(
     // A root not recorded at planning time (a rebuilt plan, a root added
     // after planning) is recorded now: from here on it must stay the
     // folder it is.
-    let mut plan = plan;
     plan.record_root_identities(fs.as_ref()).await;
     let fs = plan.confined(fs.as_ref()).unwrap_or(fs);
+    // Whatever writes or flushes from here on, a failure is remembered.
+    let fs: Arc<dyn FileSystem> = Arc::new(Watched::new(
+        fs,
+        journal.tell_of_drives(),
+        plan.drives.failed.clone(),
+    ));
 
     let default_conflict = plan.options.default_conflict;
     let durable_publish =
@@ -2532,7 +2546,7 @@ pub async fn execute(
         guard,
         own: Arc::new(OwnOutputs::default()),
         folders: Arc::new(Folders::of(&plan)),
-        sources: Arc::new(sources::Sources::of(kind)),
+        sources: Arc::new(sources::Sources::of(kind, began_on)),
     };
 
     let totals = regime_totals(&plan.steps);
@@ -3600,7 +3614,11 @@ async fn dispatch_step(
                 return Ok(stopped);
             }
             let mut _hold = None;
-            if *mode != RemoveMode::EmptyDir {
+            if *mode == RemoveMode::EmptyDir {
+                if let Some(kept) = sources::folder_kept(ctx, target, *depends_on).await {
+                    return Ok(kept);
+                }
+            } else {
                 match sources::before_removal(ctx, step_index, target, *depends_on).await? {
                     sources::Removal::Kept(attempt) => return Ok(attempt),
                     sources::Removal::Now(hold) => _hold = hold,
@@ -5606,7 +5624,10 @@ async fn copy_file_step(
                 }
             }
         };
-        ctx.folders.published(&published_at, answers_for, &answer);
+        let on = answers_for;
+        ctx.folders
+            .published(&*ctx.fs, &published_at, on, &answer)
+            .await;
         if let Err(e) = answer {
             // Same as the per-file path below: reported, never retried (a
             // redo would only collide with the file just published). The
@@ -5628,7 +5649,10 @@ async fn copy_file_step(
             // Writing, not stalled, for the progress estimate.
             let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
             let made = make_published_durable(ctx, &published_at).await;
-            ctx.folders.published(&published_at, answers_for, &made);
+            let on = answers_for;
+            ctx.folders
+                .published(&*ctx.fs, &published_at, on, &made)
+                .await;
             made
         }
     {
@@ -6026,6 +6050,21 @@ impl JournalHandle {
         JournalHandle { tx }
     }
 
+    /// For [`Watched`]. It does not keep the writer going: a flush that
+    /// overran, and holds the backend, can take longer than the job.
+    fn tell_of_drives(&self) -> crate::drives::Tell {
+        let tx = self.tx.downgrade();
+        Box::new(move |mount| {
+            let journal = tx.upgrade().map(|tx| JournalHandle { tx });
+            Box::pin(async move {
+                if let Some(journal) = journal {
+                    // One that cannot be written fails the job by itself.
+                    let _ = journal.append(JournalRecord::DriveFailed { mount }).await;
+                }
+            })
+        })
+    }
+
     /// Appends `record` and returns once it is durable.
     async fn append(&self, record: JournalRecord) -> Result<()> {
         self.append_all(vec![record]).await
@@ -6107,6 +6146,11 @@ fn journal_failpoints(records: &[JournalRecord], moment: JournalMoment) {
                 "journal.withdrawing.before_write",
                 "journal.withdrawing.after_fsync",
                 u64::from(*step_index),
+            ),
+            JournalRecord::DriveFailed { .. } => (
+                "journal.drive_failed.before_write",
+                "journal.drive_failed.after_fsync",
+                0,
             ),
             JournalRecord::JobFinished { .. } => (
                 "journal.job_finished.before_write",
@@ -6441,6 +6485,9 @@ mod tests {
         async fn sync(&self, p: &VPath) -> Result<()> {
             self.inner.sync(p).await
         }
+        async fn journal_is_certain(&self, p: &VPath) -> bool {
+            LocalFs.journal_is_certain(p).await
+        }
     }
 
     /// A read handle backed by an in-memory `tokio::io::DuplexStream`
@@ -6572,6 +6619,9 @@ mod tests {
         ) -> Result<duet_vfs::CopyOutcome> {
             Ok(duet_vfs::CopyOutcome::Unsupported)
         }
+        async fn journal_is_certain(&self, p: &VPath) -> bool {
+            LocalFs.journal_is_certain(p).await
+        }
     }
 
     /// A `FileSystem` test double wrapping a real [`LocalFs`], whose
@@ -6677,6 +6727,9 @@ mod tests {
         ) -> Result<duet_vfs::CopyOutcome> {
             Ok(duet_vfs::CopyOutcome::Unsupported)
         }
+        async fn journal_is_certain(&self, p: &VPath) -> bool {
+            LocalFs.journal_is_certain(p).await
+        }
     }
 
     /// A `FileSystem` test double wrapping a real [`LocalFs`], whose
@@ -6777,6 +6830,9 @@ mod tests {
             _on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
         ) -> Result<duet_vfs::CopyOutcome> {
             Ok(duet_vfs::CopyOutcome::Unsupported)
+        }
+        async fn journal_is_certain(&self, p: &VPath) -> bool {
+            LocalFs.journal_is_certain(p).await
         }
     }
 
@@ -8703,6 +8759,9 @@ mod tests {
                 on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
             ) -> Result<duet_vfs::CopyOutcome> {
                 self.inner.server_side_copy(from, to, on_progress).await
+            }
+            async fn journal_is_certain(&self, p: &VPath) -> bool {
+                LocalFs.journal_is_certain(p).await
             }
         }
 
@@ -10888,6 +10947,9 @@ mod tests {
             }
             LocalFs.sync_fs(p).await
         }
+        async fn journal_is_certain(&self, p: &VPath) -> bool {
+            LocalFs.journal_is_certain(p).await
+        }
     }
 
     fn small_files(dir: &Path, n: usize) -> Vec<PathBuf> {
@@ -11749,6 +11811,9 @@ mod tests {
                 return Err(injected(p));
             }
             LocalFs.confirm_flushed(p).await
+        }
+        async fn journal_is_certain(&self, p: &VPath) -> bool {
+            LocalFs.journal_is_certain(p).await
         }
     }
 

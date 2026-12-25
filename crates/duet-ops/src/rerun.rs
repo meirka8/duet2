@@ -381,6 +381,7 @@ pub(crate) fn rebuild_subset(
         // swapped root must not record the swapped-in folder as the root.
         .with_roots(original.roots.clone());
     plan.claimed = claimed;
+    plan.drives = crate::drives::Drives::of_the_rest(original);
     plan
 }
 

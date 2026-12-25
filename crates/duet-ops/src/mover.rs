@@ -796,6 +796,9 @@ mod tests {
             // actually reachable (server_side_copy never calls open_read).
             Ok(CopyOutcome::Unsupported)
         }
+        async fn journal_is_certain(&self, p: &VPath) -> bool {
+            LocalFs.journal_is_certain(p).await
+        }
     }
 
     #[tokio::test]

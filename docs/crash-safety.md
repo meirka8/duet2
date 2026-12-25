@@ -240,6 +240,36 @@ The fixture for the three rows: `src/a.bin` (mode 0600) copied with "auto-rename
 
 ---
 
+## Drives a source is not left to (journal record `DriveFailed`)
+
+A move removes a source once its copy was flushed. On a drive that is not
+certain to keep a journal (`FileSystem::journal_is_certain`) that is not
+enough in two cases, and no question to the drive finds out. In both the
+copies are made and the source stays (`duet_ops`'s `drives` module, asked
+before every removal of a source, first and last):
+
+1. **A write or flush there failed.** The kernel says so once. Every call of
+   a job goes through one wrapper (`Watched`), which notes the failure before
+   the caller sees the answer: in the process, for all jobs, and in the job's
+   journal (`DriveFailed`: device, mount ids, boot). `JobStarted` also has
+   what was known before (`Plan::drives`). It counts until the drive was
+   mounted again. In doubt about the mount it is the one that failed.
+2. **A resume or re-run goes on after the drive was mounted again.**
+   `JobStarted` has the mounts the job began on. In doubt about the mount
+   (no unique id, so before Linux 6.8; a journal from before the field) it is
+   another one.
+
+| Interruption point | Journal state | On-disk state / invariant satisfied | Verifying test |
+|---|---|---|---|
+| The flush has failed, `DriveFailed` is not written | No record | Every source not removed yet is there: the step waits for the record before it reports its failure. **After a restart the failure is not known.** If the drive has stayed mounted a resume can then trust it (`documentation/known_issues.md`). Failpoint `journal.drive_failed.before_write`; not covered by a test. | (none) |
+| `DriveFailed` is fsync'd, the step has no `Completion` | `DriveFailed` | As above. The look at the journals at the next start puts it back for every job, a resume of this one and a new one alike: all copies are made, no source is removed. Failpoint `journal.drive_failed.after_fsync`. | `drives::a_drive_that_failed_is_still_known_after_a_restart`, `drives::a_drive_that_failed_before_a_restart_keeps_the_sources_of_a_new_move` |
+| Killed or cut anywhere, the drive mounted again before the resume | As for the step | Finished copies count as done and missing ones are made; no source is removed. The resume's own journal still has the first job's mounts, so its re-run does the same. | `drives::a_resume_on_a_drive_mounted_again_finishes_the_copies_and_keeps_the_sources`, `privileged::dm_flakey_a_move_resumed_after_a_cut_and_cut_again_loses_no_file` |
+
+Without a kill: `drives::a_flush_that_failed_once_keeps_every_source_until_the_drive_is_mounted_again`
+lets each flush of a move fail once, one after the other;
+`privileged::dm_flakey_a_move_run_again_after_a_short_failure_loses_no_file`
+does it to real drives.
+
 ## Table coverage summary
 
 | Step kind | Interruption points enumerated |
@@ -445,6 +475,9 @@ was first run, and each is now pinned by the test named:
 | 38 | On the kernel's `ntfs3` the flush of a folder was believed to write the symlinks in it. | **Every copied or moved symlink was lost when the drive was cut off right after "done",** and after a move the original was gone. The rule is turned round: `syncfs` before the folder's `fsync`, except on filesystems known not to need it. (Safety audit.) | `privileged::dm_error_a_device_pulled_out_right_after_a_copy_is_done_has_all_of_it` |
 | 39 | A copy being withdrawn (`CopyFile` 6b) and killed: recovery removed what had the partial name, also when another program had put its own file there in that moment. | **Loss of another program's file,** if two programs and a kill meet within a few microseconds. (Safety audit.) | `copyfile_sigkill_after_withdrawing_another_programs_file_it_is_left_and_reported` |
 | 40 | A file copied because it was not the hard link it was planned as was not flushed before it got its name, in a plain copy; and a source compared with an earlier job's copy went without that copy being flushed. | Not seen; found while putting the fixes for 26 to 29 and for 31 to 37 together. | `source_changed::a_copy_made_instead_of_a_link_is_flushed_like_any_other`, `mover::tests::what_a_source_is_compared_with_is_on_disk_before_it_goes` |
+| 41 | A drive without a journal that failed a write for a moment was trusted again by the next job: its flush had nothing left to write and succeeded, and the comparison read the page cache. Three flushes after a comparison were not noted at all, also within a job. | **Data loss when the drive was pulled out later:** files lost in 18 of 43 rounds on FAT, also on exFAT, NTFS, `ext2` and `ext4` without a journal. (Safety audit.) | `drives::*`, `privileged::dm_flakey_a_move_run_again_after_a_short_failure_loses_no_file` |
+| 42 | A move resumed after a power cut on `ext2`, `ext4` without a journal or `ntfs3` removed the sources of copies finished before the cut, which what it wrote itself could damage. | **Data loss.** (Safety audit.) | `drives::a_resume_on_a_drive_mounted_again_...`, `privileged::dm_flakey_a_move_resumed_after_a_cut_and_cut_again_loses_no_file` |
+| 43 | Every session numbered its jobs from 0, so that a new job could write into the journal of an earlier session's. | That journal became unreadable, and one unreadable journal failed the whole check at start: an interrupted job was not offered. | `queue::tests::every_session_has_journals_of_its_own`, `journal::tests::an_unreadable_journal_is_reported_and_left_and_the_others_are_read` |
 
 ### What recovery does with a row's journal state
 

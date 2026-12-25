@@ -634,6 +634,22 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Whether the filesystem `p` is on is certain to keep a journal, or to
+    /// write nothing in place (btrfs, F2FS), so that it takes no further
+    /// change once it failed to write one of its own blocks, and is
+    /// consistent when it is mounted again after a power cut. `false`: that is
+    /// not so (FAT, NTFS, `ext4` made without a journal), or cannot be told.
+    ///
+    /// Without that, a write that failed once can leave something missing
+    /// that no later flush speaks of, and after a cut the list of used blocks
+    /// can be out of date, so that new files are written over finished ones:
+    /// `duet_ops` then keeps the sources of a move (`duet_ops`'s `drives`).
+    /// The provided implementation answers `false`, the safe one.
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        let _ = p;
+        false
+    }
+
     /// Makes everything written so far to the filesystem containing `p`
     /// durable at once -- every file's content and every directory entry --
     /// the way `syncfs(2)` does. One call stands in for a `sync` per file
