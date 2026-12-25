@@ -2325,6 +2325,42 @@ second half; writing 7z is B13.
   allows such names; they are very rare.
 - **Times are exact, owners are not stored** (a limit of the format).
 
+## T-6.1.5 (read): the sandbox for RAR unpacking programs
+
+**Found during:** T-6.1.5 read part, RAR half (branch
+`feature/phase-6-rar-read`, 2026-12-25; safety audit of the same day). RAR
+is not registered yet, so none of this reaches a user so far.
+
+- **A program taken over by an archive can still look around.** It reads the
+  contents of no file but the archive, itself and the system's libraries, but
+  it can tell which paths exist, sizes and times of files and which processes
+  run: Landlock does not cover that, and `unrar` and `7z` do not work without
+  `stat`. It has no way to send this anywhere except into the file it
+  unpacks, which it could also falsify as far as the checksum lets it.
+  Looking up a path below a network mount reaches that server.
+- **Kernels other than 6.18 are untested.** Landlock is there from 5.13 on.
+  Before 6.2 (truncating), 6.7 (TCP) and 6.12 (signals, abstract sockets)
+  the list of system calls is the only thing in the way; the tests show that
+  it refuses these calls, not how such a kernel behaves.
+- **Threads are not available to the programs,** because one could be used to
+  outlive Duet. `unrar` has to be told (`-mt1`). Only archives with stored
+  members were tried; compressed ones have to be before RAR is registered.
+- **Where core dumps are disabled with a hard limit of 0,** the kernel still
+  offers a crashed program's dump to a handler such as `systemd-coredump`.
+  Duet has the kernel leave all memory out of it; processor registers stay in.
+  Elsewhere Duet sets a limit (1) that keeps the kernel from offering a dump.
+- **At most four such programs run at once,** each with up to 1 GiB of memory
+  by default. A fifth waits five seconds and then says so.
+- **Members whose dictionary is over 1 GiB do not open** (RAR 5 can write up
+  to 4 GiB, RAR 7 more).
+- **A stored member with neither a CRC-32 nor a BLAKE2 checksum is read
+  unchecked:** there is nothing to notice damage by. (RAR 5 allows it.) A
+  compressed one without either does not open.
+- **What RAR writes as the size and checksum of a hard link is not known
+  here.** Duet takes 0 as "not given" and leaves a link out whose size or
+  CRC-32 is not that of its file. If RAR writes something else there, such
+  links are missing from the listing (counted with the hidden members).
+
 ## T-6.1.4: what the tar family does not do yet
 
 **Found during:** T-6.1.4 (branch `feature/phase-6-tar-family`,
