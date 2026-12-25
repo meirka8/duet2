@@ -121,13 +121,14 @@ pub enum RunEvent {
 /// What [`RunControl::interrupt`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Interrupt {
-    /// SIGINT went to the command's process group.
+    /// SIGINT went to the command's process group, or, if the command had
+    /// not started yet, it will not start (or gets the signal at once).
     Interrupted,
     /// A second interrupt: SIGKILL went to the group. Whether everything
     /// is gone shows in [`RunEvent::Exited`] (processes that left the
     /// group are out of reach).
     KillSent,
-    /// Nothing to signal: not started yet, or already exited.
+    /// Nothing to signal: already exited.
     NotRunning,
 }
 
@@ -270,10 +271,14 @@ impl RunControl {
     /// SIGKILL after that (for a program that ignores SIGINT).
     pub fn interrupt(&self) -> Interrupt {
         let mut state = lock_state(&self.state);
-        if state.pgid.is_none() || state.exited {
+        if state.exited {
             return Interrupt::NotRunning;
         }
         state.interrupts += 1;
+        if state.pgid.is_none() {
+            // `RunStart::run` looks at the count.
+            return Interrupt::Interrupted;
+        }
         let (signal, outcome) = if state.interrupts == 1 {
             (Signal::INT, Interrupt::Interrupted)
         } else {
@@ -319,6 +324,20 @@ impl RunStart {
     {
         let on_event: Arc<dyn Fn(RunEvent) + Send + Sync> = Arc::new(on_event);
         let started = Instant::now();
+        {
+            let mut state = lock_state(&self.state);
+            if state.interrupts > 0 {
+                state.exited = true;
+                drop(state);
+                on_event(RunEvent::Exited {
+                    status: RunStatus::Signal(Signal::INT.as_raw()),
+                    elapsed: Duration::ZERO,
+                    output_open: false,
+                    group_alive: false,
+                });
+                return;
+            }
+        }
         let (mut child, output, stdin) = match spawn_child(shell, line, cwd) {
             Ok(spawned) => spawned,
             Err(message) => {
@@ -327,7 +346,20 @@ impl RunStart {
             }
         };
         let pgid = Pid::from_child(&child);
-        lock_state(&self.state).pgid = Some(pgid);
+        {
+            let mut state = lock_state(&self.state);
+            state.pgid = Some(pgid);
+            // Interrupted while it was being started.
+            match state.interrupts {
+                0 => {}
+                1 => {
+                    state.signal(Signal::INT);
+                }
+                _ => {
+                    state.signal(Signal::KILL);
+                }
+            }
+        }
 
         // stdin: written by its own thread, so a command that never reads
         // can't block anyone but this thread.
@@ -946,10 +978,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_command_interrupted_before_it_starts_never_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (control, start) = run_channel();
+        assert_eq!(control.interrupt(), Interrupt::Interrupted);
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        start.run("/bin/sh", "touch ran", dir.path(), move |e| {
+            let _ = tx.lock().unwrap().send(e);
+        });
+        assert!(matches!(
+            rx.recv_timeout(LONG).unwrap(),
+            RunEvent::Exited {
+                status: RunStatus::Signal(2),
+                ..
+            }
+        ));
+        assert_eq!(control.interrupt(), Interrupt::NotRunning);
+        assert!(!dir.path().join("ran").exists());
+    }
+
+    #[test]
     fn interrupt_after_exit_does_nothing_and_a_bad_shell_reports_itself() {
         let dir = tempfile::tempdir().unwrap();
         let (control, start) = run_channel();
-        assert_eq!(control.interrupt(), Interrupt::NotRunning, "not started");
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
         start.run("true", "", dir.path(), move |e| {

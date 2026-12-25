@@ -301,10 +301,26 @@ Enter shows it again. What the pane still cannot do:
   the end of the field). Once none waits, what is typed while a command
   runs is that command's input again, as in a terminal: a line typed just
   after the last waiting one started goes to it, not into the queue. The
-  waiting lines don't start while a line is being typed, because a command
-  takes the keyboard for its input. Password text typed before any
-  command has asked for it, straight after a slow `cd`, is a line like
-  any other: it is shown, runs as a command and is kept in the history.
+  waiting lines don't start by themselves once something was typed since
+  the last Enter, even if it was cleared again, because a command takes the
+  keyboard for its input: the label says so, and Enter (also in the empty
+  field) starts them.
+- **A password typed ahead**, straight after a slow `cd` and before the
+  command that will ask for it even runs, is a waiting line like any other
+  at first, and shown as one. As soon as a command before it shows a
+  password prompt (the words above), or leaves one behind, or `sudo` says
+  that it could not ask, all the lines still waiting are dropped: not run,
+  not in the history, and no longer shown ("2 lines were not run: …"). It
+  is not recognised, and so runs as a command and is kept in the history,
+  when the command asks in other words or another language, or fails
+  without a prompt that Duet can see (`ssh`, which wants a terminal). And
+  if the `cd` fails, the lines after it are listed as "Not run" and kept in
+  the history, the password with them: nothing has asked for one then.
+- **The command line holds one line.** Pasting several is refused with a
+  notice, in the answer field too; line breaks at the ends are dropped. A
+  file name with a line break in it can't be inserted. Undo and Redo work
+  within the line being typed and put the cursor at its end; they don't
+  bring back a line that was entered (Up does).
 - **A line that can't run leaves the field** (its `cd` failed or was
   given up, Ctrl+C on a command before it, the panel shows another folder
   by then, or the panel is in an archive). It is shown above the field as

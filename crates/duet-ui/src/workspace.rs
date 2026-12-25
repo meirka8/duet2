@@ -2543,7 +2543,9 @@ impl Workspace {
                 true
             }
             "cmdline.interrupt" => {
-                self.command_line.update(cx, |cl, cx| cl.interrupt(cx));
+                self.command_line.update(cx, |cl, cx| {
+                    cl.interrupt(cx) || cl.interrupt_waiting(window, cx)
+                });
                 true
             }
             "cmdline.end_input" => {

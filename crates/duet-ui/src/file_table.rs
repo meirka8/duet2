@@ -8142,12 +8142,12 @@ pub(crate) mod listing_gate {
     }
 
     #[derive(PartialEq)]
-    pub(super) enum Pass {
+    pub(crate) enum Pass {
         Go,
         Lost,
     }
 
-    pub(super) async fn pass(dir: &Path) -> Pass {
+    pub(crate) async fn pass(dir: &Path) -> Pass {
         let gate = {
             let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
             held.iter().find(|(d, _)| d == dir).map(|(_, g)| g.clone())

@@ -26,6 +26,20 @@
 //!   are listed above the field and Up recalls them. Enter always empties
 //!   the field, whatever becomes of the line, so that what is typed next
 //!   can never be joined to it.
+//! - **How text gets into the field**, and why it stays one line, for the
+//!   folder it was meant for. The field takes no line break, whoever brings
+//!   it ([`has_line_break`]), so nothing drops one and joins two lines.
+//!   - Typing and input methods: only into the
+//!     line being typed; text with a line break is not taken at all.
+//!   - Paste (key and menu): [`pasted_line`]; several lines are refused.
+//!     There is no middle-click paste and nothing can be dropped here.
+//!   - Tab: only if the field still holds the line the key was pressed on.
+//!   - Up, Down, Undo, Redo: whole lines, as [`Draft`]s, which know when
+//!     they were begun for a `cd` that failed. Undo is not the widget's,
+//!     which mixes up lines; it ends at the last Enter.
+//!   - Ctrl+Enter, Ctrl+Shift+Enter: one quoted name at the end of the line
+//!     being typed, with a space between; a name with a line break is refused.
+//!   - Nothing else: after an error no line is put back.
 //! - **Shift+Enter** runs the same line in a terminal window instead
 //!   (`duet_meta::TerminalLauncher`, held open until a key, surviving a
 //!   Ctrl+C aimed at the command), for commands that need a real
@@ -57,7 +71,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use duet_widgets::input::{
-    Copy, Cut, Escape, IndentInline, Input, InputEvent, InputState, OutdentInline, Position,
+    Copy, Cut, Escape, IndentInline, Input, InputEvent, InputState, OutdentInline, Paste, Position,
+    Redo, Undo,
 };
 use duet_widgets::layout::{h_flex, v_flex};
 use duet_widgets::theme::TokenPalette;
@@ -88,6 +103,10 @@ const PLACEHOLDER: &str =
 /// "not sent" instead of dropped, so the rest of the keystrokes can't
 /// land in the command field and run (`AnswerField::ended`).
 const LATE_TYPING: Duration = Duration::from_secs(1);
+/// Edits closer together than this are undone together.
+const UNDO_GROUP: Duration = Duration::from_secs(1);
+/// Undo steps kept for the line being typed.
+const UNDO_CAP: usize = 200;
 /// Height of the output pane.
 const OUTPUT_PANE_HEIGHT: f32 = 180.0;
 
@@ -158,6 +177,31 @@ pub(crate) fn is_secret_prompt(prompt: &str) -> bool {
     match words.last() {
         Some(last) if WORDS.contains(last) => true,
         _ => colon && words.iter().any(|w| WORDS.contains(w)),
+    }
+}
+
+/// The same for a finished output line, where a password typed ahead may
+/// already have come too late: a prompt left behind (`Password:`), or `sudo`
+/// saying that it could not ask for one.
+fn is_missed_secret_prompt(line: &str) -> bool {
+    let line = line.trim();
+    (line.ends_with(':') && is_secret_prompt(line))
+        || (line.starts_with("sudo:") && line.to_lowercase().contains("password"))
+}
+
+/// Whether the command field, which holds one line, must refuse `text`.
+fn has_line_break(text: &str) -> bool {
+    text.contains(['\n', '\r'])
+}
+
+/// What pasting `text` puts into a field for one line: the line, without the
+/// line breaks around it. `Err`: how many lines there are.
+fn pasted_line(text: &str) -> Result<&str, usize> {
+    let text = text.trim_matches(['\n', '\r']);
+    if has_line_break(text) {
+        Err(text.lines().flat_map(|line| line.split('\r')).count())
+    } else {
+        Ok(text)
     }
 }
 
@@ -424,23 +468,84 @@ impl History {
     }
 }
 
+/// A line not entered yet, wherever it is kept: field, recall, undo.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Draft {
+    text: String,
+    /// It was begun for the folder of this `cd`, which failed.
+    for_cd: Option<String>,
+}
+
+impl From<&str> for Draft {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            for_cd: None,
+        }
+    }
+}
+
+impl Draft {
+    /// The `cd` it was begun for failed.
+    fn strand(&mut self, cd: &str) {
+        if !self.text.trim().is_empty() {
+            self.for_cd = Some(cd.to_string());
+        }
+    }
+}
+
+/// Undo for the line being typed: whole drafts, so that no step can mix two
+/// lines, as the widget's own steps do. Cleared by Enter.
+#[derive(Default)]
+struct Edits {
+    undos: Vec<Draft>,
+    redos: Vec<Draft>,
+    last: Option<Instant>,
+}
+
+impl Edits {
+    /// `before` was changed, by typing if `typed`.
+    fn push(&mut self, before: Draft, typed: bool) {
+        let same = typed && self.last.is_some_and(|at| at.elapsed() < UNDO_GROUP);
+        if !same || self.undos.is_empty() {
+            if self.undos.len() >= UNDO_CAP {
+                self.undos.remove(0);
+            }
+            self.undos.push(before);
+        }
+        self.redos.clear();
+        self.last = typed.then(Instant::now);
+    }
+
+    fn step(&mut self, back: bool, current: Draft) -> Option<Draft> {
+        let (from, to) = match back {
+            true => (&mut self.undos, &mut self.redos),
+            false => (&mut self.redos, &mut self.undos),
+        };
+        let draft = from.pop()?;
+        to.push(current);
+        self.last = None;
+        Some(draft)
+    }
+}
+
 /// Up/Down recall cursor over a [`History`]: `None` = on the draft.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Recall {
     position: Option<usize>,
-    draft: String,
+    draft: Draft,
 }
 
 impl Recall {
     /// Moves one entry back (`Up`). `current` is what the field holds now
     /// (saved as the draft on leaving it). Returns the text to show.
-    pub(crate) fn prev<'a>(&mut self, history: &'a History, current: &str) -> Option<&'a str> {
+    pub(crate) fn prev<'a>(&mut self, history: &'a History, current: &Draft) -> Option<&'a str> {
         let next = match self.position {
             None => {
                 if history.len() == 0 {
                     return None;
                 }
-                self.draft = current.to_string();
+                self.draft = current.clone();
                 history.len() - 1
             }
             Some(0) => return history.get(0),
@@ -452,11 +557,11 @@ impl Recall {
 
     /// Moves one entry forward (`Down`); past the newest, the draft comes
     /// back. Returns the text to show, `None` when nothing changes.
-    pub(crate) fn next(&mut self, history: &History) -> Option<String> {
+    pub(crate) fn next(&mut self, history: &History) -> Option<Draft> {
         let ix = self.position?;
         if ix + 1 < history.len() {
             self.position = Some(ix + 1);
-            history.get(ix + 1).map(str::to_string)
+            history.get(ix + 1).map(Draft::from)
         } else {
             self.position = None;
             Some(std::mem::take(&mut self.draft))
@@ -465,7 +570,7 @@ impl Recall {
 
     pub(crate) fn reset(&mut self) {
         self.position = None;
-        self.draft.clear();
+        self.draft = Draft::default();
     }
 
     #[cfg(test)]
@@ -533,20 +638,22 @@ pub(crate) struct CommandLineState {
     /// Where the lines in `waiting` belong: the panel and folder the last
     /// `cd` led to. Anywhere else they don't run.
     waiting_place: Option<(PanelSide, PanelLocation)>,
-    /// A line from `waiting` ran since the last `cd`: the next one adds to
-    /// its output.
+    /// Something was typed since the last Enter, and may have been taken
+    /// back again. A waiting line then starts on Enter only: a command takes
+    /// the keyboard, and the line typed next would become its input.
+    typed: bool,
+    /// A waiting command ran since the last line that ran straight from the
+    /// field: the next waiting one adds to its output.
     chained: bool,
     /// What waits, for the end of the field's row.
     waiting_text: Option<SharedString>,
     /// Lines that were entered and did not run, for the row above the field.
     not_run_text: Option<SharedString>,
-    /// The field's text was begun for the folder of this `cd`, which failed.
-    draft_for: Option<String>,
+    /// What the field holds, as far as its events have told.
+    draft: Draft,
+    edits: Edits,
     /// Bumped per `cd`, so a late end of an earlier one is told apart.
     cd_seq: u64,
-    /// Set when the bar writes its own input so the resulting `Change`
-    /// doesn't clear the completion hint (see `path_bar.rs`).
-    programmatic_value: Option<String>,
     /// Finished output lines; `SharedString` so a frame clones no text.
     output: VecDeque<SharedString>,
     /// The unterminated tail: a prompt waiting for an answer. Rendered
@@ -654,7 +761,11 @@ impl CommandLineState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(PLACEHOLDER));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(PLACEHOLDER)
+                .validate(|text, _| !has_line_break(text))
+        });
         let subscription = cx.subscribe_in(&input, window, Self::on_input_event);
         let quit = cx.on_app_quit(|this: &mut Self, _| {
             if let Some(control) = this.control.as_ref() {
@@ -674,12 +785,13 @@ impl CommandLineState {
             pending_cd: None,
             waiting: VecDeque::new(),
             waiting_place: None,
+            typed: false,
             chained: false,
             waiting_text: None,
             not_run_text: None,
-            draft_for: None,
+            draft: Draft::default(),
+            edits: Edits::default(),
             cd_seq: 0,
-            programmatic_value: None,
             output: VecDeque::new(),
             partial: None,
             tail: None,
@@ -741,6 +853,11 @@ impl CommandLineState {
     #[cfg(test)]
     pub(crate) fn waiting_lines(&self) -> Vec<&str> {
         self.waiting.iter().map(|w| w.line.as_str()).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting_text(&self) -> &str {
+        self.waiting_text.as_ref().map_or("", SharedString::as_ref)
     }
 
     #[cfg(test)]
@@ -827,7 +944,11 @@ impl CommandLineState {
     fn new_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.has_focus(window, cx);
         let placeholder = self.placeholder.clone();
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .validate(|text, _| !has_line_break(text))
+        });
         let subscription = cx.subscribe_in(&input, window, Self::on_answer_event);
         if focused {
             input.update(cx, |state, cx| state.focus(window, cx));
@@ -906,27 +1027,112 @@ impl CommandLineState {
     /// already ended (nothing runs).
     fn answer_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.answer.as_ref().is_some_and(|a| a.ended) {
+            // Those keys may have been meant as a command line.
+            self.typed = true;
             self.discard_answer(window, cx);
-            self.advance(window, cx);
+            self.refresh_waiting(cx);
         } else {
             self.send_input(window, cx);
         }
     }
 
-    /// Replaces the field's text and puts the cursor at the end. The
-    /// widget's `set_cursor_position` focuses the input as a side effect;
-    /// when the text came from the panel (Ctrl+Enter while browsing) the
-    /// panel must keep the focus, so whatever had it before gets it back.
-    fn set_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Writes the field and puts the cursor at the end. The widget's
+    /// `set_cursor_position` focuses the input as a side effect; when the
+    /// text came from the panel (Ctrl+Enter while browsing) the panel must
+    /// keep the focus, so whatever had it before gets it back.
+    fn write_field(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
         let had_focus = self.input.read(cx).focus_handle(cx).is_focused(window);
         let previous = window.focused(cx);
-        self.programmatic_value = Some(text.clone());
+        self.typed |= !draft.text.is_empty();
+        self.draft = draft;
         self.input.update(cx, |state, cx| {
-            state.set_value(text, window, cx);
+            state.set_value(self.draft.text.clone(), window, cx);
             state.set_cursor_position(Position::new(0, u32::MAX), window, cx);
         });
         if !had_focus && let Some(previous) = previous {
             window.focus(&previous);
+        }
+        cx.notify();
+    }
+
+    /// Shows `draft` instead of what the field holds; Undo brings that back.
+    fn show(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
+        if has_line_break(&draft.text) {
+            self.push_notice(
+                "A name with a line break can\u{2019}t go into the command line.",
+                cx,
+            );
+            return;
+        }
+        let before = self.current(cx);
+        if before != draft {
+            self.edits.push(before, false);
+        }
+        self.write_field(draft, window, cx);
+    }
+
+    /// Empties the field for good: neither Undo nor Down brings its text back.
+    fn clear_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.write_field(Draft::default(), window, cx);
+        self.edits = Edits::default();
+        self.recall.reset();
+        self.completion = None;
+    }
+
+    /// The field's content. Its last change may not have been told yet.
+    fn current(&self, cx: &App) -> Draft {
+        Draft {
+            text: self.value(cx),
+            for_cd: self.draft.for_cd.clone(),
+        }
+    }
+
+    /// Changes the line in the field: it stays the same line.
+    fn set_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let for_cd = self.draft.for_cd.clone();
+        self.show(Draft { text, for_cd }, window, cx);
+    }
+
+    /// Ctrl+Z, Ctrl+Y in the command field. `false`: not shown.
+    fn undo(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.answer.is_some() {
+            return false;
+        }
+        let current = self.current(cx);
+        if let Some(draft) = self.edits.step(back, current) {
+            self.recall.reset();
+            self.completion = None;
+            self.write_field(draft, window, cx);
+        }
+        true
+    }
+
+    /// Paste into the field shown. The widget would drop the line breaks,
+    /// and with them the difference between two commands and one.
+    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        match pasted_line(&text) {
+            Ok("") => {}
+            Ok(line) => {
+                let line = line.to_string();
+                let field = match self.answer.as_ref() {
+                    Some(answer) => answer.input.clone(),
+                    None => self.input.clone(),
+                };
+                field.update(cx, |state, cx| state.replace(line, window, cx));
+            }
+            Err(lines) if self.answer.is_some() => self.push_notice(
+                &format!("{lines} lines can\u{2019}t be pasted as one answer; paste them one by one."),
+                cx,
+            ),
+            Err(lines) => self.push_notice(
+                &format!(
+                    "{lines} lines can\u{2019}t be pasted into the command line; paste them one by one."
+                ),
+                cx,
+            ),
         }
     }
 
@@ -944,15 +1150,14 @@ impl CommandLineState {
         cx.notify();
     }
 
-    /// Replaces the field's text (history recall, palette).
+    /// Replaces the field's text (palette `cmdline.clear`, tests).
     pub(crate) fn replace_text(
         &mut self,
         text: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.draft_for = None;
-        self.set_text(text, window, cx);
+        self.show(text.as_str().into(), window, cx);
         self.completion = None;
         cx.notify();
     }
@@ -974,18 +1179,21 @@ impl CommandLineState {
                 });
             }
             InputEvent::Change => {
-                let current = self.value(cx);
-                if current.trim().is_empty() {
-                    self.draft_for = None;
-                    self.advance(window, cx);
+                if !self.waiting.is_empty() {
+                    self.refresh_waiting(cx);
                 }
-                if self
-                    .programmatic_value
-                    .take()
-                    .is_some_and(|ours| ours == current)
-                {
+                let current = self.value(cx);
+                // Written by the command line itself.
+                if current == self.draft.text {
                     return;
                 }
+                self.typed |= !current.is_empty();
+                let before = self.draft.clone();
+                self.edits.push(before, true);
+                if current.trim().is_empty() {
+                    self.draft.for_cd = None;
+                }
+                self.draft.text = current;
                 if self.completion.take().is_some() {
                     cx.notify();
                 }
@@ -1023,19 +1231,20 @@ impl CommandLineState {
         }
         let line = self.value(cx).trim().to_string();
         if line.is_empty() {
-            // Blank, or only the Enter key's own "\n" (the widget
-            // propagates Enter for a single-line field, and its text can
-            // land in the field): clear it, a newline can't be shown.
             if !self.value(cx).is_empty() {
-                self.set_text(String::new(), window, cx);
+                self.clear_field(window, cx);
+            }
+            if !in_terminal && !self.waiting.is_empty() {
+                self.typed = false;
+                self.advance(window, cx);
             }
             return;
         }
-        self.recall.reset();
-        self.completion = None;
+        let for_cd = self.draft.for_cd.take();
         self.not_run_text = None;
-        self.set_text(String::new(), window, cx);
-        if let Some(cd) = self.draft_for.take() {
+        self.typed = false;
+        self.clear_field(window, cx);
+        if let Some(cd) = for_cd {
             self.refuse(vec![line], &cd, cx);
             return;
         }
@@ -1051,21 +1260,26 @@ impl CommandLineState {
     }
 
     /// Runs the first waiting line if nothing is before it any more, and so
-    /// on. Not while text is in the field: a command takes the keyboard for
-    /// its own input, which would cut the line being typed in two.
+    /// on. Not while a line is being typed, nor after one was taken back:
+    /// see `typed`.
     fn advance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         while self.pending_cd.is_none()
             && self.answer.is_none()
+            && !self.typed
             && self.value(cx).trim().is_empty()
             && !self.waiting.is_empty()
         {
             let here = self.panel_context(cx).map(|(side, at, _)| (side, at));
             if here.is_none() || here != self.waiting_place {
+                let message = match self.waiting.len() {
+                    1 => "The command wasn\u{2019}t run: the panel has gone to another folder."
+                        .to_string(),
+                    n => format!(
+                        "{n} commands weren\u{2019}t run: the panel has gone to another folder."
+                    ),
+                };
                 self.give_up_waiting(cx);
-                self.push_notice(
-                    "The next command wasn\u{2019}t run: the panel has gone to another folder.",
-                    cx,
-                );
+                self.push_notice(&message, cx);
                 break;
             }
             let Some(next) = self.waiting.pop_front() else {
@@ -1084,10 +1298,13 @@ impl CommandLineState {
     fn refresh_waiting(&mut self, cx: &mut Context<Self>) {
         self.waiting_text = (!self.waiting.is_empty()).then(|| {
             let lines = list_lines(self.waiting.iter().map(|w| w.line.as_str()));
-            if self.pending_cd.is_none() && self.answer.is_none() {
-                format!("Enter this line first; then: {lines} (Esc cancels)").into()
+            // The keys first: a long list is cut at its end.
+            if self.pending_cd.is_some() || self.answer.is_some() {
+                format!("Next (Esc cancels): {lines}").into()
+            } else if self.value(cx).trim().is_empty() {
+                format!("Enter runs next (Esc cancels): {lines}").into()
             } else {
-                format!("Next: {lines} (Esc cancels)").into()
+                format!("Before this line (Esc cancels): {lines}").into()
             }
         });
         cx.notify();
@@ -1100,6 +1317,27 @@ impl CommandLineState {
         self.not_run(lines, cx);
     }
 
+    /// The running command asks, or asked, for a secret: a line waiting
+    /// behind it may be the answer, typed ahead. It is not run, and its text
+    /// is neither recorded nor shown any more.
+    fn forget_waiting(&mut self, cx: &mut Context<Self>) {
+        let count = self.waiting.len();
+        if count == 0 {
+            return;
+        }
+        self.waiting.clear();
+        self.refresh_waiting(cx);
+        self.not_run_text = Some(match count {
+            1 => SharedString::new_static(
+                "1 line was not run: it may have been the password the command asks for.",
+            ),
+            n => format!(
+                "{n} lines were not run: the password the command asks for may have been among them."
+            )
+            .into(),
+        });
+    }
+
     /// Shows `lines` as entered but not run, and lets Up recall them. They
     /// don't go back into the field: the user may be typing the next one.
     fn not_run(&mut self, lines: Vec<String>, cx: &mut Context<Self>) {
@@ -1110,18 +1348,29 @@ impl CommandLineState {
             self.history.push(line);
         }
         self.persist_history();
+        let count = lines.len();
         let lines = list_lines(lines.iter().map(String::as_str));
-        self.not_run_text = Some(format!("Not run: {lines} (Up recalls)").into());
+        let text = match count {
+            1 => format!("Not run (Up recalls): {lines}"),
+            n => format!("Not run ({n}, Up recalls): {lines}"),
+        };
+        self.not_run_text = Some(text.into());
         cx.notify();
     }
 
     /// [`Self::not_run`] because `cd` led nowhere.
     fn refuse(&mut self, lines: Vec<String>, cd: &str, cx: &mut Context<Self>) {
+        let count = lines.len();
         self.not_run(lines, cx);
-        let message = format!(
-            "The next command wasn\u{2019}t run: the panel isn\u{2019}t where \u{201c}{}\u{201d} leads.",
-            ellipsize(&escape_for_display(cd), 48)
-        );
+        let cd = ellipsize(&escape_for_display(cd), 48);
+        let message = match count {
+            1 => format!(
+                "The command wasn\u{2019}t run: the panel isn\u{2019}t where \u{201c}{cd}\u{201d} leads."
+            ),
+            n => format!(
+                "{n} commands weren\u{2019}t run: the panel isn\u{2019}t where \u{201c}{cd}\u{201d} leads."
+            ),
+        };
         self.push_notice(&message, cx);
     }
 
@@ -1289,8 +1538,11 @@ impl CommandLineState {
             self.advance(window, cx);
             return;
         }
-        if !self.value(cx).trim().is_empty() {
-            self.draft_for = Some(pending.line.clone());
+        self.draft = self.current(cx);
+        self.draft.strand(&pending.line);
+        self.recall.draft.strand(&pending.line);
+        for draft in self.edits.undos.iter_mut().chain(&mut self.edits.redos) {
+            draft.strand(&pending.line);
         }
         let lines: Vec<String> = self.waiting.drain(..).map(|w| w.line).collect();
         self.refresh_waiting(cx);
@@ -1345,12 +1597,18 @@ impl CommandLineState {
         if secret {
             self.mask_answer(window, cx);
         }
+        if self.partial.as_ref().is_some_and(|p| is_secret_prompt(p)) {
+            self.forget_waiting(cx);
+        }
         self.output_scroll.scroll_to_bottom();
     }
 
     fn apply_run_event(&mut self, event: RunEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             RunEvent::Line(text) => {
+                if is_missed_secret_prompt(&text) {
+                    self.forget_waiting(cx);
+                }
                 self.push_output_line(text.into());
                 self.refresh_partial(window, cx);
             }
@@ -1506,25 +1764,49 @@ impl CommandLineState {
 
     /// Ctrl+C in the field while a command runs: interrupt it (SIGINT to
     /// its process group, SIGKILL the second time). Returns whether a
-    /// command was running (the key was used).
+    /// command was running (the key was used). The lines waiting behind it
+    /// are given up in any case, also when it has just ended by itself: the
+    /// key was meant for what the user saw running.
     pub(crate) fn interrupt(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(control) = self.control.as_ref() else {
             return false;
         };
         let marker = match control.interrupt() {
-            Interrupt::Interrupted => "^C",
+            Interrupt::Interrupted => Some("^C"),
             // Sent, not necessarily done: the exit line says what's left.
-            Interrupt::KillSent => "^C (kill sent)",
-            Interrupt::NotRunning => return true,
+            Interrupt::KillSent => Some("^C (kill sent)"),
+            Interrupt::NotRunning => None,
         };
         self.interrupted = true;
         self.copy_hint = false;
-        self.finish_partial();
-        self.push_output_line(SharedString::new_static(marker));
+        self.give_up_waiting(cx);
+        if let Some(marker) = marker {
+            self.finish_partial();
+            self.push_output_line(SharedString::new_static(marker));
+        }
         self.output_visible = true;
         self.refresh_footer();
         cx.notify();
         true
+    }
+
+    /// Ctrl+C with no command running and no text selected: gives up what
+    /// waits, as Esc does. Returns whether there was anything.
+    pub(crate) fn interrupt_waiting(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let field = match self.answer.as_ref() {
+            Some(answer) => &answer.input,
+            None => &self.input,
+        };
+        let selected = field.clone().update(cx, |state, cx| {
+            state
+                .selected_text_range(false, window, cx)
+                .is_some_and(|sel| !sel.range.is_empty())
+        });
+        !selected && self.give_up_all(window, cx)
     }
 
     /// Ctrl+C while a command runs with text selected: copy it (as the
@@ -1593,14 +1875,10 @@ impl CommandLineState {
         if self.answer.is_some() {
             return;
         }
-        let current = self.value(cx);
-        if let Some(text) = self
-            .recall
-            .prev(&self.history, &current)
-            .map(str::to_string)
-        {
-            self.draft_for = None;
-            self.set_text(text, window, cx);
+        let current = self.current(cx);
+        if let Some(text) = self.recall.prev(&self.history, &current) {
+            let entry = Draft::from(text);
+            self.show(entry, window, cx);
             self.completion = None;
             cx.notify();
         }
@@ -1611,36 +1889,40 @@ impl CommandLineState {
         if self.answer.is_some() {
             return;
         }
-        if let Some(text) = self.recall.next(&self.history) {
-            self.draft_for = None;
-            self.set_text(text, window, cx);
+        if let Some(draft) = self.recall.next(&self.history) {
+            self.show(draft, window, cx);
             self.completion = None;
             cx.notify();
         }
     }
 
-    /// Esc: one layer at a time -- a `cd` on its way, hint, text, output pane, then focus
-    /// back to the panel.
-    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A `cd` on its way first, with the lines after it, the one being
-        // typed included.
+    /// Gives up a `cd` on its way and the lines waiting, the one being typed
+    /// included. Returns whether there were any.
+    fn give_up_all(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let pending = self.pending_cd.take();
-        if pending.is_some() || !self.waiting.is_empty() {
-            let mut lines: Vec<String> = self.waiting.drain(..).map(|w| w.line).collect();
-            let draft = self.value(cx).trim().to_string();
-            if !draft.is_empty() {
-                lines.push(draft);
-                self.set_text(String::new(), window, cx);
-            }
-            self.recall.reset();
-            self.completion = None;
-            self.refresh_waiting(cx);
-            self.not_run(lines, cx);
-            if let Some(pending) = pending {
-                let _ = self
-                    .workspace
-                    .update(cx, |ws, cx| ws.cancel_opening(pending.side, cx));
-            }
+        if pending.is_none() && self.waiting.is_empty() {
+            return false;
+        }
+        let mut lines: Vec<String> = self.waiting.drain(..).map(|w| w.line).collect();
+        let draft = self.value(cx).trim().to_string();
+        if !draft.is_empty() {
+            lines.push(draft);
+        }
+        self.clear_field(window, cx);
+        self.refresh_waiting(cx);
+        self.not_run(lines, cx);
+        if let Some(pending) = pending {
+            let _ = self
+                .workspace
+                .update(cx, |ws, cx| ws.cancel_opening(pending.side, cx));
+        }
+        true
+    }
+
+    /// Esc: one layer at a time -- a `cd` on its way with what waits for it,
+    /// hint, text, output pane, then focus back to the panel.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.give_up_all(window, cx) {
             return;
         }
         // The answer field: an ended one is discarded; typed text is
@@ -1659,8 +1941,7 @@ impl CommandLineState {
             return;
         }
         if self.answer.is_none() && !self.value(cx).is_empty() {
-            self.set_text(String::new(), window, cx);
-            self.recall.reset();
+            self.clear_field(window, cx);
             self.not_run_text = None;
             cx.notify();
             return;
@@ -1710,6 +1991,8 @@ impl CommandLineState {
         let (dir, dir_text, prefix) = split_token_path(&token, cwd, home.as_deref());
         let want_commands = is_first && !token.contains('/');
         let command_prefix = prefix.clone();
+        #[cfg(test)]
+        let gate = Path::new("complete").join(dir.strip_prefix("/").unwrap_or(&dir));
         let (tx, rx) = tokio::sync::oneshot::channel::<Vec<Candidate>>();
         self.tokio_handle.spawn_blocking(move || {
             let mut candidates: Vec<Candidate> = Vec::new();
@@ -1750,7 +2033,13 @@ impl CommandLineState {
         });
         cx.spawn_in(window, async move |this, cx| {
             let candidates = rx.await.unwrap_or_default();
+            #[cfg(test)]
+            crate::file_table::listing_gate::pass(&gate).await;
             let _ = this.update_in(cx, |this, window, cx| {
+                // Entered or changed meanwhile: this is for another line.
+                if this.answer.is_some() || this.value(cx) != line {
+                    return;
+                }
                 let (filled, matches) = complete_token(&dir_text, &prefix, &candidates);
                 if let Some(text) = filled {
                     this.set_text(format!("{head}{text}"), window, cx);
@@ -1952,6 +2241,21 @@ impl Render for CommandLineState {
                 this.capture_action(|_: &Copy, _, cx| cx.stop_propagation())
                     .capture_action(|_: &Cut, _, cx| cx.stop_propagation())
             })
+            // Before the widget's own handlers: see the module doc.
+            .capture_action(cx.listener(|this, _: &Paste, window, cx| {
+                cx.stop_propagation();
+                this.paste(window, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &Undo, window, cx| {
+                if this.undo(true, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Redo, window, cx| {
+                if this.undo(false, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
             .on_action(cx.listener(|this, _: &IndentInline, window, cx| {
                 this.complete(false, window, cx);
@@ -1967,7 +2271,10 @@ impl Render for CommandLineState {
             }))
             .on_action(cx.listener(|this, _: &InterruptCommand, window, cx| {
                 // Not running: propagate to the widget's own Copy.
-                if !this.copy_selection_during_run(window, cx) && !this.interrupt(cx) {
+                if !this.copy_selection_during_run(window, cx)
+                    && !this.interrupt(cx)
+                    && !this.interrupt_waiting(window, cx)
+                {
                     cx.propagate();
                 }
             }))
@@ -1994,7 +2301,7 @@ impl Render for CommandLineState {
                         .truncate()
                         .text_size(px(11.))
                         .bg(tokens.color.panel_bg_inactive)
-                        .text_color(tokens.color.header_fg)
+                        .text_color(tokens.color.warning_fg)
                         .child(text),
                 )
             })
@@ -2046,6 +2353,47 @@ impl Render for CommandLineState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paste_is_one_line_or_none() {
+        for one in ["ls", "ls\n", "ls\r\n", "ls\r", "\n\nls\n\n"] {
+            assert_eq!(pasted_line(one), Ok("ls"), "{one:?}");
+        }
+        for two in ["ls\npwd", "ls\r\npwd\r\n", "ls\rpwd", "\nls\npwd\n"] {
+            assert_eq!(pasted_line(two), Err(2), "{two:?}");
+        }
+        assert_eq!(pasted_line("a\n\nb"), Err(3));
+        assert_eq!(pasted_line("\r\n"), Ok(""));
+    }
+
+    #[test]
+    fn a_missed_secret_prompt_is_told_from_other_output() {
+        for line in [
+            "Password: ",
+            "[sudo] password for me:",
+            "sudo: a terminal is required to read the password; use -S",
+            "sudo: a password is required",
+        ] {
+            assert!(is_missed_secret_prompt(line), "{line:?}");
+        }
+        for line in ["password", "my token", "password.txt", "sudo: x: not found"] {
+            assert!(!is_missed_secret_prompt(line), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn undo_goes_back_and_forth_by_whole_drafts() {
+        let mut edits = Edits::default();
+        edits.push("".into(), true);
+        edits.push("l".into(), true);
+        edits.push("ls".into(), false);
+        assert_eq!(edits.step(true, "ls -a ".into()), Some("ls".into()));
+        assert_eq!(edits.step(true, "ls".into()), Some("".into()));
+        assert_eq!(edits.step(true, "".into()), None);
+        assert_eq!(edits.step(false, "".into()), Some("ls".into()));
+        assert_eq!(edits.step(false, "ls".into()), Some("ls -a ".into()));
+        assert_eq!(edits.step(false, "ls -a ".into()), None);
+    }
 
     #[test]
     fn secret_prompts_are_recognised_and_long_text_is_ellipsized() {
@@ -2221,10 +2569,10 @@ mod tests {
         );
 
         let mut r = Recall::default();
-        assert_eq!(r.prev(&small, "draft"), Some("echo two"));
-        assert_eq!(r.prev(&small, "echo two"), Some("echo one"));
+        assert_eq!(r.prev(&small, &"draft".into()), Some("echo two"));
+        assert_eq!(r.prev(&small, &"echo two".into()), Some("echo one"));
         assert_eq!(
-            r.prev(&small, "echo one"),
+            r.prev(&small, &"echo one".into()),
             Some("echo one"),
             "stays at the oldest"
         );
@@ -2232,7 +2580,10 @@ mod tests {
         assert_eq!(r.next(&small), Some("draft".into()), "the draft comes back");
         assert_eq!(r.position(), None);
         assert_eq!(r.next(&small), None);
-        assert_eq!(Recall::default().prev(&History::default(), "x"), None);
+        assert_eq!(
+            Recall::default().prev(&History::default(), &"x".into()),
+            None
+        );
     }
 
     #[test]
