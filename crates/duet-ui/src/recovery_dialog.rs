@@ -822,7 +822,7 @@ fn not_taken(why: &NotTaken) -> Result<Option<String>, String> {
         NotTaken::Unclear(path, error) => Err(format!(
             "Another operation may already be continuing this one, but its record \"{}\" can't be \
              read ({error}). Nothing was changed. If a newer Duet wrote it, resume the operation \
-             there.",
+             there. If no other Duet is in use, move that file to another folder and try again.",
             path.display()
         )),
     }
@@ -879,6 +879,7 @@ mod tests {
         let unclear = NotTaken::Unclear("/state/jobs/7.journal".into(), "new".to_string());
         let unclear = not_taken(&unclear).unwrap_err();
         assert!(unclear.contains("/state/jobs/7.journal"), "{unclear}");
+        assert!(unclear.contains("move that file"), "{unclear}");
         assert!(done.contains("Another Duet"), "{done}");
         // It can be this one.
         assert!(busy.contains("perhaps by another Duet"), "{busy}");

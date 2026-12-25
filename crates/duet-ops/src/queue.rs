@@ -645,7 +645,12 @@ fn spawn_job(
         // Opening the journal creates directories and fsyncs: blocking
         // I/O, kept off whatever thread started the job.
         let of_the_new = state_dir.clone();
-        let opened = tokio::task::spawn_blocking(move || Journal::create(id, &of_the_new))
+        // A job that goes on with another has the higher number, also if the clock
+        // was set back since: that is how a journal that cannot be read is known
+        // not to be of one (`JournalReader::look`).
+        let after = |job: JobId| JobId(id.0.max(job.0.saturating_add(1)));
+        let first = plan.goes_on_with.map_or(id, after);
+        let opened = tokio::task::spawn_blocking(move || Journal::create(first, &of_the_new))
             .await
             .map_err(|e| e.to_string())
             .and_then(|opened| opened.map_err(|e| e.to_string()));
@@ -1058,17 +1063,63 @@ mod tests {
 
     /// A journal of job 1 that ends with its first record.
     fn interrupted_in(state: &std::path::Path, plan: Plan) -> impl Fn() -> Interrupted {
-        let mut journal = Journal::open(JobId(1), state).unwrap();
+        interrupted_as(JobId(1), state, plan)
+    }
+
+    fn interrupted_as(
+        job_id: JobId,
+        state: &std::path::Path,
+        plan: Plan,
+    ) -> impl Fn() -> Interrupted {
+        let mut journal = Journal::open(job_id, state).unwrap();
         let started_at = Timestamp::from(std::time::SystemTime::now());
         let began = crate::journal::JournalRecord::JobStarted {
-            job_id: JobId(1),
+            job_id,
             started_at,
             plan,
             kind: JobKind::Copy,
         };
         journal.append(&began).unwrap();
         let state = state.to_path_buf();
-        move || Interrupted::take(JobId(1), &state).unwrap()
+        move || Interrupted::take(job_id, &state).unwrap()
+    }
+
+    /// The clock was set back since the interrupted job: the one that goes on with
+    /// it has the higher number all the same. If there is none, it does not begin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resume_has_a_higher_number_than_what_it_goes_on_with() {
+        let root = TempDir::new().unwrap();
+        let dest =
+            VPath::local(UnixPathBuf::new(root.path().join("new").to_str().unwrap()).unwrap());
+        let plan = Plan::new(
+            vec![crate::step::Step::CreateDir { dest, mode: None }],
+            PlanOptions::default(),
+        );
+        for number in [u64::MAX / 2, u64::MAX - 1, u64::MAX] {
+            let state = TempDir::new().unwrap();
+            let take = interrupted_as(JobId(number), state.path(), plan.clone());
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let queue = QueueManager::new(1, tx);
+            let at = state.path().to_path_buf();
+            let fs = Arc::new(LocalFs);
+            let (_, closed) = queue.enqueue_resumed(take(), plan.clone(), 0, fs, at, 1, None);
+            let closed = closed.await;
+            while !matches!(rx.recv().await.unwrap(), JobEvent::Finished { .. }) {}
+            let mut numbers: Vec<u64> = std::fs::read_dir(state.path().join("jobs"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .map(|path| path.file_stem().unwrap().to_str().unwrap().parse().unwrap())
+                .collect();
+            numbers.sort_unstable();
+            if number == u64::MAX {
+                closed.unwrap_err();
+                assert_eq!(numbers, [number]);
+                take();
+            } else {
+                closed.unwrap().unwrap();
+                assert_eq!(numbers, [number, number + 1]);
+            }
+        }
     }
 
     /// Without a journal the new job does not begin, says so, and the

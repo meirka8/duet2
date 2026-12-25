@@ -1329,11 +1329,18 @@ compares that.)
   only local (`nolock`).
 - **A second Duet does not say that it left a job out**: a job another Duet
   runs or resumes is not in its list, and not mentioned.
-- **One damaged journal can keep every interrupted job from being resumed or
+- **One damaged journal can keep earlier interrupted jobs from being resumed or
   discarded.** If its first record cannot be read, it can be of a job that
-  already goes on with any of them, and doing the work twice is worse. The
-  message names the file; once it is moved out of the folder with the journals,
-  the others can be resumed.
+  already goes on with any job that has a lower number (the name of a journal
+  is its job's number), and doing the work twice is worse. So a damaged journal
+  that is newer than the interrupted job still blocks it, and so does one whose
+  name is not a number; an older one does not. A job that goes on with another
+  has the higher number since this was introduced; one resumed by a development
+  build from between pull request 149 and then can have a lower one, if the
+  clock had been set back, and is then not recognised if its journal is damaged
+  too. The message names the file; if no other Duet is in use (a newer one may be
+  able to read it, and resume the job there), it can be moved out of the folder
+  with the journals, and the others can be resumed.
 
 ## FR-OPS-07 / T-5.2.5: what a resumed job leaves to the user
 

@@ -3181,6 +3181,12 @@ async fn run_step_with_retry(
                     continue;
                 }
                 Err(e) if e.kind() == ErrorKind::Space => {
+                    // Whatever the attempt could not remove itself, or did not
+                    // know was there, is not to fill the disk while the user is
+                    // asked. (Nothing of the user's has that name: an attempt
+                    // that swapped something out to it ends as `Failed`.)
+                    abandoned_partials.extend(partial_name);
+                    remove_abandoned_partials(ctx, step, &mut abandoned_partials).await;
                     // T-5.1.10: ENOSPC/EDQUOT -- pause (the same primitive
                     // a user-initiated pause uses) and retry this step
                     // indefinitely once resumed, instead of failing the
@@ -3199,7 +3205,6 @@ async fn run_step_with_retry(
                         job_id: ctx.job_id,
                         path: e.path().cloned(),
                     });
-                    abandoned_partials.extend(partial_name);
                     continue;
                 }
                 Err(e)
@@ -11977,6 +11982,7 @@ mod tests {
         fail_first_sync: Arc<std::sync::atomic::AtomicBool>,
         /// With `fail_commit`: only the answer gets lost.
         commits: bool,
+        commit_error: ErrorKind,
         /// Declines `server_side_copy`.
         buffered: bool,
         /// Flushes of folders do not return while this is set.
@@ -11999,6 +12005,7 @@ mod tests {
                 fail_first_remove: Arc::default(),
                 fail_first_sync: Arc::default(),
                 commits: false,
+                commit_error: ErrorKind::Fatal,
                 buffered: false,
                 hold: Arc::default(),
             }
@@ -12017,7 +12024,7 @@ mod tests {
 
     /// A buffered write whose commit fails after cleaning up after itself.
     /// The flag: it is published all the same.
-    struct FailingCommit(Box<dyn duet_vfs::AsyncWriteCommit>, bool);
+    struct FailingCommit(Box<dyn duet_vfs::AsyncWriteCommit>, bool, ErrorKind);
 
     impl tokio::io::AsyncWrite for FailingCommit {
         fn poll_write(
@@ -12049,10 +12056,7 @@ mod tests {
             } else {
                 self.0.abort().await?;
             }
-            Err(Box::new(VfsError::new(
-                ErrorKind::Fatal,
-                "injected commit failure",
-            )))
+            Err(Box::new(VfsError::new(self.2, "injected commit failure")))
         }
         async fn abort(self: Box<Self>) -> Result<()> {
             self.0.abort().await
@@ -12090,7 +12094,11 @@ mod tests {
         ) -> Result<Box<dyn duet_vfs::AsyncWriteCommit>> {
             let writer = LocalFs.open_write(p, o).await?;
             if self.fail_commit {
-                Ok(Box::new(FailingCommit(writer, self.commits)))
+                Ok(Box::new(FailingCommit(
+                    writer,
+                    self.commits,
+                    self.commit_error,
+                )))
             } else {
                 Ok(writer)
             }
@@ -12515,6 +12523,39 @@ mod tests {
         );
         let names = names_in(dst.path());
         assert!(names.is_empty(), "{names:?}");
+    }
+
+    /// The same on a full disk: it is gone before the user is asked for room, not
+    /// only once they answer. What the copy was to replace is as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_staged_copy_fills_the_disk_while_the_job_waits_for_room() {
+        let (src, dst, state) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let step = large_copy_step(src.path(), dst.path());
+        std::fs::write(dst.path().join("big.bin"), b"old").unwrap();
+        let mut fs = FaultFs::new(dst.path());
+        fs.fail_commit = true;
+        fs.commits = true;
+        fs.commit_error = ErrorKind::Space;
+        let (mut ctx, _) =
+            step_context(Arc::new(fs), state.path(), ConflictPolicy::Overwrite, true);
+        let (events, mut seen) = mpsc::unbounded_channel();
+        ctx.events = events;
+        let control = ctx.control.clone();
+        let run =
+            tokio::spawn(async move { run_step_with_retry(&ctx, 0, &step, None, None).await });
+        while !matches!(
+            seen.recv().await.expect("it ended"),
+            JobEvent::QueuePausedForSpace { .. }
+        ) {}
+        assert_eq!(names_in(dst.path()), ["big.bin"]);
+        control.cancel();
+        let run = run.await.unwrap();
+        assert!(matches!(run, StepRun::Cancelled), "{run:?}");
+        assert_eq!(std::fs::read(dst.path().join("big.bin")).unwrap(), b"old");
     }
 
     /// The buffered path's commit fails: same.

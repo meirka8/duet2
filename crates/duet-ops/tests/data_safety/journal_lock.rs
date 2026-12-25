@@ -7,15 +7,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use duet_ops::{
-    Interrupted, JobId, JobKind, JobOutcome, Journal, JournalReader, JournalRecord, NotTaken,
-    QueueManager, Step,
+    Interrupted, JobEvent, JobId, JobKind, JobOutcome, Journal, JournalReader, JournalRecord,
+    NotTaken, QueueManager, Step,
 };
 use duet_types::{ErrorKind, Timestamp};
 
 use crate::drives::{in_a_process_of_its_own, killed_in_a_process_of_its_own, told};
 use crate::harness::{
-    Backend, Child, ChildSpec, JOB, RESUME_JOB, World, block_on, crash_at, pattern, resume,
-    run_to_end, vp, write_file,
+    Backend, Child, ChildSpec, FAILPOINT_ENV, JOB, RESUME_JOB, World, block_on, crash_at, pattern,
+    resume, run_to_end, vp, write_file,
 };
 use crate::scenarios;
 
@@ -212,17 +212,7 @@ fn a_job_another_one_went_on_with_is_not_taken() {
 #[test]
 fn a_job_is_gone_on_with_once_when_its_resume_is_killed() {
     if let Some(state) = told() {
-        let state = Path::new(&state);
-        let taken = Interrupted::take(JobId(JOB), state).unwrap();
-        let fs = Backend::Local.fs();
-        block_on(async {
-            let resume = taken.prepare_resume(&*fs).await.unwrap();
-            let (events, _seen) = tokio::sync::mpsc::unbounded_channel();
-            let queue = QueueManager::new(1, events);
-            let state = state.to_path_buf();
-            let (_, closed) = queue.enqueue_resumed(taken, resume.plan, 0, fs, state, 2, None);
-            let _ = closed.await;
-        });
+        goes_on(Path::new(&state));
         unreachable!("killed before");
     }
     let name = "journal_lock::a_job_is_gone_on_with_once_when_its_resume_is_killed";
@@ -254,6 +244,94 @@ fn a_job_is_gone_on_with_once_when_its_resume_is_killed() {
         assert!(resumed.errors.is_empty(), "{point}: {resumed:?}");
         let again = Interrupted::take(JobId(JOB), &world.state);
         assert!(matches!(again, Err(NotTaken::Closed)), "{point}: {again:?}");
+    }
+}
+
+/// The product's resume of [`JOB`], through the queue, until the later job ends.
+fn goes_on(state: &Path) {
+    let taken = Interrupted::take(JobId(JOB), state).unwrap();
+    let fs = Backend::Local.fs();
+    block_on(async {
+        let resume = taken.prepare_resume(&*fs).await.unwrap();
+        let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let queue = QueueManager::new(1, events);
+        let state = state.to_path_buf();
+        let (_, closed) = queue.enqueue_resumed(taken, resume.plan, 0, fs, state, 2, None);
+        closed.await.unwrap().unwrap();
+        while let Some(event) = seen.recv().await {
+            if let JobEvent::Finished { report, .. } = event {
+                assert!(report.errors.is_empty(), "{report:?}");
+                return;
+            }
+        }
+        panic!("it never ended");
+    });
+}
+
+/// The same, but it only stands still there: nobody else gets either of the two
+/// jobs, however long that takes. Then it goes on, or is killed after all.
+#[test]
+fn a_resume_that_stands_still_keeps_both_jobs() {
+    if let Some(state) = told() {
+        return goes_on(Path::new(&state));
+    }
+    let name = "journal_lock::a_resume_that_stands_still_keeps_both_jobs";
+    for is_killed in [false, true] {
+        let world = World::new();
+        let spec = copy_of_a_tree(&world);
+        crash_at(&world, &spec, "step.after_effect@2");
+        let hold = world.state.join("hold");
+        std::fs::create_dir(&hold).unwrap();
+        let mut other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env("DUET_DRIVES_ALONE", &world.state)
+            .env(FAILPOINT_ENV, "journal.job_started.after_fsync")
+            .env("DUET_FAILPOINT_HOLD", &hold)
+            .spawn()
+            .unwrap();
+        let began = Instant::now();
+        while !hold.join("reached").exists() {
+            assert!(began.elapsed() < Duration::from_secs(60), "never got there");
+            assert!(other.try_wait().unwrap().is_none(), "it has ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let scanned = JournalReader::scan_each(&world.state).unwrap();
+        let taken = Interrupted::take(JobId(JOB), &world.state).map(drop);
+        let later = scanned.running.iter().find_map(|path| {
+            let number = path.file_stem()?.to_str()?.parse().ok()?;
+            (number != JOB).then_some(number)
+        });
+        let of_later = later.map(|job| Interrupted::take(JobId(job), &world.state).map(drop));
+        if is_killed {
+            other.kill().unwrap();
+        } else {
+            std::fs::write(hold.join("release"), b"").unwrap();
+        }
+        let ended = other.wait().unwrap();
+        assert_eq!(ended.success(), !is_killed, "{ended}");
+        assert_eq!(scanned.running.len(), 2, "{scanned:?}");
+        assert!(scanned.reports.is_empty(), "{scanned:?}");
+        assert!(matches!(taken, Err(NotTaken::InUse)), "{taken:?}");
+        let of_later = of_later.unwrap();
+        assert!(matches!(of_later, Err(NotTaken::InUse)), "{of_later:?}");
+
+        let taken = Interrupted::take(JobId(JOB), &world.state);
+        assert!(matches!(taken, Err(NotTaken::Closed)), "{taken:?}");
+        let reports = JournalReader::scan(&world.state).unwrap();
+        let mut offered = reports.into_iter().filter(|r| r.needs_attention());
+        let offered = (offered.next(), offered.next());
+        if is_killed {
+            let (Some(report), None) = offered else {
+                panic!("{offered:?}");
+            };
+            assert_eq!(Some(report.job_id.0), later);
+            let resumed = resume(&world, Backend::Local, &report);
+            let resumed = resumed.report.expect("work was left");
+            assert!(resumed.errors.is_empty(), "{resumed:?}");
+        } else {
+            assert!(matches!(offered, (None, None)), "{offered:?}");
+        }
     }
 }
 
@@ -298,8 +376,28 @@ fn a_job_is_not_taken_if_a_journal_that_cannot_be_read_can_go_on_with_it() {
         assert_eq!(*path, later);
         assert!(is_offered());
     }
+    // So can one whose name is no number.
+    let unnamed = world.state.join("jobs/copy of 0.journal");
+    std::fs::rename(&later, &unnamed).unwrap();
+    let taken = take();
+    assert!(
+        matches!(&taken, Err(NotTaken::Unclear(path, _)) if *path == unnamed),
+        "{taken:?}"
+    );
     let after = std::fs::read(journal_of(&world.state, JOB)).unwrap();
     assert_eq!(after, before, "nothing was touched");
+    // An earlier job does not go on with a later one, but hides no later one either.
+    let earlier = journal_of(&world.state, JOB - 1);
+    std::fs::rename(&unnamed, &earlier).unwrap();
+    assert!(is_offered());
+    drop(take().unwrap());
+    std::fs::write(&later, "{\"FromTheFuture\":{}}\n").unwrap();
+    let taken = take();
+    assert!(
+        matches!(&taken, Err(NotTaken::Unclear(path, _)) if *path == later),
+        "{taken:?}"
+    );
+    std::fs::remove_file(&earlier).unwrap();
 
     // One of another job, and one that was cut off before it could do anything.
     for harmless in [with((JOB + 7).into()), with(serde_json::Value::Null)] {

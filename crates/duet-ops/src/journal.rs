@@ -377,28 +377,41 @@ impl Of {
         let Some(first) = lines.next() else {
             return Of::New;
         };
-        let Ok(first) = serde_json::from_slice::<serde_json::Value>(first) else {
-            // Torn: it did nothing yet, unless something follows.
-            let is_torn = |line| matches!(Line::parse(line), Line::Torn);
-            return if lines.all(is_torn) {
-                Of::New
-            } else {
-                Of::Unknown
+        // (Text first: what is skipped is not looked at for that.)
+        let started = std::str::from_utf8(first).map(serde_json::from_str::<FirstRecord>);
+        if let Ok(Ok(FirstRecord { started })) = started {
+            return match started.plan.goes_on_with {
+                // (From before the field, too.)
+                None => Of::New,
+                Some(job) => serde_json::from_value(job).map_or(Of::Unknown, Of::Later),
             };
-        };
-        let Some(plan) = first
-            .get("JobStarted")
-            .and_then(|started| started.get("plan"))
-            .and_then(serde_json::Value::as_object)
-        else {
-            return Of::Unknown;
-        };
-        match plan.get("goes_on_with") {
-            // (From before the field, too.)
-            None | Some(serde_json::Value::Null) => Of::New,
-            Some(job) => serde_json::from_value(job.clone()).map_or(Of::Unknown, Of::Later),
+        }
+        // Torn: it did nothing yet, unless something follows.
+        let is_torn = |line| matches!(Line::parse(line), Line::Torn);
+        if is_torn(first) && lines.all(is_torn) {
+            Of::New
+        } else {
+            Of::Unknown
         }
     }
+}
+
+/// What [`Of::read`] asks for of a [`JournalRecord::JobStarted`]: its plan can
+/// have a hundred thousand steps, which are skipped, not kept.
+#[derive(Deserialize)]
+struct FirstRecord {
+    #[serde(rename = "JobStarted")]
+    started: Started,
+}
+
+#[derive(Deserialize)]
+struct Started {
+    plan: StartedPlan,
+}
+
+#[derive(Deserialize)]
+struct StartedPlan {
+    goes_on_with: Option<serde_json::Value>,
 }
 
 /// A journal someone else has open.
@@ -547,7 +560,8 @@ impl Journal {
 
     /// Makes the journal of a new job. One of that number that is there already
     /// is another job's, and is not touched: the new one gets the next number
-    /// that is free ([`Journal::job_id`]), and records it.
+    /// that is free ([`Journal::job_id`]), and records it. Never a lower one:
+    /// [`JournalReader::look`] relies on that.
     ///
     /// # Errors
     /// As for [`Journal::open`].
@@ -556,18 +570,28 @@ impl Journal {
         std::fs::create_dir_all(&dir).map_err(io_error)?;
         crate::drives::journals_are_in(state_dir);
         let mut number = job_id.0;
-        let (path, file) = loop {
+        let journal = loop {
             let path = dir.join(format!("{number}.journal"));
             let mut options = std::fs::OpenOptions::new();
             match options.read(true).append(true).create_new(true).open(&path) {
-                Ok(file) => break (path, file),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
+                Ok(file) => {
+                    #[cfg(test)]
+                    tests::looked_at(&path);
+                    let journal = Journal::on(JobId(number), path, file);
+                    // At once: whoever opens it in between has it for a moment.
+                    journal.wait_for_turn()?;
+                    if journal.file.metadata().map_err(io_error)?.len() == 0 {
+                        break journal;
+                    }
+                    // Somebody wrote into it: it is not this job's alone.
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(io_error(e)),
             }
+            number = number.checked_add(1).ok_or_else(|| {
+                VfsError::new(ErrorKind::Fatal, "there is no number left for a new job")
+            })?;
         };
-        let journal = Journal::on(JobId(number), path, file);
-        // At once: whoever opens it in between has it for a moment.
-        journal.wait_for_turn()?;
         // As in `open`.
         let dir_handle = std::fs::File::open(&dir).map_err(io_error)?;
         dir_handle.sync_all().map_err(io_error)?;
@@ -892,10 +916,11 @@ impl Interrupted {
         let journal = Arc::clone(&self.journal);
         Box::new(move |mount| {
             let record = JournalRecord::DriveFailed { mount };
+            let journal = Arc::clone(&journal);
             // If it can't be written, the next failure is told again; and the
             // job that goes on cannot begin without a journal either.
-            let told = journal.lock().unwrap().note(&[record]).is_ok();
-            Box::pin(std::future::ready(told))
+            let note = move || journal.lock().unwrap().note(&[record]).is_ok();
+            Box::pin(async move { tokio::task::spawn_blocking(note).await.unwrap_or(false) })
         })
     }
 }
@@ -956,7 +981,9 @@ impl JournalReader {
     }
 
     /// `mine`: held by who asks. Also one of the journals of which it cannot be
-    /// told whether their job goes on with another one, if there are any.
+    /// told whether their job goes on with that of `mine`, if there are any. (Not
+    /// one with a lower number: a job that goes on with another has a higher one,
+    /// `queue::spawn_job`.)
     fn look(
         state_dir: &Path,
         mine: Option<&Journal>,
@@ -981,23 +1008,32 @@ impl JournalReader {
             if path.extension().and_then(|e| e.to_str()) != Some("journal") {
                 continue;
             }
+            let number = path
+                .file_stem()
+                .and_then(|name| name.to_str()?.parse().ok());
+            let can_go_on = match (mine, number) {
+                (Some(mine), Some(number)) => mine.job_id < JobId(number),
+                _ => true,
+            };
+            let mine = mine.filter(|mine| mine.path == path);
             match entry.file_type() {
                 Ok(kind) if !kind.is_file() => continue,
                 Ok(_) => {}
                 Err(e) => {
                     let e = io_error(e);
-                    unclear = Some((path.clone(), e.to_string()));
+                    if can_go_on {
+                        unclear = Some((path.clone(), e.to_string()));
+                    }
                     scanned.unreadable.push((path, e));
                     continue;
                 }
             }
-            let mine = mine.filter(|mine| mine.path == path);
             // Asked on both sides of the reading: it can begin or end meanwhile.
             let runs =
                 || mine.is_none() && std::fs::File::open(&path).is_ok_and(|f| lock::is_held(&f));
             let mut running = runs();
             #[cfg(test)]
-            tests::ASKED.with_borrow_mut(|asked| asked.as_mut().map(|asked| asked(&path)));
+            tests::looked_at(&path);
             // (Bytes: what a power cut leaves at the end need not be UTF-8.)
             let contents = match mine {
                 Some(mine) => mine.contents(),
@@ -1010,7 +1046,7 @@ impl JournalReader {
                 .and_then(|contents| Self::replay(&path, &contents));
             match (of, &read) {
                 (Of::Later(job), _) => taken_over.push(job),
-                (Of::Unknown, Err(e)) => unclear = Some((path.clone(), e.to_string())),
+                (Of::Unknown, Err(e)) if can_go_on => unclear = Some((path.clone(), e.to_string())),
                 _ => {}
             }
             match read {
@@ -1214,10 +1250,15 @@ mod tests {
     type Asked = Box<dyn FnMut(&Path)>;
 
     thread_local! {
-        /// Called with each journal that the look has asked whether it is held,
-        /// before it is read.
-        pub(super) static ASKED: std::cell::RefCell<Option<Asked>> =
+        /// See [`looked_at`].
+        static ASKED: std::cell::RefCell<Option<Asked>> =
             const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called with each journal that the look has asked whether it is held, before
+    /// it is read, and with each new one, before it is locked.
+    pub(super) fn looked_at(path: &Path) {
+        ASKED.with_borrow_mut(|asked| asked.as_mut().map(|asked| asked(path)));
     }
 
     fn test_vpath(n: u32) -> VPath {
@@ -1988,6 +2029,11 @@ mod tests {
             (started(""), Of::New),
             (started("\"goes_on_with\":null"), Of::New),
             (started("\"goes_on_with\":[7]"), Of::Unknown),
+            (
+                "{\"JobStarted\":{\"plan\":\"7\",\"new\":1}}".to_string(),
+                Of::Unknown,
+            ),
+            ("{\"JobStarted\":{\"plan\":7,\"ne".to_string(), Of::New),
             // Cut off while it was written: it did nothing yet.
             (later[..later.len() - 9].to_string(), Of::New),
             (format!("{}\n{later}", &later[..20]), Of::Unknown),
@@ -1999,6 +2045,11 @@ mod tests {
         ] {
             assert_eq!(Of::read(contents.as_bytes()), expected, "{contents}");
         }
+        // What a power cut leaves in the middle need not be text.
+        let mut mixed = later.into_bytes();
+        let at = mixed.iter().position(|byte| *byte == b'k').unwrap();
+        mixed[at] = 0xff;
+        assert_eq!(Of::read(&mixed), Of::New);
         let mut plan = Plan::new(Vec::new(), PlanOptions::default());
         plan.goes_on_with = Some(JobId(3));
         let record = JournalRecord::JobStarted {
@@ -2097,7 +2148,12 @@ mod tests {
             ids: vec![dev],
             boot: "another".to_string(),
         };
-        assert!(tell(mount(1)).await);
+        // The journal is written elsewhere than where the job runs.
+        let held = taken.journal.lock().unwrap();
+        let mut told = tell(mount(1));
+        assert!(futures_util::FutureExt::now_or_never(&mut told).is_none());
+        drop(held);
+        assert!(told.await);
         assert!(matches!(
             Interrupted::take(JobId(1), dir.path()),
             Err(NotTaken::InUse)
@@ -2126,6 +2182,36 @@ mod tests {
             std::fs::write(text(got), format!("{got}")).unwrap();
         }
         assert_eq!(std::fs::read(text(5)).unwrap(), b"5");
+    }
+
+    #[test]
+    fn after_the_last_number_there_is_none_for_a_new_journal() {
+        let dir = TempDir::new().unwrap();
+        let last = Journal::create(JobId(u64::MAX), dir.path()).unwrap();
+        assert_eq!(last.job_id(), JobId(u64::MAX));
+        Journal::create(JobId(u64::MAX), dir.path()).unwrap_err();
+    }
+
+    /// Nor into one that somebody has written into since it was made.
+    #[test]
+    fn a_new_journal_that_is_not_empty_any_more_is_left() {
+        let dir = TempDir::new().unwrap();
+        ASKED.set(Some(Box::new(|path| {
+            if path.ends_with("5.journal") {
+                std::fs::write(path, b"{\"half a rec").unwrap();
+            }
+        })));
+        let journal = Journal::create(JobId(5), dir.path());
+        ASKED.set(None);
+        let mut journal = journal.unwrap();
+        assert_eq!(journal.job_id(), JobId(6));
+        journal.append(&started(6)).unwrap();
+        drop(journal);
+        let reports = JournalReader::scan(dir.path()).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].job_id, JobId(6));
+        let other = std::fs::read(dir.path().join("jobs/5.journal")).unwrap();
+        assert_eq!(other, b"{\"half a rec");
     }
 
     /// One journal nobody can read hides none of the others; and it is not
