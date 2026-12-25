@@ -43,7 +43,7 @@ use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
-use super::codec::{self, Codec, Decode, SeekShared, Source};
+use super::codec::{self, Codec, Decode, SeekShared, Source, Windowed};
 use super::header::Chunk;
 use crate::io::seek_target;
 use crate::solid::BEHIND;
@@ -78,7 +78,11 @@ impl Positioned {
             .index()
             .ok_or_else(|| io::Error::other("the archive's seek index is not built yet"))?;
         let cp = index.checkpoint_for(target);
-        let source: Box<dyn Source> = Box::new(SyncSource::open(handle, src)?);
+        let whole = SyncSource::open(handle, src)?;
+        let source: Box<dyn Source> = match shared.window() {
+            Some(w) => Box::new(Windowed::new(whole, w)?),
+            None => Box::new(whole),
+        };
         let dec = codec::reader(index, cp, source, budget)?;
         shared.count_opened();
         Ok(Positioned {
@@ -209,6 +213,8 @@ impl Pool {
             let best = idle
                 .iter()
                 .enumerate()
+                // A mount may have several streams (`.deb`).
+                .filter(|(_, d)| Arc::ptr_eq(&d.shared, &ctx.shared))
                 .filter(|(_, d)| worth_continuing(&ctx.shared, d, target))
                 .max_by_key(|(_, d)| d.pos)
                 .map(|(i, _)| i);
@@ -528,11 +534,12 @@ impl Job {
         }
         // Only a member read again -- after a backward seek, or by a later
         // stream -- is spilled: a forward read of everything spills nothing.
-        let again = self.ctx.spills.note_read(self.base);
+        let key = self.ctx.shared.member_key(self.base);
+        let again = self.ctx.spills.note_read(key);
         if !(again || self.backward) {
             return Slot::None;
         }
-        match self.ctx.spills.get_or_create(self.base, self.size) {
+        match self.ctx.spills.get_or_create(key, self.size) {
             Some(s) => Slot::Some(s),
             None => Slot::None,
         }

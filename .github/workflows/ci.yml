@@ -68,6 +68,11 @@ jobs:
       # DUET_REQUIRE_RAR_TOOLS below turns into a failure. Tests only.
       - name: Install unpacking programs to compare with
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends unrar libarchive-tools 7zip
+      # T-6.1.6: images made by these are compared with what Duet reads;
+      # without them the tests skip, which DUET_REQUIRE_IMAGE_TOOLS below
+      # turns into a failure. (dpkg-deb is there.) Tests only.
+      - name: Install programs that make disc images
+        run: sudo apt-get install -y --no-install-recommends genisoimage xorriso
       # The data-safety suite's ENOSPC cases (T-10.2.1) fill a size-limited
       # tmpfs mounted in a private user+mount namespace. Ubuntu 24.04
       # restricts unprivileged user namespaces through AppArmor; lift that
@@ -83,6 +88,7 @@ jobs:
         env:
           DUET_REQUIRE_XATTRS: "1"
           DUET_REQUIRE_RAR_TOOLS: "1"
+          DUET_REQUIRE_IMAGE_TOOLS: "1"
       # The unpacking programs run in a sandbox whose list of system calls
       # was made with other versions than these. When a comparison fails,
       # show which calls they were refused. (Only watched, not let out.)

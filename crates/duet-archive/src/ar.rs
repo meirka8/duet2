@@ -50,7 +50,7 @@ pub struct ArLocator {
     pub offset: u64,
 }
 
-fn corrupt(offset: u64, what: impl std::fmt::Display) -> Box<VfsError> {
+pub(crate) fn corrupt(offset: u64, what: impl std::fmt::Display) -> Box<VfsError> {
     Box::new(VfsError::new(
         ErrorKind::Fatal,
         format!("corrupt archive at byte {offset}: {what}"),
@@ -63,7 +63,7 @@ fn io_err(e: std::io::Error) -> Box<VfsError> {
 
 /// A decimal (or octal) header field: digits, then only spaces. Empty is
 /// `None`.
-fn field(raw: &[u8], radix: u32, offset: u64, name: &str) -> Result<Option<u64>> {
+pub(crate) fn field(raw: &[u8], radix: u32, offset: u64, name: &str) -> Result<Option<u64>> {
     let text =
         std::str::from_utf8(raw).map_err(|_| corrupt(offset, format!("bad {name} field")))?;
     let digits = text.trim_end_matches(' ');
@@ -281,7 +281,7 @@ fn is_bsd_symtab(name: &[u8]) -> bool {
 
 /// The next header's offset: data is padded to an even offset (a missing
 /// final pad byte is tolerated).
-fn next(data_end: u64, size: u64) -> u64 {
+pub(crate) fn next(data_end: u64, size: u64) -> u64 {
     if !data_end.is_multiple_of(2) && data_end < size {
         data_end + 1
     } else {

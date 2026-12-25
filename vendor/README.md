@@ -9,7 +9,7 @@ packages from here instead of the registry.
 
 | Directory | Upstream | Patch |
 |---|---|---|
-| `gpui/` | `gpui 0.2.2` (crates.io) | `src/platform/blade/blade_renderer.rs`: `BladeRenderer::draw` recreates the swapchain and re-acquires when the acquired frame is out of date |
+| `gpui/` | `gpui 0.2.2` (crates.io) | `src/platform/blade/blade_renderer.rs`: `BladeRenderer::draw` recreates the swapchain and re-acquires when the acquired frame is out of date; plus the two patches described at the end of this file |
 | `blade-graphics/` | `blade-graphics 0.7.1` (crates.io) | `src/vulkan/mod.rs`: `Frame::is_out_of_date()` accessor (the field it reads is private upstream) |
 
 Everything not needed to *build* was dropped from the copies (gpui's
@@ -61,6 +61,9 @@ frame from `acquire_frame`.
    directory here and its `[patch.crates-io]` line; if not, copy the new
    source over the directory, re-apply the `DUET PATCH` hunks, and trim the
    same non-build files.
+   `gpui/` can only go when the two patches at the end of this file are
+   upstream or no longer needed as well; until then drop just the
+   `blade_renderer.rs` hunk.
 3. Rebuild, then run the verification recipe below against the real
    compositor before signing the bump off.
 
@@ -128,3 +131,35 @@ X11 is untouched (`x11-clipboard` serves one target); see
 `documentation/known_issues.md`. Grep for `DUET PATCH (T-5.3.3)` when
 upgrading gpui; upstream tracking issue: none filed yet.
 
+## Patch: no client borrow while calling into the app (`DUET PATCH (appearance re-entrancy)` hunks)
+
+A change of the desktop's light/dark setting could end Duet with "RefCell
+already borrowed". Both Linux backends handled
+`XDPEvent::WindowAppearance` with their client state mutably borrowed and
+called `window.set_appearance` from there. That runs the app's appearance
+observers; when it also draws, the draw sets the pointer shape
+(`set_cursor_style`) if the pointer is over the window, and that borrows
+the client a second time.
+
+- `platform/linux/wayland/client.rs`, `platform/linux/x11/client.rs`:
+  store the new appearance, collect the windows, release the client, then
+  call `set_appearance` on each.
+- `platform/linux/x11/client.rs`, `WM_DELETE_WINDOW`: the client is
+  released before `should_close` and `close`, which run app code too.
+
+Whether the draw happens inside the callback depends on the build. gpui's
+`flush_effects` draws at once only with its `test-support` feature;
+otherwise the draw comes with the next frame, where nothing is borrowed.
+The dev-dependencies of `duet-ui` and `duet-widgets` turn that feature on,
+so the `target/debug/duet` that `cargo nextest run --workspace` leaves behind has
+it, and one from `cargo build` or `cargo build --release` has not. Such a
+binary logs `GPUI was compiled in test mode` at startup. The hunks are
+needed in both: an observer that asks the platform for anything would hit
+the same borrow in a normal build.
+
+To verify on a bump: build with `cargo build -p duet -p duet-ui --bins
+--tests`, check for the "test mode" log line, keep the pointer over the
+window and switch the desktop between light and dark a few times. Without
+the hunks the process ends within a few switches; a normal build proves
+nothing here. Grep for `DUET PATCH (appearance re-entrancy)` to find them.
+Not filed upstream yet.

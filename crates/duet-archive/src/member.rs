@@ -121,6 +121,8 @@ pub enum RejectReason {
     /// A file, link or device whose name ends in `/`, which only a
     /// directory's does.
     NamedAsDirectory,
+    /// Something only one format has, put in words that follow "left out: ".
+    Other(&'static str),
 }
 
 impl fmt::Display for RejectReason {
@@ -160,6 +162,7 @@ impl fmt::Display for RejectReason {
             RejectReason::NamedAsDirectory => {
                 f.write_str("its name is a directory\u{2019}s, and it is not one")
             }
+            RejectReason::Other(what) => f.write_str(what),
         }
     }
 }
@@ -248,6 +251,12 @@ impl MemberPath {
             components,
             dir_hint: name.ends_with('/'),
         })
+    }
+
+    /// This path within `folder`, a plain name.
+    pub(crate) fn below(mut self, folder: &str) -> MemberPath {
+        self.components.insert(0, folder.into());
+        self
     }
 
     /// The components, root first.
