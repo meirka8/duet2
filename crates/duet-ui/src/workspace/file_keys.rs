@@ -57,8 +57,7 @@ impl ShownThen {
         cx: &App,
     ) -> (Option<String>, std::collections::HashSet<String>) {
         let table = table.read(cx);
-        let names = table.file_targets(cx).names();
-        (table.cursor_entry_name(cx), names.into_iter().collect())
+        (table.cursor_key(cx), table.file_targets(cx).keys())
     }
 
     /// Whether the user is still where they pressed the key. If not, a

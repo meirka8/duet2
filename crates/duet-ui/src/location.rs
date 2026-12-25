@@ -106,7 +106,7 @@ impl PanelLocation {
     /// holds the archive. `None` at `/`.
     pub(crate) fn up(&self) -> Option<(PanelLocation, Option<String>)> {
         if let Some(parent) = self.parent() {
-            return Some((parent, self.file_name().map(Cow::into_owned)));
+            return Some((parent, self.entry_key()));
         }
         let PanelLocation::Virtual(at) = self else {
             return None;
@@ -158,6 +158,41 @@ impl PanelLocation {
             PanelLocation::Local(dir) => dir.file_name().map(|name| name.to_string_lossy()),
             PanelLocation::Virtual(at) => at.inner().file_name().map(Cow::Borrowed),
         }
+    }
+
+    /// What the listing one level up finds it by ([`crate::entry_key`]).
+    pub(crate) fn entry_key(&self) -> Option<String> {
+        match self {
+            PanelLocation::Local(dir) => dir.file_name().map(crate::entry_key::os_key),
+            PanelLocation::Virtual(_) => self.file_name().map(Cow::into_owned),
+        }
+    }
+
+    /// Whether the location is a folder on disk whose path is not valid
+    /// UTF-8: its text is not its path, and may be another folder's.
+    pub(crate) fn is_lossy(&self) -> bool {
+        self.local_dir().is_some_and(|dir| dir.to_str().is_none())
+    }
+
+    /// `path`, typed or changed by the user where [`Self::path_text`] was
+    /// shown to them: as far as it names this folder or one above it, it is
+    /// about that one and not a look-alike.
+    pub(crate) fn as_meant(&self, path: PathBuf) -> PathBuf {
+        let Some(dir) = self.local_dir().filter(|_| self.is_lossy()) else {
+            return path;
+        };
+        let mut meant = PathBuf::new();
+        let mut rest = path.components().peekable();
+        for here in dir.components() {
+            let shown = here.as_os_str().to_string_lossy();
+            let same = rest.next_if(|typed| typed.as_os_str().to_string_lossy() == shown);
+            if same.is_none() {
+                break;
+            }
+            meant.push(here);
+        }
+        meant.extend(rest);
+        meant
     }
 
     /// The location as text to copy or edit: `/home/u/a.zip/docs` inside
@@ -943,6 +978,26 @@ mod tests {
         assert_eq!(
             at("sftp://host/srv").session_place(Some("x".into())),
             ("/".into(), None)
+        );
+    }
+
+    #[test]
+    fn a_path_typed_over_a_shown_one_is_about_that_folder() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = PathBuf::from("/t")
+            .join(OsStr::from_bytes(b"x\xffy"))
+            .join("in");
+        let here = PanelLocation::Local(dir.clone());
+        let meant = |typed: &str| here.as_meant(PathBuf::from(typed));
+        assert_eq!(meant(&here.path_text()), dir);
+        assert_eq!(meant("/t/x\u{FFFD}y/other"), dir.with_file_name("other"));
+        assert_eq!(meant("/t/x\u{FFFD}y"), dir.parent().unwrap());
+        assert_eq!(meant("/elsewhere/in"), Path::new("/elsewhere/in"));
+        let real = PathBuf::from("/t/x\u{FFFD}y");
+        assert_eq!(
+            PanelLocation::Local(real.clone()).as_meant(real.clone()),
+            real
         );
     }
 }

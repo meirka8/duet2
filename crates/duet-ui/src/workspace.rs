@@ -2486,7 +2486,11 @@ impl Workspace {
             "cmdline.insert_current_path" => {
                 let (side, _, _) = self.command_line_context(cx);
                 if let Some(dir) = self.require_local(side, LocalAction::InsertName, window, cx) {
-                    let quoted = crate::command_line::shell_quote(&dir.to_string_lossy());
+                    let Some(dir) = dir.to_str() else {
+                        window.push_notification(toast::warning(NOT_UTF8), cx);
+                        return;
+                    };
+                    let quoted = crate::command_line::shell_quote(dir);
                     self.command_line
                         .update(cx, |cl, cx| cl.append_token(&quoted, window, cx));
                 }
@@ -2955,6 +2959,10 @@ impl Workspace {
             return;
         }
         let paths = table.read(cx).clipboard_locations(cx);
+        if !names_only && paths.iter().any(PanelLocation::is_lossy) {
+            window.push_notification(toast::warning(NOT_UTF8), cx);
+            return;
+        }
         if paths.is_empty() {
             Self::notice_nothing_to_act_on(&table, "Nothing to copy.", window, cx);
             return;
@@ -3764,6 +3772,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let location = self.panel_location(target, cx).clone();
+        if location.is_lossy() {
+            // Its text would lead to another folder.
+            window.push_notification(toast::warning(NOT_UTF8), cx);
+            return;
+        }
         let (dir, shown) = (location.path_text(), location.display_text());
 
         if self.hotlist_entries.iter().any(|e| e.path == dir) {
@@ -5480,10 +5493,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.dismiss_search_dialog(memory);
-        let (Some(folder), Some(name)) = (found.parent(), found.file_name()) else {
+        let (Some(folder), Some(name)) = (found.parent(), found.entry_key()) else {
             return;
         };
-        let name = name.into_owned();
         self.search_target_panel().update(cx, |panel, cx| {
             panel.go_to_found(folder, name, window, cx);
         });
@@ -6403,7 +6415,11 @@ impl Workspace {
         // The name alone would be another file where the line runs.
         let full_path = full_path || elsewhere;
         let text = if full_path {
-            dir.join(&name).to_string_lossy().into_owned()
+            let Some(path) = dir.join(&name).to_str().map(str::to_string) else {
+                window.push_notification(toast::warning(NOT_UTF8), cx);
+                return;
+            };
+            path
         } else {
             name
         };
@@ -7517,7 +7533,7 @@ fn update_after<T: 'static>(
 
 /// The entries acted on cannot be named to the file operations.
 const NOT_UTF8: &str = "Duet can\u{2019}t use this name: it, or its folder\u{2019}s path, \
-                        isn\u{2019}t valid UTF-8. Rename it first.";
+                        isn\u{2019}t valid UTF-8. Rename it in a terminal first.";
 
 /// Says that the palette's `title` has no implementation yet.
 fn notify_unwired(title: &str, window: &mut Window, cx: &mut App) {
@@ -8460,6 +8476,7 @@ mod tests {
     mod fast_keys;
     mod focus_after_clicks;
     mod line_breaks;
+    mod look_alikes;
     mod path_bar_leaves;
     mod stale_rows;
 
