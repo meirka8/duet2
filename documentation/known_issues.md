@@ -2221,19 +2221,49 @@ listings add at planning; forward `confined` through the test wrappers.
   (name, method, encryption flag, CRC, compressed size) is listed but
   fails to open.
 
-## T-6.1.6: what the disc image and Debian package backends do not do
+## T-6.1.6: what the disc image, package and cabinet backends do not do
 
-**Found during:** T-6.1.6, first half (branch `feature/phase-6-containers`,
-2026-12-25, Phase 6 plan B9). rpm and cab are the second half.
+**Found during:** T-6.1.6 (branches `feature/phase-6-containers` and
+`feature/phase-6-rpm-cab`, 2026-12-25, Phase 6 plan B9).
 
-- **Opening a large `.deb` takes as long as unpacking it once.** The files
-  are in a compressed tar, which has no table of contents. A package with an
-  uncompressed one (`dpkg-deb -Znone`) is listed without being read whole.
+- **Opening a large `.deb` or `.rpm` takes as long as unpacking it once.**
+  The files are in a compressed tar or cpio stream, which has no table of
+  contents. Measured (release build, a `.deb` of 38 000 files, 925 MB
+  unpacked): 9 to 12 s in xz, just under 2 s in zstd. Nothing shows how far
+  it is. A package with an uncompressed tar (`dpkg-deb -Znone`) is listed
+  without being read whole.
 - **A `.deb` whose `data.tar` or `control.tar` is compressed with `.lzma`**
   (dpkg wrote these until about 2011) does not open: it is said to have no
   `data.tar`.
 - **Links in `data/` lead where they would on an installed system:** `/` and
   any `..` too many end at `data/`, so none leads into `control/`.
+- **An `.rpm` compressed with lzma** (some distributions did this around
+  2009, before xz) and delta packages (`.drpm`) do not open. The message
+  says which it is.
+- **An `.rpm` shows the files it installs,** not its scripts and other
+  metadata. Files it only names (`%ghost`) are not shown.
+- **Files in a cabinet that are compressed with Quantum** are listed but do
+  not open, and **split cabinets** (parts of a set) do not open at all. The
+  messages say so. No Rust crate reads Quantum.
+- **Reading one file near the end of a large cabinet folder** unpacks what
+  is before it: the format has no place to start in the middle.
+- **Names in a cabinet that are not UTF-8** are taken for Windows-1252,
+  the code page of Western European Windows. The cabinet does not say which
+  it was: names from, say, a Russian or Japanese one look wrong.
+- **Damage in a cabinet whose blocks have no checksums** may show as wrong
+  contents instead of an error. Cabinets normally have them.
+- **Damage in a cabinet's table of files** may show as wrong names or
+  contents instead of an error: the format has no checksum for it.
+- **Damage in an old RPM package** (from before rpm 4.14, 2017) may show as
+  wrong names or contents instead of an error: it has no SHA-256 of its
+  header and none of its files. With them, both are checked when the package
+  is opened, for which the whole package is read, also if it is not
+  compressed. Who signed a package is not checked. Nor is a digest of the
+  files in an algorithm other than SHA-256, and two damages at once (the tag
+  of a digest and what it is for) can go unnoticed.
+- **Very old RPM packages** (rpm 3, early rpm 4) with a `Prefix:` may be
+  refused ("... is missing"), if the names in their two lists of files
+  differ by it. Not confirmed: there was no such package to try.
 - **Discs with only a UDF file system do not open** (most DVD and Blu-ray
   images, Windows installation images). The message says so. Where a disc
   has both file systems, the ISO 9660 one is shown, even if it holds fewer
@@ -2248,6 +2278,8 @@ listings add at planning; forward `confined` through the test wrappers.
   mostly in capitals, without the version (`;1`).
 - **An empty folder `rr_moved`** is shown in images that genisoimage made of
   deeply nested folders. What was in it is where it belongs.
+- **Images with very deep folders open slowly:** 80 000 files 200 levels
+  down take about 2 s, since each is looked up from the top.
 - **A folder that is in an image twice is shown once,** the second one is
   counted as left out. That is what ends a folder that contains itself.
 

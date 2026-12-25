@@ -147,6 +147,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.miniz_oxide]
 opt-level = 3
+# LZX in cabinets.
+[profile.dev.package.lzxd]
+opt-level = 3
 # Encrypted zip members: a PBKDF2 per open, an HMAC-SHA1 over every byte.
 [profile.dev.package.sha1]
 opt-level = 3
@@ -165,9 +168,10 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 
-# Vendored, patched copies of two crates.io dependencies (ADR-007) -- see
+# Vendored, patched copies of three crates.io dependencies (ADR-007) -- see
 # vendor/README.md for the why, the exact patch, and the re-apply recipe.
-# Both are the *same versions* the pins resolve to anyway (gpui 0.2.2 via
+# lzxd reads LZX in cabinets; its three corrections are there too.
+# The other two are the *same versions* the pins resolve to anyway (gpui 0.2.2 via
 # duet-widgets/duet-ui, blade-graphics 0.7.1 via gpui), so this changes no
 # API surface: it only adds the missing "recreate the swapchain when Vulkan
 # reports it out of date" handling, without which the window freezes on
@@ -178,3 +182,4 @@ codegen-units = 1
 [patch.crates-io]
 gpui = { path = "vendor/gpui" }
 blade-graphics = { path = "vendor/blade-graphics" }
+lzxd = { path = "vendor/lzxd" }
