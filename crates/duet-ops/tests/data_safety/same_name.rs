@@ -389,6 +389,9 @@ impl FileSystem for FoldCaseFs {
         }
         LocalFs.sync(&fold(p)).await
     }
+    async fn entry_is_only_a_name(&self, _: &VPath) -> bool {
+        true
+    }
     async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
         LocalFs.sync_fs(&fold(p)).await
     }
@@ -425,6 +428,9 @@ impl FileSystem for FoldCaseFs {
         !self.no_exchange
             && (self.claim_exchange || self.renumber_after_renames.is_none())
             && LocalFs.exchange_replace_supported(&fold(p)).await
+    }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
     }
 }
 
@@ -508,6 +514,9 @@ impl FileSystem for FailReadsOf {
     }
     async fn device_of(&self, p: &VPath) -> VfsResult<DeviceIdentity> {
         LocalFs.device_of(p).await
+    }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
     }
 }
 
@@ -1867,6 +1876,9 @@ impl FileSystem for CountingFs {
         self.count();
         LocalFs.entry_identity(p).await
     }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
+    }
 }
 
 /// A file system on which the first alternate a copy is published under
@@ -1946,6 +1958,9 @@ impl FileSystem for FirstAlternateFails {
     }
     async fn device_of(&self, p: &VPath) -> VfsResult<DeviceIdentity> {
         LocalFs.device_of(p).await
+    }
+    async fn journal_is_certain(&self, p: &VPath) -> bool {
+        LocalFs.journal_is_certain(p).await
     }
 }
 
@@ -2700,12 +2715,18 @@ fn a_resumed_rename_removes_neither_of_two_names_of_one_file() {
                     plan: Plan::new(vec![step], options),
                     incomplete_steps: vec![0],
                     orphaned_partials: Vec::new(),
+                    withdrawn: Vec::new(),
                     unsuccessful_steps: Vec::new(),
                     not_started_steps: Vec::new(),
                     last_outcome: None,
                 };
                 let what = format!("{policy:?} {folder:?} {from} to {to}");
-                let resumed = block_on(duet_ops::prepare_resume(&LocalFs, &report)).unwrap();
+                let resumed = block_on(duet_ops::prepare_resume(
+                    &LocalFs,
+                    &report,
+                    crate::harness::no_journals(),
+                ))
+                .unwrap();
                 assert_eq!(resumed.redo, [0], "{what}: the step is not done");
                 let job = crate::harness::run_job(
                     crate::harness::Backend::Local.fs(),
@@ -2762,15 +2783,25 @@ fn a_planted_private_file_is_neither_moved_nor_removed() {
                 plan: Plan::new(vec![step], options),
                 incomplete_steps: vec![0],
                 orphaned_partials: Vec::new(),
+                withdrawn: Vec::new(),
                 unsuccessful_steps: Vec::new(),
                 not_started_steps: Vec::new(),
                 last_outcome: None,
             };
             if discard {
-                let left = block_on(duet_ops::discard_orphaned_partials(&LocalFs, &report));
+                let left = block_on(duet_ops::discard_orphaned_partials(
+                    &LocalFs,
+                    &report,
+                    crate::harness::no_journals(),
+                ));
                 assert_eq!(left.unwrap().left, [vp(&planted)]);
             } else {
-                let resumed = block_on(duet_ops::prepare_resume(&LocalFs, &report)).unwrap();
+                let resumed = block_on(duet_ops::prepare_resume(
+                    &LocalFs,
+                    &report,
+                    crate::harness::no_journals(),
+                ))
+                .unwrap();
                 let fs = crate::harness::Backend::Local.fs();
                 let job =
                     crate::harness::run_job(fs, &world.state, 2, JobKind::Move, resumed.plan, 1);
@@ -3038,6 +3069,7 @@ fn a_discard_on_a_drive_with_other_numbers_names_the_file_or_its_folder() {
             plan,
             incomplete_steps: vec![0],
             orphaned_partials: Vec::new(),
+            withdrawn: Vec::new(),
             unsuccessful_steps: Vec::new(),
             not_started_steps: Vec::new(),
             last_outcome: None,
@@ -3047,7 +3079,12 @@ fn a_discard_on_a_drive_with_other_numbers_names_the_file_or_its_folder() {
             root.born = None;
         }
         let discarded = |report| {
-            let found = block_on(duet_ops::discard_orphaned_partials(&LocalFs, report)).unwrap();
+            let found = block_on(duet_ops::discard_orphaned_partials(
+                &LocalFs,
+                report,
+                crate::harness::no_journals(),
+            ))
+            .unwrap();
             (found.left, found.unseen)
         };
         let the_file = (vec![vp(&aside)], vec![]);
@@ -3060,7 +3097,11 @@ fn a_discard_on_a_drive_with_other_numbers_names_the_file_or_its_folder() {
             the_file
         };
         assert_eq!(discarded(&unknown), expected);
-        let resumed = block_on(duet_ops::prepare_resume(&LocalFs, &unknown));
+        let resumed = block_on(duet_ops::prepare_resume(
+            &LocalFs,
+            &unknown,
+            crate::harness::no_journals(),
+        ));
         let away = matches!(resumed, Err(ResumeError::Away { .. }));
         assert!(away, "{resumed:?}");
         assert_eq!(std::fs::read(&aside).unwrap(), b"saved");
@@ -3094,17 +3135,27 @@ fn a_save_set_aside_is_found_beside_a_scratch_file_that_stays() {
         plan: Plan::new(vec![step], PlanOptions::default()),
         incomplete_steps: vec![0],
         orphaned_partials: Vec::new(),
+        withdrawn: Vec::new(),
         unsuccessful_steps: Vec::new(),
         not_started_steps: Vec::new(),
         last_outcome: None,
     };
-    let found = block_on(duet_ops::discard_orphaned_partials(&LocalFs, &report)).unwrap();
+    let found = block_on(duet_ops::discard_orphaned_partials(
+        &LocalFs,
+        &report,
+        crate::harness::no_journals(),
+    ))
+    .unwrap();
     assert_eq!((found.left, found.unseen), (vec![vp(&aside)], vec![]));
 
     // A file where the folder was cannot be listed.
     std::fs::remove_dir_all(&folder).unwrap();
     write_file(&folder, b"");
-    let resumed = block_on(duet_ops::prepare_resume(&LocalFs, &report));
+    let resumed = block_on(duet_ops::prepare_resume(
+        &LocalFs,
+        &report,
+        crate::harness::no_journals(),
+    ));
     let Err(ResumeError::Unseen { folder: named, .. }) = resumed else {
         panic!("{resumed:?}");
     };
