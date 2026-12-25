@@ -340,21 +340,33 @@ impl FileSystem for TwoMounts {
     }
 }
 
-/// Every entry below `dir` with what it holds.
+/// Every entry below `dir` with what it holds. What goes away meanwhile (a
+/// search left behind cleans up) is not there.
 fn tree(dir: &Path) -> BTreeMap<PathBuf, String> {
+    fn there<T>(result: std::io::Result<T>) -> Option<T> {
+        match result {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            result => Some(result.unwrap()),
+        }
+    }
     let mut found = BTreeMap::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
+    for entry in there(std::fs::read_dir(dir)).into_iter().flatten() {
         let path = entry.unwrap().path();
-        let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+        let Some(meta) = there(std::fs::symlink_metadata(&path)) else {
+            continue;
+        };
+        let kind = meta.file_type();
         let what = if kind.is_symlink() {
-            format!("-> {}", std::fs::read_link(&path).unwrap().display())
+            there(std::fs::read_link(&path)).map(|to| format!("-> {}", to.display()))
         } else if kind.is_dir() {
             found.extend(tree(&path));
-            "folder".to_string()
+            Some("folder".to_string())
         } else {
-            String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned()
+            there(std::fs::read(&path)).map(|data| String::from_utf8_lossy(&data).into_owned())
         };
-        found.insert(path, what);
+        if let Some(what) = what {
+            found.insert(path, what);
+        }
     }
     found
 }
