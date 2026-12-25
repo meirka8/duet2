@@ -12,4 +12,7 @@
 pub struct VolumeStats {
     pub total_bytes: u64,
     pub available_bytes: u64,
+    /// How many more files and folders fit; `None` where the filesystem has
+    /// no such limit, or does not tell.
+    pub free_inodes: Option<u64>,
 }

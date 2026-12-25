@@ -17,8 +17,8 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use duet_ops::{
-    CancelToken, ConflictPolicy, JobId, JobKind, JobReport, Journal, JournalRecord, Plan,
-    PlanOptions, plan_copy, plan_from_report, plan_move,
+    CancelToken, ConflictPolicy, ExecutionControl, JobEvent, JobId, JobKind, JobReport, Journal,
+    JournalRecord, Plan, PlanOptions, plan_copy, plan_from_report, plan_move,
 };
 use duet_types::{Caps, MetaPatch, Metadata, Result as VfsResult, VPath, VfsError};
 use duet_vfs::{
@@ -69,6 +69,31 @@ pub struct Drive {
     /// Asked which one it is so often, it has only this error for an answer.
     /// (It is then the one that is really there.)
     pub dead: Option<(i32, u64)>,
+    /// The error of the call that fails.
+    pub errno: i32,
+    pub full: Option<Full>,
+}
+
+/// It says that it is full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Full {
+    /// To every call of this kind (`Write`: to every new file).
+    pub to: To,
+    /// Only once the failing call was made.
+    pub since_the_failure: bool,
+    /// What it shows as free.
+    pub free: u64,
+    pub inodes: Option<u64>,
+    pub errno: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum To {
+    Write,
+    CreateDir,
+    Rename,
+    Link,
+    Symlink,
 }
 
 impl Drive {
@@ -82,6 +107,8 @@ impl Drive {
             journal: false,
             silent: 0,
             dead: None,
+            errno: libc::EIO,
+            full: None,
         }
     }
 
@@ -97,6 +124,7 @@ impl Drive {
 struct Faults {
     failing: Option<u64>,
     fails: Fails,
+    errno: i32,
     made: AtomicU64,
     failed: AtomicBool,
     silent: AtomicU64,
@@ -111,7 +139,7 @@ impl Faults {
             return Ok(());
         }
         self.failed.store(true, Ordering::SeqCst);
-        Err(std::io::Error::from_raw_os_error(5))
+        Err(std::io::Error::from_raw_os_error(self.errno))
     }
 }
 
@@ -137,6 +165,7 @@ impl DriveFs {
             faults: Arc::new(Faults {
                 failing: drive.failing,
                 fails: drive.fails,
+                errno: drive.errno,
                 made: AtomicU64::new(0),
                 failed: AtomicBool::new(false),
                 silent: AtomicU64::new(drive.silent),
@@ -151,6 +180,21 @@ impl DriveFs {
     fn shift(&self, p: &VPath, meta: &mut Metadata) {
         if on_drive(p) {
             meta.dev = meta.dev.map(|dev| dev ^ 0x3c3c_0000_0000);
+        }
+    }
+
+    fn room(&self, call: To, p: &VPath) -> VfsResult<()> {
+        match self.drive.full {
+            Some(full)
+                if full.to == call
+                    && on_drive(p)
+                    && !p.to_string().contains("-duet-one-folder")
+                    && (!full.since_the_failure || self.faults.failed.load(Ordering::SeqCst)) =>
+            {
+                let e = std::io::Error::from_raw_os_error(full.errno);
+                Err(Box::new(VfsError::from_io(e).with_path(p.clone())))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -244,12 +288,17 @@ impl FileSystem for DriveFs {
         Ok(meta)
     }
     async fn volume_stats(&self, p: &VPath) -> VfsResult<VolumeStats> {
-        LocalFs.volume_stats(p).await
+        let mut stats = LocalFs.volume_stats(p).await?;
+        if let Some(full) = self.drive.full.filter(|_| on_drive(p)) {
+            (stats.available_bytes, stats.free_inodes) = (full.free, full.inodes);
+        }
+        Ok(stats)
     }
     async fn open_read(&self, p: &VPath) -> VfsResult<Box<dyn AsyncReadSeek>> {
         LocalFs.open_read(p).await
     }
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> VfsResult<Box<dyn AsyncWriteCommit>> {
+        self.room(To::Write, p)?;
         let inner = LocalFs.open_write(p, o).await?;
         Ok(match on_drive(p) {
             false => inner,
@@ -261,6 +310,7 @@ impl FileSystem for DriveFs {
     }
     async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> VfsResult<()> {
         self.reached(Fails::CreateDir, p)?;
+        self.room(To::CreateDir, p)?;
         LocalFs.create_dir(p, mode).await
     }
     async fn remove(&self, p: &VPath, kind: RemoveKind) -> VfsResult<()> {
@@ -279,12 +329,15 @@ impl FileSystem for DriveFs {
     }
     async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> VfsResult<()> {
         self.reached(Fails::Rename, to)?;
+        self.room(To::Rename, to)?;
         LocalFs.rename(from, to, flags).await
     }
     async fn link(&self, source: &VPath, dest: &VPath) -> VfsResult<()> {
+        self.room(To::Link, dest)?;
         LocalFs.link(source, dest).await
     }
     async fn symlink(&self, target: &str, link_path: &VPath) -> VfsResult<()> {
+        self.room(To::Symlink, link_path)?;
         LocalFs.symlink(target, link_path).await
     }
     async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> VfsResult<()> {
@@ -299,7 +352,7 @@ impl FileSystem for DriveFs {
         to: &VPath,
         on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
     ) -> VfsResult<CopyOutcome> {
-        if self.drive.fails == Fails::Write {
+        if self.drive.fails == Fails::Write || self.drive.full.is_some() {
             return Ok(CopyOutcome::Unsupported);
         }
         LocalFs.server_side_copy(from, to, on_progress).await
@@ -1226,4 +1279,228 @@ fn a_move_on_a_healthy_drive_without_a_journal_is_not_held_up() {
     assert!(report.skipped.is_empty(), "{report:?}");
     assert!(moved.sources().is_empty(), "{report:?}");
     assert!(moved.all_arrived());
+}
+
+/// Runs a job on `fs` that is given up when it waits for space: its report, and
+/// then what the drive showed as free (`Some(None)`: not enough).
+fn wait_or_fail(
+    fs: Arc<dyn FileSystem>,
+    state: &Path,
+    job: u64,
+    plan: Plan,
+    resume_first: bool,
+) -> (JobReport, Vec<Option<u64>>) {
+    let journal = Journal::create(JobId(job), state).unwrap();
+    block_on(async {
+        let (events, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let control = ExecutionControl::new();
+        let (id, kind) = (JobId(job), JobKind::Move);
+        let run = duet_ops::execute(
+            fs,
+            id,
+            kind,
+            plan,
+            journal,
+            1,
+            events,
+            control.clone(),
+            None,
+        );
+        let run = tokio::spawn(run);
+        let mut waited = Vec::new();
+        while let Some(event) = told.recv().await {
+            if let JobEvent::QueuePausedForSpace { shows_free, .. } = event {
+                waited.push(shows_free);
+                match resume_first && waited.len() == 1 {
+                    true => control.resume(),
+                    false => control.cancel(),
+                }
+            }
+        }
+        (run.await.unwrap(), waited)
+    })
+}
+
+const ALL: [To; 5] = [To::Write, To::CreateDir, To::Rename, To::Link, To::Symlink];
+
+const PLENTY: Full = Full {
+    to: To::Write,
+    since_the_failure: false,
+    free: 40_000_000,
+    inodes: Some(1000),
+    errno: libc::ENOSPC,
+};
+
+impl Moved {
+    /// A job with a step of the kind that `to` is about.
+    fn plan_with(&self, to: To, drive: Drive) -> Plan {
+        if to != To::Rename {
+            return self.plan(Drive {
+                full: None,
+                ..drive
+            });
+        }
+        let here = real(&self.to).join("here");
+        write_file(&here.join("old name"), b"kept");
+        let there = real(&self.to).join("there");
+        std::fs::create_dir_all(&there).unwrap();
+        let from = [vp(&here.join("old name"))];
+        let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+        let fs = DriveFs::new(Drive {
+            full: None,
+            failing: None,
+            ..drive
+        });
+        block_on(plan_move(&fs, &from, &vp(&there), options, &cancel)).unwrap()
+    }
+
+    /// Runs it, and nothing may be lost or left lying around.
+    fn try_on(&self, drive: Drive, job: u64, to: To, again: bool) -> (JobReport, Vec<Option<u64>>) {
+        let plan = self.plan_with(to, drive);
+        let before = self.world.capture();
+        let fs = Arc::new(DriveFs::new(drive));
+        let ran = wait_or_fail(fs, &self.world.state, job, plan, again);
+        let after = self.world.capture();
+        assert!(after.partials().is_empty(), "{:?}", after.partials());
+        check_no_content_lost(&before, &after, &[]).unwrap_or_else(|why| panic!("{to:?}: {why}"));
+        ran
+    }
+}
+
+#[track_caller]
+fn failed_as_a_broken_drive(to: To, (report, waited): &(JobReport, Vec<Option<u64>>)) {
+    assert!(waited.is_empty(), "{to:?}: {waited:?}");
+    let told = |failure: &&duet_ops::StepFailure| {
+        failure.message.contains("shows 40 MB free") && failure.message.contains("Unmount it")
+    };
+    assert!(report.errors.iter().any(|e| told(&e)), "{to:?}: {report:?}");
+}
+
+/// A drive without a journal on which a write failed says that it is full, and
+/// shows room: no space that is freed would help, so nothing waits for any.
+/// (Seen on ext2, ext4 without a journal and ntfs3.)
+#[test]
+fn a_broken_drive_that_says_it_is_full_fails_the_step_and_nothing_waits() {
+    for (nth, to) in ALL.into_iter().enumerate() {
+        let moved = Moved::new();
+        let drive = Drive {
+            mounted: 600_000 + 10 * nth as u64,
+            failing: Some(1),
+            // (Any that the plan has before the one that finds no room.)
+            fails: match to {
+                To::Rename => Fails::Rename,
+                _ => Fails::CreateDir,
+            },
+            ..Drive::new()
+        };
+        // Another job found out.
+        let plan = moved.plan_with(to, drive);
+        let fs = Arc::new(DriveFs::new(drive));
+        run_job(fs, &moved.world.state, JOB, JobKind::Move, plan, 1);
+        assert!(moved.drive_failed_is_recorded(JOB), "{to:?}");
+        let full = |full| Drive {
+            failing: None,
+            full: Some(Full { to, ..full }),
+            ..drive
+        };
+        let ran = moved.try_on(full(PLENTY), 700, to, false);
+        failed_as_a_broken_drive(to, &ran);
+        if to == To::Symlink {
+            assert!(moved.sources().contains(&"d/link"), "{ran:?}");
+        }
+        // Such a drive can show no room for a single file (ext2 does).
+        let no_inodes = Full {
+            inodes: Some(0),
+            ..PLENTY
+        };
+        let ran = moved.try_on(full(no_inodes), 701, to, false);
+        failed_as_a_broken_drive(to, &ran);
+        // It is really full.
+        let no_space = Full {
+            free: 5000,
+            ..PLENTY
+        };
+        let (report, waited) = moved.try_on(full(no_space), 702, to, false);
+        assert_eq!(waited, [None], "{to:?}: {report:?}");
+        // A quota is not the drive's word.
+        let quota = Full {
+            errno: libc::EDQUOT,
+            ..PLENTY
+        };
+        let (report, waited) = moved.try_on(full(quota), 703, to, false);
+        assert_eq!(waited, [Some(PLENTY.free)], "{to:?}: {report:?}");
+        // Mounted again it is believed.
+        let again = full(PLENTY).mounted_again();
+        let (report, waited) = moved.try_on(again, 704, to, false);
+        assert_eq!(waited, [Some(PLENTY.free)], "{to:?}: {report:?}");
+        let no_inodes = full(no_inodes).mounted_again();
+        let (report, waited) = moved.try_on(no_inodes, 705, to, false);
+        assert_eq!(waited, [None], "{to:?}: {report:?}");
+    }
+}
+
+/// The same within the job that finds out.
+#[test]
+fn a_drive_that_breaks_and_then_says_it_is_full_does_not_make_the_job_wait() {
+    let moved = Moved::new();
+    let drive = Drive {
+        mounted: 610_000,
+        failing: Some(2),
+        full: Some(Full {
+            to: To::Symlink,
+            since_the_failure: true,
+            ..PLENTY
+        }),
+        ..Drive::new()
+    };
+    let ran = moved.try_on(drive, JOB, To::Symlink, false);
+    failed_as_a_broken_drive(To::Symlink, &ran);
+}
+
+/// A drive that did nothing but run out of space, if only when it was flushed,
+/// is believed, whatever it shows.
+#[test]
+fn a_drive_that_is_only_full_is_waited_for() {
+    let moved = Moved::new();
+    let drive = Drive {
+        mounted: 620_000,
+        failing: Some(1),
+        errno: libc::ENOSPC,
+        full: Some(Full {
+            to: To::Symlink,
+            since_the_failure: true,
+            ..PLENTY
+        }),
+        ..Drive::new()
+    };
+    let (report, waited) = moved.try_on(drive, JOB, To::Symlink, true);
+    assert!(moved.drive_failed_is_recorded(JOB), "{report:?}");
+    assert_eq!(waited, [Some(PLENTY.free); 2], "{report:?}");
+}
+
+/// Duet was killed in between; the resume knows from the journal.
+#[test]
+fn a_resume_on_a_broken_drive_that_says_it_is_full_does_not_wait() {
+    let moved = Moved::new();
+    let drive = Drive {
+        mounted: 630_000,
+        failing: Some(1),
+        ..Drive::new()
+    };
+    crash_at(
+        &moved.world,
+        &moved.spec(drive),
+        "journal.drive_failed.after_fsync@0",
+    );
+    let report = moved.world.scan(JOB).expect("a journal was written");
+    let to = To::Symlink;
+    let full = Drive {
+        failing: None,
+        full: Some(Full { to, ..PLENTY }),
+        ..drive
+    };
+    let resumed = resume(&moved.world, Backend::Drive(full), &report);
+    let resumed = resumed.report.expect("work was left");
+    failed_as_a_broken_drive(to, &(resumed, Vec::new()));
+    assert_eq!(moved.sources(), NAMES);
 }

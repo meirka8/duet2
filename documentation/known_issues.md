@@ -160,23 +160,32 @@ others.
 job where `FileSystem::entry_is_only_a_name` is false. For FUSE and network
 drives: say in the report when a drive could not be asked.
 
-## T-5.1.10: a move to an NTFS drive that fails waits for free space
+## T-5.1.10: a drive that says it is full, but isn't, can still be waited for
 
 **Found during:** the safety audit, 2026-12-24 (a move to `ntfs3` still
-running two minutes after its device was gone).
+running two minutes after its device was gone), and CI, 2026-12-25 (ext2 and
+ext4 without a journal, after failed writes).
 
-**Behavior:** when the device under the kernel's `ntfs3` driver stops
-answering, the driver cannot read its map of free clusters and answers a
-write with "no space left" (`ENOSPC`). Duet then does what it does for a
-full drive: the job pauses and the window shows that it waits for space,
-naming the drive. Nothing hangs and nothing is lost. Resuming tries again
-and pauses again; cancelling ends the job with its sources in place.
+**Behavior:** a drive in trouble can answer a write with "no space left"
+(`ENOSPC`) while it has plenty. If Duet knows of a failed write there, and the
+drive shows enough free bytes, the step fails and the report says to unmount
+the drive and mount it again. The job still pauses as for a full drive if
 
-**Why deferred:** the message is wrong, the behavior is safe.
+- Duet doesn't know of a failure: the "no space" is the first sign, or the
+  drive keeps a journal, which Duet does not list as failed. The notice says
+  that the drive shows free space all the same, but still suggests freeing
+  some;
+- a small ext2 or ext4 drive (one block group, 128 MB or less) has lost its
+  list of used blocks: it shows nothing free then.
 
-**To close this out:** before pausing, ask for the free space
-(`FileSystem::volume_stats`); when there is plenty, or the question fails,
-report the error instead.
+Nothing hangs and nothing is lost: resuming tries again, cancelling ends the
+job with its sources in place.
+
+**Why deferred:** without a known failure it can as well be a quota or a FAT
+top folder that takes no more names, and there waiting is right.
+
+**To close this out:** let the user fail the one step from the notice, or skip
+it, instead of only resuming or cancelling.
 
 ## FR-NAV-13: quick-search does not exit when the panel loses window focus
 

@@ -2064,8 +2064,10 @@ impl Workspace {
                             // unboundedly growing map otherwise).
                             this.job_progress.remove(&job_id);
                         }
-                        JobEvent::QueuePausedForSpace { path, .. } => {
-                            this.on_queue_paused_for_space(path, cx);
+                        JobEvent::QueuePausedForSpace {
+                            path, shows_free, ..
+                        } => {
+                            this.on_queue_paused_for_space(path, shows_free, cx);
                         }
                         JobEvent::ConflictDetected { job_id, prompt } => {
                             // A real interactive answer is T-5.2.3's own
@@ -6016,7 +6018,12 @@ impl Workspace {
     /// pause and shows the generic toast at once, then names the full
     /// filesystem off the UI thread and replaces the toast when the name
     /// comes back. See `crate::space_pause`.
-    fn on_queue_paused_for_space(&mut self, path: Option<VPath>, cx: &mut Context<Self>) {
+    fn on_queue_paused_for_space(
+        &mut self,
+        path: Option<VPath>,
+        shows_free: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         let generation = self.space_pause.begin();
         cx.notify();
         let Some(path) = path else {
@@ -6028,7 +6035,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let label = lookup.await.ok();
             let _ = this.update(cx, |this, cx| {
-                this.space_pause.resolved(generation, label);
+                this.space_pause.resolved(generation, label, shows_free);
                 cx.notify();
             });
         })

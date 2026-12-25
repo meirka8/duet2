@@ -354,7 +354,10 @@ pub fn run_job(
                     if let JobEvent::QueuePausedForSpace { path, .. } = &event {
                         panic!("job {job_id} waits for space, which nobody frees: {path:?}");
                     }
-                    *last.lock().unwrap() = format!("{event:?}").chars().take(300).collect();
+                    // (Every 100 ms, whatever happens.)
+                    if !matches!(event, JobEvent::Progress { .. }) {
+                        *last.lock().unwrap() = format!("{event:?}").chars().take(300).collect();
+                    }
                 }
             }
         }

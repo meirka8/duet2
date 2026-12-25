@@ -37,6 +37,10 @@
 //! fail. So once a drive has failed, its new ids are learned whenever the table
 //! of mounts changes ([`keep_learning`]), and kept for the next start
 //! ([`learned`]).
+//!
+//! Such a drive can also say that it is full when it is not: where the list of
+//! used blocks or files could not be written, the driver makes nothing new any
+//! more. Freeing space does not help then ([`says_full`]).
 
 use std::collections::HashSet;
 use std::os::fd::AsFd;
@@ -56,7 +60,7 @@ mod learned;
 mod place;
 mod watched;
 
-pub(crate) use watched::{Tell, Watched};
+pub(crate) use watched::{Tell, Watched, errno};
 
 /// One time a drive was mounted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +227,9 @@ fn mounted_now(devs: &[Option<u64>]) -> Vec<Mount> {
 #[derive(Default)]
 struct Failed {
     mounts: Vec<Mount>,
+    /// Those of them that did not only run out of space when they were flushed:
+    /// that is no reason to disbelieve one that says it is full.
+    broken: Vec<Mount>,
     /// Files whose content could not be written: on a drive with a journal only
     /// they are in question.
     files: HashSet<FileIdentity>,
@@ -243,11 +250,30 @@ fn failed<T>(with: impl FnOnce(&mut Failed) -> T) -> T {
     with(failed.get_or_insert_default())
 }
 
-/// A write to `mounts` failed.
+/// Why a drive is remembered.
+#[derive(Clone, Copy, PartialEq)]
+enum Because {
+    /// It had no space left for what was flushed.
+    Full,
+    /// A write failed.
+    Broken,
+    /// A journal or [`learned`] has it, and they do not say why.
+    OnRecord,
+}
+
+/// A write to `mounts` failed, as a journal has it.
 pub(crate) fn remember(mounts: &[Mount]) {
+    remember_because(mounts, Because::OnRecord);
+}
+
+fn remember_because(mounts: &[Mount], why: Because) {
     let any = failed(|failed| {
         for mount in mounts.iter().filter(|mount| mount.boot == boot_id()) {
-            add(&mut failed.mounts, mount);
+            let is_new = add(&mut failed.mounts, mount);
+            // (What this process put on record itself it knows better.)
+            if why == Because::Broken || (why == Because::OnRecord && is_new) {
+                add(&mut failed.broken, mount);
+            }
         }
         !failed.mounts.is_empty()
     });
@@ -422,6 +448,55 @@ fn has_failed(now: &Mount) -> Option<Mount> {
     });
     write_learned();
     has
+}
+
+/// What a drive shows that said it is full, if that is enough room.
+pub(crate) struct ShowsRoom {
+    pub(crate) bytes: u64,
+    /// A write to it failed before, so that it is not believed; without that
+    /// there can be a quota, or a folder that takes no more names.
+    pub(crate) is_broken: bool,
+}
+
+/// Room to spare for what a filesystem needs besides the content.
+const FOR_ITSELF: u64 = 4 << 20;
+
+/// The drive `at` is on said that it is full: whether it shows room for `bytes`
+/// more, and `entries`, all the same. `None` if not, or if it cannot be told. Of
+/// one that is broken the bytes are enough.
+pub(crate) async fn says_full(
+    fs: &dyn FileSystem,
+    at: &VPath,
+    bytes: u64,
+    entries: u64,
+) -> Option<ShowsRoom> {
+    // Not `at` itself, which may not be there.
+    let folder = at.parent().unwrap_or_else(|| at.clone());
+    let shows = fs.volume_stats(&folder).await.ok()?;
+    if shows.available_bytes < bytes.saturating_add(FOR_ITSELF) {
+        return None;
+    }
+    let is_broken = match Mount::of(fs, &folder).await {
+        // (One that is not known is no reason to blame this one.)
+        Some(now) if now.dev.is_some() => has_failed(&now).is_some_and(|known| {
+            known.dev.is_some()
+                && failed(|failed| {
+                    failed
+                        .broken
+                        .iter()
+                        .any(|broken| broken.may_be(&known) && broken.dev.is_some())
+                })
+        }),
+        _ => false,
+    };
+    // ext2 and ext4 count every file of a group whose list of used ones is
+    // damaged as there. A small drive is one group, and shows no room for a
+    // single file then.
+    let is_enough = is_broken || shows.free_inodes.is_none_or(|free| free > entries);
+    is_enough.then_some(ShowsRoom {
+        bytes: shows.available_bytes,
+        is_broken,
+    })
 }
 
 /// Why the source of a move is not removed although `copy` (or, without one,

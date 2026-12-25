@@ -1837,6 +1837,7 @@ mod tests {
             Ok(duet_vfs::VolumeStats {
                 total_bytes: if in_cloud { 15 << 30 } else { self.here },
                 available_bytes: 0,
+                free_inodes: None,
             })
         }
         async fn open_read(&self, p: &VPath) -> Result<Box<dyn duet_vfs::AsyncReadSeek>> {

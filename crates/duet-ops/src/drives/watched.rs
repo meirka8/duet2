@@ -21,7 +21,7 @@ use tokio::io::AsyncWrite;
 use tokio::runtime::Handle;
 
 use super::place::mount_over;
-use super::{Mount, add, file_failed, file_id, remember};
+use super::{Because, Mount, add, file_failed, file_id, remember_because};
 
 /// What a call does, for what its error means.
 #[derive(Clone, Copy, PartialEq)]
@@ -38,7 +38,15 @@ fn lost_a_write(call: Call, e: &VfsError) -> bool {
     means_a_lost_write(call, e.kind(), errno(e))
 }
 
-fn errno(e: &VfsError) -> Option<i32> {
+fn reason(e: &VfsError) -> Because {
+    match e.kind() {
+        ErrorKind::Space => Because::Full,
+        _ => Because::Broken,
+    }
+}
+
+/// The kernel's, if it is known.
+pub(crate) fn errno(e: &VfsError) -> Option<i32> {
     use std::error::Error as _;
     let io = e.source().and_then(|s| s.downcast_ref::<std::io::Error>());
     io.and_then(std::io::Error::raw_os_error)
@@ -126,7 +134,7 @@ struct Place {
 
 impl Notes {
     /// A write to the drive of `on` failed.
-    async fn drive_failed(&self, fs: &dyn FileSystem, on: &Place) {
+    async fn drive_failed(&self, fs: &dyn FileSystem, on: &Place, why: Because) {
         // Of what is mounted there now the answer about the journal is.
         let certain = fs.journal_is_certain(&on.at).await;
         if certain && on.mount.dev.is_none() {
@@ -134,15 +142,15 @@ impl Notes {
             return;
         }
         if !certain || Mount::of(fs, &on.at).await.as_ref() != Some(&on.mount) {
-            self.mount_failed(on.mount.clone()).await;
+            self.mount_failed(on.mount.clone(), why).await;
         }
     }
 
-    async fn mount_failed(&self, mount: Mount) {
+    async fn mount_failed(&self, mount: Mount, why: Because) {
         // At once: another job may be about to remove a source.
-        remember(std::slice::from_ref(&mount));
+        remember_because(std::slice::from_ref(&mount), why);
         let mount = mount.everywhere();
-        remember(std::slice::from_ref(&mount));
+        remember_because(std::slice::from_ref(&mount), why);
         // Another failure of the same drive meanwhile waits for a record of
         // its own: this one may not be written yet.
         let is_told = self
@@ -200,7 +208,7 @@ where
         if let Err(e) = &answer
             && lost_a_write(call, e)
         {
-            self.notes.drive_failed(self, on).await;
+            self.notes.drive_failed(self, on, reason(e)).await;
         }
         answer
     }
@@ -470,7 +478,7 @@ impl WatchedWriter {
             let kind = ErrorKind::from_io_error(e);
             if means_a_lost_write(Call::Change, kind, e.raw_os_error()) {
                 // At once, too: it may only be dropped.
-                remember(std::slice::from_ref(&self.mount));
+                remember_because(std::slice::from_ref(&self.mount), Because::Broken);
                 self.failed = true;
             }
         }
@@ -518,15 +526,21 @@ impl AsyncWrite for WatchedWriter {
 impl AsyncWriteCommit for WatchedWriter {
     async fn commit(self: Box<Self>) -> Result<CommitOutcome> {
         let committed = self.inner.commit().await;
-        if self.failed || matches!(&committed, Err(e) if lost_a_write(Call::Flush, e)) {
-            self.notes.mount_failed(self.mount).await;
+        let lost = committed.as_ref().err();
+        let lost = lost.filter(|e| lost_a_write(Call::Flush, e));
+        if self.failed || lost.is_some() {
+            let why = match (self.failed, lost) {
+                (false, Some(e)) => reason(e),
+                _ => Because::Broken,
+            };
+            self.notes.mount_failed(self.mount, why).await;
         }
         committed
     }
 
     async fn abort(self: Box<Self>) -> Result<()> {
         if self.failed {
-            self.notes.mount_failed(self.mount).await;
+            self.notes.mount_failed(self.mount, Because::Broken).await;
         }
         self.inner.abort().await
     }
@@ -550,12 +564,15 @@ impl SyncHandle for WatchedHandle {
     /// (Not called on a thread of the runtime: it blocks for the drive.)
     fn sync_data(&self) -> Result<()> {
         let flushed = self.inner.sync_data();
-        if matches!(&flushed, Err(e) if lost_a_write(Call::Flush, e)) {
+        if let Err(e) = &flushed
+            && lost_a_write(Call::Flush, e)
+        {
             if let Some(file) = self.file {
                 file_failed(file);
             }
             if let Some(mount) = self.mount.clone() {
-                self.runtime.block_on(self.notes.mount_failed(mount));
+                let noted = self.notes.mount_failed(mount, reason(e));
+                self.runtime.block_on(noted);
             }
         }
         flushed

@@ -189,7 +189,10 @@
 //! doesn't exist yet); within a single job, pausing *this* job and emitting
 //! a clearly-distinguished event is the whole of what's achievable here,
 //! and exactly what a future queue manager listening for this event would
-//! need to propagate the pause further. `Permission` failures
+//! need to propagate the pause further. One exception: a drive on which a
+//! write failed before can say that it is full when it is not, and freeing
+//! space does not help. If it shows enough room, the step fails like any
+//! failed write instead ([`room_all_the_same`]). `Permission` failures
 //! (`EACCES`/`EPERM`) are not retried — FR-OPS-13's actual elevation
 //! mechanism (polkit, a D-Bus helper) is T-9.1.13's scope, which this task
 //! doesn't attempt to pre-empt — but the resulting [`StepFailure`] message
@@ -318,7 +321,7 @@ use crate::anchor::{DeviceGuard, Freshness};
 use crate::conflict::{
     ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ConflictScope,
 };
-use crate::drives::Watched;
+use crate::drives::{self, Watched};
 use crate::durability::{
     Durable, Folders, Participant, Published, SyncTarget, SyncWindow, folders_above,
     folders_with_copies, settle, settle_entries,
@@ -497,6 +500,8 @@ struct ExecutorContext {
     /// Which destination folders are known to be on disk under their own
     /// names, for `durable_publish` jobs (`crate::durability::Folders`).
     folders: Arc<Folders>,
+    /// How many copies can be in the making.
+    copies_at_once: usize,
     /// How the sources looked when they were copied.
     sources: Arc<sources::Sources>,
     /// Set before the first step if it is not certain that a source folder
@@ -2566,6 +2571,7 @@ pub async fn execute(
         guard,
         own: Arc::new(OwnOutputs::default()),
         folders: Arc::new(Folders::of(&plan)),
+        copies_at_once: concurrency,
         sources: Arc::new(sources::Sources::of(kind, began_on)),
         doubt: Arc::default(),
     };
@@ -3166,26 +3172,44 @@ async fn run_step_with_retry(
                     continue;
                 }
                 Err(e) if e.kind() == ErrorKind::Space => {
-                    // T-5.1.10: ENOSPC/EDQUOT -- pause (the same primitive
-                    // a user-initiated pause uses) and retry this step
-                    // indefinitely once resumed, instead of failing the
-                    // job outright. See the module doc comment's "Error
-                    // taxonomy & retry" section for why this only pauses
-                    // *this* job, not a queue that doesn't exist yet
-                    // (T-5.1.13).
-                    ctx.control.pause();
-                    // Copies already staged and waiting for the window
-                    // should not sit on space while the job waits for
-                    // some: flush them now rather than at the deadline.
-                    if let Some(window) = &ctx.sync_window {
-                        window.flush_soon();
-                    }
-                    let _ = ctx.events.send(JobEvent::QueuePausedForSpace {
-                        job_id: ctx.job_id,
-                        path: e.path().cloned(),
-                    });
+                    let room = room_all_the_same(ctx, step, &e).await;
                     abandoned_partials.extend(partial_name);
-                    continue;
+                    if let Some(room) = room.as_ref().filter(|room| room.is_broken) {
+                        // Waiting would be for nothing: no space that is
+                        // freed helps.
+                        StepOutcome::Failed(StepFailure {
+                            step_index,
+                            path: step_primary_path(step),
+                            kind: ErrorKind::Fatal,
+                            message: format!(
+                                "{e}. But the drive shows {} MB free, and a write to it failed \
+                                 before: it can no longer tell what is free. Unmount it and mount \
+                                 it again (unplug a USB drive), then try again",
+                                room.bytes / 1_000_000
+                            ),
+                        })
+                    } else {
+                        // T-5.1.10: ENOSPC/EDQUOT -- pause (the same primitive
+                        // a user-initiated pause uses) and retry this step
+                        // indefinitely once resumed, instead of failing the
+                        // job outright. See the module doc comment's "Error
+                        // taxonomy & retry" section for why this only pauses
+                        // *this* job, not a queue that doesn't exist yet
+                        // (T-5.1.13).
+                        ctx.control.pause();
+                        // Copies already staged and waiting for the window
+                        // should not sit on space while the job waits for
+                        // some: flush them now rather than at the deadline.
+                        if let Some(window) = &ctx.sync_window {
+                            window.flush_soon();
+                        }
+                        let _ = ctx.events.send(JobEvent::QueuePausedForSpace {
+                            job_id: ctx.job_id,
+                            path: e.path().cloned(),
+                            shows_free: room.map(|room| room.bytes),
+                        });
+                        continue;
+                    }
                 }
                 Err(e)
                     if e.kind().is_retryable() && retryable_attempts < RETRYABLE_MAX_ATTEMPTS =>
@@ -3362,6 +3386,32 @@ fn step_primary_path(step: &Step) -> Option<VPath> {
         Step::WriteTrashInfo { info_path, .. } => Some(info_path.clone()),
         Step::Skip { path, .. } => Some(path.clone()),
     }
+}
+
+/// What a drive shows that had no space for `step`, if that would be enough:
+/// for the step, and for the copies made at the same time, which may have
+/// given theirs back since.
+async fn room_all_the_same(
+    ctx: &ExecutorContext,
+    step: &Step,
+    e: &VfsError,
+) -> Option<drives::ShowsRoom> {
+    // (The error of a source that is unpacked somewhere names that place.)
+    let at = e.path().cloned().or_else(|| step_primary_path(step))?;
+    let own = match step {
+        // It is copied if it cannot be linked.
+        Step::Link { source, .. } => ctx.fs.stat(source, false).await.ok()?.size,
+        _ => step.planned_bytes(),
+    };
+    let at_once = ctx.copies_at_once as u64;
+    let largest = ctx.plan.steps.iter().map(Step::planned_bytes).max();
+    let others = largest
+        .unwrap_or(0)
+        .saturating_mul(at_once.saturating_sub(1));
+    let mut room = drives::says_full(&*ctx.fs, &at, own.saturating_add(others), at_once).await?;
+    // A quota is no word of the drive's about itself.
+    room.is_broken &= drives::errno(e) != Some(libc::EDQUOT);
+    Some(room)
 }
 
 /// The `step_index` a step's own execution is contingent on, if any -- see
@@ -9619,6 +9669,7 @@ mod tests {
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
             doubt: Arc::default(),
+            copies_at_once: 1,
             sources: Arc::default(),
         };
 
@@ -10170,6 +10221,7 @@ mod tests {
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
             doubt: Arc::default(),
+            copies_at_once: 1,
             sources: Arc::default(),
         };
 
@@ -10409,6 +10461,7 @@ mod tests {
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
             doubt: Arc::default(),
+            copies_at_once: 1,
             sources: Arc::default(),
         };
         let mut report = JobReport::default();
@@ -12081,6 +12134,7 @@ mod tests {
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
             doubt: Arc::default(),
+            copies_at_once: 1,
             sources: Arc::default(),
         };
         (ctx, counters)

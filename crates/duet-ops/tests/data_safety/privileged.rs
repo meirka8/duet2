@@ -79,7 +79,17 @@ const SCRIPT: &str = concat!(
 #[track_caller]
 fn device(args: &[&str]) {
     let what = format!("{SCRIPT} {}", args.join(" "));
-    let _overdue = crate::harness::Overdue::watch(move || what.clone());
+    // What the script itself waits for is not to be seen in this process.
+    let _overdue = crate::harness::Overdue::watch(move || {
+        let ps = Command::new("ps")
+            .args(["-eo", "pid,stat,wchan:32,args"])
+            .output();
+        let all = ps.map(|ps| String::from_utf8_lossy(&ps.stdout).into_owned());
+        format!(
+            "{what}\n{}",
+            all.unwrap_or_else(|e| format!("(no ps: {e})"))
+        )
+    });
     let output = Command::new("sudo")
         .arg("-n")
         .arg(SCRIPT)
@@ -926,10 +936,12 @@ fn move_onto(world: &World, device_root: &Path) -> (Scenario, PathBuf) {
     }
     // And a link beside every tenth file (FR-OPS-01): a link has no
     // content to lose, but it is an entry, and a move that removed the old
-    // one before the new one was on the platter would lose it.
+    // one before the new one was on the platter would lose it. Its text is too
+    // long for the inode (59 bytes on ext2 and ext4), so that every link needs
+    // a block of its own.
     for i in (0..40u64).step_by(10) {
         std::os::unix::fs::symlink(
-            format!("f{i:02}.bin"),
+            format!("{}f{i:02}.bin", "./".repeat(40)),
             src.join(format!("d{}/link{i:02}", i % 4)),
         )
         .unwrap();
@@ -1770,10 +1782,20 @@ fn a_move_run_again_after_a_short_failure_loses_no_file(make: Make, journal: boo
     let mut failures = 0;
     for percent in [2, 5, 10, 20, 35, 50, 65, 80] {
         let started = Instant::now();
+        // Before the drive, so that it watches its end too.
+        let drive = std::sync::Arc::new(std::sync::OnceLock::new());
+        let kind = std::sync::Arc::clone(&drive);
+        let _overdue = crate::harness::Overdue::watch(move || {
+            format!(
+                "{}, a short failure {percent}% in",
+                kind.get().map_or("a drive being made", String::as_str)
+            )
+        });
         let Some(fs) = make() else {
             eprintln!("skipped: no tool to make this one");
             return;
         };
+        let _ = drive.set(fs.kind.clone());
         let world = World::new();
         let (scenario, dst) = move_onto(&world, &fs.mnt);
         fs.settle();
@@ -1861,7 +1883,15 @@ fn a_failed_drive_in_a_second_place_was_written_to() -> bool {
         fs.mode("allow");
         first.join().expect("the job runs to its end")
     });
-    let failed = |record: &JournalRecord| matches!(record, JournalRecord::DriveFailed { .. });
+    // Before Linux 6.8 this mount can have the id of the one tried before, and
+    // then the job knew from the start that it had failed.
+    let failed = |record: &JournalRecord| match record {
+        JournalRecord::DriveFailed { .. } => true,
+        JournalRecord::JobStarted { plan, .. } => serde_json::to_string(&plan.drives)
+            .unwrap()
+            .contains("\"failed\""),
+        _ => false,
+    };
     if !read_journal(&world.state, JOB).iter().any(failed) {
         return false;
     }

@@ -284,6 +284,17 @@ before every removal of a source, first and last):
    ids cannot be written, the log says so and this process still knows them. What
    the backend refuses by itself, without asking the drive (a folder that is
    now a symlink), is no failure.
+   Such a drive can also say that it is full (`ENOSPC`) when it is not. If it
+   shows enough bytes for the step and the copies beside it, the step fails
+   like any failed write, instead of a pause for space that would not help
+   (`drives::says_full`; for every kind of step, a resumed job's too). Free
+   inodes are not asked for: ext2 and ext4 stop using a block group whose list
+   of used inodes is damaged and count them all as used, so that a small drive,
+   which is one group, shows none. (With a damaged list of *blocks* such a small
+   drive shows no free bytes either, and the job waits as for a full one.) A
+   drive that only ran out of space when it was flushed, or that names a quota
+   (`EDQUOT`), is waited for, and so is one if it is not known which drive
+   failed.
    `prepare_resume` and `discard_orphaned_partials` go through the same
    wrapper and write `DriveFailed` to the *interrupted* job's journal: the
    job that goes on has none yet.
@@ -522,6 +533,7 @@ was first run, and each is now pinned by the test named:
 | 46 | "Resume" closed the interrupted job's journal once the new job was in the queue, which can be long before that has a journal. | No file lost, but the job was not offered again if Duet was closed, or the waiting job cancelled, before it began. (Safety audit.) | `queue::tests::an_interrupted_job_is_offered_until_its_resume_has_begun`, `queue::tests::a_resume_that_gets_no_journal_leaves_the_interrupted_job` |
 | 47 | The look at the journals at the start took a journal that ended in bytes that are no text for unreadable, and waited for ever at a pipe called `*.journal`. | An interrupted job was not offered. (Safety audit.) | `journal::tests::a_tail_that_is_no_text_is_read_past_and_cut_off`, `journal::tests::what_is_not_a_regular_file_is_no_journal` |
 | 48 | A folder and itself under a second mount of the same storage (sshfs twice, rclone twice, an overlay's upper layer) counted as two folders, because the device numbers differ | A move with "overwrite" replaced each file by its own copy and then removed it: everything moved was gone, on overlayfs and rclone without an error | `second_mount::*`, `scripts/data-safety-fuse.sh twice` |
+| 58 | A drive without a journal on which a write had failed said that it was full (`ENOSPC`) with plenty of room. | No loss: the job waited for space that nobody could free. (CI, on ext2 and on ext4 without a journal.) | `drives::a_broken_drive_that_says_it_is_full_fails_the_step_and_nothing_waits`, `drives::a_drive_that_breaks_and_then_says_it_is_full_does_not_make_the_job_wait`, `drives::a_drive_that_is_only_full_is_waited_for`, `drives::a_resume_on_a_broken_drive_that_says_it_is_full_does_not_wait` |
 
 ### What recovery does with a row's journal state
 
@@ -700,6 +712,8 @@ there:
   A failed flush (`EIO`, `ENOSPC` from writeback) fails every file in
   its group, a failed check that file: each removes its staged file and
   goes through the ordinary error handling -- `ENOSPC` pauses the job
+  (unless a write to the drive failed before and it shows room: see "Drives
+  a source is not left to")
   and the copies are redone on resume -- and none of them gets a
   `Completion { Succeeded }`. An unrelated program's writeback error on
   the same filesystem that nobody has reported yet can fail a window of
