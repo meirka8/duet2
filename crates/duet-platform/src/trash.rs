@@ -306,7 +306,8 @@ pub fn resolve_trash_destination_at(
         // absolute Path here is the spec's single biggest correctness
         // trap (see the module doc comment).
         Some(topdir) => {
-            let relative = target.strip_prefix(topdir).unwrap_or(target);
+            let relative = location.target.strip_prefix(topdir);
+            let relative = relative.unwrap_or(&location.target);
             percent_encode_path(&relative.to_string_lossy())
         }
     };
@@ -328,13 +329,26 @@ struct TrashLocation {
     /// `None` for home trash (`Path=` is absolute); `Some(topdir)` for a
     /// per-mount trash (`Path=` is relative to `topdir`).
     topdir: Option<PathBuf>,
+    /// The target where it really is, see [`real_place`].
+    target: PathBuf,
+}
+
+/// `target` with no symlinks on the way to it, and itself left alone: a
+/// drive's top folder is above where the entry is, not above a link to the
+/// folder it is in.
+fn real_place(target: &Path) -> io::Result<PathBuf> {
+    match (target.parent(), target.file_name()) {
+        (Some(folder), Some(name)) => Ok(std::fs::canonicalize(folder)?.join(name)),
+        _ => Ok(target.to_path_buf()),
+    }
 }
 
 fn resolve_trash_location(
     target: &Path,
     xdg_data_home: &Path,
 ) -> Result<TrashLocation, TrashError> {
-    let target_dev = dev_of(target).map_err(|e| trash_io_err(target, e))?;
+    let real = real_place(target).map_err(|e| trash_io_err(target, e))?;
+    let target_dev = dev_of_entry(&real).map_err(|e| trash_io_err(target, e))?;
 
     std::fs::create_dir_all(xdg_data_home).map_err(|e| TrashError::Io {
         path: xdg_data_home.to_path_buf(),
@@ -349,6 +363,7 @@ fn resolve_trash_location(
             files_dir: root.join("files"),
             info_dir: root.join("info"),
             topdir: None,
+            target: real,
         });
     }
 
@@ -356,7 +371,7 @@ fn resolve_trash_location(
     // trash "move" is always a same-device rename, never a cross-device
     // copy -- see the module doc comment's own note on why `duet_ops::
     // deleter` never needs a `CopyFile` fallback for trash.
-    let topdir = topdir_of(target).map_err(|e| trash_io_err(target, e))?;
+    let topdir = topdir_of(&real).map_err(|e| trash_io_err(target, e))?;
     let uid = rustix::process::getuid().as_raw();
 
     if let Some(root) = try_method_one(&topdir, uid) {
@@ -364,6 +379,7 @@ fn resolve_trash_location(
             files_dir: root.join("files"),
             info_dir: root.join("info"),
             topdir: Some(topdir),
+            target: real,
         });
     }
     if let Some(root) = try_method_two(&topdir, uid) {
@@ -371,6 +387,7 @@ fn resolve_trash_location(
             files_dir: root.join("files"),
             info_dir: root.join("info"),
             topdir: Some(topdir),
+            target: real,
         });
     }
     let reason = why_method_two_failed(&topdir, uid);
@@ -383,9 +400,9 @@ fn resolve_trash_location(
 /// spec's terminology). No `/proc/self/mountinfo` parsing needed: a file
 /// and its containing directory are always on the same device (a mount
 /// happens at a directory boundary), so this `st_dev`-comparison walk finds
-/// the boundary directly.
+/// the boundary directly. `path` as [`real_place`] gives it.
 fn topdir_of(path: &Path) -> io::Result<PathBuf> {
-    let target_dev = dev_of(path)?;
+    let target_dev = dev_of_entry(path)?;
     let mut topdir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => return Ok(PathBuf::from("/")),
@@ -411,6 +428,15 @@ fn topdir_of(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// The device `path` itself is on: a symlink's own, which is where it can be
+/// renamed to, wherever it points.
+fn dev_of_entry(path: &Path) -> io::Result<u64> {
+    fs::statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW)
+        .map(|st| st.st_dev)
+        .map_err(io_err)
+}
+
+/// The device of the folder at `path`, symlinks followed.
 fn dev_of(path: &Path) -> io::Result<u64> {
     fs::statat(CWD, path, AtFlags::empty())
         .map(|st| st.st_dev)
