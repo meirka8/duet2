@@ -432,6 +432,12 @@ impl FileSystem for Vfs {
         self.on(&lease).entry_identity(p).await
     }
 
+    async fn file_identity(&self, p: &VPath) -> Result<Option<crate::FileIdentity>> {
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
+        self.on(&lease).file_identity(p).await
+    }
+
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         let Ok((p, lease)) = self.lease(p).await else {
             return false;

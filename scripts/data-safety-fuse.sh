@@ -4,10 +4,11 @@
 # it needs a C compiler, libfuse 3 with headers and fusermount3, but no root.
 #
 # Usage: ./scripts/data-safety-fuse.sh [mode...]    (all of them by default;
-#        see crates/duet-ops/tests/fuse/odd_numbers.c)
+#        see crates/duet-ops/tests/fuse/odd_numbers.c; "dead": the driver
+#        is killed, in a mount namespace of its own)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-[ $# -gt 0 ] || set -- file name zero some one changing later
+[ $# -gt 0 ] || set -- file name zero some one changing later dead
 
 dir=$(mktemp -d)
 driver=
@@ -22,6 +23,16 @@ cc -O1 -Wall -Wextra -o "$dir/driver" crates/duet-ops/tests/fuse/odd_numbers.c "
 cargo test -p duet-ops --test data_safety --no-run
 bad=()
 for mode in "$@"; do
+    if [ "$mode" = dead ]; then
+        if DUET_TEST_FUSE_DRIVER="$dir/driver" timeout 300 \
+            unshare --user --map-root-user --mount --net --propagation private \
+            cargo test --offline -p duet-ops --test data_safety -- --ignored --nocapture \
+            --exact drives::a_dead_fuse_drive_puts_no_other_in_question >"$dir/log" 2>&1 &&
+            grep -qF 'test result: ok. 1 passed' "$dir/log"; then echo "$mode: as expected"; else
+            cat "$dir/log"; bad+=("$mode")
+        fi
+        continue
+    fi
     # The cases that Duet refuses there, losing nothing (known_issues.md).
     case $mode in
         one) expected='failed cases: ["overwrite", "conflicts", "rename"]' ;;

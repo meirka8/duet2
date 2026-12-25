@@ -66,6 +66,9 @@ pub struct Drive {
     pub journal: bool,
     /// So often after the failure it cannot be told which drive it is.
     pub silent: u64,
+    /// Asked which one it is so often, it has only this error for an answer.
+    /// (It is then the one that is really there.)
+    pub dead: Option<(i32, u64)>,
 }
 
 impl Drive {
@@ -78,6 +81,7 @@ impl Drive {
             whole_flush: false,
             journal: false,
             silent: 0,
+            dead: None,
         }
     }
 
@@ -96,6 +100,7 @@ struct Faults {
     made: AtomicU64,
     failed: AtomicBool,
     silent: AtomicU64,
+    asked: AtomicU64,
 }
 
 impl Faults {
@@ -135,6 +140,7 @@ impl DriveFs {
                 made: AtomicU64::new(0),
                 failed: AtomicBool::new(false),
                 silent: AtomicU64::new(drive.silent),
+                asked: AtomicU64::new(0),
             }),
             sources_stuck: false,
             gone_too_late: Mutex::default(),
@@ -346,6 +352,13 @@ impl FileSystem for DriveFs {
         self.drive.journal || !on_drive(p)
     }
     async fn device_of(&self, p: &VPath) -> VfsResult<DeviceIdentity> {
+        if on_drive(p)
+            && let Some((errno, from)) = self.drive.dead
+            && self.faults.asked.fetch_add(1, Ordering::SeqCst) + 1 >= from
+        {
+            let e = std::io::Error::from_raw_os_error(errno);
+            return Err(Box::new(VfsError::from_io(e).with_path(p.clone())));
+        }
         let silent = &self.faults.silent;
         let one_less = |left: u64| left.checked_sub(1);
         if on_drive(p)
@@ -785,10 +798,10 @@ fn a_drive_that_failed_before_a_restart_keeps_the_sources_of_a_new_move() {
 
 /// Runs the test `name` once more, in a process of its own that has `told` to
 /// go by: Duet at another time, or one whose memory must not reach other tests.
-fn in_a_process_of_its_own(name: &str, told: &str) {
+pub fn in_a_process_of_its_own(name: &str, told: &str) {
     let exe = std::env::current_exe().unwrap();
     let ran = std::process::Command::new(exe)
-        .args(["--exact", name, "--nocapture"])
+        .args(["--exact", name, "--nocapture", "--include-ignored"])
         .env("DUET_DRIVES_ALONE", told)
         .output()
         .unwrap();
@@ -796,7 +809,7 @@ fn in_a_process_of_its_own(name: &str, told: &str) {
     assert!(ran.status.success(), "{}{}", said[0], said[1]);
 }
 
-fn told() -> Option<String> {
+pub fn told() -> Option<String> {
     std::env::var("DUET_DRIVES_ALONE").ok()
 }
 
@@ -906,6 +919,160 @@ fn a_failure_on_an_unknown_drive_counts_for_every_drive_without_a_journal() {
             "{report:?}"
         );
     }
+}
+
+/// A drive that does not even say before a failed write which one it is (a dead
+/// FUSE driver, `ntfs3` after an error) is known all the same: the others are
+/// not in question, whether or not it keeps a journal.
+#[test]
+fn a_drive_that_never_says_which_one_it_is_puts_no_other_in_question() {
+    const NAME: &str = "drives::a_drive_that_never_says_which_one_it_is_puts_no_other_in_question";
+    let Some(told) = told() else {
+        for errno in [libc::EINVAL, libc::ENOTCONN, libc::EIO] {
+            for fails in [Fails::Flush, Fails::Write, Fails::Rename] {
+                for journal in [false, true] {
+                    let told = serde_json::to_string(&(errno, fails, journal)).unwrap();
+                    in_a_process_of_its_own(NAME, &told);
+                }
+            }
+        }
+        return;
+    };
+    let (errno, fails, journal): (i32, Fails, bool) = serde_json::from_str(&told).unwrap();
+    let mut by_the_kernel = 0;
+    // From each question on, since a job stops where it cannot tell.
+    for from in 1..40 {
+        let bad = Drive {
+            dead: Some((errno, from)),
+            failing: Some(1),
+            fails,
+            journal,
+            ..Drive::new()
+        };
+        let moved = Moved::new();
+        let plan = moved.plan(Drive { dead: None, ..bad });
+        moved.run(DriveFs::new(bad), JOB, &plan, &told);
+        let there = block_on(LocalFs.device_of(&moved.to)).unwrap();
+        for record in read_journal(&moved.world.state, JOB) {
+            if let JournalRecord::DriveFailed { mount } = record {
+                assert!(mount.dev.is_some(), "from {from}: {mount:?}");
+                if mount.dev == there.dev {
+                    assert!(mount.ids.contains(&there.mount_id.unwrap()), "{mount:?}");
+                    by_the_kernel += 1;
+                }
+            }
+        }
+    }
+    assert!(by_the_kernel > 0 || journal);
+    // (Drives without a journal, like all of these.)
+    let other = Moved::new();
+    let healthy = Drive {
+        mounted: 500_000,
+        ..Drive::new()
+    };
+    let (report, _, _) = other.run(DriveFs::new(healthy), 990, &other.plan(healthy), &told);
+    assert!(other.sources().is_empty(), "{report:?}");
+}
+
+/// A program that is killed at the end.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The driver of a FUSE drive is killed, then what a job had left there is
+/// tidied up: nothing was asked of the other drives, so a move to one of them
+/// removes its source. Run by `scripts/data-safety-fuse.sh`, as root of a mount
+/// namespace of its own.
+#[test]
+#[ignore = "needs a FUSE driver: scripts/data-safety-fuse.sh"]
+fn a_dead_fuse_drive_puts_no_other_in_question() {
+    const NAME: &str = "drives::a_dead_fuse_drive_puts_no_other_in_question";
+    let driver = std::env::var("DUET_TEST_FUSE_DRIVER").expect("the driver to start");
+    let Some(options) = told() else {
+        in_a_process_of_its_own(NAME, "attr_timeout=1");
+        in_a_process_of_its_own(NAME, "entry_timeout=0,attr_timeout=0");
+        return;
+    };
+    let world = World::new();
+    let mount = |name: &str| {
+        let (folder, at) = (
+            world.root.join(format!("{name} folder")),
+            world.root.join(name),
+        );
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(&at).unwrap();
+        let mut command = std::process::Command::new(&driver);
+        command.arg("file").arg(&folder);
+        let started = command.args(["-f", "-o", &options]).arg(&at).spawn();
+        let mut driver = Killed(started.unwrap());
+        let before = block_on(LocalFs.device_of(&vp(&world.root))).unwrap();
+        while block_on(LocalFs.device_of(&vp(&at))).unwrap().dev == before.dev {
+            assert!(driver.0.try_wait().unwrap().is_none(), "it ended");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        (driver, at)
+    };
+    let (bad, bad_at) = mount("bad");
+    let (_good, good_at) = mount("good");
+    let to = bad_at.join("a/b");
+    std::fs::create_dir_all(&to).unwrap();
+    let plan = |name: &str, to: &Path| {
+        let from = world.root.join(name);
+        write_file(&from.join("f"), &crate::harness::pattern(3, 50_000));
+        let cancel = CancelToken::new();
+        let options = PlanOptions::default();
+        block_on(plan_move(&LocalFs, &[vp(&from)], &vp(to), options, &cancel)).unwrap()
+    };
+    let plan_of_first = plan("first", &to);
+    let is_copy = |step: &duet_ops::Step| matches!(step, duet_ops::Step::CopyFile { .. });
+    let copy = plan_of_first.steps.iter().position(is_copy).unwrap();
+    let spec = ChildSpec {
+        plan: plan_of_first,
+        kind: JobKind::Move,
+        job_id: JOB,
+        state_dir: world.state.clone(),
+        concurrency: 1,
+        backend: Backend::Local,
+        linger: false,
+    };
+    crash_at(&world, &spec, &format!("copy.before_publish@{copy}"));
+    let dev = block_on(LocalFs.device_of(&vp(&bad_at))).unwrap().dev;
+    drop(bad);
+    let report = world.scan(JOB).expect("it was interrupted");
+    assert!(!report.orphaned_partials.is_empty());
+    // What was looked up before counts for a second.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let left = block_on(duet_ops::discard_orphaned_partials(
+        &LocalFs,
+        &report,
+        &world.state,
+    ));
+    println!("{options}: {left:?}");
+    let noted: Vec<_> = read_journal(&world.state, JOB)
+        .into_iter()
+        .filter_map(|record| match record {
+            JournalRecord::DriveFailed { mount } => Some(mount),
+            _ => None,
+        })
+        .collect();
+    assert!(!noted.is_empty(), "the dead driver was not asked");
+    assert!(noted.iter().all(|mount| mount.dev == dev), "{noted:?}");
+    let fs = Arc::new(LocalFs);
+    let next = run_job(
+        fs,
+        &world.state,
+        990,
+        JobKind::Move,
+        plan("next", &good_at),
+        1,
+    );
+    assert!(!world.root.join("next/f").exists(), "{next:?}");
+    assert!(good_at.join("next/f").exists(), "{next:?}");
 }
 
 /// The number of a job is taken by another job's journal, so that its own has

@@ -174,7 +174,11 @@ pub(super) fn flush(fd: &OwnedFd, p: &VPath) -> Result<()> {
 /// What `p`'s own name is, not followed, in its open folder `dir`.
 pub(super) fn entry_in(dir: &OwnedFd, p: &VPath) -> Result<rustix::fs::Stat> {
     let name = p.inner().file_name().ok_or_else(|| {
-        Box::new(VfsError::new(ErrorKind::Fatal, "the path names no entry").with_path(p.clone()))
+        Box::new(
+            VfsError::new(ErrorKind::Fatal, "the path names no entry")
+                .with_path(p.clone())
+                .with_source(std::io::Error::from(Errno::NOENT)),
+        )
     })?;
     rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|e| rustix_err("statat", p, e))
@@ -210,14 +214,17 @@ pub(super) fn confirm(dir: &OwnedFd, file: Option<&Loc>, p: &VPath) -> Result<()
 }
 
 /// Always `Fatal`: a failed check must never look like something to wait
-/// out and retry, since the entry is already in place.
+/// out and retry, since the entry is already in place. What was the matter is its
+/// source: no descriptor to spare, or an entry another program has removed, says
+/// nothing about the drive.
 fn not_believed(p: &VPath, e: Errno) -> Box<VfsError> {
     Box::new(
         VfsError::new(
             ErrorKind::Fatal,
             format!("the drive no longer takes changes ({e})"),
         )
-        .with_path(p.clone()),
+        .with_path(p.clone())
+        .with_source(std::io::Error::from(e)),
     )
 }
 

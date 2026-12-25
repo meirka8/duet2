@@ -3,7 +3,7 @@
 //! anything above `duet-vfs` addresses files through.
 
 use async_trait::async_trait;
-use duet_types::{Caps, MetaPatch, Metadata, Result, VPath};
+use duet_types::{Caps, MetaPatch, Metadata, Result, Timestamp, VPath};
 use futures_core::stream::BoxStream;
 
 use crate::{AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry};
@@ -33,6 +33,15 @@ pub struct EntryIdentity {
     /// Whether the entry is a directory (a symlink to one is not); `None`:
     /// the backend did not say.
     pub is_dir: Option<bool>,
+}
+
+/// What [`FileSystem::file_identity`] reports: device, number, and time of birth
+/// if there is one, since numbers are used again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub created: Option<Timestamp>,
 }
 
 /// One of the roots of [`FileSystem::confined`]: a folder a job's paths
@@ -759,6 +768,26 @@ pub trait FileSystem: Send + Sync {
             dev: meta.dev,
             ino: meta.ino,
             is_dir: Some(meta.is_dir()),
+        })
+    }
+
+    /// Which regular file `p` itself is (a symlink is not followed), so that
+    /// it can be recognised for as long as the drive is mounted: `None` if it is
+    /// something else, or the backend cannot say. Asked for every file a job
+    /// flushes; `LocalFs` answers it with one bare `statx`. The provided
+    /// implementation takes it from `stat(p, false)`.
+    ///
+    /// # Errors
+    /// As for [`Self::stat`].
+    async fn file_identity(&self, p: &VPath) -> Result<Option<FileIdentity>> {
+        let meta = self.stat(p, false).await?;
+        Ok(match (meta.kind.is_file(), meta.dev, meta.ino) {
+            (true, Some(dev), Some(ino)) => Some(FileIdentity {
+                dev,
+                ino,
+                created: meta.created,
+            }),
+            _ => None,
         })
     }
 

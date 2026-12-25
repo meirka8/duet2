@@ -1806,10 +1806,16 @@ fn dm_flakey_a_move_run_again_after_a_short_failure_loses_no_file() {
 
 /// A drive on which a write failed is mounted in a second place as well, and
 /// then unmounted in the first: it was never read afresh, so a new move to the
-/// second place leaves the sources.
+/// second place leaves the sources, in this process and in the next one.
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn dm_flakey_a_failed_drive_is_known_under_a_mount_made_since() {
+    if let Some(told) = crate::drives::told() {
+        let (state, src, to): (PathBuf, PathBuf, PathBuf) = serde_json::from_str(&told).unwrap();
+        duet_ops::JournalReader::scan(&state).expect("the look at the journals at the start");
+        a_new_move_leaves_its_source(&state, &src, &to);
+        return;
+    }
     // Where the failure hits the driver's own tables the drive becomes
     // read-only, and nothing can be moved there: then another one is tried.
     assert!(
@@ -1845,15 +1851,27 @@ fn a_failed_drive_in_a_second_place_was_written_to() -> bool {
     std::thread::sleep(Duration::from_millis(500));
     device(&["bind-down", fs.mnt.to_str().unwrap()]);
     let to = bind.mnt.join("dst");
-    let src = world.root.join("new");
+    // Duet is closed, and started again: nothing ran after the second place was
+    // there, so that no job's journal has it.
+    let next = (&world.state, world.root.join("newer"), &to);
+    crate::drives::in_a_process_of_its_own(
+        "privileged::dm_flakey_a_failed_drive_is_known_under_a_mount_made_since",
+        &serde_json::to_string(&next).unwrap(),
+    );
+    a_new_move_leaves_its_source(&world.state, &world.root.join("new"), &to)
+}
+
+/// Whether there is a copy of it.
+fn a_new_move_leaves_its_source(state: &Path, src: &Path, to: &Path) -> bool {
     write_file(&src.join("f"), &pattern(9, 100_000));
     let cancel = CancelToken::new();
     let options = PlanOptions::default();
-    let plan = block_on(plan_move(&LocalFs, &[vp(&src)], &vp(&to), options, &cancel));
-    let report = run(990, plan.unwrap());
+    let plan = block_on(plan_move(&LocalFs, &[vp(src)], &vp(to), options, &cancel));
+    let fs = std::sync::Arc::new(LocalFs);
+    let report = run_job(fs, state, 990, JobKind::Move, plan.unwrap(), 2);
     assert!(src.join("f").exists(), "{report:?}");
     let told = |skip: &duet_ops::SkipEntry| skip.reason.contains("Unmount it and mount it again");
-    let copied = to.join("new/f").exists();
+    let copied = to.join(src.file_name().unwrap()).join("f").exists();
     assert!(!copied || report.skipped.iter().any(told), "{report:?}");
     copied
 }

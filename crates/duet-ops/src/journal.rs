@@ -357,6 +357,7 @@ impl Journal {
         std::fs::create_dir_all(&dir).map_err(io_error)?;
         let path = dir.join(format!("{}.journal", job_id.0));
 
+        crate::drives::journals_are_in(state_dir);
         let existed = path.exists();
         if existed {
             Self::repair_torn_tail(&path)?;
@@ -386,6 +387,7 @@ impl Journal {
     pub fn create(job_id: JobId, state_dir: &Path) -> Result<Self> {
         let dir = jobs_dir(state_dir);
         std::fs::create_dir_all(&dir).map_err(io_error)?;
+        crate::drives::journals_are_in(state_dir);
         let mut number = job_id.0;
         let (path, file) = loop {
             let path = dir.join(format!("{number}.journal"));
@@ -401,6 +403,14 @@ impl Journal {
         dir_handle.sync_all().map_err(io_error)?;
         let job_id = JobId(number);
         Ok(Journal { job_id, path, file })
+    }
+
+    /// One whose file takes nothing.
+    #[cfg(test)]
+    pub(crate) fn that_cannot_be_written(job_id: JobId, state_dir: &Path) -> Journal {
+        let mut journal = Self::open(job_id, state_dir).unwrap();
+        journal.file = std::fs::File::open(&journal.path).unwrap();
+        journal
     }
 
     /// Notes in the journal of `job_id`, which is not running, that a write to
@@ -615,6 +625,9 @@ impl JournalReader {
     /// A `state_dir` with no `jobs/` directory yet (nothing has ever run)
     /// yields an empty `Vec`, not an error.
     ///
+    /// An interrupted job that another one goes on with ([`Plan::goes_on_with`])
+    /// is left out if its own journal was never closed.
+    ///
     /// What is not a regular file is no journal, whatever its name: opening a
     /// pipe would wait for ever.
     ///
@@ -634,6 +647,10 @@ impl JournalReader {
         };
 
         let mut scanned = Scanned::default();
+        crate::drives::journals_are_in(state_dir);
+        if let Err((path, e)) = crate::drives::remember_learned(state_dir) {
+            scanned.unreadable.push((path, io_error(e)));
+        }
         for entry in entries {
             let entry = entry.map_err(io_error)?;
             let path = entry.path();
@@ -653,6 +670,11 @@ impl JournalReader {
                 Err(e) => scanned.unreadable.push((path, e)),
             }
         }
+        let taken_over = |report: &RecoveryReport| report.plan.goes_on_with;
+        let taken_over: Vec<_> = scanned.reports.iter().filter_map(taken_over).collect();
+        scanned
+            .reports
+            .retain(|report| !taken_over.contains(&report.job_id) || !report.needs_attention());
         Ok(scanned)
     }
 

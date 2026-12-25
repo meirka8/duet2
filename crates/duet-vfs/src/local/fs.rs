@@ -187,6 +187,10 @@ impl FileSystem for LocalFs {
         UNCONFINED.entry_identity(p).await
     }
 
+    async fn file_identity(&self, p: &VPath) -> Result<Option<crate::FileIdentity>> {
+        UNCONFINED.file_identity(p).await
+    }
+
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         UNCONFINED.exchange_replace_supported(p).await
     }
@@ -638,6 +642,12 @@ impl FileSystem for Confined {
             is_dir,
         })
     }
+
+    async fn file_identity(&self, p: &VPath) -> Result<Option<crate::FileIdentity>> {
+        let at = self.roots.resolve(p)?;
+        statx::file_identity(at.dirfd(), at.name())
+            .map_err(|e| super::pathutil::rustix_err("statx", p, e))
+    }
 }
 
 /// The value of `key` (e.g. `"Dirty:"`) in `/proc/meminfo`, in KiB. The
@@ -839,6 +849,26 @@ mod tests {
 
     /// `entry_identity` names the entry itself: a file's inode, a
     /// symlink's own (not its target's), the same for two hard links.
+    /// The same as the provided implementation's, without its cost.
+    #[tokio::test]
+    async fn a_file_is_recognised_by_a_bare_statx_as_by_its_metadata() {
+        let dir = TempDir::new().unwrap();
+        let vp = |name: &str| {
+            VPath::local(UnixPathBuf::new(dir.path().join(name).to_str().unwrap()).unwrap())
+        };
+        std::fs::write(dir.path().join("file"), b"x").unwrap();
+        std::os::unix::fs::symlink("file", dir.path().join("link")).unwrap();
+        let meta = LocalFs.stat(&vp("file"), false).await.unwrap();
+        let found = LocalFs.file_identity(&vp("file")).await.unwrap().unwrap();
+        assert_eq!((Some(found.dev), Some(found.ino)), (meta.dev, meta.ino));
+        assert_eq!(found.created, meta.created);
+        for other in [vp("link"), vp(".")] {
+            assert_eq!(LocalFs.file_identity(&other).await.unwrap(), None);
+        }
+        let none = LocalFs.file_identity(&vp("none")).await.unwrap_err();
+        assert_eq!(none.kind(), ErrorKind::NotFound);
+    }
+
     #[tokio::test]
     async fn entry_identity_is_the_entry_itself_never_a_symlinks_target() {
         let dir = TempDir::new().unwrap();

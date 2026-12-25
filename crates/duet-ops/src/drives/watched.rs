@@ -11,15 +11,17 @@ use async_trait::async_trait;
 use duet_types::{Caps, ErrorKind, MetaPatch, Metadata, Result, VPath, VfsError};
 use duet_vfs::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CommitOutcome, ConfineRoot, ContentTraits,
-    CopyOutcome, DeviceIdentity, DirEntry, EntryIdentity, FileSystem, ListOpts, Mode, PendingBytes,
-    RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle, VolumeStats, WriteOpts, Writers,
+    CopyOutcome, DeviceIdentity, DirEntry, EntryIdentity, FileIdentity, FileSystem, ListOpts, Mode,
+    PendingBytes, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle, VolumeStats, WriteOpts,
+    Writers,
 };
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use tokio::io::AsyncWrite;
 use tokio::runtime::Handle;
 
-use super::{FileId, Mount, add, file_failed, file_id, remember};
+use super::place::mount_over;
+use super::{Mount, add, file_failed, file_id, remember};
 
 /// What a call does, for what its error means.
 #[derive(Clone, Copy, PartialEq)]
@@ -33,9 +35,13 @@ enum Call {
 /// Whether something that was written can be missing on the drive after `e`.
 /// When in doubt it can.
 fn lost_a_write(call: Call, e: &VfsError) -> bool {
+    means_a_lost_write(call, e.kind(), errno(e))
+}
+
+fn errno(e: &VfsError) -> Option<i32> {
     use std::error::Error as _;
     let io = e.source().and_then(|s| s.downcast_ref::<std::io::Error>());
-    means_a_lost_write(call, e.kind(), io.and_then(std::io::Error::raw_os_error))
+    io.and_then(std::io::Error::raw_os_error)
 }
 
 fn means_a_lost_write(call: Call, kind: ErrorKind, errno: Option<i32>) -> bool {
@@ -123,6 +129,10 @@ impl Notes {
     async fn drive_failed(&self, fs: &dyn FileSystem, on: &Place) {
         // Of what is mounted there now the answer about the journal is.
         let certain = fs.journal_is_certain(&on.at).await;
+        if certain && on.mount.dev.is_none() {
+            // It would put every other drive in question, but not this one.
+            return;
+        }
         if !certain || Mount::of(fs, &on.at).await.as_ref() != Some(&on.mount) {
             self.mount_failed(on.mount.clone()).await;
         }
@@ -140,7 +150,7 @@ impl Notes {
             .lock()
             .unwrap()
             .iter()
-            .any(|told| told == &mount || told.may_be(&mount) && told.shares_an_id(&mount));
+            .any(|told| told == &mount || told.has_every_id_of(&mount));
         if !is_told && (self.tell)(mount.clone()).await {
             add(&mut self.told.lock().unwrap(), &mount);
         }
@@ -172,7 +182,9 @@ where
             let mount = match self.fs.device_of(at).await {
                 Ok(found) => Mount::from(found),
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Err(_) => Mount::unknown(),
+                // Not asked. (What a symlink leads to is not where it writes.)
+                Err(e) if errno(&e) == Some(libc::ELOOP) => Mount::unknown(),
+                Err(_) => mount_over(at).unwrap_or_else(Mount::unknown),
             };
             let at = at.clone();
             return Place { at, mount };
@@ -195,7 +207,7 @@ where
 
     /// Remembers that the content of `p` could not be written, if that is what
     /// `answer` says. `file`: what it was before.
-    async fn note_file(&self, p: &VPath, file: Option<FileId>, answer: &Result<()>) {
+    async fn note_file(&self, p: &VPath, file: Option<FileIdentity>, answer: &Result<()>) {
         if let Err(e) = answer
             && lost_a_write(Call::Flush, e)
         {
@@ -431,6 +443,10 @@ where
         self.fs.entry_identity(p).await
     }
 
+    async fn file_identity(&self, p: &VPath) -> Result<Option<FileIdentity>> {
+        self.fs.file_identity(p).await
+    }
+
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         self.fs.exchange_replace_supported(p).await
     }
@@ -516,7 +532,7 @@ struct WatchedHandle {
     inner: Box<dyn SyncHandle>,
     /// See [`Watched::in_question`].
     mount: Option<Mount>,
-    file: Option<FileId>,
+    file: Option<FileIdentity>,
     notes: Arc<Notes>,
     runtime: Handle,
 }
@@ -578,8 +594,46 @@ mod tests {
         assert!(!lost_a_write(Call::Flush, &e));
     }
 
-    /// What is not there is asked for where it would be; anything else that
-    /// does not answer can be on any drive.
+    /// What the backend refuses by itself, without having asked the drive.
+    #[tokio::test]
+    async fn a_refusal_is_no_lost_write() {
+        use duet_vfs::LocalFs;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = |p: &std::path::Path| {
+            VPath::local(duet_types::UnixPathBuf::new(p.to_str().unwrap()).unwrap())
+        };
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(dir.path(), root.join("swapped")).unwrap();
+        let roots = [ConfineRoot {
+            path: path(&root),
+            identity: None,
+        }];
+        let fs = LocalFs.confined(&roots).unwrap();
+        let foreign = VPath::new(
+            duet_types::MountId::Root {
+                scheme: duet_types::Scheme::new("mem").unwrap(),
+                authority: None,
+            },
+            duet_types::UnixPathBuf::new("/f").unwrap(),
+        );
+        for p in [path(&root.join("swapped/f")), foreign] {
+            for e in [
+                fs.sync(&p).await.unwrap_err(),
+                fs.sync_published(&p).await.unwrap_err(),
+                fs.confirm_flushed(&p).await.unwrap_err(),
+                fs.sync_fs(&p).await.unwrap_err(),
+            ] {
+                // (The folder itself is flushed where the link leads: no "f".)
+                let refused = e.message().contains("nothing was done");
+                assert!(refused || e.kind() == ErrorKind::NotFound, "{e}");
+                assert!(!lost_a_write(Call::Flush, &e), "{e}");
+            }
+        }
+    }
+
+    /// What is not there is asked for where it would be, and so is what does
+    /// not answer; only what the backend refuses can be on any drive.
     #[tokio::test]
     async fn a_drive_that_does_not_answer_is_not_taken_for_its_folders() {
         use duet_vfs::LocalFs;
@@ -588,10 +642,19 @@ mod tests {
         let fs = Watched::new(Arc::new(LocalFs) as Arc<dyn FileSystem>, tell, Vec::new());
         let proc = Mount::of(&fs, &path("/proc")).await.unwrap();
         let on = fs.drive_of(&here(&path("/proc/there is none"))).await;
-        assert_eq!((on.at, on.mount), (path("/proc"), proc));
+        assert_eq!((&on.at, &on.mount), (&path("/proc"), &proc));
         // (No folder: another answer than "there is none".)
-        let on = fs.drive_of(&[path("/proc/version/x"), path("/proc")]).await;
-        assert_eq!(on.mount, Mount::unknown());
+        let on = fs.drive_of(&[path("/proc/version/x"), path("/dev")]).await;
+        assert_eq!(on.mount, proc);
+        let roots = [ConfineRoot {
+            path: path("/proc"),
+            identity: None,
+        }];
+        let confined = fs.confined(&roots).expect("LocalFs has such a view");
+        let linked = path("/proc/self/status");
+        confined.sync(&linked).await.unwrap_err();
+        let known = super::super::known_to_have_failed();
+        assert!(!known.contains(&Mount::unknown()), "{known:?}");
     }
 
     /// A failure is in the journal only once it is written there; and what was

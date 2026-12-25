@@ -7321,6 +7321,45 @@ mod tests {
         // mid-flight rather than between two fully-journaled steps.
     }
 
+    /// A job that no crash could be recovered from does not begin: it ends, once,
+    /// and says why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_whose_journal_takes_nothing_fails_without_having_started() {
+        let state = TempDir::new().unwrap();
+        let made = state.path().join("made");
+        let step = Step::CreateDir {
+            dest: vpath_for(&made),
+            mode: None,
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let report = execute(
+            Arc::new(LocalFs),
+            JobIdT(1),
+            JobKind::CreateDir,
+            Plan::new(vec![step], PlanOptions::default()),
+            Journal::that_cannot_be_written(JobIdT(1), state.path()),
+            1,
+            tx,
+            ExecutionControl::new(),
+            None,
+        )
+        .await;
+        assert!(report.errors[0].message.contains("JobStarted"));
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        assert_eq!(
+            events,
+            [JobEvent::Finished {
+                job_id: JobIdT(1),
+                outcome: JobOutcome::Failed,
+                report,
+            }]
+        );
+        assert!(!made.exists());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn pausing_mid_copy_stops_within_200ms() {
         let src = TempDir::new().unwrap();

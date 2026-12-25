@@ -87,9 +87,9 @@ drive that is not certain to have a journal, because Duet cannot tell:
   one before it, so plugging it in again may not be enough; a restart of the
   computer is. The same if it is still mounted in another place, or in
   another mount namespace (a container), which Duet does not see at all.
-  A restart is needed too if the drive did not say which one it is, neither
-  before nor after the write that failed: then no drive without a journal is
-  trusted until then, and the report says so.
+  A restart is needed too if neither the drive nor Linux could say which one it
+  is before the write that failed (too many open files, for one): then no drive
+  without a journal is trusted until then, and the report says so.
 - "Read-only file system" counts as a failed write. Linux answers that for a
   drive that was mounted read-only from the start, where nothing is lost, and
   for one it made read-only itself after an error, where something may be.
@@ -1160,10 +1160,12 @@ compares that.)
   session numbered its jobs from 0, and wrote a second job into the journal
   of an earlier session's that had the same number.
 - **A crash between the start of a resumed job and closing the old
-  journal** (a moment) leaves both the old and the new
-  job listed as interrupted at the next start. Resuming both is safe --
-  the second finds the first's work done or collides with it and
-  reports skips -- but confusing.
+  journal** (a moment) left both listed as interrupted at the next start,
+  and resuming both was not safe with "overwrite": a file changed between the
+  two was replaced (21 of 1,491 rounds of an audit). Since 2026-12-25 the new
+  job's journal names the old job, and only the new one is offered. Journals
+  from before do not have that name: of two such jobs, resume only the newer
+  one and discard the other.
 
 ## FR-OPS-07 / T-5.2.5: what a resumed job leaves to the user
 

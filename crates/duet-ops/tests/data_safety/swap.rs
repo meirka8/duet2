@@ -264,6 +264,10 @@ fn a_copy_never_publishes_into_a_destination_folder_swapped_mid_job() {
             left.iter().all(|n| n.starts_with(".duet-partial-")),
             "{left:?}"
         );
+        // The drive was not asked for anything, so nothing is wrong with it.
+        let records = crate::model::read_journal(&s.world.state, JOB);
+        let failed = |record: &_| matches!(record, duet_ops::JournalRecord::DriveFailed { .. });
+        assert!(!records.iter().any(failed), "{records:?}");
     }
 }
 

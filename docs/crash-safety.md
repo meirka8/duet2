@@ -255,10 +255,19 @@ before every removal of a source, first and last):
    what was known before (`Plan::drives`). It counts until the drive was
    mounted again. In doubt about the mount it is the one that failed. Which
    mount it is is asked before the call: afterwards the drive may not answer.
-   If it did not answer before either, the failure counts for every drive
+   If it did not answer before either (a FUSE driver that died, `ntfs3` after
+   an error), the kernel's own knowledge of what is mounted there counts
+   (`drives::place`; `scripts/data-safety-fuse.sh dead`). Only without that the failure counts for every drive
    without a certain journal until the computer is restarted. Once a drive
    has failed, a thread waits for changes of `/proc/self/mountinfo` and
-   learns the ids of further places the drive is mounted in.
+   learns the ids of further places the drive is mounted in. Those belong in no
+   job's journal (a finished one is not written to any more, one that runs has
+   a writer of its own, and often no job runs): they are appended, as
+   `DriveFailed` with all ids, and fsync'd to `failed-drives.<boot>` beside
+   the folder `jobs`, which the look at the journals at the start reads too.
+   A torn line there is skipped, and the file of another boot removed. What
+   the backend refuses by itself, without asking the drive (a folder that is
+   now a symlink), is no failure.
    `prepare_resume` and `discard_orphaned_partials` go through the same
    wrapper and write `DriveFailed` to the *interrupted* job's journal: the
    job that goes on has none yet.
@@ -273,7 +282,9 @@ before every removal of a source, first and last):
 | `DriveFailed` is fsync'd, the step has no `Completion` | `DriveFailed` | As above. The look at the journals at the next start puts it back for every job, a resume of this one and a new one alike: all copies are made, no source is removed. Failpoint `journal.drive_failed.after_fsync`. | `drives::a_drive_that_failed_is_still_known_after_a_restart`, `drives::a_drive_that_failed_before_a_restart_keeps_the_sources_of_a_new_move` |
 | A flush of `prepare_resume` has failed, and Duet ends before the resumed job's `JobStarted` | `DriveFailed` in the interrupted job's journal, which stays open | The job is offered again, and the failure is known to it and to every new job: no source is removed. Between the failure and the record as in the first row. | `drives::a_flush_that_failed_in_preparing_a_resume_is_still_known_after_a_restart` |
 | The resumed job waits in the queue, or its `JobStarted` is not fsync'd | The interrupted job's journal as it was; the new one absent or empty | The interrupted job is offered again. `prepare_resume` has removed its partial files, which a second one finds gone. | `queue::tests::an_interrupted_job_is_offered_until_its_resume_has_begun`, `queue::tests::a_resume_that_gets_no_journal_leaves_the_interrupted_job` |
-| The resumed job's `JobStarted` is fsync'd, the interrupted job's journal is not closed (`Journal::resolve`) | Both open | Both are offered; resuming both does no harm (`documentation/known_issues.md`). Not covered by a test of its own. | (none) |
+| The resumed job's `JobStarted` is fsync'd, the interrupted job's journal is not closed (`Journal::resolve`) | Both open; the new one's `JobStarted` names the interrupted job (`Plan::goes_on_with`) | Only the new one is offered: a second resume of the old one could put old content over what was changed since. | `queue::tests::an_interrupted_job_is_offered_until_its_resume_has_begun` |
+| A further place of a failed drive has appeared, and Duet ends before `failed-drives.<boot>` is fsync'd | `DriveFailed` with the ids known before | If the drive is still mounted in the first place at the next start, the further one is learned then. If not, the further one is trusted (`documentation/known_issues.md`). | (none) |
+| The same, and the file is fsync'd | The same, and the file with all ids | Known in every place at the next start, also if the first is gone: no source is removed. | `drives::learned::tests::what_was_learned_is_read_again_in_this_boot_only`, `privileged::dm_flakey_a_failed_drive_is_known_under_a_mount_made_since` |
 | Killed or cut anywhere, the drive mounted again before the resume | As for the step | Finished copies count as done and missing ones are made; no source is removed. The resume's own journal still has the first job's mounts, so its re-run does the same. | `drives::a_resume_on_a_drive_mounted_again_finishes_the_copies_and_keeps_the_sources`, `privileged::dm_flakey_a_move_resumed_after_a_cut_and_cut_again_loses_no_file` |
 
 Without a kill: `drives::a_flush_that_failed_once_keeps_every_source_until_the_drive_is_mounted_again`

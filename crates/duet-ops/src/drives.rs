@@ -35,21 +35,25 @@
 //! A drive can be mounted in a second place and then unmounted in the first: it
 //! is the same drive, still not read afresh, under an id that nobody has seen
 //! fail. So once a drive has failed, its new ids are learned whenever the table
-//! of mounts changes ([`keep_learning`]).
+//! of mounts changes ([`keep_learning`]), and kept for the next start
+//! ([`learned`]).
 
 use std::collections::HashSet;
 use std::os::fd::AsFd;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once, OnceLock};
 
 use duet_platform::mounts::mountinfo;
-use duet_types::{Timestamp, UnixPathBuf, VPath};
-use duet_vfs::{DeviceIdentity, FileSystem, LocalFs};
+use duet_types::{UnixPathBuf, VPath};
+use duet_vfs::{DeviceIdentity, FileIdentity, FileSystem, LocalFs};
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 
 use crate::anchor::AnchorRole;
 use crate::plan::Plan;
 
+mod learned;
+mod place;
 mod watched;
 
 pub(crate) use watched::{Tell, Watched};
@@ -153,6 +157,14 @@ impl Mount {
         self.ids.iter().any(|id| other.ids.contains(id))
     }
 
+    /// Whether whoever knows this one knows `other`.
+    fn has_every_id_of(&self, other: &Mount) -> bool {
+        self.dev == other.dev
+            && self.boot == other.boot
+            && !other.ids.is_empty()
+            && other.ids.iter().all(|id| self.ids.contains(id))
+    }
+
     /// Whether it can be a mount of the same drive.
     fn can_be_drive(&self, other: &Mount) -> bool {
         self.boot == other.boot
@@ -213,16 +225,15 @@ struct Failed {
     mounts: Vec<Mount>,
     /// Files whose content could not be written: on a drive with a journal only
     /// they are in question.
-    files: HashSet<FileId>,
+    files: HashSet<FileIdentity>,
+    /// Those whose new ids are not in the file yet ([`learned`]).
+    unwritten: Vec<Mount>,
+    /// Where that file is: the folders the journals of this process are in.
+    state_dirs: Vec<PathBuf>,
 }
 
-/// Device, number and time of birth: numbers are used again.
-type FileId = (u64, u64, Option<Timestamp>);
-
-async fn file_id(fs: &dyn FileSystem, at: &VPath) -> Option<FileId> {
-    let meta = fs.stat(at, false).await.ok()?;
-    let is_file = meta.kind.is_file();
-    is_file.then_some((meta.dev?, meta.ino?, meta.created))
+async fn file_id(fs: &dyn FileSystem, at: &VPath) -> Option<FileIdentity> {
+    fs.file_identity(at).await.ok()?
 }
 
 static FAILED: Mutex<Option<Failed>> = Mutex::new(None);
@@ -234,13 +245,50 @@ fn failed<T>(with: impl FnOnce(&mut Failed) -> T) -> T {
 
 /// A write to `mounts` failed.
 pub(crate) fn remember(mounts: &[Mount]) {
-    failed(|failed| {
+    let any = failed(|failed| {
         for mount in mounts.iter().filter(|mount| mount.boot == boot_id()) {
             add(&mut failed.mounts, mount);
         }
+        !failed.mounts.is_empty()
     });
-    if !mounts.is_empty() {
+    if any {
         keep_learning();
+    }
+}
+
+/// The journals of this process are in `state_dir`.
+pub(crate) fn journals_are_in(state_dir: &Path) {
+    failed(|failed| {
+        if !failed.state_dirs.iter().any(|known| known == state_dir) {
+            failed.state_dirs.push(state_dir.to_path_buf());
+        }
+    });
+}
+
+/// Remembers what an earlier process learned.
+///
+/// # Errors
+/// With the file that cannot be read.
+pub(crate) fn remember_learned(state_dir: &Path) -> Result<(), (PathBuf, std::io::Error)> {
+    remember(&learned::read(state_dir)?);
+    Ok(())
+}
+
+/// Writes down what was learned. What cannot be written is tried again the next
+/// time something is.
+fn write_learned() {
+    // (One at a time, so that none is taken for written too early.)
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let (mounts, state_dirs) =
+        failed(|failed| (failed.unwritten.clone(), failed.state_dirs.clone()));
+    if mounts.is_empty() || state_dirs.is_empty() {
+        return;
+    }
+    let write = |state_dir: &PathBuf| learned::write(state_dir, &mounts).is_ok();
+    // (More than one state folder there is only in tests.)
+    if state_dirs.iter().filter(|dir| write(dir)).count() > 0 {
+        failed(|failed| failed.unwritten.retain(|mount| !mounts.contains(mount)));
     }
 }
 
@@ -277,20 +325,31 @@ fn learn_places() {
     let devs: Vec<_> = failed(|failed| failed.mounts.iter().map(|mount| mount.dev).collect());
     if devs.iter().any(Option::is_some) {
         let there = mounted_now(&devs);
-        failed(|failed| learn_from(&mut failed.mounts, &there));
+        failed(|failed| {
+            let learned = learn_from(&mut failed.mounts, &there);
+            failed.unwritten.extend(learned);
+        });
     }
+    write_learned();
 }
 
 /// A drive in `known` is still mounted if one of its ids is `there`: then the
 /// others there are its own, too. (A device is one filesystem at a time.)
-fn learn_from(known: &mut [Mount], there: &[Mount]) {
+/// Returns those that something new was learned of.
+fn learn_from(known: &mut [Mount], there: &[Mount]) -> Vec<Mount> {
+    let mut learned = Vec::new();
     for known in known.iter_mut().filter(|known| known.dev.is_some()) {
         let of_it = |there: &&Mount| there.dev == known.dev && there.boot == known.boot;
         let there: Vec<&Mount> = there.iter().filter(of_it).collect();
         if there.iter().any(|there| known.shares_an_id(there)) {
+            let before = known.ids.len();
             there.into_iter().for_each(|there| known.learn(there));
+            if known.ids.len() > before {
+                learned.push(known.clone());
+            }
         }
     }
+    learned
 }
 
 /// Puts `mount` in `known`, and returns whether it is new there. One without
@@ -324,7 +383,7 @@ impl Mount {
     }
 }
 
-fn file_failed(file: FileId) {
+fn file_failed(file: FileIdentity) {
     failed(|failed| failed.files.insert(file));
 }
 
@@ -340,15 +399,19 @@ fn has_failed(now: &Mount) -> Option<Mount> {
         return None;
     }
     let now = now.clone().everywhere();
-    failed(|failed| {
+    let has = failed(|failed| {
         let same = failed.mounts.iter().filter(|known| known.may_be(&now));
         let has = same.max_by_key(|known| known.dev.is_some()).cloned()?;
         if has.dev.is_some() && has.dev == now.dev {
             // Mounted in one more place since: that counts as long as it lasts.
+            let learned = learn_from(&mut failed.mounts, std::slice::from_ref(&now));
+            failed.unwritten.extend(learned);
             add(&mut failed.mounts, &now);
         }
         Some(has)
-    })
+    });
+    write_learned();
+    has
 }
 
 /// Why the source of a move is not removed although `copy` (or, without one,
@@ -473,8 +536,9 @@ mod tests {
             ..mount(1, &[])
         };
         known.push(unknown.clone());
-        learn_from(&mut known, &[mount(1, &[10]), mount(1, &[11])]);
-        learn_from(&mut known, &[mount(1, &[11])]);
+        let learned = learn_from(&mut known, &[mount(1, &[10]), mount(1, &[11])]);
+        assert_eq!(learned, [mount(1, &[10, 11])]);
+        assert_eq!(learn_from(&mut known, &[mount(1, &[11])]), []);
         learn_from(&mut known, &[mount(1, &[12]), mount(1, &[11])]);
         // Another drive, and this one mounted again.
         learn_from(&mut known, &[mount(3, &[30]), mount(2, &[21])]);
@@ -482,6 +546,26 @@ mod tests {
         learn_from(&mut known, &[]);
         learn_from(&mut known, &[mount(1, &[13])]);
         assert_eq!(known[0], mount(1, &[10, 11, 12]));
+    }
+
+    /// What was learned is written down once, for the next start.
+    #[test]
+    fn what_was_learned_is_written_beside_the_journals() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let learned = Mount {
+            boot: boot_id().to_string(),
+            ..mount(77, &[10, 11])
+        };
+        failed(|failed| failed.unwritten.push(learned.clone()));
+        // (Any journal: the next look at them finds what is beside it.)
+        crate::Journal::open(crate::JobId(1), dir.path()).unwrap();
+        write_learned();
+        write_learned();
+        assert_eq!(
+            learned::read(dir.path()).unwrap(),
+            std::slice::from_ref(&learned)
+        );
+        assert!(failed(|failed| !failed.unwritten.contains(&learned)));
     }
 
     /// One without an id is not taken for the next that has one: it can still

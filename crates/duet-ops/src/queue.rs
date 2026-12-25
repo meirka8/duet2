@@ -136,8 +136,8 @@ struct TakenOver {
 }
 
 impl TakenOver {
-    /// (Not waited for: a crash meanwhile leaves both jobs in the list, and
-    /// resuming both does no harm.)
+    /// (Not waited for: after a crash meanwhile the look at the journals leaves
+    /// out the one that the other names, [`Plan::goes_on_with`].)
     fn close(self, state_dir: PathBuf) {
         tokio::task::spawn_blocking(move || {
             let journal = Journal::open(self.report.job_id, &state_dir);
@@ -271,7 +271,7 @@ impl QueueManager {
     pub fn enqueue_resumed(
         &self,
         interrupted: RecoveryReport,
-        plan: Plan,
+        mut plan: Plan,
         priority: i32,
         fs: Arc<dyn FileSystem>,
         state_dir: PathBuf,
@@ -279,6 +279,7 @@ impl QueueManager {
         resolver: Option<Arc<dyn ConflictResolver>>,
     ) -> (JobId, oneshot::Receiver<duet_types::Result<()>>) {
         let (closed, answer) = oneshot::channel();
+        plan.goes_on_with = Some(interrupted.job_id);
         let id = self.submit(
             interrupted.kind,
             plan,
@@ -1008,8 +1009,13 @@ mod tests {
         closed.await.unwrap_err();
         assert!(offered(), "it never began");
 
+        let open = std::fs::read(state.path().join("jobs/1.journal")).unwrap();
         let (resumed, closed) = resume(1);
         closed.await.unwrap().unwrap();
+        assert!(!offered());
+        // Killed before that was written: resuming both could put the old
+        // content over what was changed after the first resume.
+        std::fs::write(state.path().join("jobs/1.journal"), open).unwrap();
         assert!(!offered());
         assert!(
             reports().iter().any(|report| report.job_id == resumed),
