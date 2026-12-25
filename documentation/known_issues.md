@@ -954,9 +954,17 @@ trusted:
 - An entry whose recorded path leads off the drive (absolute, or with `..`),
   or is no possible path, is not listed.
 - Restoring, deleting and trashing follow no symbolic link between the drive's
-  top folder and the entry. An entry that came from below a symlinked folder
-  of the drive therefore cannot be restored there; copy it out of
-  `.Trash-<uid>/files` instead.
+  top folder and the entry. An entry whose recorded path leads through a
+  symlinked folder of the drive therefore cannot be restored there; copy it
+  out of `.Trash-<uid>/files` instead. (Duet itself records the path without
+  symbolic links since 2026-12-25.)
+
+Until 2026-12-25 the drive was looked for along the path as it was given, and
+a symbolic link counted as being where it points. What was trashed from a
+linked folder on another drive, and a link to something on another drive, went
+to a `.Trash-<uid>` in the linked folder or beside the link, which the trash
+does not list: such folders can still be there, with the files in `files`. A
+link that leads nowhere could not be trashed at all.
 
 What is not covered: a bind mount of the same drive at `files` is followed
 (only root can make one), and another filesystem mounted inside a trashed
