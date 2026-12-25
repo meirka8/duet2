@@ -36,11 +36,27 @@ fn trash_and_restore_twice() {
     run_trash_twice(&world.root);
 }
 
+/// Held while a test uses the trash of `/dev/shm`: each removes it if it is
+/// empty, which must not happen between another one's plan and its job. The
+/// lock is there too, for the tests of other checkouts.
+pub fn turn_at_the_shared_trash() -> std::fs::File {
+    let mut place = Path::new("/dev/shm");
+    if !place.is_dir() {
+        place = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    }
+    let uid = rustix::process::getuid().as_raw();
+    let lock = place.join(format!("duet-data-safety-trash-{uid}.lock"));
+    let lock = std::fs::File::create(lock).unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
 /// A real drive as far as the choice of the trash goes: `/dev/shm`, whose
 /// trash is its own. A file in its top folder makes that both the folder the
 /// file comes from and the one the trash is in.
 #[test]
 fn a_file_goes_to_its_own_drives_trash_and_back() {
+    let _turn = turn_at_the_shared_trash();
     let world = World::new();
     let shm = Path::new("/dev/shm");
     let dev = |p: &Path| p.metadata().map(|m| m.dev()).ok();
