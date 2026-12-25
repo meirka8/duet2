@@ -2239,9 +2239,9 @@ second half; writing 7z is B13.
   A file nobody reads any more stops as soon, or after another 1 MiB of the
   archive when nothing comes out of it. A block or table of contents that
   passes through more than 8 methods, needs more than one key made from the
-  password, or has zstd or bzip2 on top of another compression, is refused;
-  7-Zip's own archives need 8 and 1 at most (an encrypted executable), and
-  never the last.
+  password, or is compressed twice, is refused; 7-Zip's own archives need 8
+  and 1 at most (an encrypted executable), and compress twice only when told
+  to by hand (`-m0=lzma2 -m1=bzip2`).
 - **All open archives share one memory limit.** Unpacking may take 768 MiB
   for ordinary archives and 1152 MiB for ones that need more than 288 MiB
   each, or a single larger one; lists of files 192 MiB, and 832 MiB for

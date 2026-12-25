@@ -42,9 +42,8 @@ pub(super) struct BlockInfo {
     /// Different keys its AES coders derive from the password. Each can take
     /// most of a second, which nothing interrupts.
     keys: usize,
-    /// A method that can take in any amount of data without giving any out,
-    /// by name, if another compression feeds it.
-    fed: Option<&'static str>,
+    /// Two methods that compress, one on top of the other.
+    twice: Option<(&'static str, &'static str)>,
     /// What all its coders put out together, as declared.
     pub(super) through: u64,
     /// Decoder memory, at most.
@@ -77,29 +76,27 @@ const LISTED: &[&[u8]] = &[
     EncoderMethod::ID_AES256_SHA256,
 ];
 
-/// Methods that expand what they are given.
-const EXPANDING: &[&[u8]] = &[
-    EncoderMethod::ID_LZMA,
-    EncoderMethod::ID_LZMA2,
-    EncoderMethod::ID_PPMD,
-    EncoderMethod::ID_BZIP2,
-    EncoderMethod::ID_ZSTD,
-];
-
-/// Methods whose decoders can go through any amount of input without giving
-/// anything out: zstd through empty frames and blocks, bzip2 through the
-/// code lengths in front of a block, which may go up and down for ever.
-/// (LZMA, LZMA2 and PPMd give a byte for every few they take; the filters and
-/// AES as much as they take.) Fed by the file that is bounded by its size,
-/// and a read nobody waits for ends there. Fed by an expanding method it is
-/// not, and nothing in between can be stopped: a 1.8 MiB archive of LZMA2,
-/// LZMA2 and zstd kept a processor core busy for 69 s.
+/// Methods that compress, by name. None may be fed by another one, directly
+/// or through others: `Block`s that are, are refused.
 ///
-/// To be gone through again when the decoder crate gets a new version or
-/// Duet another method (Brotli and LZ4 have empty blocks too).
-const SILENT: &[(&[u8], &str)] = &[
-    (EncoderMethod::ID_ZSTD, "zstd"),
+/// Each can take in much more than it gives out. zstd has empty frames and
+/// blocks, and bzip2 code lengths that go up and down for ever: no output at
+/// all. LZMA2 has chunks of a single byte, which take 4 to 12 bytes, and the
+/// others can be made to pack badly too. Fed by the file, that is bounded by
+/// its size, and a read nobody waits for ends there. Fed by another of them
+/// it is not: a chain multiplies it, and a decoder in the middle cannot be
+/// stopped. 1.3 MiB of LZMA2 six times over kept a processor core busy for
+/// minutes after the reader and the mount were gone.
+///
+/// The filters and AES give out as much as they take, and BCJ2 has its
+/// compressed streams beside each other. To be gone through again when
+/// Duet gets another method (Brotli and LZ4 belong here).
+const COMPRESSING: &[(&[u8], &str)] = &[
+    (EncoderMethod::ID_LZMA, "LZMA"),
+    (EncoderMethod::ID_LZMA2, "LZMA2"),
+    (EncoderMethod::ID_PPMD, "PPMd"),
     (EncoderMethod::ID_BZIP2, "BZip2"),
+    (EncoderMethod::ID_ZSTD, "zstd"),
 ];
 
 /// The coders whose output coder `at` reads.
@@ -119,23 +116,24 @@ fn feeders(block: &Block, at: usize) -> impl Iterator<Item = usize> + '_ {
         })
 }
 
-/// The first [`SILENT`] method an [`EXPANDING`] one feeds, directly or
-/// through others.
-fn fed(block: &Block) -> Option<&'static str> {
-    if block.coders.len() < 2 {
-        return None;
-    }
-    let id = |i: usize| block.coders[i].encoder_method_id();
+/// Two [`COMPRESSING`] methods of which the second feeds the first, directly
+/// or through others: in the order they were applied.
+fn compressed_twice(block: &Block) -> Option<(&'static str, &'static str)> {
+    let compressing = |i: usize| {
+        let id = block.coders[i].encoder_method_id();
+        let found = COMPRESSING.iter().find(|(m, _)| *m == id);
+        found.map(|(_, name)| *name)
+    };
     (0..block.coders.len()).find_map(|at| {
-        let (_, name) = SILENT.iter().find(|(m, _)| *m == id(at))?;
+        let first = compressing(at)?;
         let mut seen = vec![false; block.coders.len()];
         let mut next: Vec<usize> = feeders(block, at).collect();
         while let Some(i) = next.pop() {
             if std::mem::replace(&mut seen[i], true) {
                 continue;
             }
-            if EXPANDING.contains(&id(i)) {
-                return Some(*name);
+            if let Some(second) = compressing(i) {
+                return Some((first, second));
             }
             next.extend(feeders(block, i));
         }
@@ -251,7 +249,7 @@ impl BlockInfo {
             encrypted: !keys.is_empty(),
             coders: block.coders.len(),
             keys: keys.len(),
-            fed: fed(block),
+            twice: compressed_twice(block),
             through: block
                 .coders
                 .iter()
@@ -281,10 +279,10 @@ impl BlockInfo {
                 "it is packed with {} methods in a row, more than the {MAX_CODERS} Duet allows",
                 self.coders
             )
-        } else if let Some(name) = self.fed {
+        } else if let Some((first, second)) = self.twice {
             format!(
-                "it is compressed with {name} on top of another method, which no ordinary 7z \
-                 archive is, and which Duet doesn\u{2019}t allow"
+                "it is compressed twice, with {first} and then with {second}. Duet doesn\u{2019}t \
+                 unpack that: a small archive could keep the computer busy for hours"
             )
         } else if self.keys > 1 {
             "it needs several keys made from the password at once, which no ordinary 7z archive \

@@ -721,27 +721,74 @@ fn empty_frames(n: usize, data: &[u8]) -> Vec<u8> {
     all
 }
 
-/// A decoder that gives nothing out cannot be stopped from outside, so none
-/// is fed by another that makes much of little.
+/// LZMA2 at its worst: four bytes for one.
+fn one_byte_chunks(data: &[u8]) -> Vec<u8> {
+    let mut all: Vec<u8> = data.iter().flat_map(|&b| [2, 0, 0, b]).collect();
+    // The first one resets the dictionary.
+    all[0] = 1;
+    all.push(0);
+    all
+}
+
+/// A decoder in the middle of a chain cannot be stopped from outside, so
+/// none that may take in much for little is fed by another.
 #[tokio::test]
-async fn silent_methods_on_top_of_another_are_refused() {
+async fn data_compressed_twice_is_refused() {
     let entries = || vec![E::file("a", "12345"), E::link("l", "a")];
+    let lzma2_coder = || {
+        let b = B::lzma2(Vec::new());
+        (b.id, b.props)
+    };
+    let named = |id: &[u8], props: &[u8]| (id.to_vec(), props.to_vec());
+    let filter = || deltas(1).remove(0);
+    let chain = |packed: Vec<u8>, coders: Vec<Coder>| {
+        let mut b = B::copy(entries());
+        b.packed = packed;
+        ((b.id, b.props), b.then) = (coders[0].clone(), coders[1..].to_vec());
+        b
+    };
     // LZMA2, LZMA2, zstd: some MiB of nothing from a few hundred bytes.
-    let mut b = B::lzma2(entries());
-    b.packed = lzma2(&lzma2(&empty_frames(300_000, b"12345a")));
-    b.then = vec![(b.id.clone(), b.props.clone()), zstd_coder()];
-    let mut filtered = b.clone();
-    filtered.then.insert(1, deltas(1).remove(0));
-    let mut bzip2 = b.clone();
-    bzip2.then[1] = (BZIP2.to_vec(), Vec::new());
-    for (b, name) in [(b, "zstd"), (filtered, "zstd"), (bzip2, "BZip2")] {
+    let nothing = lzma2(&lzma2(&empty_frames(300_000, b"12345a")));
+    let mut all = vec![(
+        chain(nothing, vec![lzma2_coder(), lzma2_coder(), zstd_coder()]),
+        "zstd and then with LZMA2",
+    )];
+    // LZMA2 six times: 4 KiB of padding is 16 MiB on the way.
+    let mut tower = one_byte_chunks(&[&b"12345a"[..], &[0; 4096]].concat());
+    (0..3).for_each(|_| tower = one_byte_chunks(&tower));
+    let tower = lzma2(&lzma2(&tower));
+    let mut tower = chain(tower, vec![lzma2_coder(); 6]);
+    // A large size, and enough data for the limit on the ratio to let it by.
+    tower.entries.push(E::file("padding", vec![0; 64 << 20]));
+    tower.packed.resize(100_000, 0);
+    all.push((tower, "LZMA2 and then with LZMA2"));
+    // Any two, with or without something in between.
+    let lzma = named(&[3, 1, 1], &[0x5d, 0, 0, 1, 0]);
+    let ppmd = named(&[3, 4, 1], &[6, 0, 0, 1, 0]);
+    let bzip2 = named(BZIP2, &[]);
+    for (first, second, names) in [
+        (&lzma, &ppmd, "LZMA and then with PPMd"),
+        (&ppmd, &bzip2, "PPMd and then with BZip2"),
+        (&bzip2, &lzma, "BZip2 and then with LZMA"),
+    ] {
+        for coders in [
+            vec![second.clone(), first.clone()],
+            vec![second.clone(), filter(), filter(), first.clone()],
+        ] {
+            all.push((chain(vec![0; 100], coders), names));
+        }
+    }
+    for (b, names) in all {
         let raw = Raw::new(&sevenz(std::slice::from_ref(&b))).await;
         assert_eq!(raw.index.rejected_total(), 1, "the link");
         let e = raw.try_open("a").await.err().unwrap();
-        assert!(e.message().contains(&format!("{name} on top")), "{e}");
+        assert!(e.message().contains(names), "{e}");
         assert_eq!(raw.state.decoders_started(), 0);
-        let e = index_error(&packed_header(&b, 100, None)).await;
-        assert!(e.message().contains(&format!("{name} on top")), "{e}");
+        // As a table of contents, whatever size it claims.
+        for size in [100, 1 << 30] {
+            let e = index_error(&packed_header(&b, size, None)).await;
+            assert!(e.message().contains(names), "{e}");
+        }
     }
 
     // The other way round it is an ordinary filter.

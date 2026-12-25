@@ -47,12 +47,12 @@
 //! [`ArchiveLimits`] (each block's ratio is checked by itself too); sizes
 //! that disagree; data past the end of the file. A block that takes more
 //! than [`MAX_BLOCK_MEMORY`] to decode, more than [`MAX_CODERS`] methods in
-//! a row, zstd or bzip2 on top of another compression, several keys made
-//! from one password, or a method Duet has no decoder for (Deflate,
-//! Deflate64, Brotli, LZ4), is refused when a file in it is opened, and the
-//! same holds for the packed table of contents. Memory is charged before it
-//! is allocated: a decoder's to the mount's budget and the program's, the
-//! parsed headers' to the program's (`solid/budget.rs`).
+//! a row, data compressed twice, several keys made from one password, or a
+//! method Duet has no decoder for (Deflate, Deflate64, Brotli, LZ4), is
+//! refused when a file in it is opened, and the same holds for the packed
+//! table of contents. Memory is charged before it is allocated: a decoder's
+//! to the mount's budget and the program's, the parsed headers' to the
+//! program's (`solid/budget.rs`).
 //!
 //! An open that nobody waits for ends within 64 KiB of unpacked data: Duet
 //! unpacks the packed table and the links itself, since the parser would
