@@ -492,7 +492,9 @@ impl FileTable {
     ) -> Option<(OwnJobs, tokio::runtime::Handle)> {
         let branch = self.branch.as_ref()?;
         let since = branch.shown_since?;
-        if !self.is_last_chunk(chunk) || branch.place.is_nowhere() {
+        let asks =
+            !branch.place.is_nowhere() || self.state.read(cx).delegate().shows_replaced_files();
+        if !self.is_last_chunk(chunk) || !asks {
             return None;
         }
         let jobs = OwnJobs::since(since, self.local_dir()?, cx);
@@ -558,7 +560,7 @@ impl FileTable {
             // walk is over without it, its nearest surviving neighbour.
             let mut placed = None;
             let listed = |name: &str| entries.iter().any(|e| e.path == name);
-            if delegate.put_cursor_back_if(listed) {
+            if delegate.put_cursor_back_if(listed, own) {
                 // Back where the user had left it.
                 placed = delegate.cursor_entry_name();
             } else if let Some(name) = restore_cursor.as_deref().filter(|name| listed(name))
@@ -578,6 +580,8 @@ impl FileTable {
                 } else {
                     delegate.settle_marks(place, own);
                 }
+                // The first batches came without knowing.
+                delegate.accept_own_files(own);
             }
             let cursor_after = delegate.display_row();
             let parent = delegate.parent_offset();

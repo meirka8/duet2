@@ -260,6 +260,7 @@ impl Workspace {
         let Some(preparing) = self.preparing_dialog.take() else {
             return;
         };
+        self.nothing_goes(cx);
         let message = match preparing.what {
             Some(name) => format!(
                 "Cancelled the dialog for \u{201c}{}\u{201d}; nothing was done.",
@@ -273,13 +274,14 @@ impl Workspace {
     /// Esc: the dialog being prepared does not open, or the deletes about
     /// to start do not. Whether there was one for what a panel still
     /// shows; any other opens nothing anyway, and the key is not for it.
-    pub(super) fn give_up_preparing(&mut self, cx: &App) -> bool {
+    pub(super) fn give_up_preparing(&mut self, cx: &mut Context<Self>) -> bool {
         let shown = self
             .preparing_dialog
             .as_ref()
             .is_some_and(|preparing| preparing.shown.is_shown(self, cx));
         if shown {
             self.preparing_dialog = None;
+            self.nothing_goes(cx);
             return true;
         }
         let starting = std::mem::take(&mut self.starting_deletes);
@@ -290,7 +292,19 @@ impl Workspace {
         for delete in &stop {
             delete.cancel.cancel();
         }
+        if !stop.is_empty() {
+            self.nothing_goes(cx);
+        }
         !stop.is_empty()
+    }
+
+    /// The files a delete or a move was asked for stay: no panel expects the
+    /// cursor on the next one ([`FileTable::expect_next`]).
+    pub(super) fn nothing_goes(&mut self, cx: &mut Context<Self>) {
+        for panel in [self.left_panel.clone(), self.right_panel.clone()] {
+            let table = panel.read(cx).active_table().clone();
+            table.update(cx, |table, cx| table.expect_nothing(cx));
+        }
     }
 
     /// What a dialog for `shown` needs is about to be read off the UI
@@ -320,11 +334,13 @@ impl Workspace {
         // Given up, or another took its place.
         let preparing = self.preparing_dialog.take_if(|p| p.seq == seq)?;
         if !preparing.shown.is_shown(self, cx) {
+            self.nothing_goes(cx);
             self.push_pending_notice(NoticeLevel::Warning, PANEL_CHANGED, cx);
             return None;
         }
         if self.a_dialog_is_open() {
             // One that no key asked for: a conflict, a job's report.
+            self.nothing_goes(cx);
             self.push_pending_notice(
                 NoticeLevel::Warning,
                 "Another dialog opened first; nothing was done.",
@@ -345,6 +361,7 @@ impl Workspace {
     ) -> bool {
         let fits = shown.is_untouched(self, window, cx);
         if !fits {
+            self.nothing_goes(cx);
             self.push_pending_notice(NoticeLevel::Warning, PANEL_CHANGED, cx);
         }
         fits

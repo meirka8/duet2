@@ -1631,9 +1631,9 @@ file. What that leaves:
   the file under the cursor without one.
 - **A program that saves by writing a new file over the old one** (many
   editors do) makes another file of it: F8 on it asks once more and says that
-  it was replaced, until the user moves the cursor or marks it again. The
-  same on a filesystem that numbers its files afresh now and then (some FUSE
-  ones).
+  it was replaced, until the user moves the cursor or marks it again. Not
+  so for a file the user's own copy or move put there. While such a job
+  runs, everything it is to write counts as written by it.
 - **After a restart** the file under a tab's cursor is known by its name
   only: one that was replaced while Duet was not running is not noticed.
   The same for a folder returned to through the history.
@@ -1648,9 +1648,23 @@ then comes after all. A folder that was empty when asked and has something in
 it on Enter is asked about again as well, except with `never`. Compared are
 the file's device, inode, kind and time of creation; a file that is only written
 to is still the one asked about. On a filesystem that keeps no time of
-creation, its modification time and size are compared instead, so a file
-that is being written to is asked about again. What is left:
+creation, its modification time and size are compared as well, so a file
+that has been written to is asked about again. FAT, exFAT and FUSE drives
+give a file another inode number now and then, so there the number is not
+compared. The panel uses the same rule. What is left:
 
+- On FAT, exFAT and FUSE, where the time of creation is kept, a file made in
+  the same step of it as the old one (10 ms on FAT) passes for that one.
+- Without a time of creation (rclone, many network drives) a file replaced by
+  one of the same time and size passes for it, and a replaced folder is
+  noticed by its inode number alone, and not at all on FUSE: its modification
+  time says only that something in it changed.
+- What the user was asked about again and confirmed goes even if it is being
+  written to, so that no file is refused for ever. Without a time of creation
+  a second replacement under the same inode number then passes as well; on FAT,
+  exFAT and FUSE any does after a second Enter.
+- On X11 a key held down while the window is without the keyboard for over a
+  second counts as pressed anew when it comes back.
 - The check is made right before the job is queued. A file replaced after
   that, while the job waits or runs, goes: the job's steps carry paths, not
   files (`delete_dialog::Checked` is what they would need).

@@ -33,6 +33,7 @@
 //! thing.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
@@ -133,6 +134,30 @@ struct ScanState {
     dir_vpath: VPath,
     opts: ListOpts,
     done: bool,
+    numbers: Numbers,
+}
+
+/// Whether files keep their numbers ([`duet_types::numbers_last`]), by
+/// device: the folder's, and those mounted in it.
+#[derive(Default)]
+struct Numbers(HashMap<u64, bool>);
+
+impl Numbers {
+    /// Notes it in the metadata of `name` in `dir_fd`.
+    fn note(&mut self, dir_fd: &OwnedFd, name: &OsStr, follow: bool, metadata: &mut Metadata) {
+        let Some(dev) = metadata.dev else {
+            return;
+        };
+        let last = self.0.get(&dev).copied().or_else(|| {
+            let mut flags = OFlags::PATH | OFlags::CLOEXEC;
+            flags.set(OFlags::NOFOLLOW, !follow);
+            let fd = fs::openat(dir_fd, name, flags, Mode::empty()).ok()?;
+            let last = duet_types::numbers_last(fs::fstatfs(&fd).ok()?.f_type);
+            self.0.insert(dev, last);
+            Some(last)
+        });
+        metadata.number_changes = last == Some(false);
+    }
 }
 
 /// Builds `LocalFs::read_dir`'s stream. `dir_fd` must already be open
@@ -150,6 +175,7 @@ pub fn stream_from_open_dir(
         dir_vpath,
         opts,
         done: false,
+        numbers: Numbers::default(),
     };
     Box::pin(stream::unfold(state, |mut state| async move {
         loop {
@@ -173,7 +199,7 @@ pub fn stream_from_open_dir(
                         // yielding an empty chunk.
                         continue;
                     }
-                    let entries = resolve_chunk(&state.dir_fd, raw, state.opts);
+                    let entries = resolve_chunk(&state.dir_fd, raw, state.opts, &mut state.numbers);
                     return Some((Ok(entries), state));
                 }
             }
@@ -186,7 +212,12 @@ pub fn stream_from_open_dir(
 /// need it (fields requested, `follow_symlinks`, or a `DT_UNKNOWN` d_type
 /// that needs a real stat to classify) — T-3.1.1's "no stat calls for
 /// names+types" fast path stays intact for the common case.
-fn resolve_chunk(dir_fd: &OwnedFd, raw: Vec<RawEntry>, opts: ListOpts) -> Vec<DirEntry> {
+fn resolve_chunk(
+    dir_fd: &OwnedFd,
+    raw: Vec<RawEntry>,
+    opts: ListOpts,
+    numbers: &mut Numbers,
+) -> Vec<DirEntry> {
     let needs_stat = !opts.fields.is_empty() || opts.follow_symlinks;
     let has_unknown_types = raw.iter().any(|e| e.d_type_unknown);
 
@@ -218,7 +249,11 @@ fn resolve_chunk(dir_fd: &OwnedFd, raw: Vec<RawEntry>, opts: ListOpts) -> Vec<Di
         .zip(stats)
         .map(|(e, stat_result)| {
             let metadata = match stat_result {
-                Ok(md) => md,
+                Ok(mut md) => {
+                    let name = e.raw.as_deref().unwrap_or(OsStr::new(&e.name));
+                    numbers.note(dir_fd, name, opts.follow_symlinks, &mut md);
+                    md
+                }
                 // Entry vanished between getdents64 and statx (a real
                 // race, not a bug). Fall back to the d_type-derived kind
                 // rather than failing the whole chunk over one racy entry.

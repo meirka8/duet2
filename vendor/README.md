@@ -137,9 +137,12 @@ on X11 `KeyDownEvent::is_held` was always `false`.
 - `app.rs`, `window.rs`: `KeystrokeEvent::is_held`, so that a keystroke
   interceptor, which runs before the key's action, can tell
   (`duet_widgets::compat::track_key_repeats`).
-- `platform/linux/x11/client.rs`: `is_held` for a press of the key that is
-  down already, or was released at most 20 ms before by the server's clock
-  (how it repeats a key). Cleared when the window loses the keyboard.
+- `platform/linux/x11/held_key.rs` (new; tested in
+  `duet_widgets::compat::held_key_tests`), used by `x11/client.rs`:
+  `is_held` for a press at most 40 ms after the key's release, by the
+  server's clock, or at most 1 s after its last press if no release was
+  seen. Kept when the window loses the keyboard. A key held down while the
+  window is without the keyboard for more than 1 s counts as pressed anew.
 
 Wayland needs nothing: gpui repeats keys itself there and says so. Drop the
 hunks if upstream passes `is_held` on to interceptors or actions.

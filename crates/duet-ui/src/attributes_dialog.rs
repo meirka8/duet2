@@ -555,6 +555,18 @@ impl AttributesDialogState {
 
         let octal_text = self.mode_octal.read(cx).value().trim().to_string();
         let symbolic_text = self.mode_symbolic.read(cx).value().trim().to_string();
+        // Before anything is taken for unedited: while this field makes no
+        // sense, the octal one still says what it said.
+        if !symbolic_text.is_empty() && parse_symbolic_mode(&symbolic_text).is_none() {
+            self.reject(
+                format!(
+                    "\u{201c}{symbolic_text}\u{201d} isn't a valid symbolic permission value \
+                     (nine characters, e.g. rwxr-xr-x)."
+                ),
+                cx,
+            );
+            return;
+        }
         // What is inside a folder has other permissions than the ones shown.
         let mode_unedited = octal_text == self.shown.octal && !self.recursive;
         let mode = if mode_unedited {
@@ -573,22 +585,8 @@ impl AttributesDialogState {
                     return;
                 }
             }
-        } else if !symbolic_text.is_empty() {
-            match parse_symbolic_mode(&symbolic_text) {
-                Some(bits) => Some(bits),
-                None => {
-                    self.reject(
-                        format!(
-                            "\u{201c}{symbolic_text}\u{201d} isn't a valid symbolic permission \
-                             value (nine characters, e.g. rwxr-xr-x)."
-                        ),
-                        cx,
-                    );
-                    return;
-                }
-            }
         } else {
-            None
+            parse_symbolic_mode(&symbolic_text)
         };
 
         let modified = match self.parse_timestamp_field(

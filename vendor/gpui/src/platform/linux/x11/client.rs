@@ -206,9 +206,8 @@ pub struct X11ClientState {
     pub(crate) pre_edit_text: Option<String>,
     pub(crate) composing: bool,
     pub(crate) pre_key_char_down: Option<Keystroke>,
-    /// DUET PATCH (key repeats): the key pressed last, and when it was
-    /// released, if it was.
-    held_key: Option<(xproto::Keycode, Option<xproto::Timestamp>)>,
+    /// DUET PATCH (key repeats)
+    held_key: super::held_key::HeldKey,
     pub(crate) cursor_handle: cursor::Handle,
     pub(crate) cursor_styles: HashMap<xproto::Window, CursorStyle>,
     pub(crate) cursor_cache: HashMap<CursorStyle, Option<xproto::Cursor>>,
@@ -506,7 +505,7 @@ impl X11Client {
             compose_state,
             pre_edit_text: None,
             pre_key_char_down: None,
-            held_key: None,
+            held_key: Default::default(),
             composing: false,
 
             cursor_handle,
@@ -923,8 +922,6 @@ impl X11Client {
                 window.set_active(false);
                 let mut state = self.0.borrow_mut();
                 state.keyboard_focused_window = None;
-                // DUET PATCH (key repeats)
-                state.held_key = None;
                 if let Some(compose_state) = state.compose_state.as_mut() {
                     compose_state.reset();
                 }
@@ -1049,14 +1046,8 @@ impl X11Client {
                     }
                     keystroke
                 };
-                // DUET PATCH (key repeats): the server repeats a held key as a
-                // release and a press at the same time, and
-                // `process_x11_events` drops most of those releases.
-                let is_held = state.held_key.is_some_and(|(key, released)| {
-                    key == event.detail
-                        && released.is_none_or(|at| event.time.saturating_sub(at) <= 20)
-                });
-                state.held_key = Some((event.detail, None));
+                // DUET PATCH (key repeats)
+                let is_held = state.held_key.press(event.detail, event.time);
                 drop(state);
                 window.handle_input(PlatformInput::KeyDown(crate::KeyDownEvent {
                     keystroke,
@@ -1085,11 +1076,7 @@ impl X11Client {
                     keystroke
                 };
                 // DUET PATCH (key repeats)
-                if let Some((key, released)) = &mut state.held_key
-                    && *key == event.detail
-                {
-                    *released = Some(event.time);
-                }
+                state.held_key.release(event.detail, event.time);
                 drop(state);
                 window.handle_input(PlatformInput::KeyUp(crate::KeyUpEvent { keystroke }));
             }

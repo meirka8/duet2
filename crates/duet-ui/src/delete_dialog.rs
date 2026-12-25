@@ -96,6 +96,7 @@ use duet_ops::{
     CancelToken, DeleteMode, JobId, JobKind, Plan, PlanOptions, PlannerError, QueueManager,
     plan_delete, skip_write_protected, write_protected_targets,
 };
+use duet_search::FileNumbers;
 use duet_types::{FileIdentity, VPath};
 use duet_vfs::{FileSystem, ListOpts, LocalFs};
 use duet_widgets::theme::TokenPalette;
@@ -436,8 +437,12 @@ impl DeleteDialogState {
                 self.non_empty_dir_names.push(name);
             }
         }
-        let now = replaced.iter().map(|t| (t.path.clone(), t.now));
-        self.known.accepted.extend(now);
+        for target in &replaced {
+            let again = self.known.accepted.contains_key(&target.path);
+            let file = target.now;
+            let accepted = Accepted { file, again };
+            self.known.accepted.insert(target.path.clone(), accepted);
+        }
         self.replaced = replaced;
         // Not the second half of a double Enter, however quick this was.
         self.hold_enter(cx);
@@ -895,7 +900,7 @@ fn spawn_answer(
 ) -> tokio::sync::oneshot::Receiver<Result<DeleteStart, String>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio_handle.spawn(async move {
-        let checked = match not_as_asked(&request).await {
+        let checked = match not_as_asked(&request, &cancel).await {
             Ok(checked) => checked,
             Err(answer) => {
                 let _ = tx.send(answer);
@@ -938,10 +943,18 @@ pub(crate) struct Known {
     /// What they were when the question was asked, if one was.
     pub(crate) seen: Option<Seen>,
     /// Targets the user was then asked about again, as they were.
-    pub(crate) accepted: HashMap<VPath, FileIdentity>,
+    pub(crate) accepted: HashMap<VPath, Accepted>,
     /// The folders they were told have something in them; `None` if that is
     /// nothing to ask about (`confirm_delete = "never"`).
     pub(crate) said_full: Option<HashSet<VPath>>,
+}
+
+/// What the user said may go when asked about it once more.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Accepted {
+    file: FileIdentity,
+    /// Not for the first time.
+    again: bool,
 }
 
 /// What a panel showed of a target.
@@ -960,10 +973,10 @@ impl Listed {
 }
 
 /// Which file `path` leads to. Blocking.
-fn identity_of(path: &VPath) -> Option<FileIdentity> {
+fn identity_of(path: &VPath, numbers: &mut FileNumbers) -> Option<FileIdentity> {
     let path = duet_vfs::local::local_path(path).ok()?;
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    duet_search::metadata_from_std(&meta).identity()
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    numbers.metadata(&path, &meta).identity()
 }
 
 /// What the targets of a question were, in their order, once known.
@@ -973,7 +986,16 @@ pub(crate) type Seen = watch::Receiver<Option<Arc<Vec<Option<FileIdentity>>>>>;
 fn look_at(tokio_handle: &tokio::runtime::Handle, targets: Vec<VPath>) -> Seen {
     let (tx, rx) = watch::channel(None);
     tokio_handle.spawn_blocking(move || {
-        let _ = tx.send(Some(Arc::new(targets.iter().map(identity_of).collect())));
+        let mut numbers = FileNumbers::default();
+        let mut seen = Vec::with_capacity(targets.len());
+        for path in &targets {
+            // The dialog is closed.
+            if tx.is_closed() {
+                return;
+            }
+            seen.push(identity_of(path, &mut numbers));
+        }
+        let _ = tx.send(Some(Arc::new(seen)));
     });
     rx
 }
@@ -987,10 +1009,12 @@ pub(crate) type Checked = Vec<(VPath, FileIdentity)>;
 /// The targets, or those that are not what the user knows of them. One that
 /// is gone is left for the plan to report.
 ///
-/// Not knowing is an error: the question was about certain files.
+/// Not knowing is an error: the question was about certain files. `None`:
+/// `cancel` was set meanwhile.
 async fn check_targets(
     request: &DeleteRequest,
-) -> Result<Result<Checked, Vec<ReplacedTarget>>, String> {
+    cancel: &CancelToken,
+) -> Result<Option<Result<Checked, Vec<ReplacedTarget>>>, String> {
     let known = request.known.clone();
     let before = match known.seen {
         None => None,
@@ -1005,26 +1029,34 @@ async fn check_targets(
     let (listed, accepted) = (known.listed, known.accepted);
     let targets = request.targets.clone();
     // With whether it is the file it was, and whether that was a folder.
+    let stop = cancel.clone();
     let look = move || -> Vec<(VPath, FileIdentity, bool, bool)> {
+        let mut numbers = FileNumbers::default();
         let look = |(i, path): (usize, VPath)| {
-            let now = identity_of(&path)?;
-            let then = accepted
-                .get(&path)
-                .copied()
-                .or_else(|| before.as_ref().and_then(|before| *before.get(i)?));
-            let listed = listed.get(&path).filter(|_| !accepted.contains_key(&path));
-            // One that was not there when the question was asked is not it.
-            let missed = before.is_some() && then.is_none();
-            let same = !missed
-                && then.is_none_or(|then| then.is_same_file(&now))
-                && listed.is_none_or(|listed| listed.is(&now));
+            let now = identity_of(&path, &mut numbers)?;
+            let accepted = accepted.get(&path);
+            let then = match accepted {
+                Some(accepted) => Some(accepted.file),
+                None => before.as_ref().and_then(|before| *before.get(i)?),
+            };
+            let listed = listed.get(&path).filter(|_| accepted.is_none());
+            let same = match (accepted, then) {
+                (Some(Accepted { file, again }), _) => file.is_what_was_accepted(&now, *again),
+                (None, Some(then)) => then.is_same_file(&now),
+                // One that was not there when the question was asked is not it.
+                (None, None) => before.is_none(),
+            } && listed.is_none_or(|listed| listed.is(&now));
             let was_folder = listed.map_or_else(
                 || then.is_some_and(|then| then.kind.is_dir()),
                 |listed| listed.folder,
             );
             Some((path, now, same, was_folder))
         };
-        targets.into_iter().enumerate().filter_map(look).collect()
+        let targets = targets.into_iter().enumerate();
+        targets
+            .take_while(|_| !stop.is_cancelled())
+            .filter_map(look)
+            .collect()
     };
     let found = tokio::task::spawn_blocking(look)
         .await
@@ -1032,6 +1064,9 @@ async fn check_targets(
     let mut checked = Vec::with_capacity(found.len());
     let mut replaced = Vec::new();
     for (path, now, same, was_folder) in found {
+        if cancel.is_cancelled() {
+            break;
+        }
         let folder = now.kind.is_dir();
         let unsaid = known
             .said_full
@@ -1052,18 +1087,26 @@ async fn check_targets(
             same,
         });
     }
-    Ok(if replaced.is_empty() {
+    // Then not all were looked at.
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    Ok(Some(if replaced.is_empty() {
         Ok(checked)
     } else {
         Err(replaced)
-    })
+    }))
 }
 
 /// [`check_targets`]; an error is why the delete does not go ahead now.
-async fn not_as_asked(request: &DeleteRequest) -> Result<Checked, Result<DeleteStart, String>> {
-    match check_targets(request).await {
-        Ok(Ok(checked)) => Ok(checked),
-        Ok(Err(replaced)) => Err(Ok(DeleteStart::Replaced(replaced))),
+async fn not_as_asked(
+    request: &DeleteRequest,
+    cancel: &CancelToken,
+) -> Result<Checked, Result<DeleteStart, String>> {
+    match check_targets(request, cancel).await {
+        Ok(None) => Err(Ok(DeleteStart::Cancelled)),
+        Ok(Some(Ok(checked))) => Ok(checked),
+        Ok(Some(Err(replaced))) => Err(Ok(DeleteStart::Replaced(replaced))),
         Err(message) => Err(Err(message)),
     }
 }
@@ -1087,6 +1130,12 @@ fn replaced_line(replaced: &[ReplacedTarget]) -> Option<String> {
                 format!(
                     "\u{201c}{name}\u{201d} is now a folder. Deleting it removes everything in \
                      it. Press Enter to delete it, Esc to keep it."
+                )
+            } else if only.now.created.is_none() {
+                // The drive does not say which.
+                format!(
+                    "\u{201c}{name}\u{201d} was replaced or changed in the meantime. Press Enter \
+                     to delete it as it is now, Esc to keep it."
                 )
             } else {
                 format!(
@@ -1444,7 +1493,7 @@ pub(crate) fn spawn_delete_job(
 ) -> tokio::sync::oneshot::Receiver<Result<DeleteStart, String>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio_handle.spawn(async move {
-        if let Err(answer) = not_as_asked(&request).await {
+        if let Err(answer) = not_as_asked(&request, &cancel).await {
             let _ = tx.send(answer);
             return;
         }
@@ -1465,7 +1514,7 @@ pub(crate) fn spawn_delete_job(
                         crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref())
                             .await;
                         // Planning a large folder takes a while.
-                        let checked = match not_as_asked(&request).await {
+                        let checked = match not_as_asked(&request, &cancel).await {
                             Ok(checked) => checked,
                             Err(answer) => {
                                 let _ = tx.send(answer);
@@ -1599,16 +1648,16 @@ mod tests {
         let path = dir.path().join("log");
         let at = crate::file_table::local_vpath(&path).unwrap();
         std::fs::write(&path, "a").unwrap();
-        let first = identity_of(&at).unwrap();
+        let first = identity_of(&at, &mut FileNumbers::default()).unwrap();
         std::fs::write(&path, "a and more").unwrap();
-        let grown = identity_of(&at).unwrap();
+        let grown = identity_of(&at, &mut FileNumbers::default()).unwrap();
         if first.created.is_some() {
             assert!(first.is_same_file(&grown));
         }
         std::fs::remove_file(&path).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(&path, "a").unwrap();
-        assert!(!first.is_same_file(&identity_of(&at).unwrap()));
+        assert!(!first.is_same_file(&identity_of(&at, &mut FileNumbers::default()).unwrap()));
 
         // Without a time of birth, what was written tells them apart.
         let unborn = |of: FileIdentity, size| FileIdentity {
@@ -1618,6 +1667,26 @@ mod tests {
         };
         assert!(unborn(first, 1).is_same_file(&unborn(first, 1)));
         assert!(!unborn(first, 1).is_same_file(&unborn(first, 2)));
+    }
+
+    /// rclone numbers a file by its path and keeps no time of creation: what
+    /// the panel listed is told from its successor by time and size.
+    #[test]
+    fn a_listing_knows_its_file_without_a_time_of_creation() {
+        let rclone = |modified, size| {
+            let mut meta = duet_types::Metadata::minimal(duet_types::EntryKind::File);
+            (meta.dev, meta.ino, meta.size) = (Some(1), Some(7), size);
+            meta.modified = Some(duet_types::Timestamp::new(modified, 0));
+            meta.number_changes = true;
+            meta.identity().unwrap()
+        };
+        let listed = Listed {
+            id: Some(rclone(100, 5).key()),
+            folder: false,
+        };
+        assert!(listed.is(&rclone(100, 5)));
+        assert!(!listed.is(&rclone(101, 5)));
+        assert!(!listed.is(&rclone(100, 6)));
     }
 
     /// Two long names with the same title are told apart below it.
@@ -1738,8 +1807,6 @@ mod tests {
         path
     }
 
-    /// Esc while a request is running: whatever stage it has reached, a
-    /// cancelled token enqueues nothing.
     /// Not knowing whether the files are still those asked about does not
     /// count as "they are".
     #[tokio::test]
@@ -1770,6 +1837,36 @@ mod tests {
         assert!(file.exists());
     }
 
+    /// Esc stops the look at the files: it asks nothing about those it has
+    /// not come to.
+    #[tokio::test]
+    async fn a_cancelled_check_asks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a");
+        std::fs::write(&file, "").unwrap();
+        let path = crate::file_table::local_vpath(&file).unwrap();
+        let listed = Listed {
+            id: NonZeroU64::new(1),
+            folder: false,
+        };
+        let request = DeleteRequest {
+            targets: vec![path.clone()],
+            permanent: true,
+            flat: None,
+            known: Known {
+                listed: Arc::new(HashMap::from([(path, listed)])),
+                ..Known::default()
+            },
+        };
+        let cancel = CancelToken::new();
+        let asked = check_targets(&request, &cancel).await.unwrap();
+        assert!(matches!(asked, Some(Err(_))), "another file");
+        cancel.cancel();
+        assert!(check_targets(&request, &cancel).await.unwrap().is_none());
+    }
+
+    /// Esc while a request is running: whatever stage it has reached, a
+    /// cancelled token enqueues nothing.
     #[tokio::test]
     async fn a_cancelled_request_enqueues_nothing() {
         let dir = tempfile::tempdir().unwrap();

@@ -1032,16 +1032,7 @@ impl CommandLineState {
             };
             let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
             self.tokio_handle.spawn_blocking(move || {
-                let result = duet_meta::spawn(&plan)
-                    .map(|mut child| {
-                        // Reaped on its own thread, like every other launch.
-                        let _ = std::thread::Builder::new()
-                            .name("duet-reap".to_string())
-                            .spawn(move || {
-                                let _ = child.wait();
-                            });
-                    })
-                    .map_err(|e| e.to_string());
+                let result = crate::launcher::start(&plan).map_err(|e| e.to_string());
                 let _ = tx.send(result);
             });
             cx.spawn(async move |this, cx| {
@@ -1079,6 +1070,11 @@ impl CommandLineState {
         self.new_answer(window, cx);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RunEvent>();
         let shell = self.shell.clone();
+        // What a test types runs, but reaches no desktop to open a window on.
+        #[cfg(test)]
+        let line = format!(
+            "export DISPLAY= WAYLAND_DISPLAY= DBUS_SESSION_BUS_ADDRESS= XDG_RUNTIME_DIR=; {line}"
+        );
         // Spawning resolves the shell and enters `cwd`: off the UI thread.
         // The process then runs on its own threads (`duet_meta::run`).
         self.tokio_handle.spawn_blocking(move || {

@@ -468,3 +468,170 @@ fn quick_view_does_not_change_behind_a_dialog(cx: &mut TestAppContext) {
         }
     });
 }
+
+/// The folder a name that is not UTF-8 stands for is not its neighbour that
+/// is really called so.
+#[gpui::test]
+fn an_undecodable_folder_is_not_opened_in_the_other_panel(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let dir = folder();
+        std::fs::create_dir(dir.path().join(OsStr::from_bytes(b"x\xff"))).unwrap();
+        let table = at(&workspace, vcx, dir.path(), "x\u{FFFD}");
+        let right = workspace.read_with(vcx, |ws, cx| ws.table_on(PanelSide::Right, cx));
+        let before = right.read_with(vcx, |t, _| t.location().clone());
+        // Appears only now, so that there is one row of the name.
+        std::fs::create_dir(dir.path().join("x\u{FFFD}")).unwrap();
+        vcx.simulate_keystrokes("ctrl-right");
+        assert!(right.read_with(vcx, |t, _| *t.location() == before));
+        table.update(vcx, |t, cx| t.select_file_by_name("full", cx));
+        vcx.simulate_keystrokes("ctrl-right");
+        assert_eq!(
+            right.read_with(vcx, |t, _| t.location().path_text()),
+            dir.path().join("full").to_string_lossy()
+        );
+    });
+}
+
+/// The user copies `new/a` over the `a` under the other panel's cursor, or
+/// marked there: the new one is theirs, and goes unasked.
+#[gpui::test]
+fn what_the_user_copied_there_is_their_choice(cx: &mut TestAppContext) {
+    let settings = delete_settings("permanent", "never", true).replace(
+        "[trash]",
+        "default_conflict_policy = \"overwrite\"\n\n[trash]",
+    );
+    with_configured_workspace(cx, Some(&settings), |workspace, vcx, _| {
+        for (marked, branch) in [(false, false), (true, false), (false, true), (true, true)] {
+            let what = format!("marked {marked}, branch view {branch}");
+            let dir = folder();
+            let new = tempfile::tempdir().unwrap();
+            std::fs::write(new.path().join("a"), "the user's own").unwrap();
+            let right = workspace.read_with(vcx, |ws, cx| ws.table_on(PanelSide::Right, cx));
+            navigate_panel_to(vcx, &right, new.path().to_path_buf());
+            let table = at(&workspace, vcx, dir.path(), "a");
+            if branch {
+                vcx.simulate_keystrokes("ctrl-b");
+                settle(vcx);
+                table.update(vcx, |t, cx| t.select_file_by_name("a", cx));
+            }
+            if marked {
+                vcx.simulate_keystrokes("insert");
+            }
+            vcx.simulate_keystrokes("tab");
+            right.update(vcx, |t, cx| t.select_file_by_name("a", cx));
+            vcx.simulate_keystrokes("f5");
+            wait_until(vcx, |vcx| dialogs(&workspace, vcx) == ["copy/move"]);
+            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+            let a = dir.path().join("a");
+            wait_until(vcx, |_| std::fs::read(&a).unwrap() == b"the user's own");
+            settle(vcx);
+            vcx.simulate_keystrokes("tab");
+            let why = table.read_with(vcx, |t, cx| t.file_targets(cx).why());
+            assert_eq!(why, Vec::<String>::new(), "{what}");
+            // Another program's is not.
+            replace(&a);
+            vcx.simulate_keystrokes("f2");
+            settle(vcx);
+            let why = table.read_with(vcx, |t, cx| t.file_targets(cx).why());
+            assert_eq!(why.len(), 1, "{what}");
+            if branch {
+                vcx.simulate_keystrokes("ctrl-b");
+                settle(vcx);
+            }
+        }
+    });
+}
+
+/// Text in the symbolic field that is no mode is refused, whether or not the
+/// octal field above it says what it said when the dialog opened.
+#[gpui::test]
+fn a_mode_that_makes_no_sense_is_refused(cx: &mut TestAppContext) {
+    with_policy(cx, "always", |workspace, vcx| {
+        let dir = folder();
+        at(&workspace, vcx, dir.path(), "a");
+        for several in [false, true] {
+            if several {
+                vcx.simulate_keystrokes("insert insert");
+            }
+            vcx.simulate_keystrokes("ctrl-a");
+            wait_until(vcx, |vcx| dialogs(&workspace, vcx) == ["attributes"]);
+            vcx.executor().advance_clock(Duration::from_millis(310));
+            let dialog = workspace.read_with(vcx, |ws, _| ws.attributes_dialog.clone().unwrap());
+            let mode = |vcx: &mut VisualTestContext, text: &str| {
+                dialog.update_in(vcx, |d, window, cx| {
+                    d.set_mode_symbolic_value(text, window, cx);
+                });
+            };
+            mode(vcx, "rwxr-xr");
+            told(&workspace, vcx);
+            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+            assert_eq!(
+                dialogs(&workspace, vcx),
+                ["attributes"],
+                "several: {several}"
+            );
+            assert_eq!(
+                told(&workspace, vcx),
+                [
+                    "\u{201c}rwxr-xr\u{201d} isn't a valid symbolic permission value (nine \
+                     characters, e.g. rwxr-xr-x)."
+                ]
+            );
+            assert_eq!(jobs(&workspace, vcx), usize::from(several));
+
+            mode(vcx, "rwxr-x---");
+            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+            wait_until(vcx, |vcx| dialogs(&workspace, vcx).is_empty());
+            wait_until(vcx, |_| {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = |name| {
+                    std::fs::metadata(dir.path().join(name))
+                        .unwrap()
+                        .permissions()
+                };
+                mode("a").mode() & 0o777 == 0o750 && (!several || mode("b").mode() & 0o777 == 0o750)
+            });
+            settle(vcx);
+        }
+    });
+}
+
+/// F8, then Esc: the cursor's next file is what it is when it comes to it.
+#[gpui::test]
+fn a_cancelled_question_leaves_no_expectation(cx: &mut TestAppContext) {
+    with_policy(cx, "always", |workspace, vcx| {
+        let dir = folder();
+        let table = at(&workspace, vcx, dir.path(), "a");
+        let expects = |vcx: &mut VisualTestContext| {
+            table.read_with(vcx, |t, cx| t.state().read(cx).delegate().expects_next())
+        };
+        for key in ["f8", "f6"] {
+            vcx.simulate_keystrokes(key);
+            wait_until(vcx, |vcx| !dialogs(&workspace, vcx).is_empty());
+            assert!(expects(vcx), "{key}");
+            vcx.simulate_keystrokes("escape");
+            wait_until(vcx, |vcx| dialogs(&workspace, vcx).is_empty());
+            assert!(!expects(vcx), "{key}");
+        }
+    });
+}
+
+/// Nor in a dialog with text fields. (Several files, so that the fields are
+/// empty: a key press in one with text in it panics in gpui's test platform.)
+#[gpui::test]
+fn enter_held_down_in_a_text_field_answers_nothing(cx: &mut TestAppContext) {
+    with_policy(cx, "always", |workspace, vcx| {
+        let dir = folder();
+        at(&workspace, vcx, dir.path(), "a");
+        vcx.simulate_keystrokes("insert insert ctrl-a");
+        wait_until(vcx, |vcx| dialogs(&workspace, vcx) == ["attributes"]);
+        vcx.executor().advance_clock(Duration::from_millis(310));
+        for _ in 0..3 {
+            hold(vcx, "enter");
+            assert_eq!(dialogs(&workspace, vcx), ["attributes"]);
+        }
+        vcx.simulate_keystrokes("enter");
+        wait_until(vcx, |vcx| dialogs(&workspace, vcx).is_empty());
+        assert_eq!(jobs(&workspace, vcx), 0, "nothing edited");
+    });
+}

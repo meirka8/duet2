@@ -156,6 +156,7 @@ fn statx_to_metadata(st: &rustix::fs::Statx, fields: ListFields) -> Metadata {
         acl: None,
         selinux_label: None,
         name_is_lossy: false,
+        number_changes: false,
     }
 }
 

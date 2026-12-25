@@ -4040,7 +4040,15 @@ impl Workspace {
     /// restores keyboard focus to whatever had it before it opened.
     /// Mirrors `close_hotlist` exactly -- always has a live `Window`.
     pub(crate) fn close_copy_move_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.copy_move_dialog = None;
+        if let Some(dialog) = self.copy_move_dialog.take() {
+            // It may be the dialog itself that is closing it.
+            let workspace = cx.entity();
+            cx.defer(move |cx| {
+                if dialog.read(cx).kind() == JobKind::Move {
+                    workspace.update(cx, |this, cx| this.nothing_goes(cx));
+                }
+            });
+        }
         if let Some(handle) = self.copy_move_dialog_previous_focus.take() {
             window.focus(&handle);
         }
@@ -4389,6 +4397,7 @@ impl Workspace {
                         });
                         return;
                     }
+                    // `give_up_preparing` has seen to it.
                     Ok(Ok(DeleteStart::Cancelled)) => return,
                     Ok(Ok(DeleteStart::Enqueued(job))) => {
                         let _ = workspace.update(cx, |this: &mut Workspace, cx| {
@@ -4399,6 +4408,9 @@ impl Workspace {
                     Ok(Err(message)) => Ok(Err(message)),
                     Err(e) => Err(e),
                 };
+                if !matches!(outcome, Ok(Ok(_))) {
+                    let _ = workspace.update(cx, |this: &mut Workspace, cx| this.nothing_goes(cx));
+                }
                 let _ = crate::dialog_job::report_job_outcome(outcome, &workspace, cx);
             })
             .detach();
@@ -4428,6 +4440,7 @@ impl Workspace {
             None
         };
         if let Some(message) = why_not {
+            self.nothing_goes(cx);
             self.push_pending_notice(NoticeLevel::Warning, message, cx);
             return;
         }
@@ -4443,6 +4456,7 @@ impl Workspace {
     /// `Window`.
     pub(crate) fn close_delete_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.delete_dialog = None;
+        self.nothing_goes(cx);
         if let Some(handle) = self.delete_dialog_previous_focus.take() {
             window.focus(&handle);
         }
@@ -6204,6 +6218,11 @@ impl Workspace {
             PanelSide::Right => self.right_panel.read(cx).active_table().clone(),
         };
         let (source_table, target_table) = (panel(source), panel(target));
+        if source_table.read(cx).transfers_by_name(cx)
+            && source_table.update(cx, |t, cx| t.tell_lossy_names(true, window, cx))
+        {
+            return;
+        }
         let dir = source_table.read(cx).transfer_dir(cx);
         // A running quick search or filter ends, as on any navigation.
         source_table.update(cx, |table, cx| table.exit_quick_search(cx));
@@ -10775,9 +10794,8 @@ mod tests {
     /// T-5.3.4 end to end: with a fixture MIME database and one desktop
     /// entry in the test's own XDG directories, Enter on a `.txt` runs
     /// that entry's `Exec` with the file's path, and "Open With" lists
-    /// it (and launches it when chosen). Real desktop-entry lookup, real
-    /// process launch -- the entry is a shell script that records its
-    /// argument.
+    /// it (and launches it when chosen). Real desktop-entry lookup; the
+    /// launch is `launcher::fake`'s.
     #[gpui::test]
     fn enter_on_a_file_launches_its_association_and_open_with_lists_it(cx: &mut TestAppContext) {
         use crate::file_table::EnterDirectory;
@@ -10786,7 +10804,6 @@ mod tests {
             // test's data dir, injected as the launch tables (the
             // machine's own apps stay out; no environment change).
             let fixture = OpenerFixture::install(data_dir, vcx);
-            let marker = fixture.marker.clone();
 
             let dir = tempfile::tempdir().unwrap();
             let note = dir.path().join("note.txt");
@@ -10805,11 +10822,8 @@ mod tests {
             );
 
             vcx.dispatch_action(EnterDirectory);
-            wait_until(vcx, |_| marker.exists());
-            assert_eq!(
-                std::fs::read_to_string(&marker).unwrap().trim_end(),
-                note.to_string_lossy()
-            );
+            wait_until(vcx, |_| fixture.launches() == 1);
+            assert_eq!(fixture.recorded(), std::slice::from_ref(&note));
             assert_eq!(
                 table.read_with(vcx, |t, _| t.current_dir().to_path_buf()),
                 dir.path().to_path_buf(),
@@ -10818,7 +10832,6 @@ mod tests {
 
             // Open With: the chooser lists the fixture entry; choosing it
             // launches the same way.
-            std::fs::remove_file(&marker).unwrap();
             vcx.dispatch_action(OpenWith);
             wait_until(vcx, |vcx| {
                 workspace.read_with(vcx, |ws, _| ws.open_with.is_some())
@@ -10846,11 +10859,10 @@ mod tests {
                 workspace.read_with(vcx, |ws, _| ws.open_with.is_none()),
                 "chooser closed"
             );
-            wait_until(vcx, |_| marker.exists());
+            wait_until(vcx, |_| fixture.launches() == 2);
 
             // A selection that includes the cursor: "Open" launches the
             // %F entry once with every selected file.
-            std::fs::remove_file(&marker).unwrap();
             let other = dir.path().join("other.txt");
             std::fs::write(&other, b"more").unwrap();
             focus_left_panel_at(&workspace, vcx, dir.path());
@@ -10869,24 +10881,23 @@ mod tests {
             let targets = table.read_with(vcx, |t, cx| t.open_targets(cx));
             assert_eq!(targets.len(), 2, "both selected files");
             vcx.dispatch_action(OpenDefault);
-            wait_until(vcx, |_| marker.exists());
-            let recorded = std::fs::read_to_string(&marker).unwrap();
-            assert!(
-                recorded.contains(&*note.to_string_lossy())
-                    && recorded.contains(&*other.to_string_lossy()),
-                "one instance got both files: {recorded:?}"
+            wait_until(vcx, |_| fixture.launches() == 3);
+            assert_eq!(
+                fixture.recorded(),
+                [note, other],
+                "one instance, both files"
             );
+            assert!(!fixture.marker.exists(), "the real program was started");
         });
     }
 
     /// A `text/plain` association confined to `data_dir`, injected into
     /// the app as its launch tables (`launcher::TestLaunchTables`), so no
     /// environment variable changes and the process-wide table cache is
-    /// never touched: "Fixture Opener", a `%F` script writing its
-    /// arguments, one per line, to [`Self::marker`] -- atomically (a
-    /// temporary file renamed into place), so a test that sees the
-    /// marker never reads it half-written.
+    /// never touched: "Fixture Opener", a `%F` script. It is not run
+    /// (`launcher::fake`); [`Self::marker`] is there if it was.
     struct OpenerFixture {
+        script: PathBuf,
         marker: PathBuf,
     }
 
@@ -10898,10 +10909,7 @@ mod tests {
             let script = data_dir.join("opener.sh");
             std::fs::write(
                 &script,
-                format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{m}.tmp' && mv '{m}.tmp' '{m}'\n",
-                    m = marker.display()
-                ),
+                format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
             )
             .unwrap();
             {
@@ -10929,17 +10937,24 @@ mod tests {
             vcx.update(|_, cx| {
                 cx.set_global(launcher::TestLaunchTables(std::sync::Arc::new(tables)));
             });
-            Self { marker }
+            Self { script, marker }
         }
 
-        /// The launched files, sorted; empty while nothing was launched
-        /// (or the marker cannot be read).
+        fn plans(&self) -> Vec<duet_meta::LaunchPlan> {
+            let mut plans = launcher::fake::started();
+            plans.retain(|plan| Path::new(&plan.argv[0]) == self.script);
+            plans
+        }
+
+        fn launches(&self) -> usize {
+            self.plans().len()
+        }
+
+        /// The files launched last, sorted; empty while nothing was.
         fn recorded(&self) -> Vec<PathBuf> {
-            let mut paths: Vec<PathBuf> = std::fs::read_to_string(&self.marker)
-                .unwrap_or_default()
-                .lines()
-                .map(PathBuf::from)
-                .collect();
+            let last = self.plans().pop();
+            let args = last.iter().flat_map(|plan| &plan.argv[1..]);
+            let mut paths: Vec<PathBuf> = args.map(PathBuf::from).collect();
             paths.sort();
             paths
         }
@@ -12195,19 +12210,6 @@ mod tests {
     fn command_line_shift_enter_never_runs_an_answer(cx: &mut TestAppContext) {
         with_workspace(cx, |workspace, vcx| {
             let dir = tempfile::tempdir().unwrap();
-            // A "terminal" that leaves a marker if anything launches it.
-            let marker = dir.path().join("launched");
-            let terminal = dir.path().join("term.sh");
-            std::fs::write(
-                &terminal,
-                format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
-            )
-            .unwrap();
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&terminal, std::fs::Permissions::from_mode(0o755)).unwrap();
-            // SAFETY: nextest runs each test in its own process.
-            unsafe { std::env::set_var("TERMINAL", &terminal) };
-
             focus_left_panel_at(&workspace, vcx, dir.path());
             let _ = vcx.update(|window, cx| window.draw(cx));
             let line = "printf 'Password: '; cat >/dev/null";
@@ -12226,7 +12228,8 @@ mod tests {
                 assert_eq!(cl.history().len(), history_before);
             });
             assert_eq!(history_file_text(), file_before);
-            assert!(!marker.exists(), "no terminal was launched");
+            let in_terminal = |plan: &duet_meta::LaunchPlan| plan.terminal;
+            assert!(!launcher::fake::started().iter().any(in_terminal));
         });
     }
 

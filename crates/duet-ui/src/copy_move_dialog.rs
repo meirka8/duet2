@@ -362,6 +362,10 @@ impl CopyMoveDialogState {
         }
     }
 
+    pub(crate) fn kind(&self) -> JobKind {
+        self.kind
+    }
+
     /// T-6.1.13: the sources come from this flat listing: the folders
     /// between it and each source are checked before planning, and the
     /// dialog says when the listing is not complete yet.
@@ -384,11 +388,6 @@ impl CopyMoveDialogState {
     /// right defaults without reaching into otherwise-private fields --
     /// same reasoning as `FileTable::new_tab_handler`'s own `#[cfg(test)]`
     /// accessor.
-    #[cfg(test)]
-    pub(crate) fn kind(&self) -> JobKind {
-        self.kind
-    }
-
     #[cfg(test)]
     pub(crate) fn sources(&self) -> &[VPath] {
         &self.sources

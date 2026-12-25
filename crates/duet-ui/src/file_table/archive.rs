@@ -688,7 +688,12 @@ impl FileTable {
         let archives = Archives::current(&self.tokio_handle, cx);
         let device = self.archive_stamp.device;
         let (tx, rx) = tokio::sync::oneshot::channel();
+        #[cfg(test)]
+        let gate =
+            super::listing_gate::opening(&self.location.container_on_disk().unwrap_or_default());
         self.tokio_handle.spawn(async move {
+            #[cfg(test)]
+            super::listing_gate::pass(&gate).await;
             let started = std::time::Instant::now();
             let result = archives.refresh(&lease, &at, device).await;
             let _ = tx.send((result, started.elapsed()));

@@ -33,7 +33,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use duet_meta::{AssociationDb, LaunchPlan, MimeDb};
+use duet_meta::{AssociationDb, LaunchError, LaunchPlan, MimeDb};
 use gpui::{App, Global};
 
 /// `[associations.overrides]` from `settings.toml`, installed as a
@@ -476,10 +476,25 @@ pub(crate) fn launch_all(plans: &[LaunchPlan]) -> Result<(), String> {
     }
 }
 
-/// Starts `plan` detached and reaps it in the background. The error is
-/// user-readable ("program not found: evince").
+/// Starts `plan` detached. The error is user-readable ("program not found:
+/// evince").
 pub(crate) fn launch(plan: &LaunchPlan) -> Result<(), String> {
-    let mut child = duet_meta::spawn(plan).map_err(|err| format!("{}: {err}", plan.label))?;
+    start(plan).map_err(|err| format!("{}: {err}", plan.label))
+}
+
+/// The one way from Duet's window to another program: everything that opens
+/// one comes through here. In a test of this crate nothing is started
+/// ([`fake`]).
+pub(crate) fn start(plan: &LaunchPlan) -> Result<(), LaunchError> {
+    #[cfg(not(test))]
+    return start_program(plan);
+    #[cfg(test)]
+    return fake::start(plan);
+}
+
+/// Starts `plan` for real and reaps it in the background.
+fn start_program(plan: &LaunchPlan) -> Result<(), LaunchError> {
+    let mut child = duet_meta::spawn(plan)?;
     let label = plan.label.clone();
     // A thread rather than a Tokio task: it may outlive the runtime that
     // called us, and `wait` blocks.
@@ -490,6 +505,32 @@ pub(crate) fn launch(plan: &LaunchPlan) -> Result<(), String> {
             tracing::debug!(target: "duet_ui::launcher", "{label} exited");
         });
     Ok(())
+}
+
+/// What a test sees of the programs it would have started. A test that
+/// presses Enter on a file must not open it on the desktop it runs on.
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::sync::Mutex;
+
+    use super::{LaunchError, LaunchPlan};
+
+    static STARTED: Mutex<Vec<LaunchPlan>> = Mutex::new(Vec::new());
+
+    pub(super) fn start(plan: &LaunchPlan) -> Result<(), LaunchError> {
+        let program = plan.argv.first().cloned().unwrap_or_default();
+        if !duet_meta::desktop::program_exists(&program) {
+            return Err(LaunchError::ProgramNotFound(program));
+        }
+        let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+        started.push(plan.clone());
+        Ok(())
+    }
+
+    /// Everything that was to be started so far, by this process's tests.
+    pub(crate) fn started() -> Vec<LaunchPlan> {
+        STARTED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 /// [`plan_open_many`] + launch with `source`'s tables: "Open" on a
@@ -764,8 +805,61 @@ mod tests {
         assert_eq!(plans.len(), 2, "%f: one instance per file");
     }
 
+    /// A program is started here and nowhere else in this crate, so that
+    /// tests can be kept from it.
     #[test]
-    fn launch_runs_the_plan_and_reports_failures() {
+    fn only_this_module_starts_programs() {
+        fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    sources(&path, found);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        sources(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        assert!(found.len() > 20);
+        // Not written out, or this file would be found by it.
+        let real = [
+            ["duet_meta", "spawn"].join("::"),
+            ["launch", "spawn"].join("::"),
+            ["cx", "open_url("].join("."),
+        ];
+        let start = ["fn start_", "program("].concat();
+        for path in found {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let calls: usize = real.iter().map(|call| text.matches(call).count()).sum();
+            let here = text.contains(&start);
+            assert_eq!(calls, usize::from(here), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn a_test_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        for terminal in [false, true] {
+            let plan = LaunchPlan {
+                argv: vec!["touch".into(), marker.display().to_string()],
+                cwd: None,
+                terminal,
+                label: "touch".into(),
+            };
+            launch(&plan).unwrap();
+            assert!(fake::started().contains(&plan));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!marker.exists(), "the real program ran");
+    }
+
+    #[test]
+    fn a_program_runs_detached_and_failures_are_reported() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("marker");
         let plan = LaunchPlan {
@@ -778,7 +872,7 @@ mod tests {
             terminal: false,
             label: "sh".into(),
         };
-        launch(&plan).unwrap();
+        start_program(&plan).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !marker.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));

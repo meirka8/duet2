@@ -43,7 +43,7 @@
 //! files and can hang a reader. Searching *from* such a mount still
 //! works -- only crossing into one is skipped.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata as StdMetadata};
 use std::os::unix::ffi::OsStrExt as _;
@@ -378,6 +378,7 @@ struct Worker<'a> {
     last_flush: Instant,
     /// Content-search window buffer, reused for every file.
     buf: Vec<u8>,
+    numbers: FileNumbers,
 }
 
 impl<'a> Worker<'a> {
@@ -387,6 +388,7 @@ impl<'a> Worker<'a> {
             hits: Vec::new(),
             last_flush: Instant::now(),
             buf: Vec::new(),
+            numbers: FileNumbers::default(),
         }
     }
 
@@ -556,7 +558,7 @@ impl<'a> Worker<'a> {
             }
         }
         shared.stats.hits.fetch_add(1, Ordering::Relaxed);
-        let mut metadata = metadata_from_std(&own);
+        let mut metadata = self.numbers.metadata(&path, &own);
         metadata.name_is_lossy = path.to_str().is_none();
         self.hits.push(SearchHit { metadata, path });
         if self.hits.len() >= FLUSH_COUNT || self.last_flush.elapsed() >= FLUSH_INTERVAL {
@@ -601,9 +603,35 @@ pub fn metadata_from_std(meta: &StdMetadata) -> Metadata {
         nanos: meta.mtime_nsec().clamp(0, 999_999_999) as u32,
     });
     out.mode = Some(meta.mode());
-    (out.dev, out.ino) = (Some(meta.dev()), Some(meta.ino()));
+    // 0 is no number.
+    (out.dev, out.ino) = (Some(meta.dev()), Some(meta.ino()).filter(|&ino| ino != 0));
     out.created = meta.created().ok().map(Timestamp::from);
     out
+}
+
+/// Whether files keep their numbers ([`duet_types::numbers_last`]), by
+/// device: asked once for each while a lot of files is looked at.
+#[derive(Default)]
+pub struct FileNumbers(HashMap<u64, bool>);
+
+impl FileNumbers {
+    /// [`metadata_from_std`] of the entry `path`, with that. Blocking.
+    pub fn metadata(&mut self, path: &Path, meta: &StdMetadata) -> Metadata {
+        let mut out = metadata_from_std(meta);
+        let last = self.0.get(&meta.dev()).copied().or_else(|| {
+            // A link is on the drive its folder is on, not where it leads.
+            let on = if meta.is_symlink() {
+                path.parent()?
+            } else {
+                path
+            };
+            let last = duet_types::numbers_last(rustix::fs::statfs(on).ok()?.f_type);
+            self.0.insert(meta.dev(), last);
+            Some(last)
+        });
+        out.number_changes = last == Some(false);
+        out
+    }
 }
 
 /// Whether `path` is on a kernel pseudo-filesystem the walk should not

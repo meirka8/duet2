@@ -5241,6 +5241,12 @@ impl FileTable {
             .unwrap_or_else(|| self.location.clone())
     }
 
+    /// Whether that is the folder under the cursor, by its name.
+    pub(crate) fn transfers_by_name(&self, cx: &App) -> bool {
+        let delegate = self.state.read(cx).delegate();
+        self.view_mode != ViewMode::Tree && delegate.cursor_dir_name().is_some()
+    }
+
     /// FR-NAV-02: tells the table whether its panel is the active one,
     /// which decides how its cursor row is drawn (a fill, or a
     /// frame -- see `CursorPaint`). The workspace calls this for both
@@ -5315,6 +5321,12 @@ impl FileTable {
     pub(crate) fn expect_next(&mut self, cx: &mut Context<Self>) {
         self.state
             .update(cx, |state, _| state.delegate_mut().expect_next());
+    }
+
+    /// See `FileTableDelegate::expect_nothing`.
+    pub(crate) fn expect_nothing(&mut self, cx: &mut Context<Self>) {
+        self.state
+            .update(cx, |state, _| state.delegate_mut().expect_nothing());
     }
 
     /// Whether a command on the marked files, or on the cursor's, or
@@ -7076,11 +7088,13 @@ impl FileTable {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let dir = root.clone();
         self.tokio_handle.spawn_blocking(move || {
+            let mut numbers = duet_search::FileNumbers::default();
             let fresh: Vec<(String, duet_types::Metadata)> = names
                 .into_iter()
                 .filter_map(|name| {
-                    let meta = std::fs::symlink_metadata(root.join(&name)).ok()?;
-                    Some((name, duet_search::metadata_from_std(&meta)))
+                    let path = root.join(&name);
+                    let meta = std::fs::symlink_metadata(&path).ok()?;
+                    Some((name, numbers.metadata(&path, &meta)))
                 })
                 .collect();
             let _ = tx.send(fresh);
@@ -7091,7 +7105,7 @@ impl FileTable {
             let Ok(fresh) = rx.await else {
                 return;
             };
-            let named = fresh.iter().map(|(name, _)| name.as_str());
+            let named = fresh.iter().map(|(name, now)| (name.as_str(), now));
             let own = jobs_removed(&state, &dir, named, keep_selection, &tokio, cx).await;
             let _ = state.update(cx, |state, cx| {
                 let delegate = state.delegate_mut();
@@ -8390,7 +8404,7 @@ fn spawn_reread(
         };
         let own = match &listing {
             Some((entries, _)) => {
-                let named = entries.iter().map(|entry| entry.name.as_str());
+                let named = entries.iter().map(|e| (e.name.as_str(), &e.metadata));
                 let keep = reread.keep_selection;
                 jobs_removed(&state, &reread.dir, named, keep, &tokio_handle, cx).await
             }
@@ -8439,7 +8453,7 @@ fn spawn_reread(
 async fn jobs_removed<'a>(
     state: &Entity<TableState<FileTableDelegate>>,
     dir: &Path,
-    named: impl Iterator<Item = &'a str>,
+    named: impl Iterator<Item = (&'a str, &'a duet_types::Metadata)>,
     keep_marks: bool,
     tokio: &tokio::runtime::Handle,
     cx: &mut gpui::AsyncApp,

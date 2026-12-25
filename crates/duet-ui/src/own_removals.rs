@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! FR-SEL-04: which files the user's own jobs took away from a folder.
+//! FR-SEL-04: which files the user's own jobs took away from a folder, and
+//! which they put there in the place of others.
 //!
 //! When the file under a panel's cursor is gone, the cursor slides to its
 //! neighbour. After the user's own delete or move that is what they expect;
@@ -74,6 +75,7 @@ impl OwnJobs {
         let mut own = self.renames();
         for job in &self.jobs {
             removed_by(job, self.since, &self.dir, &mut own.gone);
+            written_by(job, self.since, &self.dir, &mut own.written);
         }
         own
     }
@@ -83,6 +85,7 @@ impl OwnJobs {
     pub(crate) fn renames(&self) -> OwnRemovals {
         OwnRemovals {
             gone: HashSet::new(),
+            written: HashSet::new(),
             renamed: self
                 .jobs
                 .iter()
@@ -111,10 +114,12 @@ impl OwnJobs {
     }
 }
 
-/// What the user's jobs removed from a folder: paths below it.
+/// What the user's jobs removed from a folder, and wrote to it: paths below
+/// it.
 #[derive(Default)]
 pub(crate) struct OwnRemovals {
     gone: HashSet<String>,
+    written: HashSet<String>,
     renamed: HashMap<String, String>,
 }
 
@@ -127,6 +132,12 @@ impl OwnRemovals {
                 || name
                     .match_indices('/')
                     .any(|(slash, _)| self.gone.contains(&name[..slash])))
+    }
+
+    /// Whether what is called `name` now is what the user put there, maybe
+    /// over another file.
+    pub(crate) fn wrote(&self, name: &str) -> bool {
+        self.written.contains(name)
     }
 
     /// The name `name` has now, if the user renamed it, however often.
@@ -147,7 +158,15 @@ impl OwnRemovals {
     pub(crate) fn of<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
         Self {
             gone: names.into_iter().map(str::to_string).collect(),
-            renamed: HashMap::new(),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of_written(name: &str) -> Self {
+        Self {
+            written: HashSet::from([name.to_string()]),
+            ..Self::default()
         }
     }
 
@@ -156,6 +175,7 @@ impl OwnRemovals {
         Self {
             gone: HashSet::from([from.to_string()]),
             renamed: HashMap::from([(from.to_string(), to.to_string())]),
+            ..Self::default()
         }
     }
 }
@@ -225,6 +245,38 @@ fn removed_by(job: &Job, since: Timestamp, dir: &str, gone: &mut HashSet<String>
         if !u32::try_from(index).is_ok_and(kept) && !step.depends_on().is_some_and(kept) {
             gone.insert(name.to_string());
         }
+    }
+}
+
+/// Adds the paths below `dir` that `job` puts files or links at.
+fn written_by(job: &Job, since: Timestamp, dir: &str, written: &mut HashSet<String>) {
+    let Some(not_run) = steps_not_run(job, since) else {
+        return;
+    };
+    // An answer to a conflict may have been another name.
+    let landed: HashMap<u32, &VPath> = match &job.state {
+        JobState::Terminal { report, .. } => {
+            let landed = report.landed.iter();
+            landed.map(|at| (at.step_index, &at.dest)).collect()
+        }
+        _ => HashMap::new(),
+    };
+    for (index, step) in (0..).zip(&job.plan.steps) {
+        let (Step::CopyFile { dest, .. }
+        | Step::Reflink { dest, .. }
+        | Step::Rename { dest, .. }
+        | Step::Link { dest, .. }
+        | Step::Symlink {
+            link_path: dest, ..
+        }) = step
+        else {
+            continue;
+        };
+        if not_run.contains(&index) || step.depends_on().is_some_and(|on| not_run.contains(&on)) {
+            continue;
+        }
+        let dest = landed.get(&index).copied().unwrap_or(dest);
+        written.extend(below(dir, dest).map(str::to_string));
     }
 }
 
@@ -309,6 +361,46 @@ mod tests {
             taken(over(JobOutcome::CompletedWithSkips, 11, &[1])),
             ["a", "sub", "sub/deep/x"]
         );
+    }
+
+    /// What a job puts into the folder is the user's, under the name it got.
+    #[test]
+    fn a_job_writes_what_it_did_not_skip() {
+        let copy = |name: &str| Step::CopyFile {
+            source: vpath("/s/x"),
+            dest: vpath(&format!("/d/{name}")),
+            size: 1,
+            conflict: None,
+        };
+        let written = |state: JobState| {
+            let steps = vec![copy("a"), copy("b"), copy("c")];
+            let job = Job {
+                plan: Arc::new(Plan::new(steps, PlanOptions::default())),
+                ..job(state)
+            };
+            let jobs = OwnJobs {
+                dir: "/d".to_string(),
+                since: Timestamp::new(10, 0),
+                jobs: vec![job],
+            };
+            let own = jobs.look_through();
+            let mut names = vec!["a", "b", "c", "c (2)"];
+            names.retain(|name| own.wrote(name));
+            names
+        };
+        assert_eq!(written(JobState::Queued), [""; 0]);
+        assert_eq!(written(over(JobOutcome::Failed, 11, &[])), [""; 0]);
+        assert_eq!(written(over(JobOutcome::Completed, 9, &[])), [""; 0]);
+        let running = JobState::Running { current_step: 0 };
+        assert_eq!(written(running), ["a", "b", "c"]);
+        let mut state = over(JobOutcome::CompletedWithSkips, 11, &[1]);
+        if let JobState::Terminal { report, .. } = &mut state {
+            report.landed = vec![duet_ops::Landing {
+                step_index: 2,
+                dest: vpath("/d/c (2)"),
+            }];
+        }
+        assert_eq!(written(state), ["a", "c (2)"]);
     }
 
     #[test]

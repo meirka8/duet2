@@ -7,7 +7,7 @@
 //! core is `Option`.
 
 use std::collections::BTreeMap;
-use std::hash::{Hash as _, Hasher as _};
+use std::hash::{Hash, Hasher as _};
 use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
@@ -140,6 +140,21 @@ pub struct Metadata {
     /// another file. No operation may use it.
     #[serde(default)]
     pub name_is_lossy: bool,
+    /// `ino` is not the file's for good: the drive may give it another one
+    /// ([`numbers_last`]).
+    #[serde(default)]
+    pub number_changes: bool,
+}
+
+/// Whether a file keeps its number (inode) for as long as it exists, on a
+/// filesystem with this `statfs` magic number. FAT and exFAT number a file
+/// when it is loaded, so one that has left the cache comes back with another
+/// number; so do some FUSE drives (sshfs).
+pub fn numbers_last(f_type: i64) -> bool {
+    const FAT: i64 = 0x4d44;
+    const EXFAT: i64 = 0x2011_bab0;
+    const FUSE: i64 = 0x6573_5546;
+    !matches!(f_type, FAT | EXFAT | FUSE)
 }
 
 impl Metadata {
@@ -164,14 +179,16 @@ impl Metadata {
             acl: None,
             selinux_label: None,
             name_is_lossy: false,
+            number_changes: false,
         }
     }
 
-    /// Which file this is, if `dev` and `ino` were asked for.
+    /// Which file this is, if `dev` was asked for (and `ino` with it).
     pub fn identity(&self) -> Option<FileIdentity> {
         Some(FileIdentity {
             dev: self.dev?,
-            ino: self.ino?,
+            ino: self.ino,
+            number_changes: self.number_changes,
             kind: self.kind,
             // A backend that has no birth time may say so with zero.
             created: self.created.filter(|at| *at != Timestamp::EPOCH),
@@ -194,7 +211,9 @@ impl Metadata {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileIdentity {
     pub dev: u64,
-    pub ino: u64,
+    pub ino: Option<u64>,
+    /// See [`Metadata::number_changes`].
+    pub number_changes: bool,
     pub kind: EntryKind,
     /// When the file was made, where the filesystem says.
     pub created: Option<Timestamp>,
@@ -203,23 +222,44 @@ pub struct FileIdentity {
 }
 
 impl FileIdentity {
-    /// Whether it is the same file, which may have been written to since.
-    /// Only where the filesystem does not say when a file was made does its
-    /// content count.
-    pub fn is_same_file(&self, other: &Self) -> bool {
-        (self.dev, self.ino, self.kind) == (other.dev, other.ino, other.kind)
-            && match (self.created, other.created) {
-                (Some(then), Some(now)) => then == now,
-                _ => (self.modified, self.size) == (other.modified, other.size),
-            }
+    /// What tells it from another file: device, number, kind and when it was
+    /// made. Where the filesystem does not say that, a deleted file's number
+    /// is no proof, and when it was last written and its size count too. Not
+    /// a folder's: they change with what is in it.
+    fn tells(&self) -> impl Hash + PartialEq + use<> {
+        let content = self.created.is_none() && !self.kind.is_dir();
+        let number = self.ino.filter(|_| !self.number_changes);
+        (
+            (self.dev, number, self.kind, self.created),
+            content.then_some((self.modified, self.size)),
+        )
     }
 
-    /// The file in one number, for a listing of a million: another one is
-    /// another file; the same one is the same file as far as device, inode,
-    /// kind and birth time tell. Not for storing: device numbers change.
+    /// Whether it is the same file, which may have been written to since if
+    /// the filesystem says when a file was made.
+    pub fn is_same_file(&self, other: &Self) -> bool {
+        self.tells() == other.tells()
+    }
+
+    /// Whether `now` may go when the user was told that a file was replaced,
+    /// and said that this one may. As [`Self::is_same_file`], but one that is
+    /// written to all the time is not asked about for ever, nor one whose
+    /// number alone is another. `again`: they have said so twice, which is
+    /// enough where neither can be relied on.
+    pub fn is_what_was_accepted(&self, now: &Self, again: bool) -> bool {
+        let is = |file: &Self| (file.dev, file.kind, file.created);
+        let content = |file: &Self| (file.modified, file.size);
+        is(self) == is(now)
+            && ((self.ino.is_some() && self.ino == now.ino)
+                || content(self) == content(now)
+                || (again && self.number_changes))
+    }
+
+    /// [`Self::is_same_file`] in one number, for a listing of a million: the
+    /// same one is the same file. Not for storing: device numbers change.
     pub fn key(&self) -> NonZeroU64 {
         let mut hash = std::hash::DefaultHasher::new();
-        (self.dev, self.ino, self.kind, self.created).hash(&mut hash);
+        self.tells().hash(&mut hash);
         NonZeroU64::new(hash.finish()).unwrap_or(NonZeroU64::MIN)
     }
 }
@@ -290,7 +330,79 @@ mod tests {
         meta.created = Some(Timestamp::EPOCH);
         let old = meta.identity().unwrap();
         assert_eq!(old.created, None);
-        assert!(old.is_same_file(&old));
-        assert!(!old.is_same_file(&FileIdentity { size: 1, ..old }));
+        let same = |one: FileIdentity, other: FileIdentity| {
+            let same = one.is_same_file(&other);
+            assert_eq!(one.key() == other.key(), same, "one rule");
+            same
+        };
+        assert!(same(old, old));
+        assert!(!same(old, FileIdentity { size: 1, ..old }));
+        let modified = Some(Timestamp::new(300, 0));
+        assert!(!same(old, FileIdentity { modified, ..old }));
+        // Something was put into a folder.
+        let folder = FileIdentity {
+            kind: EntryKind::Directory,
+            ..old
+        };
+        assert!(same(folder, FileIdentity { modified, ..folder }));
+        assert!(!same(
+            folder,
+            FileIdentity {
+                ino: Some(8),
+                ..folder
+            }
+        ));
+    }
+
+    /// FAT: a file that was not used for a while has another number.
+    /// Said once more that it may go, a file goes: whatever the drive does
+    /// with its number, and however often it is written to.
+    #[test]
+    fn no_file_is_asked_about_for_ever() {
+        let file = |ino, size, changes| {
+            let mut meta = Metadata::minimal(EntryKind::File);
+            (meta.dev, meta.ino, meta.size) = (Some(1), Some(ino), size);
+            meta.number_changes = changes;
+            meta.modified = Some(Timestamp::new(100 + size as i64, 0));
+            meta.identity().unwrap()
+        };
+        for changes in [false, true] {
+            let then = file(7, 1, changes);
+            let goes = |now, again| then.is_what_was_accepted(&now, again);
+            assert!(goes(file(7, 2, changes), false), "written to");
+            assert!(!then.is_same_file(&file(7, 2, changes)), "asked once");
+            assert!(goes(file(8, 1, changes), false), "only renumbered");
+            assert!(!goes(file(8, 2, changes), false), "another one");
+            assert_eq!(goes(file(8, 2, changes), true), changes);
+            let folder = FileIdentity {
+                kind: EntryKind::Directory,
+                ..then
+            };
+            assert!(!goes(folder, true), "a folder now");
+        }
+    }
+
+    #[test]
+    fn a_number_that_changes_says_nothing() {
+        for (f_type, last) in [(0xef53, true), (0x4d44, false), (0x2011_bab0, false)] {
+            assert_eq!(numbers_last(f_type), last);
+        }
+        for created in [None, Some(Timestamp::new(50, 0))] {
+            let mut meta = Metadata::minimal(EntryKind::File);
+            (meta.dev, meta.ino, meta.number_changes) = (Some(1), Some(7), true);
+            meta.created = created;
+            meta.modified = Some(Timestamp::new(100, 0));
+            let then = meta.identity().unwrap();
+            meta.ino = Some(8);
+            assert!(then.is_same_file(&meta.identity().unwrap()));
+            // A drive without numbers.
+            meta.ino = None;
+            assert!(then.is_same_file(&meta.identity().unwrap()));
+            match created {
+                Some(_) => meta.created = Some(Timestamp::new(150, 0)),
+                None => meta.modified = Some(Timestamp::new(150, 0)),
+            }
+            assert!(!then.is_same_file(&meta.identity().unwrap()));
+        }
     }
 }

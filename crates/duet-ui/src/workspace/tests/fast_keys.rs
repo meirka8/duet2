@@ -5,7 +5,7 @@
 
 use crate::file_table::listing_gate;
 
-use super::archives::{archives, press_on, wait_all_closed, wait_at, where_is, zip};
+use super::archives::{press_on, wait_all_closed, wait_at, where_is, zip};
 use super::stale_rows::{
     box_beside_same_names, left_in, on_parent_row, same_names_everywhere, with_no_confirmation,
 };
@@ -688,16 +688,11 @@ fn a_filter_ends_with_the_archive_folder_it_was_typed_in(cx: &mut TestAppContext
     with_no_confirmation(cx, |workspace, vcx| {
         let (_root, _dir, file) = box_beside_same_names();
         let table = left_in(&workspace, vcx, &file.join("in"));
-        let slow = SlowLocalFs {
-            inner: LocalFs,
-            delay: Duration::from_millis(300),
-        };
-        archives(&workspace, vcx)
-            .table()
-            .register_root(duet_types::MountId::local(), Arc::new(slow));
         std::fs::write(&file, zip(&[("k", b"k"), ("m", b"m"), ("zz", b"z")])).unwrap();
+        let held = listing_gate::hold(&listing_gate::opening(&file));
         vcx.simulate_keystrokes("f2 ctrl-p a");
-        assert_eq!(table_names(vcx, &table), ["a.txt"], "typed in time");
+        assert_eq!(table_names(vcx, &table), ["a.txt"]);
+        drop(held);
         wait_at(vcx, &table, &file);
         assert_eq!(table_names(vcx, &table), ["k", "m", "zz"]);
         let said = table.read_with(vcx, |t, cx| t.quick_search_indicator_text(cx));

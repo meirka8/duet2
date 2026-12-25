@@ -98,8 +98,10 @@ pub fn track_key_repeats(cx: &mut App) {
     cx.intercept_keystrokes(|event, _, cx| {
         if event.is_held {
             cx.set_global(KeyIsHeld(true));
-            // Over when the key has been handled: a click is no repeat.
-            cx.defer(|cx| cx.set_global(KeyIsHeld(false)));
+            // Over when the key has been handled: a click is no repeat. Not
+            // yet at the end of this round: a text field tells of its Enter
+            // by an event, which comes after what was deferred before it.
+            cx.defer(|cx| cx.defer(|cx| cx.set_global(KeyIsHeld(false))));
         }
     })
     .detach();
@@ -130,5 +132,97 @@ mod tests {
         assert!(decorations_are_client(Decorations::Client {
             tiling: Tiling::tiled()
         }));
+    }
+}
+
+/// gpui's own tests are not run here, so its part of the key repeats is
+/// tested from outside.
+#[cfg(test)]
+#[path = "../../../vendor/gpui/src/platform/linux/x11/held_key.rs"]
+mod held_key;
+
+#[cfg(test)]
+mod held_key_tests {
+    use super::held_key::HeldKey;
+
+    const F8: u8 = 74;
+    const ENTER: u8 = 36;
+
+    /// `None` is a release `at`, `Some(held)` a press and what it is.
+    fn check(what: &str, events: &[(u8, u32, Option<bool>)]) {
+        let mut keys = HeldKey::default();
+        for &(key, at, press) in events {
+            match press {
+                Some(held) => assert_eq!(keys.press(key, at), held, "{what}, at {at}"),
+                None => keys.release(key, at),
+            }
+        }
+    }
+
+    #[test]
+    fn repeats_are_told_from_presses() {
+        let (first, held, up) = (Some(false), Some(true), None);
+        check(
+            "the server's repeats, a release and a press at once",
+            &[
+                (F8, 0, first),
+                (F8, 660, up),
+                (F8, 660, held),
+                (F8, 700, up),
+                (F8, 700, held),
+            ],
+        );
+        check(
+            "presses alone",
+            &[
+                (F8, 0, first),
+                (F8, 660, held),
+                (F8, 700, held),
+                (F8, 730, up),
+                (F8, 900, first),
+            ],
+        );
+        check(
+            "slow repeats, over a remote desktop",
+            &[
+                (F8, 0, first),
+                (F8, 900, held),
+                (F8, 1400, held),
+                (F8, 1435, up),
+                (F8, 1470, held),
+            ],
+        );
+        check(
+            "a quick second press",
+            &[
+                (F8, 0, first),
+                (F8, 60, up),
+                (F8, 120, first),
+                (F8, 180, up),
+                (F8, 230, first),
+            ],
+        );
+        check(
+            "the keyboard is elsewhere for a moment, and the key stays down",
+            &[(F8, 0, first), (F8, 660, held), (F8, 1500, held)],
+        );
+        check(
+            "the release went to another window",
+            &[(F8, 0, first), (F8, 5000, first)],
+        );
+        check(
+            "another key",
+            &[
+                (F8, 0, first),
+                (ENTER, 50, first),
+                (F8, 80, up),
+                (ENTER, 100, up),
+                (F8, 110, first),
+            ],
+        );
+        check(
+            "the clock wraps around, and is not quite in order",
+            &[(F8, u32::MAX - 5, first), (F8, 10, held), (F8, 8, held)],
+        );
     }
 }
