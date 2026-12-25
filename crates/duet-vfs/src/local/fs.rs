@@ -82,6 +82,10 @@ impl FileSystem for LocalFs {
         UNCONFINED.stat(p, follow).await
     }
 
+    async fn stat_fresh(&self, p: &VPath) -> Result<Metadata> {
+        UNCONFINED.stat_fresh(p).await
+    }
+
     async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
         UNCONFINED.volume_stats(p).await
     }
@@ -92,6 +96,13 @@ impl FileSystem for LocalFs {
 
     async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
         UNCONFINED.open_regular(p).await
+    }
+
+    async fn open_regular_with_metadata(
+        &self,
+        p: &VPath,
+    ) -> Result<Option<(Box<dyn AsyncReadSeek>, Metadata)>> {
+        UNCONFINED.open_regular_with_metadata(p).await
     }
 
     async fn hold_off_writers(&self, p: &VPath) -> Result<crate::Writers> {
@@ -282,6 +293,12 @@ impl FileSystem for Confined {
         Ok(md)
     }
 
+    async fn stat_fresh(&self, p: &VPath) -> Result<Metadata> {
+        let at = self.roots.resolve(p)?;
+        let name = at.name().to_str().unwrap_or_default();
+        statx::stat_fresh(at.dirfd(), name).map_err(|e| super::pathutil::rustix_err("statx", p, e))
+    }
+
     async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
         // Kept alive across the call: `path()` names its descriptor.
         let at = self.roots.resolve(p)?;
@@ -311,6 +328,19 @@ impl FileSystem for Confined {
         let at = self.roots.resolve(p)?;
         let file = super::rw::open_regular(&at, p)?;
         Ok(file.map(|f| Box::new(f) as Box<dyn AsyncReadSeek>))
+    }
+
+    async fn open_regular_with_metadata(
+        &self,
+        p: &VPath,
+    ) -> Result<Option<(Box<dyn AsyncReadSeek>, Metadata)>> {
+        let at = self.roots.resolve(p)?;
+        let Some(file) = super::rw::open_regular(&at, p)? else {
+            return Ok(None);
+        };
+        let meta =
+            statx::stat_fd(file.as_fd()).map_err(|e| super::pathutil::rustix_err("statx", p, e))?;
+        Ok(Some((Box::new(file), meta)))
     }
 
     async fn hold_off_writers(&self, p: &VPath) -> Result<crate::Writers> {
@@ -867,6 +897,70 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    /// The archive a symlink leads to is what a job reads.
+    #[tokio::test]
+    async fn a_fresh_look_follows_symlinks_and_agrees_with_stat() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a"), b"four").unwrap();
+        std::os::unix::fs::symlink("a", dir.path().join("link")).unwrap();
+        let root = VPath::local(UnixPathBuf::new(dir.path().to_str().unwrap()).unwrap());
+        let view = LocalFs.confined(&[root.clone().into()]).unwrap();
+        for fs in [&LocalFs as &dyn FileSystem, &*view] {
+            for name in ["a", "link"] {
+                let p = root.join(name).unwrap();
+                let (fresh, plain) = (fs.stat_fresh(&p).await, fs.stat(&p, true).await);
+                let which = |m: Metadata| (m.kind, m.size, m.modified, m.changed, m.dev, m.ino);
+                assert_eq!(which(fresh.unwrap()), which(plain.unwrap()), "{name}");
+            }
+        }
+    }
+
+    /// What is said about an opened file is of that file, however often
+    /// another takes its name meanwhile.
+    #[tokio::test]
+    async fn an_opened_file_is_described_by_itself() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = TempDir::new().unwrap();
+        let [a, b] = ["a", "b"].map(|n| dir.path().join(n));
+        std::fs::write(&a, b"1").unwrap();
+        std::fs::write(&b, b"22").unwrap();
+        let p = VPath::local(UnixPathBuf::new(a.to_str().unwrap()).unwrap());
+        // Also when a check below panics.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let done = AtomicBool::new(false);
+        let mut seen = [0; 3];
+        let rt = tokio::runtime::Handle::current();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                use rustix::fs::{CWD, RenameFlags, renameat_with};
+                while !done.load(Ordering::Relaxed) {
+                    renameat_with(CWD, &a, CWD, &b, RenameFlags::EXCHANGE).unwrap();
+                }
+            });
+            s.spawn(|| {
+                let _stop = Stop(&done);
+                for _ in 0..20_000 {
+                    let open = LocalFs.open_regular_with_metadata(&p);
+                    let (mut r, meta) = rt.block_on(open).unwrap().unwrap();
+                    let mut v = Vec::new();
+                    rt.block_on(tokio::io::AsyncReadExt::read_to_end(&mut r, &mut v))
+                        .unwrap();
+                    if v.len() as u64 != meta.size {
+                        seen[0] += 1;
+                    } else {
+                        seen[v.len()] += 1;
+                    }
+                }
+            });
+        });
+        assert_eq!(seen[0], 0, "{seen:?}");
+    }
 
     /// The same as the provided implementation's, without its cost.
     #[tokio::test]

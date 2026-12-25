@@ -8,7 +8,8 @@ use futures_core::stream::BoxStream;
 use futures_util::StreamExt;
 
 use super::canon::canonical_path;
-use super::leased::{LeasedHold, LeasedReader, LeasedSyncHandle, LeasedWriter, drive};
+use super::leased::{LeasedHold, LeasedSyncHandle, LeasedWriter, drive};
+use super::pinned::Pins;
 use super::table::{MountLease, MountTable};
 use crate::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
@@ -34,7 +35,8 @@ const CALL: &str = "call";
 ///
 /// A call always goes to the current mount of its path. A holder of a lease
 /// on a retired one ([`MountTable::retire`]) that wants the version it has
-/// open asks [`MountLease::fs`].
+/// open asks [`MountLease::fs`], or a router pinned to it
+/// ([`Self::pinned`]).
 ///
 /// Nothing in the application goes through this yet: the UI's listings
 /// switch to it with the archive panel PR (B5), the executor and the
@@ -55,6 +57,8 @@ pub struct Vfs {
     /// The roots of a [`FileSystem::confined`] view: every call is handed
     /// to the serving backend's own confined view of them.
     confine: Option<Arc<[crate::ConfineRoot]>>,
+    /// The only nested mounts there are, for a [`Self::pinned`] router.
+    pins: Option<Arc<Pins>>,
 }
 
 impl Vfs {
@@ -62,7 +66,19 @@ impl Vfs {
         Vfs {
             table,
             confine: None,
+            pins: None,
         }
+    }
+
+    pub(super) fn with_pins(&self, pins: Arc<Pins>) -> Self {
+        Vfs {
+            pins: Some(pins),
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn pin_set(&self) -> Option<&Pins> {
+        self.pins.as_deref()
     }
 
     /// The backend a call under `lease` goes to: the mount's own, or its
@@ -85,6 +101,10 @@ impl Vfs {
     /// The canonical form of `p` and a lease on its mount.
     async fn lease(&self, p: &VPath) -> Result<(VPath, MountLease)> {
         let p = canonical_path(p)?;
+        if let (true, Some(pins)) = (p.mount().is_nested(), &self.pins) {
+            let lease = pins.lease(&p)?;
+            return Ok((p, lease));
+        }
         let lease = self
             .table
             .mount(p.mount(), CALL)
@@ -97,7 +117,10 @@ impl Vfs {
     /// questions; never opens anything.
     fn open_lease(&self, p: &VPath) -> Option<(VPath, MountLease)> {
         let p = canonical_path(p).ok()?;
-        let lease = self.table.try_lease(p.mount(), CALL)?;
+        let lease = match &self.pins {
+            Some(pins) if p.mount().is_nested() => pins.get(p.mount())?.clone(),
+            _ => self.table.try_lease(p.mount(), CALL)?,
+        };
         Some((p, lease))
     }
 
@@ -149,10 +172,7 @@ impl FileSystem for Vfs {
     fn content_traits(&self, p: &VPath) -> crate::ContentTraits {
         self.open_lease(p)
             .map(|(p, lease)| lease.fs().content_traits(&p))
-            .unwrap_or(crate::ContentTraits {
-                checked_at_end: true,
-                confidential: true,
-            })
+            .unwrap_or(crate::ContentTraits::UNKNOWN)
     }
 
     fn read_locality(&self, p: &VPath) -> Option<u64> {
@@ -166,6 +186,7 @@ impl FileSystem for Vfs {
     fn confined(&self, roots: &[crate::ConfineRoot]) -> Option<Arc<dyn FileSystem>> {
         Some(Arc::new(Vfs {
             table: self.table.clone(),
+            pins: self.pins.clone(),
             confine: Some(
                 roots
                     .iter()
@@ -208,6 +229,12 @@ impl FileSystem for Vfs {
         self.on(&lease).stat(p, follow).await
     }
 
+    async fn stat_fresh(&self, p: &VPath) -> Result<Metadata> {
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
+        self.on(&lease).stat_fresh(p).await
+    }
+
     async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
@@ -217,23 +244,31 @@ impl FileSystem for Vfs {
     async fn open_read(&self, p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
-        let inner = self.on(&lease).open_read(p).await?;
-        Ok(Box::new(LeasedReader {
-            inner,
-            _lease: lease,
-        }))
+        match self.on(&lease).open_read(p).await {
+            Ok(inner) => Ok(self.reader(inner, lease)),
+            Err(e) => Err(self.explained(&lease, e).await),
+        }
     }
 
     async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
-        let inner = self.on(&lease).open_regular(p).await?;
-        Ok(inner.map(|inner| {
-            Box::new(LeasedReader {
-                inner,
-                _lease: lease,
-            }) as Box<dyn AsyncReadSeek>
-        }))
+        match self.on(&lease).open_regular(p).await {
+            Ok(inner) => Ok(inner.map(|inner| self.reader(inner, lease))),
+            Err(e) => Err(self.explained(&lease, e).await),
+        }
+    }
+
+    async fn open_regular_with_metadata(
+        &self,
+        p: &VPath,
+    ) -> Result<Option<(Box<dyn AsyncReadSeek>, Metadata)>> {
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
+        match self.on(&lease).open_regular_with_metadata(p).await {
+            Ok(opened) => Ok(opened.map(|(inner, meta)| (self.reader(inner, lease), meta))),
+            Err(e) => Err(self.explained(&lease, e).await),
+        }
     }
 
     async fn hold_off_writers(&self, p: &VPath) -> Result<Writers> {

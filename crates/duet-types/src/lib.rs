@@ -14,6 +14,7 @@
 //! (including `duet-ui`, per ADR-002's UI-framework-agnostic core).
 
 mod caps;
+mod container;
 mod entry;
 mod error;
 mod meta;
@@ -24,6 +25,7 @@ mod pct;
 mod size;
 
 pub use caps::Caps;
+pub use container::{ContainerMatch, ContainerStamp};
 pub use entry::EntryId;
 pub use error::{ErrorKind, Result, VfsError, errno};
 pub use meta::{EntryKind, FileIdentity, FileKey, MetaPatch, Metadata, Timestamp};

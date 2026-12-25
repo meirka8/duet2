@@ -292,6 +292,10 @@ where
         self.fs.stat(p, follow).await
     }
 
+    async fn stat_fresh(&self, p: &VPath) -> Result<Metadata> {
+        self.fs.stat_fresh(p).await
+    }
+
     async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
         self.fs.volume_stats(p).await
     }
@@ -302,6 +306,13 @@ where
 
     async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
         self.fs.open_regular(p).await
+    }
+
+    async fn open_regular_with_metadata(
+        &self,
+        p: &VPath,
+    ) -> Result<Option<(Box<dyn AsyncReadSeek>, Metadata)>> {
+        self.fs.open_regular_with_metadata(p).await
     }
 
     async fn hold_off_writers(&self, p: &VPath) -> Result<Writers> {

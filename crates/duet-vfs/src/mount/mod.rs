@@ -20,6 +20,7 @@ mod busy;
 mod canon;
 mod drift;
 mod leased;
+mod pinned;
 mod provider;
 mod router;
 mod scratch;
@@ -32,6 +33,7 @@ pub use blocking::{BlockingSource, Cancelled};
 pub use busy::{BusyGuard, BusyMount};
 pub use canon::{canonical_mount, canonical_path};
 pub use drift::ctime_drifts;
+pub use pinned::ArchiveChanged;
 pub use provider::{
     CancelToken, MountOptions, MountProvider, MountSource, OpenPhase, OpenProgress,
     OpenProgressSnapshot, ParsedIndex, Secret, SecretSource, TypedProvider,
