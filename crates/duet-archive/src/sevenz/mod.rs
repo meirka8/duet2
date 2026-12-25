@@ -99,12 +99,13 @@ use crate::member::{NameEncoding, NameOptions, RejectReason};
 use crate::registry::has_extension;
 use crate::solid::budget::{MOUNT_DECODER_MEMORY, MemBudget};
 use crate::solid::spill::{MemberSpills, SpillConfig};
+use crate::solid::stream::MemberStream;
 use crate::zip::crypto::Body;
 use crate::zip::stream::StoredMember;
 use block::BlockInfo;
 use parse::{Kind, Opening, kind_of, lay_out, locate, read_archive, read_links, timestamp};
 use source::{ContainerError, Windowed};
-use stream::{Ctx, Key, MemberStream, Shared};
+use stream::{Ctx, Key, Member, Shared};
 use worker::Pool;
 
 /// File name extensions of the format.
@@ -200,17 +201,17 @@ pub struct SevenZState {
 impl Default for SevenZState {
     fn default() -> Self {
         SevenZState::new(
-            MOUNT_DECODER_MEMORY,
+            MemBudget::for_mount(MOUNT_DECODER_MEMORY, false),
             MemberSpills::new(None, SpillConfig::OFF),
         )
     }
 }
 
 impl SevenZState {
-    fn new(decoder_memory: u64, spills: MemberSpills) -> Self {
+    fn new(budget: Arc<MemBudget>, spills: MemberSpills) -> Self {
         let shared = Arc::new(Shared {
             pool: Pool::default(),
-            budget: MemBudget::new(decoder_memory),
+            budget,
             spills,
             counters: Arc::default(),
             damaged: Mutex::default(),
@@ -324,7 +325,7 @@ impl ArchiveFormat for SevenZFormat {
             input: &mut input,
             failed: &failed,
             limits,
-            budget: MemBudget::new(self.decoder_memory),
+            budget: MemBudget::for_mount(self.decoder_memory, src.options.background),
             cancelled: &cancelled,
         };
         let (mut archive, names_encrypted) = read_archive(&mut open, &contents, out)?;
@@ -427,7 +428,7 @@ impl ArchiveFormat for SevenZFormat {
         _index: &ArchiveIndex<SevenZData>,
     ) -> Result<SevenZState> {
         Ok(SevenZState::new(
-            self.decoder_memory,
+            MemBudget::for_mount(self.decoder_memory, src.options.background),
             MemberSpills::new(src.options.scratch.clone(), self.spill),
         ))
     }
@@ -492,11 +493,11 @@ impl ArchiveFormat for SevenZFormat {
             handle: Handle::current(),
             key,
         });
-        Ok(Box::new(MemberStream::new(
+        Ok(Box::new(MemberStream::new(Member {
             ctx,
-            member.data.file as usize,
-            index,
-        )))
+            file: member.data.file as usize,
+            block: index,
+        })))
     }
 
     fn locality(&self, data: &SevenZData) -> Option<u64> {

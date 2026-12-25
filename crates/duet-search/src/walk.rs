@@ -43,6 +43,7 @@
 //! files and can hang a reader. Searching *from* such a mount still
 //! works -- only crossing into one is skipped.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata as StdMetadata};
@@ -50,11 +51,12 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use duet_types::{EntryKind, Metadata, Timestamp};
+use duet_types::{EntryKind, Metadata, MountId, Timestamp, VPath};
 
+use crate::archives::{self, SkippedArchive};
 use crate::content::FileVerdict;
 use crate::spec::{CompiledSearch, KindFilter};
 
@@ -67,13 +69,91 @@ const FLUSH_COUNT: usize = 256;
 /// Error events beyond this many are counted, not sent.
 const MAX_ERROR_EVENTS: u64 = 100;
 
-/// One found entry: its absolute path and the same metadata a panel
-/// listing would hold for it (kind, size, mtime, mode -- see
+/// One found entry: where it is, and the same metadata a panel listing
+/// would hold for it (kind, size, mtime, mode -- see
 /// [`metadata_from_std`]).
 #[derive(Debug, Clone)]
 pub struct SearchHit {
-    pub path: PathBuf,
+    pub place: Place,
     pub metadata: Metadata,
+}
+
+/// Where a hit is. What acts on one goes by this, never by
+/// [`SearchHit::shown`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    Disk(PathBuf),
+    Archive {
+        /// The archive on disk that it is in, maybe in others in that.
+        file: Arc<Path>,
+        at: VPath,
+    },
+}
+
+impl SearchHit {
+    /// The path of an entry on disk.
+    pub fn on_disk(&self) -> Option<&Path> {
+        match &self.place {
+            Place::Disk(path) => Some(path),
+            Place::Archive { .. } => None,
+        }
+    }
+
+    pub fn in_archive(&self) -> Option<&VPath> {
+        match &self.place {
+            Place::Disk(_) => None,
+            Place::Archive { at, .. } => Some(at),
+        }
+    }
+
+    /// The path to show. For an entry of an archive that is as if the
+    /// archive was a folder, `/home/u/a.zip/docs/x`: there is no such file.
+    pub fn shown(&self) -> Cow<'_, Path> {
+        let (file, at) = match &self.place {
+            Place::Disk(path) => return Cow::Borrowed(path),
+            Place::Archive { file, at } => (file, at),
+        };
+        let mut inside = vec![at.inner()];
+        let mut mount = at.mount();
+        while let MountId::Nested { parent, .. } = mount
+            && let MountId::Nested { .. } = parent.mount()
+        {
+            inside.push(parent.inner());
+            mount = parent.mount();
+        }
+        let mut shown = file.to_path_buf();
+        for path in inside.into_iter().rev() {
+            shown.extend(path.components());
+        }
+        Cow::Owned(shown)
+    }
+
+    /// What it takes to keep it, but for what it shares with others.
+    fn bytes(&self) -> u64 {
+        let path = match &self.place {
+            Place::Disk(path) => path.as_os_str().len(),
+            Place::Archive { at, .. } => at.inner().as_str().len(),
+        };
+        let link = self.metadata.symlink_target.as_ref().map_or(0, String::len);
+        (size_of::<SearchHit>() + path + link) as u64
+    }
+}
+
+/// How much a search may find before it ends by itself
+/// ([`SearchProgress::more`]): whoever shows the hits keeps them all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HitLimits {
+    pub count: u64,
+    /// Of the hits in memory, their paths included.
+    pub bytes: u64,
+}
+
+impl HitLimits {
+    /// More than anybody reads, and what a desktop can spare.
+    pub const DEFAULT: HitLimits = HitLimits {
+        count: 1_000_000,
+        bytes: 512 << 20,
+    };
 }
 
 /// Counters, as of one moment.
@@ -85,9 +165,20 @@ pub struct SearchProgress {
     /// Content bytes read.
     pub bytes: u64,
     pub hits: u64,
+    /// The search ended because it had found as much as it may
+    /// ([`HitLimits`]): there may be more.
+    pub more: bool,
     pub errors: u64,
     /// The directory a worker most recently started on.
     pub current: Option<PathBuf>,
+    /// Archives opened, those inside others included.
+    pub archives: u64,
+    /// Archives left out, or searched in part.
+    pub archives_skipped: u64,
+    /// Archives found on disk so far whose search has not begun.
+    pub archives_waiting: u64,
+    /// The archive being searched, as [`SearchHit::shown`].
+    pub archive: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +191,9 @@ pub enum SearchEvent {
         path: PathBuf,
         message: String,
     },
+    /// An archive that was left out, or searched in part. Of thousands, the
+    /// last ones are only counted ([`SearchProgress::archives_skipped`]).
+    ArchiveSkipped(SkippedArchive),
     Finished {
         progress: SearchProgress,
         elapsed: Duration,
@@ -162,8 +256,10 @@ pub fn run(search: CompiledSearch, sink: SearchSink, cancel: Arc<AtomicBool>) ->
         finished: Condvar::new(),
         visited: Mutex::default(),
         cancel,
+        full: AtomicBool::new(false),
         stats: Stats::default(),
         current: Mutex::new(None),
+        archive: Mutex::new(None),
         search,
         sink,
     };
@@ -206,8 +302,11 @@ pub fn run(search: CompiledSearch, sink: SearchSink, cancel: Arc<AtomicBool>) ->
 #[derive(Default)]
 struct Queue {
     pending: VecDeque<DirJob>,
+    /// Taken up when no directory is waiting, one at a time.
+    archives: VecDeque<ArchiveJob>,
+    in_archive: bool,
     /// Workers currently processing a directory (and so possibly about
-    /// to queue more).
+    /// to queue more) or an archive.
     active: usize,
     done: bool,
 }
@@ -218,13 +317,33 @@ struct DirJob {
     dev: u64,
 }
 
+struct ArchiveJob {
+    path: PathBuf,
+    size: u64,
+}
+
+enum Job {
+    Dir(DirJob),
+    Archive(ArchiveJob),
+}
+
+/// What one directory turned up.
 #[derive(Default)]
-struct Stats {
-    dirs: AtomicU64,
-    entries: AtomicU64,
-    bytes: AtomicU64,
+struct Turnup {
+    dirs: Vec<DirJob>,
+    archives: Vec<ArchiveJob>,
+}
+
+#[derive(Default)]
+pub(crate) struct Stats {
+    pub(crate) dirs: AtomicU64,
+    pub(crate) entries: AtomicU64,
+    pub(crate) bytes: AtomicU64,
     hits: AtomicU64,
+    hit_bytes: AtomicU64,
     errors: AtomicU64,
+    pub(crate) archives: AtomicU64,
+    archives_skipped: AtomicU64,
 }
 
 /// Which directory it is, for the visited set (see "Mounts and loops").
@@ -260,17 +379,20 @@ fn inode_number(path: &Path, meta: &StdMetadata) -> u64 {
     if numbered { meta.ino() } else { 0 }
 }
 
-struct Shared {
+pub(crate) struct Shared {
     queue: Mutex<Queue>,
     /// Signalled when work is queued or the walk is done.
     work: Condvar,
     /// Signalled when the walk is done (the coordinator waits on it).
     finished: Condvar,
     visited: Mutex<HashSet<DirId>>,
-    cancel: Arc<AtomicBool>,
-    stats: Stats,
+    pub(crate) cancel: Arc<AtomicBool>,
+    /// The [`HitLimits`] are reached.
+    full: AtomicBool,
+    pub(crate) stats: Stats,
     current: Mutex<Option<PathBuf>>,
-    search: CompiledSearch,
+    archive: Mutex<Option<PathBuf>>,
+    pub(crate) search: CompiledSearch,
     sink: SearchSink,
 }
 
@@ -316,8 +438,35 @@ impl Shared {
         }
     }
 
+    pub(crate) fn set_archive(&self, path: Option<&Path>) {
+        let mut archive = self.archive.lock().unwrap_or_else(|e| e.into_inner());
+        *archive = path.map(Path::to_path_buf);
+    }
+
+    /// Counts it, and tells the sink of the first `most`.
+    pub(crate) fn skipped(&self, archive: SkippedArchive, most: u64) {
+        let n = self.stats.archives_skipped.fetch_add(1, Ordering::Relaxed);
+        if n < most {
+            (self.sink)(SearchEvent::ArchiveSkipped(archive));
+        }
+    }
+
     fn snapshot(&self) -> SearchProgress {
+        let archive = self
+            .archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        // After that: the one being searched does not count as waiting.
+        let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let archives_waiting = queue.archives.len() as u64;
+        drop(queue);
         SearchProgress {
+            archives: self.stats.archives.load(Ordering::Relaxed),
+            archives_skipped: self.stats.archives_skipped.load(Ordering::Relaxed),
+            archives_waiting,
+            more: self.full.load(Ordering::Relaxed),
+            archive,
             dirs: self.stats.dirs.load(Ordering::Relaxed),
             entries: self.stats.entries.load(Ordering::Relaxed),
             bytes: self.stats.bytes.load(Ordering::Relaxed),
@@ -331,21 +480,30 @@ impl Shared {
         }
     }
 
-    fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+    /// Whether to stop: because somebody said so, or enough was found.
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed) || self.full.load(Ordering::Relaxed)
     }
 
-    /// The next directory, or `None` once there is nothing left (or the
+    /// The next directory or archive, or `None` once there is nothing left (or the
     /// search was cancelled).
-    fn next_job(&self) -> Option<DirJob> {
+    fn next_job(&self) -> Option<Job> {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if self.cancelled() {
                 queue.pending.clear();
+                queue.archives.clear();
             }
             if let Some(job) = queue.pending.pop_front() {
                 queue.active += 1;
-                return Some(job);
+                return Some(Job::Dir(job));
+            }
+            if !queue.in_archive
+                && let Some(job) = queue.archives.pop_front()
+            {
+                queue.in_archive = true;
+                queue.active += 1;
+                return Some(Job::Archive(job));
             }
             if queue.active == 0 {
                 queue.done = true;
@@ -358,13 +516,24 @@ impl Shared {
     }
 
     /// Queues what one directory turned up and marks it finished.
-    fn complete_job(&self, subdirs: Vec<DirJob>) {
+    fn complete_dir(&self, found: Turnup) {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        queue.active -= 1;
         if !self.cancelled() {
-            queue.pending.extend(subdirs);
+            queue.pending.extend(found.dirs);
+            queue.archives.extend(found.archives);
         }
-        if queue.pending.is_empty() && queue.active == 0 {
+        self.complete(queue);
+    }
+
+    fn complete_archive(&self) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.in_archive = false;
+        self.complete(queue);
+    }
+
+    fn complete(&self, mut queue: MutexGuard<'_, Queue>) {
+        queue.active -= 1;
+        if queue.pending.is_empty() && queue.archives.is_empty() && queue.active == 0 {
             queue.done = true;
             self.finished.notify_all();
         }
@@ -372,12 +541,12 @@ impl Shared {
     }
 }
 
-struct Worker<'a> {
-    shared: &'a Shared,
+pub(crate) struct Worker<'a> {
+    pub(crate) shared: &'a Shared,
     hits: Vec<SearchHit>,
     last_flush: Instant,
     /// Content-search window buffer, reused for every file.
-    buf: Vec<u8>,
+    pub(crate) buf: Vec<u8>,
     numbers: FileNumbers,
 }
 
@@ -394,13 +563,24 @@ impl<'a> Worker<'a> {
 
     fn run(mut self) {
         while let Some(job) = self.shared.next_job() {
-            let subdirs = self.process(&job);
-            self.flush();
-            self.shared.complete_job(subdirs);
+            match job {
+                Job::Dir(job) => {
+                    let found = self.process(&job);
+                    self.flush();
+                    self.shared.complete_dir(found);
+                }
+                Job::Archive(job) => {
+                    if let Some(archives) = &self.shared.search.archives {
+                        archives::search(&mut self, archives, &job.path, job.size);
+                    }
+                    self.flush();
+                    self.shared.complete_archive();
+                }
+            }
         }
     }
 
-    fn process(&mut self, job: &DirJob) -> Vec<DirJob> {
+    fn process(&mut self, job: &DirJob) -> Turnup {
         let shared = self.shared;
         let search = &shared.search;
         *shared.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(job.path.clone());
@@ -408,12 +588,12 @@ impl<'a> Worker<'a> {
             Ok(entries) => entries,
             Err(err) => {
                 shared.error(&job.path, err.to_string());
-                return Vec::new();
+                return Turnup::default();
             }
         };
         shared.stats.dirs.fetch_add(1, Ordering::Relaxed);
         let descend = search.max_depth.is_none_or(|max| job.depth < max);
-        let mut subdirs = Vec::new();
+        let mut found = Turnup::default();
 
         for entry in entries {
             if shared.cancelled() {
@@ -458,7 +638,7 @@ impl<'a> Worker<'a> {
                 match meta {
                     Ok(meta) => {
                         if self.may_enter(&path, &meta, job.dev) {
-                            subdirs.push(DirJob {
+                            found.dirs.push(DirJob {
                                 path: path.clone(),
                                 depth: job.depth + 1,
                                 dev: meta.dev(),
@@ -467,6 +647,22 @@ impl<'a> Worker<'a> {
                     }
                     Err(err) => shared.error(&path, err.to_string()),
                 }
+            }
+
+            if let Some(archives) = &search.archives
+                && (followed.is_some() || file_type.is_file())
+                && !search.name.excludes_archive(name_bytes)
+                && archives.opens(&name.to_string_lossy())
+                && let Some(meta) = followed
+                    .clone()
+                    .or_else(|| fs::symlink_metadata(&path).ok())
+                && meta.is_file()
+                && shared.first_visit(&path, &meta)
+            {
+                found.archives.push(ArchiveJob {
+                    path: path.clone(),
+                    size: meta.len(),
+                });
             }
 
             let kind_ok = match search.kind {
@@ -479,7 +675,7 @@ impl<'a> Worker<'a> {
             }
             self.consider(path, followed);
         }
-        subdirs
+        found
     }
 
     /// Whether the walk may enter the directory at `path`.
@@ -513,17 +709,7 @@ impl<'a> Worker<'a> {
         };
         // Filters judge what the entry *is* -- the target, when following.
         let judged = followed.as_ref().unwrap_or(&own);
-        let (min, max) = search.size;
-        if (min.is_some() || max.is_some())
-            && (judged.is_dir()
-                || min.is_some_and(|m| judged.len() < m)
-                || max.is_some_and(|m| judged.len() > m))
-        {
-            return;
-        }
-        let (after, before) = search.modified;
-        let mtime = judged.mtime();
-        if after.is_some_and(|a| mtime < a) || before.is_some_and(|b| mtime > b) {
+        if !search.admits(judged.is_dir(), judged.len(), Some(judged.mtime())) {
             return;
         }
         if let Some(content) = &search.content {
@@ -543,12 +729,9 @@ impl<'a> Worker<'a> {
                     return;
                 }
             };
-            match content.check(
-                &mut file,
-                &mut self.buf,
-                &shared.stats.bytes,
-                &shared.cancel,
-            ) {
+            match content.check(&mut file, &mut self.buf, &shared.stats.bytes, &|| {
+                shared.cancelled()
+            }) {
                 Ok(FileVerdict::Match) => {}
                 Ok(FileVerdict::NoMatch | FileVerdict::Skipped) => return,
                 Err(err) => {
@@ -557,16 +740,44 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        shared.stats.hits.fetch_add(1, Ordering::Relaxed);
         let mut metadata = self.numbers.metadata(&path, &own);
         metadata.name_is_lossy = path.to_str().is_none();
-        self.hits.push(SearchHit { metadata, path });
+        self.hit(
+            SearchHit {
+                metadata,
+                place: Place::Disk(path),
+            },
+            0,
+        );
+    }
+
+    /// `shared`: bytes kept along with this hit and later ones.
+    pub(crate) fn hit(&mut self, hit: SearchHit, shared: u64) {
+        let (stats, limits) = (&self.shared.stats, self.shared.search.limits);
+        let bytes = hit.bytes() + shared;
+        if stats.hit_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes > limits.bytes {
+            self.shared.full.store(true, Ordering::Relaxed);
+            return;
+        }
+        if stats.hits.fetch_add(1, Ordering::Relaxed) >= limits.count {
+            stats.hits.fetch_sub(1, Ordering::Relaxed);
+            self.shared.full.store(true, Ordering::Relaxed);
+            return;
+        }
+        self.hits.push(hit);
         if self.hits.len() >= FLUSH_COUNT || self.last_flush.elapsed() >= FLUSH_INTERVAL {
             self.flush();
         }
     }
 
-    fn flush(&mut self) {
+    /// Before something that takes a while, or may (`long`).
+    pub(crate) fn flush_before(&mut self, long: bool) {
+        if long || self.last_flush.elapsed() >= FLUSH_INTERVAL {
+            self.flush();
+        }
+    }
+
+    pub(crate) fn flush(&mut self) {
         self.last_flush = Instant::now();
         if !self.hits.is_empty() {
             (self.shared.sink)(SearchEvent::Hits(std::mem::take(&mut self.hits)));
@@ -692,7 +903,7 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .map(|h| relative_name(&root, &h.path))
+            .map(|h| relative_name(&root, &h.shown()))
             .collect();
         names.sort();
         (names, progress)
@@ -992,6 +1203,36 @@ mod tests {
             assert_eq!(names, ["a.rs", "node_modules/f.rs", "sub/c.rs"]);
             assert_eq!(progress.errors, 1);
         }
+    }
+
+    /// The large file takes minutes to read.
+    #[test]
+    fn a_full_search_leaves_the_files_being_read() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("a/large.txt"), b"");
+        let large = File::create(dir.path().join("a/large.txt")).unwrap();
+        large.set_len(1 << 40).unwrap();
+        for i in 0..100 {
+            write(&dir.path().join(format!("b/{i}.txt")), b"needle");
+        }
+        let compiled = SearchSpec {
+            roots: vec![dir.path().to_path_buf()],
+            content: Some(ContentSpec {
+                text: "needle".into(),
+                skip_binary: false,
+                ..ContentSpec::default()
+            }),
+            ..SearchSpec::default()
+        }
+        .compile()
+        .unwrap()
+        .with_limits(HitLimits {
+            count: 10,
+            ..HitLimits::DEFAULT
+        });
+        let end = run(compiled, Arc::new(|_| {}), Arc::default());
+        assert_eq!((end.hits, end.more), (10, true));
+        assert!(end.bytes < 1 << 40);
     }
 
     #[test]
