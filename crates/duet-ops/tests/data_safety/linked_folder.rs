@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use duet_ops::{
-    CancelToken, ConflictPolicy, JobKind, JobReport, MountScan, Plan, PlanOptions, PlannerError,
-    StepKind, list_trash_entries_with_mounts, plan_move, plan_trash_restore,
+    CancelToken, ConflictPolicy, DeleteMode, JobKind, JobReport, MountScan, Plan, PlanOptions,
+    PlannerError, StepKind, list_trash_entries_with_mounts, plan_delete, plan_move,
+    plan_trash_restore,
 };
 use duet_vfs::LocalFs;
 
@@ -339,4 +340,24 @@ fn what_is_in_a_linked_folder_goes_to_that_drives_trash() {
     let there = far.join("link/sub/f");
     trash_and_restore(&world, &there, &near.join("folder/sub/f"), None);
     assert_eq!(std::fs::read(there).unwrap(), b"near");
+}
+
+/// The path the user typed is always UTF-8, where it leads need not be.
+#[test]
+fn what_could_not_be_restored_to_its_folder_is_not_trashed() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let _turn = turn_at_the_shared_trash();
+    let world = World::with_second_device();
+    let folder = world.far().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    write_file(&folder.join("f"), b"far");
+    symlink(&folder, world.root.join("link")).unwrap();
+    let target = vp(&world.root.join("link/f"));
+    let data_home = vp(&world.state);
+    let mode = DeleteMode::Trash { data_home };
+    let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+    let plan = block_on(plan_delete(&LocalFs, &[target], mode, options, &cancel));
+    let error = format!("{:?}", plan.unwrap_err());
+    assert!(error.contains("not valid UTF-8"), "{error}");
+    assert_eq!(std::fs::read(folder.join("f")).unwrap(), b"far");
 }

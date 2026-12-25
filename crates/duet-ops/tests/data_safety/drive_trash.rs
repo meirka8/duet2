@@ -37,9 +37,15 @@ fn trash_and_restore_twice() {
 }
 
 /// Held while a test uses the trash of `/dev/shm`: each removes it if it is
-/// empty, which must not happen between another one's plan and its job.
+/// empty, which must not happen between another one's plan and its job. The
+/// lock is there too, for the tests of other checkouts.
 pub fn turn_at_the_shared_trash() -> std::fs::File {
-    let lock = Path::new(env!("CARGO_TARGET_TMPDIR")).join("shared-trash.lock");
+    let mut place = Path::new("/dev/shm");
+    if !place.is_dir() {
+        place = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    }
+    let uid = rustix::process::getuid().as_raw();
+    let lock = place.join(format!("duet-data-safety-trash-{uid}.lock"));
     let lock = std::fs::File::create(lock).unwrap();
     lock.lock().unwrap();
     lock

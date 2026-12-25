@@ -275,6 +275,30 @@ pub fn resolve_trash_destination_at(
     reservations: &mut TrashReservations,
 ) -> Result<ResolvedTrash, TrashError> {
     let location = resolve_trash_location(target, xdg_data_home)?;
+    let path_field = match &location.topdir {
+        // Home trash: absolute, percent-encoded original path, as typed: a
+        // restore goes there through whatever links are on the way.
+        None => percent_encode_path(&target.to_string_lossy()),
+        // Topdir trash: percent-encoded path *relative to topdir* -- an
+        // absolute Path here is the spec's single biggest correctness
+        // trap (see the module doc comment). The real one: a restore on a
+        // drive follows no links.
+        Some(topdir) => {
+            let relative = location.target.strip_prefix(topdir);
+            let relative = relative.unwrap_or(&location.target);
+            // A link can lead to a folder whose name is not UTF-8. The
+            // trash browser cannot read such an entry back.
+            let relative = relative.to_str().ok_or_else(|| {
+                let why = format!(
+                    "it is really in \u{201c}{}\u{201d}, a name that is not valid UTF-8, and could \
+                     not be restored to it",
+                    location.target.parent().unwrap_or(topdir).display()
+                );
+                trash_io_err(target, io::Error::new(io::ErrorKind::InvalidInput, why))
+            })?;
+            percent_encode_path(relative)
+        }
+    };
 
     let original_name =
         target
@@ -299,18 +323,6 @@ pub fn resolve_trash_destination_at(
     let info_path = location.info_dir.join(format!("{unique_name}.trashinfo"));
     reservations.0.insert(content_path.clone());
 
-    let path_field = match &location.topdir {
-        // Home trash: absolute, percent-encoded original path.
-        None => percent_encode_path(&target.to_string_lossy()),
-        // Topdir trash: percent-encoded path *relative to topdir* -- an
-        // absolute Path here is the spec's single biggest correctness
-        // trap (see the module doc comment).
-        Some(topdir) => {
-            let relative = location.target.strip_prefix(topdir);
-            let relative = relative.unwrap_or(&location.target);
-            percent_encode_path(&relative.to_string_lossy())
-        }
-    };
     let civil = local_civil_time(unix_secs(now));
     let trashinfo = format_trashinfo(&path_field, civil);
 
