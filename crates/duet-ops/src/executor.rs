@@ -7543,7 +7543,7 @@ mod tests {
             None,
         )
         .await;
-        assert!(report.errors[0].message.contains("JobStarted"));
+        assert!(report.errors[0].message.contains("the job's record"));
         let mut events = Vec::new();
         while let Some(event) = rx.recv().await {
             events.push(event);
