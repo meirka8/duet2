@@ -2215,17 +2215,22 @@ second half; writing 7z is B13.
   64 KiB of unpacked data, except for two things that run to their end:
   making a key from the password (under a second), and parsing a table of
   contents that is already unpacked (about a second for a million files).
-  A block or table of contents that passes through more than 8 methods, or
-  needs more than one key made from the password, is refused; 7-Zip's own
-  archives need 8 and 1 at most (an encrypted executable).
+  A file nobody reads any more stops as soon, or after another 1 MiB of the
+  archive when nothing comes out of it. A block or table of contents that
+  passes through more than 8 methods, needs more than one key made from the
+  password, or has zstd or bzip2 on top of another compression, is refused;
+  7-Zip's own archives need 8 and 1 at most (an encrypted executable), and
+  never the last.
 - **All open archives share one memory limit.** Unpacking may take 768 MiB
   for ordinary archives and 1152 MiB for ones that need more than 288 MiB
   each, or a single larger one; lists of files 192 MiB, and 832 MiB for
   lists over 64 MiB each (some 200,000 files). The two kinds do not take
   from each other, so a huge archive in one panel leaves an ordinary one in
   the other readable. A second huge one may have to wait up to 10 s for the
-  first to finish, and then says so; a list of files that does not fit is
-  refused at once, with the advice to close another archive. That can also
+  first to finish, and then says so (a copy waits that long once per file,
+  reports the file as not copied and goes on); a list of files that does not
+  fit is refused at once, with the advice to close another archive, except
+  one of up to 8 MiB (some 30,000 files), which always opens. That can also
   happen with harmless archives of a million files each: the third did not
   open in a test. Lists kept for closed archives (up to 256 MiB) are not
   counted. The limits are the same whatever memory the computer has.

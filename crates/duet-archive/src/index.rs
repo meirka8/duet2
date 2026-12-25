@@ -632,7 +632,7 @@ impl<L> ArchiveIndex<L> {
 }
 
 fn no_memory(e: NoMemory) -> Box<VfsError> {
-    Box::new(VfsError::new(ErrorKind::Retryable, e.to_string()))
+    Box::new(VfsError::new(ErrorKind::Memory, e.to_string()))
 }
 
 fn limit(msg: String) -> Box<VfsError> {

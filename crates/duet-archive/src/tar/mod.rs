@@ -143,7 +143,7 @@ impl TarState {
         let pool = Arc::new(Pool::default());
         let budget = MemBudget::new(decoder_memory);
         let weak = Arc::downgrade(&pool);
-        budget.set_reclaimer(move || weak.upgrade().is_some_and(|p| p.evict_one()));
+        budget.set_reclaimer(move |which| weak.upgrade().is_some_and(|p| p.evict_one(which)));
         TarState {
             pool,
             budget,

@@ -19,7 +19,8 @@
 //! mount's budget, which bounds how many there are.
 //!
 //! **Cancelling** a request leaves the worker usable: it stops within
-//! [`CANCEL_GRAIN`] bytes and knows where it is.
+//! [`CANCEL_GRAIN`] bytes and knows where it is. Only one whose decoder gives
+//! nothing out for [`GRACE`] reads of the container is ended instead.
 
 use std::collections::VecDeque;
 use std::io::{self, Read};
@@ -36,7 +37,7 @@ use tokio::runtime::Handle;
 use super::Info;
 use super::source::{ContainerError, Windowed};
 use crate::solid::budget::MemBudget;
-use crate::solid::source::{CANCEL_GRAIN, SyncSource};
+use crate::solid::source::{Attended, CANCEL_GRAIN, Caller, SyncSource};
 
 /// Workers kept in the pool. A copy reads a few members at once, each of
 /// which leaves one behind.
@@ -46,13 +47,20 @@ pub const POOL_SIZE: usize = 8;
 /// allows 16.
 pub const MIN_CHARGE: u64 = 32 << 20;
 
+/// Reads of the container (128 KiB each, or less) a cancelled request may
+/// still take without any output: what the largest block of any method (bzip2:
+/// 900 kB) needs, so that a cancelled reader does not cost the next one the
+/// decoder.
+const GRACE: u32 = 8;
+
 /// How long a worker nobody uses keeps its memory.
 const IDLE: Duration = Duration::from_secs(60);
 
 /// Why a request was not answered with data.
 #[derive(Debug)]
 pub(super) enum Failure {
-    /// The request was cancelled. The worker is still good.
+    /// The request was cancelled. The worker is still good, or has ended by
+    /// itself as an idle one does.
     Cancelled,
     /// The container could not be read, or there is no decoder memory.
     Io(io::Error),
@@ -112,6 +120,8 @@ pub(super) struct Worker {
     serial: u64,
     pos: u64,
     end: u64,
+    /// What it charged.
+    memory: u64,
     /// It has answered before (so it may have ended since).
     used: bool,
     to: Option<Sender<Message>>,
@@ -125,10 +135,13 @@ impl Worker {
         let (replies, from) = channel();
         let info = s.info.clone();
         let end = info.blocks[block].unpacked;
+        let memory = info.blocks[block].memory.max(MIN_CHARGE);
         let run = Run {
             src: s.src.clone(),
             info,
             block,
+            memory,
+            caller: Caller::default(),
             budget: s.budget.clone(),
             counters: s.counters.clone(),
             password: s.password.cloned().unwrap_or_default(),
@@ -151,6 +164,7 @@ impl Worker {
             serial: s.serial,
             pos: 0,
             end,
+            memory,
             used: false,
             to: Some(to),
             from,
@@ -218,6 +232,9 @@ struct Run {
     src: MountSource,
     info: Arc<Info>,
     block: usize,
+    memory: u64,
+    /// Whose request is worked on.
+    caller: Caller,
     budget: Arc<MemBudget>,
     counters: Arc<Counters>,
     password: Password,
@@ -243,8 +260,8 @@ impl Run {
                 result: Err(failure),
             });
         };
-        let charge = block.memory.max(MIN_CHARGE);
-        let _charge = match self.budget.charge(charge, Some(&|| cancelled(&first))) {
+        self.caller.set(&first.cancel);
+        let _charge = match self.budget.charge(self.memory, Some(&|| cancelled(&first))) {
             Ok(c) => c,
             Err(_) if first.cancel.load(Ordering::Relaxed) => return refuse(Failure::Cancelled),
             Err(e) => return refuse(io_failure(e)),
@@ -254,6 +271,7 @@ impl Run {
             Err(e) => return refuse(io_failure(e)),
         };
         let failed = ContainerError::default();
+        let container = Attended::new(container, self.caller.clone(), GRACE);
         let mut source = Windowed::new(container, self.src.size, failed.clone());
         let password = self.password.clone();
         let mut serve = Serve {
@@ -272,8 +290,10 @@ impl Run {
         )
         .for_each_entries(&mut |_, data| serve.member(data));
         // Whoever still waits is told why.
-        if serve.pending.take().is_some() {
+        if let Some(r) = serve.pending.take() {
             let failure = match (failed.take(), ended) {
+                // It may be why the container was not read on.
+                _ if cancelled(&r) => Failure::Cancelled,
                 (Some(e), _) => io_failure(e),
                 (None, Err(e)) => failure_of(e, serve.pos),
                 (None, Ok(_)) => Failure::Damaged {
@@ -375,6 +395,7 @@ impl Serve {
                     None => return Ok(false),
                 },
             };
+            self.run.caller.set(&request.cancel);
             let at = request.at;
             let mut buf = std::mem::take(&mut request.buf);
             self.pending = Some(request);
@@ -390,7 +411,7 @@ impl Serve {
             // Up to the wanted bytes, or past this member.
             let to = at.min(end);
             while self.pos < to {
-                if self.pending.as_ref().is_some_and(cancelled) {
+                if self.given_up() {
                     self.answer(Err(Failure::Cancelled));
                     continue 'request;
                 }
@@ -406,7 +427,7 @@ impl Serve {
             }
             let mut done = 0;
             while done < buf.len() {
-                if self.pending.as_ref().is_some_and(cancelled) {
+                if self.given_up() {
                     self.answer(Err(Failure::Cancelled));
                     continue 'request;
                 }
@@ -436,6 +457,12 @@ impl Serve {
                 return Ok(true);
             }
         }
+    }
+
+    /// Whether the request was cancelled; asked every [`CANCEL_GRAIN`].
+    fn given_up(&self) -> bool {
+        self.run.caller.looked();
+        self.pending.as_ref().is_some_and(cancelled)
     }
 
     /// Unpacks exactly `out.len()` bytes.
@@ -513,9 +540,14 @@ impl Pool {
         drop(evicted);
     }
 
-    /// Ends the oldest idle worker; `false` if there is none.
-    pub(super) fn evict_one(&self) -> bool {
-        let oldest = self.idle().pop_front();
+    /// Ends the oldest idle worker with a charge `which` picks; `false` if
+    /// there is none.
+    pub(super) fn evict_one(&self, which: &dyn Fn(u64) -> bool) -> bool {
+        let oldest = {
+            let mut idle = self.idle();
+            let i = idle.iter().position(|w| which(w.memory));
+            i.and_then(|i| idle.remove(i))
+        };
         oldest.is_some()
     }
 

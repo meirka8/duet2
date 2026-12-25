@@ -379,8 +379,11 @@ impl Raw {
         fmt: SevenZFormat,
         secrets: Option<Arc<dyn SecretSource>>,
     ) -> Raw {
+        Raw::of(raw_source(bytes, secrets), fmt).await
+    }
+
+    pub async fn of(mut src: MountSource, fmt: SevenZFormat) -> Raw {
         let tmp = tempfile::tempdir().unwrap();
-        let mut src = raw_source(bytes, secrets);
         src.options.scratch = Some(ScratchSpace::standalone(tmp.path().join("mounts"), None));
         let index = index(&src, ArchiveLimits::DEFAULT).await.unwrap();
         let state = fmt.mount_state(&src, &index).unwrap();

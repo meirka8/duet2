@@ -42,6 +42,11 @@ pub(super) struct BlockInfo {
     /// Different keys its AES coders derive from the password. Each can take
     /// most of a second, which nothing interrupts.
     keys: usize,
+    /// A method that can take in any amount of data without giving any out,
+    /// by name, if another compression feeds it.
+    fed: Option<&'static str>,
+    /// What all its coders put out together, as declared.
+    pub(super) through: u64,
     /// Decoder memory, at most.
     pub(super) memory: u64,
     /// Where the data is when it is neither compressed nor encrypted.
@@ -71,6 +76,72 @@ const LISTED: &[&[u8]] = &[
     EncoderMethod::ID_DELTA,
     EncoderMethod::ID_AES256_SHA256,
 ];
+
+/// Methods that expand what they are given.
+const EXPANDING: &[&[u8]] = &[
+    EncoderMethod::ID_LZMA,
+    EncoderMethod::ID_LZMA2,
+    EncoderMethod::ID_PPMD,
+    EncoderMethod::ID_BZIP2,
+    EncoderMethod::ID_ZSTD,
+];
+
+/// Methods whose decoders can go through any amount of input without giving
+/// anything out: zstd through empty frames and blocks, bzip2 through the
+/// code lengths in front of a block, which may go up and down for ever.
+/// (LZMA, LZMA2 and PPMd give a byte for every few they take; the filters and
+/// AES as much as they take.) Fed by the file that is bounded by its size,
+/// and a read nobody waits for ends there. Fed by an expanding method it is
+/// not, and nothing in between can be stopped: a 1.8 MiB archive of LZMA2,
+/// LZMA2 and zstd kept a processor core busy for 69 s.
+///
+/// To be gone through again when the decoder crate gets a new version or
+/// Duet another method (Brotli and LZ4 have empty blocks too).
+const SILENT: &[(&[u8], &str)] = &[
+    (EncoderMethod::ID_ZSTD, "zstd"),
+    (EncoderMethod::ID_BZIP2, "BZip2"),
+];
+
+/// The coders whose output coder `at` reads.
+fn feeders(block: &Block, at: usize) -> impl Iterator<Item = usize> + '_ {
+    // Streams are numbered through the block, in the coders' order.
+    let before = |n: fn(&Coder) -> u64, i: usize| -> u64 { block.coders[..i].iter().map(n).sum() };
+    let first = before(Coder::num_in_streams, at);
+    let inputs = first..first + block.coders[at].num_in_streams();
+    block
+        .bind_pairs()
+        .filter(move |(input, _)| inputs.contains(input))
+        .filter_map(move |(_, output)| {
+            (0..block.coders.len()).find(|&i| {
+                let first = before(Coder::num_out_streams, i);
+                (first..first + block.coders[i].num_out_streams()).contains(&output)
+            })
+        })
+}
+
+/// The first [`SILENT`] method an [`EXPANDING`] one feeds, directly or
+/// through others.
+fn fed(block: &Block) -> Option<&'static str> {
+    if block.coders.len() < 2 {
+        return None;
+    }
+    let id = |i: usize| block.coders[i].encoder_method_id();
+    (0..block.coders.len()).find_map(|at| {
+        let (_, name) = SILENT.iter().find(|(m, _)| *m == id(at))?;
+        let mut seen = vec![false; block.coders.len()];
+        let mut next: Vec<usize> = feeders(block, at).collect();
+        while let Some(i) = next.pop() {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            if EXPANDING.contains(&id(i)) {
+                return Some(*name);
+            }
+            next.extend(feeders(block, i));
+        }
+        None
+    })
+}
 
 /// The method's name for a message: never text from the archive.
 fn method_name(id: &[u8]) -> Box<str> {
@@ -180,6 +251,12 @@ impl BlockInfo {
             encrypted: !keys.is_empty(),
             coders: block.coders.len(),
             keys: keys.len(),
+            fed: fed(block),
+            through: block
+                .coders
+                .iter()
+                .map(|c| block.get_unpack_size_for_coder(c))
+                .fold(0, u64::saturating_add),
             unsupported: block
                 .coders
                 .iter()
@@ -204,6 +281,11 @@ impl BlockInfo {
                 "it is packed with {} methods in a row, more than the {MAX_CODERS} Duet allows",
                 self.coders
             )
+        } else if let Some(name) = self.fed {
+            format!(
+                "it is compressed with {name} on top of another method, which no ordinary 7z \
+                 archive is, and which Duet doesn\u{2019}t allow"
+            )
         } else if self.keys > 1 {
             "it needs several keys made from the password at once, which no ordinary 7z archive \
              does, and which Duet doesn\u{2019}t allow"
@@ -218,6 +300,15 @@ impl BlockInfo {
             return Ok(());
         };
         Err(Box::new(VfsError::new(ErrorKind::Fatal, message)))
+    }
+
+    /// What all coders together put out for the block's first `end` bytes:
+    /// each its part of what it is declared to, whatever the last one makes
+    /// of that.
+    pub(super) fn work(&self, end: u64) -> u64 {
+        let all = u128::from(end) * u128::from(self.through);
+        let part = all.div_ceil(u128::from(self.unpacked.max(1)));
+        u64::try_from(part).unwrap_or(u64::MAX).max(end)
     }
 
     /// The limit handed to the decoder, for each dictionary: what

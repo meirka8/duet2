@@ -20,6 +20,7 @@ use zstd::zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer, get_error_name};
 
 use super::codec::{Decode, InBuf, Recorder, Restart, corrupt, truncated};
 use crate::solid::budget::{Charge, MemBudget};
+use crate::solid::source::Caller;
 
 /// zstd's default decompression window limit (2^27).
 const MAX_WINDOW: u64 = 1 << 27;
@@ -31,6 +32,7 @@ pub struct Zst<'a, R> {
     out_total: u64,
     rec: Option<&'a mut Recorder>,
     budget: Option<Arc<MemBudget>>,
+    caller: Caller,
     /// The current frame's window, charged to `budget`.
     charge: Option<Charge>,
     window: u64,
@@ -99,14 +101,17 @@ impl<'a, R: io::Read + Send> Zst<'a, R> {
             out_total: 0,
             rec,
             budget: None,
+            caller: Caller::default(),
             charge: None,
             window: 0,
         })
     }
 
-    /// Charges every frame's window to `budget` before decoding it.
-    pub fn with_budget(mut self, budget: Option<Arc<MemBudget>>) -> Self {
+    /// Charges every frame's window to `budget` before decoding it,
+    /// waiting as long as `caller` does.
+    pub fn with_budget(mut self, budget: Option<Arc<MemBudget>>, caller: Caller) -> Self {
         self.budget = budget;
+        self.caller = caller;
         self
     }
 }
@@ -146,7 +151,7 @@ impl<R: io::Read + Send> Decode for Zst<'_, R> {
                     let need = frame_memory(self.input.peek(18)?);
                     if need > self.window {
                         self.charge = None;
-                        self.charge = Some(b.charge(need, None)?);
+                        self.charge = Some(b.charge(need, Some(&|| self.caller.gone()))?);
                         self.window = need;
                     }
                 }

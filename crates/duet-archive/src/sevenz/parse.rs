@@ -24,7 +24,7 @@ use crate::solid::source::CANCEL_GRAIN;
 use crate::zip::{MAX_ATTEMPTS, ask};
 
 /// The most that is unpacked (and allocated for it, all in all) to learn
-/// where symbolic links point; bytes count once per coder they pass.
+/// where symbolic links point; what every coder puts out counts.
 pub const LINK_BUDGET: u64 = 256 << 20;
 
 /// Memory the headers may take while they are parsed: in proportion to the
@@ -399,12 +399,9 @@ pub(super) fn read_links<R: Read + Seek>(
         if b.encrypted || b.check().is_err() {
             continue;
         }
-        // Every coder passes over every byte.
         let cost = |f: usize| {
             let f = &info.files[f];
-            f.offset
-                .saturating_add(f.size)
-                .saturating_mul(b.coders.max(1) as u64)
+            b.work(f.offset.saturating_add(f.size))
                 .saturating_add(b.memory)
         };
         // Those behind the budget's end stay unread, and so do those too

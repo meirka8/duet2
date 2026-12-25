@@ -35,10 +35,10 @@
 //! at the end, as [`WrongPasswordOrDamaged`](crate::zip::WrongPasswordOrDamaged),
 //! and the password is dropped. An encrypted file without a checksum is
 //! only read once another one in its block has proven the password, and
-//! refused where that is not to be had: it could be noise. Nothing is tried while listing. An archive
-//! whose *names* are encrypted needs its password to be mounted
-//! (`NeedsPassword`, with the path of the mount to set it for); its index
-//! is confidential and not kept after the mount.
+//! refused where that is not to be had: it could be noise. Nothing is tried
+//! while listing. An archive whose *names* are encrypted needs its password
+//! to be mounted (`NeedsPassword`, with the path of the mount to set it
+//! for); its index is confidential and not kept after the mount.
 //!
 //! # Hostile input
 //!
@@ -47,15 +47,18 @@
 //! [`ArchiveLimits`] (each block's ratio is checked by itself too); sizes
 //! that disagree; data past the end of the file. A block that takes more
 //! than [`MAX_BLOCK_MEMORY`] to decode, more than [`MAX_CODERS`] methods in
-//! a row, several keys made from one password, or a method Duet has no decoder for
-//! (Deflate, Deflate64, Brotli, LZ4), is refused when a file in it is
-//! opened, and the same holds for the packed table of contents. Memory is
-//! charged before it is allocated: a decoder's to the mount's budget and the
-//! program's, the parsed headers' to the program's (`solid/budget.rs`).
+//! a row, zstd or bzip2 on top of another compression, several keys made
+//! from one password, or a method Duet has no decoder for (Deflate,
+//! Deflate64, Brotli, LZ4), is refused when a file in it is opened, and the
+//! same holds for the packed table of contents. Memory is charged before it
+//! is allocated: a decoder's to the mount's budget and the program's, the
+//! parsed headers' to the program's (`solid/budget.rs`).
 //!
 //! An open that nobody waits for ends within 64 KiB of unpacked data: Duet
 //! unpacks the packed table and the links itself, since the parser would
-//! only notice at its next read of the file. Two things run to their end:
+//! only notice at its next read of the file. A read nobody waits for ends
+//! the same way, or, while its decoder gives nothing out, after some 1 MiB
+//! of the file ([`worker`]). Two things run to their end:
 //! making a key from the password (under a second at the highest work
 //! factor), and parsing a table once it is unpacked, which a look at large
 //! ones beforehand keeps short ([`table`]).
@@ -215,7 +218,7 @@ impl SevenZState {
         let weak = Arc::downgrade(&shared);
         shared
             .budget
-            .set_reclaimer(move || weak.upgrade().is_some_and(|s| s.pool.evict_one()));
+            .set_reclaimer(move |which| weak.upgrade().is_some_and(|s| s.pool.evict_one(which)));
         SevenZState {
             shared,
             key: Arc::default(),

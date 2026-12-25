@@ -27,6 +27,7 @@ use sha2::Digest;
 
 use super::codec::{Decode, InBuf, Recorder, Restart, corrupt, truncated};
 use crate::solid::budget::{Charge, MemBudget};
+use crate::solid::source::Caller;
 
 /// The most memory one block's decoder may need: 128 MiB (`xz -9` and
 /// `-9e` need 65 MiB; larger dictionaries are custom settings).
@@ -221,6 +222,7 @@ pub struct Xz<'a, R> {
     out_total: u64,
     rec: Option<&'a mut Recorder>,
     budget: Option<Arc<MemBudget>>,
+    caller: Caller,
 }
 
 impl<'a, R: io::Read + Send> Xz<'a, R> {
@@ -238,12 +240,15 @@ impl<'a, R: io::Read + Send> Xz<'a, R> {
             out_total: 0,
             rec,
             budget: None,
+            caller: Caller::default(),
         }
     }
 
-    /// Charges every block's dictionary to `budget` before allocating it.
-    pub fn with_budget(mut self, budget: Option<Arc<MemBudget>>) -> Self {
+    /// Charges every block's dictionary to `budget` before allocating it,
+    /// waiting as long as `caller` does.
+    pub fn with_budget(mut self, budget: Option<Arc<MemBudget>>, caller: Caller) -> Self {
         self.budget = budget;
+        self.caller = caller;
         self
     }
 
@@ -388,7 +393,7 @@ impl<'a, R: io::Read + Send> Xz<'a, R> {
         // The previous block's dictionary is gone (`end_block`) before this
         // one is charged: a decoder never waits while holding memory.
         let charge = match &self.budget {
-            Some(b) => Some(b.charge(u64::from(dict), None)?),
+            Some(b) => Some(b.charge(u64::from(dict), Some(&|| self.caller.gone()))?),
             None => None,
         };
         let mut lz = Lzma2Stream::new_mem_limit(dict, MEM_LIMIT_KB);

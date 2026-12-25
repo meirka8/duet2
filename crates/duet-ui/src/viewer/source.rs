@@ -292,6 +292,17 @@ mod tests {
     }
 
     #[test]
+    fn a_lack_of_memory_is_said_as_it_is() {
+        use std::io::{Error, ErrorKind::OutOfMemory};
+        let why = "other files are using the memory. Try again when they are done";
+        let shown = format!("Can\u{2019}t read this file: {why}");
+        // On opening it, and while it is read.
+        let on_open = Error::other(VfsError::new(ErrorKind::Memory, why));
+        assert_eq!(read_error_text(&on_open), shown);
+        assert_eq!(read_error_text(&Error::new(OutOfMemory, why)), shown);
+    }
+
+    #[test]
     fn opening_a_directory_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let folder = ViewFile::Local(dir.path().to_path_buf());

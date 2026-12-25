@@ -10,6 +10,10 @@
 //! by them. Where the two could disagree, the table is refused.
 //!
 //! Only large tables are looked at ([`LARGE`]): the time is in proportion.
+//!
+//! **This module can go once `sevenz-rust2` refuses repeated properties
+//! itself.** Check that, and otherwise that the two still read tables the
+//! same way, at every bump of its pinned version.
 
 use super::parse::{FILES, HEADER, MAIN_STREAMS, PACK_INFO, SUB_STREAMS};
 

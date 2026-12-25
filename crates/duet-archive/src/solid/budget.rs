@@ -15,7 +15,9 @@
 //! | indexes | 192 MiB | 832 MiB, or one larger charge |
 //!
 //! Indexes have lanes of their own since they stay for as long as their
-//! mount: in the decoders' they would starve every read.
+//! mount: in the decoders' they would starve every read. One of up to
+//! [`SMALL_LIST`] is always let in, full or not (and counted): an ordinary
+//! archive opens whatever the others hold.
 
 use std::io;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
@@ -42,12 +44,21 @@ impl std::fmt::Display for NoMemory {
 impl std::error::Error for NoMemory {}
 
 impl NoMemory {
+    /// Whether `e` says so, also through the layers of a nested archive.
     pub fn is(e: &io::Error) -> bool {
-        e.get_ref().is_some_and(|e| e.is::<NoMemory>())
+        e.kind() == io::ErrorKind::OutOfMemory
+    }
+
+    fn io(self) -> io::Error {
+        io::Error::new(io::ErrorKind::OutOfMemory, self)
     }
 }
 
 type Check = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// Ends one idle decoder among those whose charge the argument picks;
+/// `false` if there is none.
+type Reclaim = Box<dyn Fn(&dyn Fn(u64) -> bool) -> bool + Send + Sync>;
 
 #[derive(Debug, Default)]
 struct GateState {
@@ -61,14 +72,6 @@ struct Gate {
     limit: u64,
     state: Mutex<GateState>,
     cv: Condvar,
-}
-
-/// How a charge waits: until when, unless `cancelled`, and what may free
-/// memory meanwhile (`false`: nothing did).
-struct Wait<'a> {
-    until: Instant,
-    cancelled: &'a dyn Fn() -> bool,
-    reclaim: &'a dyn Fn() -> bool,
 }
 
 impl Gate {
@@ -104,36 +107,12 @@ impl Gate {
         ok
     }
 
-    /// Waits for `n` bytes (blocking); `full` words the failure, given the
-    /// bytes in use.
-    fn enter(&self, n: u64, wait: &Wait<'_>, full: impl Fn(u64) -> String) -> io::Result<()> {
-        let mut st = self.state();
-        while !self.fits(&st, 0, n) {
-            if Instant::now() >= wait.until {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    NoMemory(full(st.used)),
-                ));
-            }
-            // Outside the lock: the evicted decoder's charge is given back
-            // as it drops.
-            drop(st);
-            if (wait.cancelled)() {
-                return Err(abandoned());
-            }
-            let freed = (wait.reclaim)();
-            st = self.state();
-            if freed {
-                continue;
-            }
-            st = self
-                .cv
-                .wait_timeout(st, Duration::from_millis(50))
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
+    /// Waits a moment, unless `n` bytes fit.
+    fn pause(&self, n: u64) {
+        let st = self.state();
+        if !self.fits(&st, 0, n) {
+            let _ = self.cv.wait_timeout(st, Duration::from_millis(50));
         }
-        Self::add(&mut st, n);
-        Ok(())
     }
 
     fn leave(&self, n: u64) {
@@ -149,22 +128,28 @@ pub struct Process {
     small: Gate,
     large: Gate,
     large_from: u64,
+    /// A charge up to this is let in even if its lane is full.
+    always: u64,
     /// The mounts' budgets, whose idle decoders can be ended.
     mounts: Mutex<Vec<Weak<MemBudget>>>,
 }
 
 static DECODERS: LazyLock<Arc<Process>> =
-    LazyLock::new(|| Arc::new(Process::new(768 << 20, 1152 << 20, 288 << 20)));
+    LazyLock::new(|| Arc::new(Process::new(768 << 20, 1152 << 20, 288 << 20, 0)));
+
+/// A list of files that always finds room: some 30,000 of them.
+const SMALL_LIST: u64 = 8 << 20;
 
 static INDEXES: LazyLock<Arc<Process>> =
-    LazyLock::new(|| Arc::new(Process::new(192 << 20, 832 << 20, 64 << 20)));
+    LazyLock::new(|| Arc::new(Process::new(192 << 20, 832 << 20, 64 << 20, SMALL_LIST)));
 
 impl Process {
-    fn new(small: u64, large: u64, large_from: u64) -> Self {
+    fn new(small: u64, large: u64, large_from: u64, always: u64) -> Self {
         Process {
             small: Gate::new(small),
             large: Gate::new(large),
             large_from,
+            always,
             mounts: Mutex::default(),
         }
     }
@@ -183,48 +168,39 @@ impl Process {
         m
     }
 
-    /// Ends one idle decoder of any mount.
-    fn reclaim(&self) -> bool {
+    /// Ends one idle decoder of `lane`, one of `own`'s if it has any: the
+    /// other lane's would make no room there.
+    fn reclaim(&self, lane: &Gate, own: &MemBudget) -> bool {
+        let there = |n: u64| n > 0 && std::ptr::eq(self.lane(n), lane);
         // Outside the lock: ending one waits for its thread.
         let mounts: Vec<Arc<MemBudget>> = self.mounts().iter().filter_map(Weak::upgrade).collect();
-        mounts.iter().any(|m| m.reclaim())
-    }
-
-    fn enter(&self, n: u64, until: Instant, cancelled: &dyn Fn() -> bool) -> io::Result<()> {
-        let lane = self.lane(n);
-        let wait = Wait {
-            until,
-            cancelled,
-            reclaim: &|| self.reclaim(),
-        };
-        lane.enter(n, &wait, |used| {
-            format!(
-                "unpacking this takes {} MiB of memory, and the open archives together are \
-                 using {} of the {} MiB Duet allows for that. Close another archive, or wait \
-                 until it is done, and try again",
-                n >> 20,
-                used >> 20,
-                lane.limit >> 20
-            )
-        })
+        own.reclaim(&there) || mounts.iter().any(|m| m.reclaim(&there))
     }
 }
 
+/// Which of a charge's two limits has no room, and what is in use there.
+enum Full {
+    Mount(u64),
+    Program(u64),
+}
+
 /// A byte budget decoders charge their dictionary or window to *before*
-/// allocating it, and through it the program's ([`Process`]). A charge that
-/// does not fit first has idle decoders evicted (the reclaimer; where the
-/// program's budget is full, those of any mount), then waits until others
-/// are released. A decoder never waits while holding a charge (it releases
-/// the previous block's or frame's first), idle decoders are reclaimable,
+/// allocating it, and through it the program's ([`Process`]): both at once
+/// or neither, so that nobody holds a share of the one while waiting for the
+/// other. A charge that does not fit first has idle decoders evicted (the
+/// reclaimer; where the program's lane is full, those of any mount that are
+/// in it, its own first), then waits until others are released. A decoder
+/// never waits while holding a charge (it releases the previous block's or
+/// frame's first), idle decoders are reclaimable,
 /// and a charge larger than the whole budget runs once nothing else is
 /// charged. Streams kept open mid-read hold their decoder's charge, though:
 /// a reader that keeps many open and waits on yet another could wait on
-/// itself, so a charge gives up after [`CHARGE_WAIT`] with a `TimedOut`
-/// (`Retryable`) error rather than hang.
+/// itself, so a charge gives up after [`CHARGE_WAIT`] with a [`NoMemory`]
+/// error (`ErrorKind::Memory`) rather than hang.
 pub struct MemBudget {
     gate: Gate,
     process: Arc<Process>,
-    reclaim: OnceLock<Check>,
+    reclaim: OnceLock<Reclaim>,
     cancelled: OnceLock<Check>,
 }
 
@@ -254,9 +230,10 @@ impl MemBudget {
         budget
     }
 
-    /// What frees charged memory not in use (evicts one idle decoder;
-    /// `false` when there is none). Set once.
-    pub fn set_reclaimer(&self, f: impl Fn() -> bool + Send + Sync + 'static) {
+    /// What frees charged memory not in use: it ends one idle decoder among
+    /// those whose charge its argument picks; `false` when there is none.
+    /// Set once.
+    pub fn set_reclaimer(&self, f: impl Fn(&dyn Fn(u64) -> bool) -> bool + Send + Sync + 'static) {
         let _ = self.reclaim.set(Box::new(f));
     }
 
@@ -266,8 +243,25 @@ impl MemBudget {
         let _ = self.cancelled.set(Box::new(f));
     }
 
-    fn reclaim(&self) -> bool {
-        self.reclaim.get().is_some_and(|f| f())
+    fn reclaim(&self, which: &dyn Fn(u64) -> bool) -> bool {
+        self.reclaim.get().is_some_and(|f| f(which))
+    }
+
+    /// Takes `n` bytes of the mount's and of the program's budget, or none.
+    fn take(&self, n: u64) -> Result<(), Full> {
+        // Always in this order, and nobody else holds two.
+        let mut mount = self.gate.state();
+        if !self.gate.fits(&mount, 0, n) {
+            return Err(Full::Mount(mount.used));
+        }
+        let lane = self.process.lane(n);
+        let mut program = lane.state();
+        if !lane.fits(&program, 0, n) {
+            return Err(Full::Program(program.used));
+        }
+        Gate::add(&mut mount, n);
+        Gate::add(&mut program, n);
+        Ok(())
     }
 
     /// Charges `n` bytes, waiting (blocking) while they do not fit. Fails
@@ -277,29 +271,61 @@ impl MemBudget {
         n: u64,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> io::Result<Charge> {
-        let until = Instant::now() + CHARGE_WAIT;
+        self.charge_until(n, Instant::now() + CHARGE_WAIT, cancelled)
+    }
+
+    fn charge_until(
+        self: &Arc<Self>,
+        n: u64,
+        until: Instant,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> io::Result<Charge> {
         let cancelled =
             || cancelled.is_some_and(|c| c()) || self.cancelled.get().is_some_and(|c| c());
-        let wait = Wait {
-            until,
-            cancelled: &cancelled,
-            reclaim: &|| self.reclaim(),
-        };
-        self.gate.enter(n, &wait, |used| {
-            format!(
-                "other files being read from this archive are using {} of the {} MiB of memory \
-                 Duet allows for one archive. Try again when they are done",
-                used >> 20,
-                self.limit() >> 20
-            )
-        })?;
-        if let Err(e) = self.process.enter(n, until, &cancelled) {
-            self.gate.leave(n);
-            return Err(e);
+        let lane = self.process.lane(n);
+        while let Err(full) = self.take(n) {
+            if cancelled() {
+                return Err(abandoned());
+            }
+            // No lock is held: the charge of a decoder that is ended is
+            // given back as it drops.
+            let freed = match full {
+                Full::Mount(_) => self.reclaim(&|n| n > 0),
+                Full::Program(_) => self.process.reclaim(lane, self),
+            };
+            if freed {
+                continue;
+            }
+            if Instant::now() >= until {
+                return Err(self.failure(n, &full).io());
+            }
+            match full {
+                Full::Mount(_) => self.gate.pause(n),
+                Full::Program(_) => lane.pause(n),
+            }
         }
         Ok(Charge {
             budget: self.clone(),
             n,
+        })
+    }
+
+    fn failure(&self, n: u64, full: &Full) -> NoMemory {
+        NoMemory(match full {
+            Full::Mount(used) => format!(
+                "other files being read from this archive are using {} of the {} MiB of memory \
+                 Duet allows for one archive. Try again when they are done",
+                used >> 20,
+                self.limit() >> 20
+            ),
+            Full::Program(used) => format!(
+                "unpacking this takes {} MiB of memory, and the open archives together are \
+                 using {} of the {} MiB Duet allows for that. Close another archive, or wait \
+                 until it is done, and try again",
+                n >> 20,
+                used >> 20,
+                self.process.lane(n).limit >> 20
+            ),
         })
     }
 
@@ -370,7 +396,10 @@ impl IndexCharge {
     /// Makes it `n` bytes. On failure it stays as it was.
     pub fn set(&mut self, n: u64) -> Result<(), NoMemory> {
         let (from, to) = (self.process.lane(self.n), self.process.lane(n));
-        if !std::ptr::eq(from, to) {
+        if n <= self.process.always {
+            Gate::add(&mut to.state(), n);
+            from.leave(self.n);
+        } else if !std::ptr::eq(from, to) {
             if to.try_grow(0, n) {
                 from.leave(self.n);
             } else if n < self.n {
@@ -414,13 +443,15 @@ pub fn abandoned() -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use duet_types::{ErrorKind, VfsError};
+
     use super::*;
 
     const MIB: u64 = 1 << 20;
 
     /// Lanes of 100 (charges up to 20) and 200 MiB.
     fn process() -> Arc<Process> {
-        Arc::new(Process::new(100 * MIB, 200 * MIB, 20 * MIB))
+        Arc::new(Process::new(100 * MIB, 200 * MIB, 20 * MIB, 0))
     }
 
     fn used(p: &Process) -> (u64, u64) {
@@ -457,7 +488,7 @@ mod tests {
         let p = process();
         let idle = MemBudget::within(200 * MIB, p.clone());
         let held = Mutex::new(vec![now(&idle, 100).unwrap(), now(&idle, 90).unwrap()]);
-        idle.set_reclaimer(move || held.lock().unwrap().pop().is_some());
+        idle.set_reclaimer(move |_| held.lock().unwrap().pop().is_some());
         let other = MemBudget::within(200 * MIB, p.clone());
         let _c = other.charge(90 * MIB, None).unwrap();
         assert_eq!(idle.used(), 100 * MIB, "no more than needed");
@@ -469,9 +500,108 @@ mod tests {
         let p = process();
         let a = MemBudget::within(50 * MIB, p.clone());
         let _a = now(&a, 40).unwrap();
-        let e = p.enter(190 * MIB, Instant::now(), &|| false).unwrap_err();
-        assert!(NoMemory::is(&e) && e.kind() == io::ErrorKind::TimedOut);
+        let late = |b: &Arc<MemBudget>, n| b.charge_until(n * MIB, Instant::now(), None);
+        let b = MemBudget::within(500 * MIB, p.clone());
+        let e = late(&b, 190).unwrap_err();
+        assert!(NoMemory::is(&e));
         assert!(e.to_string().contains("40 of the 200 MiB"), "{e}");
+        let e = VfsError::from_io(e);
+        assert_eq!(e.kind(), ErrorKind::Memory);
+        assert!(e.message().contains("Close another archive"), "{e}");
+        let e = late(&a, 15).unwrap_err();
+        assert!(e.to_string().contains("40 of the 50 MiB"), "{e}");
+    }
+
+    /// A pool of idle decoders of these sizes.
+    fn idle(p: &Arc<Process>, sizes: &[u64]) -> Arc<MemBudget> {
+        let b = MemBudget::within(1000 * MIB, p.clone());
+        let held: Vec<_> = sizes.iter().map(|&n| now(&b, n).unwrap()).collect();
+        let held = Mutex::new(held);
+        b.set_reclaimer(move |which| {
+            let mut held = held.lock().unwrap();
+            let i = held.iter().position(|c| which(c.bytes()));
+            i.map(|i| held.remove(i)).is_some()
+        });
+        b
+    }
+
+    /// A large charge that waits leaves the small lane's decoders alone:
+    /// ending them would not help it.
+    #[test]
+    fn only_decoders_in_the_way_are_ended() {
+        let p = process();
+        let small = idle(&p, &[10, 10, 10]);
+        let large = idle(&p, &[60]);
+        let busy = MemBudget::within(1000 * MIB, p.clone());
+        let _busy = now(&busy, 100).unwrap();
+        let b = MemBudget::within(1000 * MIB, p.clone());
+        assert!(b.charge_until(150 * MIB, Instant::now(), None).is_err());
+        assert_eq!((small.used(), large.used()), (30 * MIB, 0));
+        // Those of the small one go for a small charge.
+        let _more: Vec<_> = (0..3).map(|_| now(&busy, 20).unwrap()).collect();
+        let _c = b.charge_until(15 * MIB, Instant::now(), None).unwrap();
+        assert_eq!(small.used(), 20 * MIB, "no more than needed");
+    }
+
+    #[test]
+    fn the_callers_own_idle_decoders_go_first() {
+        let p = process();
+        let other = idle(&p, &[90]);
+        let own = idle(&p, &[90]);
+        // Also when its time is already up.
+        let _c = own.charge_until(100 * MIB, Instant::now(), None).unwrap();
+        assert_eq!((other.used(), own.used()), (90 * MIB, 100 * MIB));
+    }
+
+    /// While a large read waits for the program's memory, small ones of the
+    /// same mount go on.
+    #[test]
+    fn a_waiting_charge_holds_nothing() {
+        let p = process();
+        let busy = MemBudget::within(1000 * MIB, p.clone());
+        let held = now(&busy, 180).unwrap();
+        let mount = MemBudget::within(50 * MIB, p.clone());
+        let (asked, waits) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let large = s.spawn(|| {
+                // Asked once before each wait.
+                let cancelled = move || asked.send(()).is_err();
+                mount.charge(45 * MIB, Some(&cancelled)).map(drop)
+            });
+            waits.recv().unwrap();
+            waits.recv().unwrap();
+            assert_eq!(mount.used(), 0);
+            drop(now(&mount, 20).unwrap());
+            drop(held);
+            // Until it is through, and the sender gone.
+            waits.iter().for_each(drop);
+            large.join().unwrap().unwrap();
+        });
+        assert_eq!(used(&p), (0, 0));
+    }
+
+    /// Four archives of long names fill the lane; an ordinary one opens.
+    #[test]
+    fn a_small_list_always_finds_room() {
+        let p = Arc::new(Process::new(192 * MIB, 832 * MIB, 64 * MIB, SMALL_LIST));
+        let list = |n| {
+            let mut c = IndexCharge::within(p.clone());
+            c.set(n).map(|()| c)
+        };
+        let _held: Vec<_> = (0..4).map(|_| list(48 * MIB).unwrap()).collect();
+        assert!(list(9 * MIB).is_err());
+        let mut small: Vec<_> = (0..3).map(|_| list(SMALL_LIST).unwrap()).collect();
+        // Counted, and free to shrink, but not to grow.
+        assert_eq!(used(&p), (216, 0));
+        assert!(small[0].set(9 * MIB).is_err());
+        small[0].set(MIB).unwrap();
+        assert_eq!((small[0].bytes(), used(&p)), (MIB, (209, 0)));
+        // A large one has its lane, and comes back when it turns out small.
+        small[0].set(100 * MIB).unwrap();
+        assert_eq!(used(&p), (208, 100));
+        small[0].set(MIB).unwrap();
+        drop(small);
+        assert_eq!(used(&p), (192, 0));
     }
 
     #[test]

@@ -6434,6 +6434,50 @@ mod tests {
         assert_eq!(std::fs::read(dst.path().join("a.txt")).unwrap(), b"hello");
     }
 
+    /// Whoever says there is no memory has waited for it already: once is
+    /// enough. The file is reported, not passed over, and stays where it
+    /// is; the next one is copied.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lack_of_memory_fails_the_file_at_once_and_says_so() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(src.path().join(name), b"hello").unwrap();
+        }
+        let open_read_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let fs: Arc<dyn FileSystem> = Arc::new(FlakyFs {
+            inner: LocalFs,
+            remaining_failures: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            fail_kind: ErrorKind::Memory,
+            open_read_calls: Arc::clone(&open_read_calls),
+        });
+        let copy = |name: &str| Step::CopyFile {
+            source: vpath_for(&src.path().join(name)),
+            dest: vpath_for(&dst.path().join(name)),
+            size: 5,
+            conflict: None,
+        };
+        let plan = Plan::new(vec![copy("a.txt"), copy("b.txt")], PlanOptions::default());
+
+        let (report, events) = run(fs, plan, state.path(), 1).await;
+
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert_eq!(report.errors[0].kind, ErrorKind::Memory);
+        assert_eq!(report.errors[0].step_index, 0);
+        assert!(report.errors[0].message.contains("injected failure"));
+        assert_eq!(report.files_completed, 1, "only the other one");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, JobEvent::StepSkipped { .. }))
+        );
+        assert_eq!(open_read_calls.load(Ordering::SeqCst), 2, "one try each");
+        assert!(src.path().join("a.txt").exists());
+        assert_eq!(std::fs::read_dir(dst.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read(dst.path().join("b.txt")).unwrap(), b"hello");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_transient_error_gives_up_after_the_retry_bound_and_fails() {
         let src = TempDir::new().unwrap();

@@ -489,9 +489,8 @@ async fn links_beyond_the_budget_are_hidden() {
     // A zstd block counts 130 MiB: two of them are over it.
     let zstd = |n: &str| {
         let mut b = B::copy(vec![E::link(n, "x")]);
-        b.packed = zstd::encode_all(&b"x"[..], 1).unwrap();
-        b.id = vec![4, 0xf7, 0x11, 1];
-        b.props = vec![1, 5, 1, 0, 0];
+        b.packed = empty_frames(0, b"x");
+        (b.id, b.props) = zstd_coder();
         b
     };
     let long = "y".repeat(5000);
@@ -706,6 +705,106 @@ async fn long_chains_of_methods_are_refused() {
 
     let e = index_error(&packed_header(&b, 100, None)).await;
     assert!(e.message().contains("9 methods in a row"), "{e}");
+}
+
+const ZSTD: &[u8] = &[4, 0xf7, 0x11, 1];
+const BZIP2: &[u8] = &[4, 2, 2];
+
+fn zstd_coder() -> Coder {
+    (ZSTD.to_vec(), vec![1, 5, 1, 0, 0])
+}
+
+/// `n` zstd frames with nothing in them, then `data`.
+fn empty_frames(n: usize, data: &[u8]) -> Vec<u8> {
+    let mut all = zstd::encode_all(&b""[..], 1).unwrap().repeat(n);
+    all.extend(zstd::encode_all(data, 1).unwrap());
+    all
+}
+
+/// A decoder that gives nothing out cannot be stopped from outside, so none
+/// is fed by another that makes much of little.
+#[tokio::test]
+async fn silent_methods_on_top_of_another_are_refused() {
+    let entries = || vec![E::file("a", "12345"), E::link("l", "a")];
+    // LZMA2, LZMA2, zstd: some MiB of nothing from a few hundred bytes.
+    let mut b = B::lzma2(entries());
+    b.packed = lzma2(&lzma2(&empty_frames(300_000, b"12345a")));
+    b.then = vec![(b.id.clone(), b.props.clone()), zstd_coder()];
+    let mut filtered = b.clone();
+    filtered.then.insert(1, deltas(1).remove(0));
+    let mut bzip2 = b.clone();
+    bzip2.then[1] = (BZIP2.to_vec(), Vec::new());
+    for (b, name) in [(b, "zstd"), (filtered, "zstd"), (bzip2, "BZip2")] {
+        let raw = Raw::new(&sevenz(std::slice::from_ref(&b))).await;
+        assert_eq!(raw.index.rejected_total(), 1, "the link");
+        let e = raw.try_open("a").await.err().unwrap();
+        assert!(e.message().contains(&format!("{name} on top")), "{e}");
+        assert_eq!(raw.state.decoders_started(), 0);
+        let e = index_error(&packed_header(&b, 100, None)).await;
+        assert!(e.message().contains(&format!("{name} on top")), "{e}");
+    }
+
+    // The other way round it is an ordinary filter.
+    let data = pattern(100_000, 3);
+    let mut last = 0u8;
+    let deltas_of: Vec<u8> = data
+        .iter()
+        .map(|&x| x.wrapping_sub(std::mem::replace(&mut last, x)))
+        .collect();
+    let mut b = B::copy(vec![E::file("a", data.clone())]);
+    (b.id, b.props) = zstd_coder();
+    b.packed = empty_frames(3, &deltas_of);
+    b.then = deltas(1);
+    let raw = Raw::new(&sevenz(&[b])).await;
+    assert!(raw.read("a").await == data);
+}
+
+/// A decoder can be given any amount of nothing by the file itself too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_read_stops_though_nothing_is_unpacked() {
+    let mut b = B::copy(vec![E::file("a", "data")]);
+    (b.id, b.props) = zstd_coder();
+    // Some 90 MiB.
+    b.packed = empty_frames(10_000_000, b"data");
+    let bytes = sevenz(&[b]);
+    let mem = MemFs::new();
+    mem.put("/t.7z", &bytes);
+    let live = Arc::new(Mutex::new(Live {
+        bytes,
+        fault: None,
+        stall: None,
+        given: 0,
+    }));
+    let mut src = source(mem.clone(), "/t.7z", "sevenz");
+    src.fs = Arc::new(LiveFs {
+        inner: mem,
+        live: live.clone(),
+    });
+    let raw = Raw::of(src, SevenZFormat::default()).await;
+    live.lock().unwrap().given = 0;
+    let given = || live.lock().unwrap().given;
+    let memory = raw.state.decoder_memory();
+    let mut r = raw.open("a").await;
+    {
+        let mut buf = [0u8; 4];
+        let read = r.read(&mut buf);
+        tokio::pin!(read);
+        while given() < 2 << 20 {
+            assert!(pending(read.as_mut()).await, "it was to take longer");
+            tokio::task::yield_now().await;
+        }
+    }
+    assert!(memory.used() > 0);
+    drop(r);
+    let (at, begun) = (given(), std::time::Instant::now());
+    while memory.used() > 0 {
+        assert!(begun.elapsed() < std::time::Duration::from_secs(20));
+        tokio::task::yield_now().await;
+    }
+    println!("given back after {:?}", begun.elapsed());
+    // Eight reads of 128 KiB, and what was under way.
+    assert!(given() - at <= 10 << 17, "{} more bytes", given() - at);
+    assert_eq!(raw.state.decoded_bytes(), 0);
 }
 
 #[tokio::test]
@@ -1081,6 +1180,7 @@ async fn an_error_of_the_drive_is_neither_damage_nor_a_wrong_password() {
             bytes: bytes.clone(),
             fault: None,
             stall: None,
+            given: 0,
         }));
         w.table.register_root(
             sftp_root(),
