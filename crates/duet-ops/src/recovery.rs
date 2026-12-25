@@ -36,7 +36,7 @@
 //!
 //! [`plan_from_recovery`] is the mechanical subset rebuild. On its own it
 //! is not a safe resume, for four reasons the data-safety suite turned
-//! from theory into failing tests; [`prepare_resume`] is the entry point
+//! from theory into failing tests; [`Interrupted::prepare_resume`] is the entry point
 //! that handles all four and is what a caller should use:
 //!
 //! 1. **A dangling intent does not mean the step did not happen.** The
@@ -45,7 +45,7 @@
 //!    the "after ..., before `Completion` fsync'd" rows). Redoing a rename
 //!    whose source is already at the destination fails with a phantom
 //!    "not found"; redoing a `WriteTrashInfo` collides with the sidecar it
-//!    already wrote and blocks the move gated on it. [`prepare_resume`]
+//!    already wrote and blocks the move gated on it. [`Interrupted::prepare_resume`]
 //!    looks at the filesystem and drops the steps that have demonstrably
 //!    taken effect.
 //! 2. **A dependency with a `Completion` is not a dependency that
@@ -54,18 +54,18 @@
 //!    catastrophically wrong when its durable outcome is `Failed` or
 //!    `Skipped`: the cross-device move whose copy failed, then crashed
 //!    after journaling the source `Remove`'s intent, would resume into an
-//!    ungated delete of the only copy. [`prepare_resume`] pulls such
+//!    ungated delete of the only copy. [`Interrupted::prepare_resume`] pulls such
 //!    dependencies back into the redo set so the gate is re-evaluated.
 //! 3. **The dangling intents are not the remaining work.** A job killed
 //!    at file 300 of 10 000 has a window of dangling intents and nine
 //!    thousand steps with no record at all. Resuming only the former
 //!    finishes a few dozen files and reports the job done.
-//!    [`prepare_resume`] resumes [`RecoveryReport::remaining_steps`].
+//!    [`Interrupted::prepare_resume`] resumes [`RecoveryReport::remaining_steps`].
 //! 4. **The orphaned partials are superseded, not continued.** A resumed
 //!    copy stages through a fresh `.duet-partial-*` name; the interrupted
 //!    one's file would otherwise stay behind forever, since the journal
-//!    that names it is closed out by the resume. [`prepare_resume`]
-//!    removes them first, through the same [`discard_orphaned_partials`]
+//!    that names it is closed out by the resume. [`Interrupted::prepare_resume`]
+//!    removes them first, through the same [`Interrupted::discard_orphaned_partials`]
 //!    the "discard" action uses.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

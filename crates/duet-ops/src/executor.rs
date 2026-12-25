@@ -3583,6 +3583,9 @@ fn partial_file_name(original: &str) -> String {
 /// possible for the chunked `CopyFile`/`Reflink` loop) and must be retried
 /// from scratch by the caller.
 enum StepAttempt {
+    /// A `Failed` in it leaves whatever has the step's scratch name where it is,
+    /// and out of every report: one that has published nothing is a
+    /// [`StepAttempt::Refused`] or an `Err`.
     Done(StepOutcome),
     /// Failed before anything was renamed or replaced: what a copy staged is
     /// still under its scratch name, and nobody wants it. ([`left_at`] is a
@@ -6114,11 +6117,8 @@ async fn naive_copy(
     drop(flushing);
     if let Err(e) = committed {
         // Nothing was published; take this attempt's credit back so a
-        // retry does not count the file twice.
-        if e.kind() != ErrorKind::Conflict {
-            // Unless its answer was lost: the name is this attempt's alone.
-            let _ = ctx.fs.remove(to, RemoveKind::File).await;
-        }
+        // retry does not count the file twice. (If only the answer was lost, the
+        // copy is there under its scratch name: `run_step_with_retry`.)
         ctx.counters.bytes_done.fetch_sub(copied, Ordering::Relaxed);
         if !is_small_file(expected_size) {
             ctx.counters
@@ -6169,24 +6169,56 @@ enum JournalMessage {
 /// of JSON at this crate's record sizes.
 const JOURNAL_GROUP_COMMIT_MAX: usize = 512;
 
+/// The journal on its thread ([`JournalHandle::spawn`]).
+struct JournalWriter {
+    journal: Journal,
+    /// Once one write has failed the journal can no longer vouch for anything
+    /// after it, so every later record -- awaited or not -- fails with the same
+    /// error rather than silently writing past a hole. `execute` surfaces it
+    /// when the awaited `JobFinished` append fails.
+    failed: Option<(ErrorKind, String)>,
+}
+
+impl JournalWriter {
+    /// Writes `batch`, and answers whoever waits for one of its records.
+    fn write(&mut self, batch: Vec<JournalWrite>) {
+        let (records, replies): (Vec<JournalRecord>, Vec<_>) = batch.into_iter().unzip();
+        journal_failpoints(&records, JournalMoment::BeforeWrite);
+        let mut failure = self.failed.clone();
+        if failure.is_none()
+            && let Err(e) = self.journal.note(&records)
+        {
+            failure = Some((e.kind(), e.to_string()));
+            // (After the end of the job each batch is on its own: the end of the
+            // journal is looked at afresh.)
+            if !self.journal.is_let_go() {
+                self.failed.clone_from(&failure);
+            }
+        }
+        journal_failpoints(&records, JournalMoment::AfterFsync);
+        for reply in replies.into_iter().flatten() {
+            let _ = reply.send(match &failure {
+                None => Ok(()),
+                Some((kind, message)) => Err(Box::new(VfsError::new(*kind, message.clone()))),
+            });
+        }
+    }
+}
+
 impl JournalHandle {
-    fn spawn(mut journal: Journal) -> Self {
+    fn spawn(journal: Journal) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<JournalMessage>();
         tokio::task::spawn_blocking(move || {
-            // Once one write has failed the journal can no longer vouch for
-            // anything after it, so every later record -- awaited or not --
-            // fails with the same error rather than silently writing past a
-            // hole. `execute` surfaces it when the awaited `JobFinished`
-            // append fails.
-            let mut poisoned: Option<(ErrorKind, String)> = None;
-            let mut has_ended = false;
+            let mut writer = JournalWriter {
+                journal,
+                failed: None,
+            };
             let mut next = None;
-            while let Some(first) = next.take().or_else(|| rx.blocking_recv()) {
-                let mut batch = match first {
+            while let Some(message) = next.take().or_else(|| rx.blocking_recv()) {
+                let mut batch = match message {
                     JournalMessage::Write(first) => vec![first],
                     JournalMessage::LetGo(done) => {
-                        journal.let_go();
-                        has_ended = true;
+                        writer.journal.let_go();
                         let _ = done.send(());
                         continue;
                     }
@@ -6201,32 +6233,7 @@ impl JournalHandle {
                         Err(_) => break,
                     }
                 }
-                if has_ended && let Err(e) = journal.take_back() {
-                    // (Dropped, the others are answered as well.)
-                    for reply in batch.into_iter().filter_map(|(_, reply)| reply) {
-                        let _ = reply.send(Err(Box::new(VfsError::new(e.kind(), e.to_string()))));
-                    }
-                    continue;
-                }
-                let (records, replies): (Vec<JournalRecord>, Vec<_>) = batch.into_iter().unzip();
-                journal_failpoints(&records, JournalMoment::BeforeWrite);
-                if poisoned.is_none()
-                    && let Err(e) = journal.append_batch(&records)
-                {
-                    poisoned = Some((e.kind(), e.to_string()));
-                }
-                journal_failpoints(&records, JournalMoment::AfterFsync);
-                for reply in replies.into_iter().flatten() {
-                    let _ = reply.send(match &poisoned {
-                        None => Ok(()),
-                        Some((kind, message)) => {
-                            Err(Box::new(VfsError::new(*kind, message.clone())))
-                        }
-                    });
-                }
-                if has_ended {
-                    journal.let_go();
-                }
+                writer.write(batch);
             }
         });
         JournalHandle { tx }
@@ -7590,6 +7597,22 @@ mod tests {
             }]
         );
         assert!(!made.exists());
+        // Its journal is free as soon as it has ended.
+        for job in 2..100 {
+            let ended = execute(
+                Arc::new(LocalFs),
+                JobIdT(job),
+                JobKind::CreateDir,
+                Plan::new(Vec::new(), PlanOptions::default()),
+                Journal::that_cannot_be_written(JobIdT(job), state.path()),
+                1,
+                mpsc::unbounded_channel().0,
+                ExecutionControl::new(),
+                None,
+            );
+            ended.await;
+            Journal::open(JobIdT(job), state.path()).unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -11950,6 +11973,10 @@ mod tests {
         fail_partial_remove: bool,
         /// The next one cannot.
         fail_first_remove: Arc<std::sync::atomic::AtomicBool>,
+        /// The next flush of a file with a scratch name fails for now.
+        fail_first_sync: Arc<std::sync::atomic::AtomicBool>,
+        /// With `fail_commit`: only the answer gets lost.
+        commits: bool,
         /// Declines `server_side_copy`.
         buffered: bool,
         /// Flushes of folders do not return while this is set.
@@ -11970,6 +11997,8 @@ mod tests {
                 taken: Arc::default(),
                 fail_partial_remove: false,
                 fail_first_remove: Arc::default(),
+                fail_first_sync: Arc::default(),
+                commits: false,
                 buffered: false,
                 hold: Arc::default(),
             }
@@ -11987,7 +12016,8 @@ mod tests {
     }
 
     /// A buffered write whose commit fails after cleaning up after itself.
-    struct FailingCommit(Box<dyn duet_vfs::AsyncWriteCommit>);
+    /// The flag: it is published all the same.
+    struct FailingCommit(Box<dyn duet_vfs::AsyncWriteCommit>, bool);
 
     impl tokio::io::AsyncWrite for FailingCommit {
         fn poll_write(
@@ -12014,7 +12044,11 @@ mod tests {
     #[async_trait::async_trait]
     impl duet_vfs::AsyncWriteCommit for FailingCommit {
         async fn commit(self: Box<Self>) -> Result<duet_vfs::CommitOutcome> {
-            self.0.abort().await?;
+            if self.1 {
+                self.0.commit().await?;
+            } else {
+                self.0.abort().await?;
+            }
             Err(Box::new(VfsError::new(
                 ErrorKind::Fatal,
                 "injected commit failure",
@@ -12056,7 +12090,7 @@ mod tests {
         ) -> Result<Box<dyn duet_vfs::AsyncWriteCommit>> {
             let writer = LocalFs.open_write(p, o).await?;
             if self.fail_commit {
-                Ok(Box::new(FailingCommit(writer)))
+                Ok(Box::new(FailingCommit(writer, self.commits)))
             } else {
                 Ok(writer)
             }
@@ -12123,6 +12157,9 @@ mod tests {
         }
         async fn sync(&self, p: &VPath) -> Result<()> {
             let is_dir = p == &vpath_for(&self.dest_dir);
+            if is_partial(p) && self.fail_first_sync.swap(false, Ordering::SeqCst) {
+                return Err(Box::new(VfsError::new(ErrorKind::Retryable, "for now")));
+            }
             if (is_dir && self.fail_dir_sync) || (is_partial(p) && self.fail_partial_sync) {
                 return Err(injected(p));
             }
@@ -12408,6 +12445,76 @@ mod tests {
             let names = names_in(dst.path());
             assert!(!names.iter().any(|n| n.starts_with(".duet")), "{names:?}");
         }
+    }
+
+    /// An attempt fails, what it staged cannot be removed at that moment, and the
+    /// next attempt succeeds: nothing is left of the first; nor for a link that
+    /// has to copy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_an_earlier_attempt_staged_is_removed_once_a_later_one_succeeds() {
+        for is_link in [false, true] {
+            let (src, dst, state) = (
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+            );
+            let mut step = large_copy_step(src.path(), dst.path());
+            if is_link {
+                std::fs::write(dst.path().join("first"), b"another file").unwrap();
+                step = Step::Link {
+                    source: vpath_for(&dst.path().join("first")),
+                    dest: vpath_for(&dst.path().join("big.bin")),
+                    original: Some(vpath_for(&src.path().join("big.bin"))),
+                    depends_on: None,
+                };
+            }
+            let mut fs = FaultFs::new(dst.path());
+            fs.fail_first_sync = Arc::new(true.into());
+            fs.fail_first_remove = Arc::new(true.into());
+            let (first_sync, first_remove) = (
+                Arc::clone(&fs.fail_first_sync),
+                Arc::clone(&fs.fail_first_remove),
+            );
+            let (ctx, _) = step_context(Arc::new(fs), state.path(), ConflictPolicy::Skip, true);
+            let run = run_step_with_retry(&ctx, 0, &step, None, None).await;
+            assert!(
+                matches!(run, StepRun::Done(StepOutcome::Succeeded)),
+                "{is_link}: {run:?}"
+            );
+            let left = [first_sync, first_remove].map(|left| left.load(Ordering::SeqCst));
+            assert_eq!(left, [false, false], "{is_link}: not as planned");
+            let names = names_in(dst.path());
+            assert!(
+                !names.iter().any(|n| n.starts_with(".duet")),
+                "{is_link}: {names:?}"
+            );
+            assert!(
+                names.contains(&"big.bin".to_string()),
+                "{is_link}: {names:?}"
+            );
+        }
+    }
+
+    /// The buffered path's commit gives the copy its scratch name, and fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_buffered_commit_whose_answer_got_lost_leaves_no_staged_copy() {
+        let (src, dst, state) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let step = large_copy_step(src.path(), dst.path());
+        let mut fs = FaultFs::new(dst.path());
+        fs.fail_commit = true;
+        fs.commits = true;
+        let (ctx, _) = step_context(Arc::new(fs), state.path(), ConflictPolicy::Skip, true);
+        let run = run_step_with_retry(&ctx, 0, &step, None, None).await;
+        assert!(
+            matches!(run, StepRun::Done(StepOutcome::Failed(_))),
+            "{run:?}"
+        );
+        let names = names_in(dst.path());
+        assert!(names.is_empty(), "{names:?}");
     }
 
     /// The buffered path's commit fails: same.

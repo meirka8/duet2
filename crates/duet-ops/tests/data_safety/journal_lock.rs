@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use duet_ops::{
-    Interrupted, JobId, JobKind, JobOutcome, Journal, JournalReader, JournalRecord, NotTaken, Step,
+    Interrupted, JobId, JobKind, JobOutcome, Journal, JournalReader, JournalRecord, NotTaken,
+    QueueManager, Step,
 };
 use duet_types::{ErrorKind, Timestamp};
 
-use crate::drives::{in_a_process_of_its_own, told};
+use crate::drives::{in_a_process_of_its_own, killed_in_a_process_of_its_own, told};
 use crate::harness::{
     Backend, Child, ChildSpec, JOB, RESUME_JOB, World, block_on, crash_at, pattern, resume,
     run_to_end, vp, write_file,
@@ -203,6 +204,167 @@ fn a_job_another_one_went_on_with_is_not_taken() {
         let later = Interrupted::take(JobId(RESUME_JOB), &world.state);
         assert_eq!(later.is_ok(), !finished, "{later:?}");
     }
+}
+
+/// A Duet that goes on with a job is killed when the later job has begun and the
+/// interrupted one is not closed, or just before. Another one, whose list is
+/// from before, does the rest: everything once, whichever of the two it takes.
+#[test]
+fn a_job_is_gone_on_with_once_when_its_resume_is_killed() {
+    if let Some(state) = told() {
+        let state = Path::new(&state);
+        let taken = Interrupted::take(JobId(JOB), state).unwrap();
+        let fs = Backend::Local.fs();
+        block_on(async {
+            let resume = taken.prepare_resume(&*fs).await.unwrap();
+            let (events, _seen) = tokio::sync::mpsc::unbounded_channel();
+            let queue = QueueManager::new(1, events);
+            let state = state.to_path_buf();
+            let (_, closed) = queue.enqueue_resumed(taken, resume.plan, 0, fs, state, 2, None);
+            let _ = closed.await;
+        });
+        unreachable!("killed before");
+    }
+    let name = "journal_lock::a_job_is_gone_on_with_once_when_its_resume_is_killed";
+    for (point, has_begun) in [
+        ("journal.job_started.before_write", false),
+        ("journal.job_started.after_fsync", true),
+    ] {
+        let world = World::new();
+        let spec = copy_of_a_tree(&world);
+        crash_at(&world, &spec, "step.after_effect@2");
+        let state = world.state.to_str().unwrap();
+        killed_in_a_process_of_its_own(name, state, point);
+
+        let offered = JournalReader::scan(&world.state).unwrap();
+        let mut offered = offered.into_iter().filter(|r| r.needs_attention());
+        let report = offered.next().expect("one of them is offered");
+        assert!(offered.next().is_none(), "{point}: both are");
+        assert_eq!(report.job_id != JobId(JOB), has_begun, "{point}");
+        let listed = Interrupted::take(JobId(JOB), &world.state);
+        let is_free = if has_begun {
+            matches!(listed, Err(NotTaken::Closed))
+        } else {
+            listed.is_ok()
+        };
+        assert!(is_free, "{point}: {listed:?}");
+        drop(listed);
+        let resumed = resume(&world, Backend::Local, &report);
+        let resumed = resumed.report.expect("work was left");
+        assert!(resumed.errors.is_empty(), "{point}: {resumed:?}");
+        let again = Interrupted::take(JobId(JOB), &world.state);
+        assert!(matches!(again, Err(NotTaken::Closed)), "{point}: {again:?}");
+    }
+}
+
+/// The later job was begun by a newer Duet, and its journal has a record this
+/// one does not know: the interrupted one is not taken all the same; nor if it
+/// cannot be told whether it is a later job of this one, and then it says so.
+#[test]
+fn a_job_is_not_taken_if_a_journal_that_cannot_be_read_can_go_on_with_it() {
+    let world = World::new();
+    crash_at(&world, &copy_of_a_tree(&world), "step.after_effect@2");
+    let before = std::fs::read(journal_of(&world.state, JOB)).unwrap();
+    let first = before.split(|byte| *byte == b'\n').next().unwrap();
+    let later = journal_of(&world.state, RESUME_JOB);
+    let take = || Interrupted::take(JobId(JOB), &world.state);
+    let is_offered = || {
+        let scanned = JournalReader::scan_each(&world.state).unwrap();
+        assert_eq!(scanned.unreadable.len(), 1);
+        scanned.reports.iter().any(|r| r.job_id == JobId(JOB))
+    };
+    let with = |goes_on_with: serde_json::Value| {
+        let mut started: serde_json::Value = serde_json::from_slice(first).unwrap();
+        started["JobStarted"]["job_id"] = RESUME_JOB.into();
+        started["JobStarted"]["plan"]["goes_on_with"] = goes_on_with;
+        format!("{started}\n{{\"FromTheFuture\":{{}}}}\n")
+    };
+
+    std::fs::write(&later, with(JOB.into())).unwrap();
+    let taken = take();
+    assert!(matches!(taken, Err(NotTaken::Closed)), "{taken:?}");
+    assert!(!is_offered());
+
+    for unclear in [
+        with("someone".into()),
+        "{\"FromTheFuture\":{}}\n".to_string(),
+        format!("damaged\n{}", with(JOB.into())),
+    ] {
+        std::fs::write(&later, &unclear).unwrap();
+        let taken = take();
+        let Err(NotTaken::Unclear(path, _)) = &taken else {
+            panic!("{unclear}: {taken:?}");
+        };
+        assert_eq!(*path, later);
+        assert!(is_offered());
+    }
+    let after = std::fs::read(journal_of(&world.state, JOB)).unwrap();
+    assert_eq!(after, before, "nothing was touched");
+
+    // One of another job, and one that was cut off before it could do anything.
+    for harmless in [with((JOB + 7).into()), with(serde_json::Value::Null)] {
+        std::fs::write(&later, &harmless).unwrap();
+        drop(take().unwrap());
+    }
+    std::fs::write(&later, &with(JOB.into())[..60]).unwrap();
+    drop(take().unwrap());
+}
+
+/// A resume is given up on while a flush of it still waits for the drive: the job
+/// is there to be taken again at once, also before the drive answers.
+#[test]
+fn a_resume_given_up_at_a_drive_that_hangs_does_not_hold_the_job() {
+    use crate::unmount::{Device, DeviceFs};
+    use std::sync::Arc;
+    let world = World::new();
+    let src = world.root.join("src");
+    for n in 0..30 {
+        std::fs::create_dir_all(src.join(format!("{n}"))).unwrap();
+    }
+    write_file(&src.join("z"), b"content");
+    let dst = world.root.join("dst");
+    std::fs::create_dir(&dst).unwrap();
+    let (options, cancel) = (Default::default(), duet_ops::CancelToken::new());
+    let (sources, into) = ([vp(&src)], vp(&dst));
+    let plan = duet_ops::plan_copy(&duet_vfs::LocalFs, &sources, &into, options, &cancel);
+    let plan = block_on(plan).unwrap();
+    let last = plan.steps.len() - 1;
+    let spec = ChildSpec {
+        plan,
+        kind: JobKind::Copy,
+        job_id: JOB,
+        state_dir: world.state.clone(),
+        concurrency: 1,
+        backend: Backend::Local,
+        linger: false,
+    };
+    crash_at(&world, &spec, &format!("step.after_effect@{last}"));
+
+    let [waits, answers] = [0; 2].map(|_| Arc::new(AtomicBool::new(false)));
+    let mut fs = DeviceFs::new(Device::Mounted);
+    fs.confines = true;
+    let (is_reached, goes_on) = (Arc::clone(&waits), Arc::clone(&answers));
+    fs.at_call = Some(Arc::new(move |op, _| {
+        if op == "sync_fs" {
+            is_reached.store(true, Ordering::SeqCst);
+            while !goes_on.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        None
+    }));
+    let runtime = crate::harness::build_runtime();
+    let taken = Interrupted::take(JobId(JOB), &world.state).unwrap();
+    let prepared = runtime.block_on(taken.prepare_resume(&fs));
+    let was_reached = waits.load(Ordering::SeqCst);
+    drop(taken);
+    let again = Interrupted::take(JobId(JOB), &world.state).map(drop);
+    let runs = is_running(&world.state, JOB);
+    answers.store(true, Ordering::SeqCst); // Or the runtime waits for it.
+    prepared.unwrap();
+    assert!(was_reached, "no flush of the whole drive");
+    again.unwrap();
+    assert!(!runs);
 }
 
 /// What a crash left half written is cut off by whoever takes the job, and what

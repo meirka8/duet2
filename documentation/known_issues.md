@@ -1329,6 +1329,11 @@ compares that.)
   only local (`nolock`).
 - **A second Duet does not say that it left a job out**: a job another Duet
   runs or resumes is not in its list, and not mentioned.
+- **One damaged journal can keep every interrupted job from being resumed or
+  discarded.** If its first record cannot be read, it can be of a job that
+  already goes on with any of them, and doing the work twice is worse. The
+  message names the file; once it is moved out of the folder with the journals,
+  the others can be resumed.
 
 ## FR-OPS-07 / T-5.2.5: what a resumed job leaves to the user
 

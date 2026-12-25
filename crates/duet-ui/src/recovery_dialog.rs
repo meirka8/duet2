@@ -802,7 +802,7 @@ async fn take(job_id: JobId, state_dir: &Path) -> Result<Interrupted, NotTaken> 
 
 /// How an action on a job ends that is not this Duet's (any more). One that
 /// another Duet has done leaves the list, as if it had been done here; one that
-/// it is busy with stays: it may be there again later.
+/// is being worked on stays: it may be there again later.
 fn not_taken(why: &NotTaken) -> Result<Option<String>, String> {
     match why {
         NotTaken::Closed => Ok(Some(
@@ -811,13 +811,19 @@ fn not_taken(why: &NotTaken) -> Result<Option<String>, String> {
                 .to_string(),
         )),
         NotTaken::InUse => Err(
-            "Another Duet is working on this operation just now. Nothing was changed; if it is \
-             offered again when you next start Duet, you can resume it then."
+            "This operation is still being worked on, perhaps by another Duet. Nothing was \
+             changed. Try again later; if it is finished there, it leaves this list."
                 .to_string(),
         ),
         NotTaken::Journal(error) => Err(format!(
             "The record of this operation can't be used ({error}). Nothing was changed; you can \
              try again later."
+        )),
+        NotTaken::Unclear(path, error) => Err(format!(
+            "Another operation may already be continuing this one, but its record \"{}\" can't be \
+             read ({error}). Nothing was changed. If a newer Duet wrote it, resume the operation \
+             there.",
+            path.display()
         )),
     }
 }
@@ -870,8 +876,13 @@ mod tests {
     fn a_job_of_another_duet_leaves_the_list_only_when_it_is_done() {
         let done = not_taken(&NotTaken::Closed).unwrap().unwrap();
         let busy = not_taken(&NotTaken::InUse).unwrap_err();
-        for said in [done, busy] {
-            assert!(said.contains("Another Duet"), "{said}");
+        let unclear = NotTaken::Unclear("/state/jobs/7.journal".into(), "new".to_string());
+        let unclear = not_taken(&unclear).unwrap_err();
+        assert!(unclear.contains("/state/jobs/7.journal"), "{unclear}");
+        assert!(done.contains("Another Duet"), "{done}");
+        // It can be this one.
+        assert!(busy.contains("perhaps by another Duet"), "{busy}");
+        for said in [done, busy, unclear] {
             assert!(said.contains("Nothing was changed"), "{said}");
         }
         let error = duet_types::VfsError::new(duet_types::ErrorKind::Permission, "no access");

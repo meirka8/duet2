@@ -501,6 +501,9 @@ pub fn run_case(case: &str, small: &Path) {
         "what_could_not_be_restored_to_its_folder_is_not_trashed" => {
             crate::linked_folder::does_not_trash_from_a_folder_without_a_name(small)
         }
+        "a_drive_that_vanishes_under_a_call_of_a_move_loses_nothing" => {
+            crate::unmount::vanishes(small)
+        }
         other => panic!("unknown case {other:?}"),
     }
 }

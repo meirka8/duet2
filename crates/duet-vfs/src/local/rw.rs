@@ -428,6 +428,28 @@ mod tests {
         }
     }
 
+    /// Nothing names the staged file: it goes with a commit that fails.
+    #[tokio::test]
+    async fn a_commit_whose_flush_fails_leaves_no_staged_file() {
+        let dir = TempDir::new().unwrap();
+        let p = vp(&dir, "out.txt");
+        let staged = || std::fs::read_dir(dir.path()).unwrap().count();
+        let open = || {
+            open_write(
+                &crate::local::beneath::Roots::default().resolve(&p).unwrap(),
+                &p,
+                WriteOpts::default(),
+            )
+        };
+        let mut handle = open().unwrap();
+        handle.write_all(b"content").await.unwrap();
+        assert_eq!(staged(), 1);
+        // (What cannot be flushed.)
+        handle.file = std::fs::File::open("/dev/null").unwrap();
+        expect_err(Box::new(handle).commit().await);
+        assert_eq!(staged(), 0);
+    }
+
     #[tokio::test]
     async fn write_then_commit_publishes_atomically() {
         let dir = TempDir::new().unwrap();

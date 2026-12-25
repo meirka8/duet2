@@ -812,6 +812,20 @@ pub fn in_a_process_of_its_own(name: &str, told: &str) {
     assert!(ran.status.success(), "{}{}", said[0], said[1]);
 }
 
+/// The same, killed at `failpoint`.
+pub fn killed_in_a_process_of_its_own(name: &str, told: &str, failpoint: &str) {
+    use std::os::unix::process::ExitStatusExt as _;
+    let exe = std::env::current_exe().unwrap();
+    let ran = std::process::Command::new(exe)
+        .args(["--exact", name, "--nocapture"])
+        .env("DUET_DRIVES_ALONE", told)
+        .env(crate::harness::FAILPOINT_ENV, failpoint)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stderr);
+    assert_eq!(ran.status.signal(), Some(9), "{failpoint}: {said}");
+}
+
 pub fn told() -> Option<String> {
     std::env::var("DUET_DRIVES_ALONE").ok()
 }

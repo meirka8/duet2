@@ -108,6 +108,8 @@ pub struct FoldCaseFs {
     /// Makes the exchange path into a [`NOCASE`] folder fail one way.
     pub exchange_fault: Option<ExchangeFault>,
     exchanges: std::sync::atomic::AtomicUsize,
+    /// Removals of partials that were asked for after an exchange.
+    removals: std::sync::atomic::AtomicUsize,
     exchanged: std::sync::atomic::AtomicBool,
 }
 
@@ -137,6 +139,8 @@ pub enum ExchangeFault {
     IdentityOfPartialFails,
     /// After an exchange, removing a partial fails with `EIO`.
     RemoveOfPartialFails,
+    /// The same, but only the first time.
+    FirstRemoveOfPartialFails,
     /// The second exchange (the swap back) is refused with `EIO`.
     SwapBackFails,
     /// The first exchange happens and reports `EIO`, and `entry_identity`
@@ -248,10 +252,17 @@ impl FileSystem for FoldCaseFs {
         LocalFs.create_dir(&fold(p), mode).await
     }
     async fn remove(&self, p: &VPath, kind: RemoveKind) -> VfsResult<()> {
-        if self.exchange_fault == Some(ExchangeFault::RemoveOfPartialFails)
-            && self.partial_after_exchange(p)
-        {
-            return Err(eio());
+        if self.partial_after_exchange(p) {
+            let earlier = self
+                .removals
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.exchange_fault {
+                Some(ExchangeFault::RemoveOfPartialFails) => return Err(eio()),
+                Some(ExchangeFault::FirstRemoveOfPartialFails) if earlier == 0 => {
+                    return Err(eio());
+                }
+                _ => {}
+            }
         }
         LocalFs.remove(&fold(p), kind).await
     }
@@ -2623,15 +2634,15 @@ fn every_failure_of_the_exchange_path_keeps_what_it_took_out() {
         ExchangeFault::AnswerLost,
         ExchangeFault::IdentityOfPartialFails,
         ExchangeFault::RemoveOfPartialFails,
+        // (It could be removed the next time: nobody may try.)
+        ExchangeFault::FirstRemoveOfPartialFails,
         ExchangeFault::AnswerLostThenIdentityFails,
     ] {
-        let (_world, dst, report) = overwrite_once(
-            Arc::new(FoldCaseFs {
-                exchange_fault: Some(fault),
-                ..FoldCaseFs::default()
-            }),
-            false,
-        );
+        let fs = Arc::new(FoldCaseFs {
+            exchange_fault: Some(fault),
+            ..FoldCaseFs::default()
+        });
+        let (_world, dst, report) = overwrite_once(Arc::clone(&fs) as _, false);
         assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), copy, "{fault:?}");
         match fault {
             ExchangeFault::Refused | ExchangeFault::AnswerLost => {
@@ -2641,6 +2652,12 @@ fn every_failure_of_the_exchange_path_keeps_what_it_took_out() {
             _ => {
                 assert_eq!(report.errors.len(), 1, "{fault:?}: {report:?}");
                 assert_eq!(partials_in(&dst), vec![users.clone()], "{fault:?}");
+                let removals = fs.removals.load(std::sync::atomic::Ordering::SeqCst);
+                let is_removal = matches!(
+                    fault,
+                    ExchangeFault::RemoveOfPartialFails | ExchangeFault::FirstRemoveOfPartialFails
+                );
+                assert_eq!(removals, usize::from(is_removal), "{fault:?}");
             }
         }
     }
