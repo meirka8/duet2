@@ -1,23 +1,24 @@
 # Vendored, patched dependencies (ADR-007)
 
-This directory holds byte-for-byte copies of two crates.io releases with a
+This directory holds byte-for-byte copies of three crates.io releases with a
 small local patch each, wired in through the root `Cargo.toml`'s
 `[patch.crates-io]` table. Nothing else in the workspace is aware of them:
 every crate still declares the same versions it always did (`gpui = "0.2.2"`,
-and `blade-graphics 0.7.1` via gpui), Cargo just resolves those two
-packages from here instead of the registry.
+`blade-graphics 0.7.1` via gpui, and `lzxd = "=0.2.7"`), Cargo just resolves
+those packages from here instead of the registry.
 
 | Directory | Upstream | Patch |
 |---|---|---|
 | `gpui/` | `gpui 0.2.2` (crates.io) | `src/platform/blade/blade_renderer.rs`: `BladeRenderer::draw` recreates the swapchain and re-acquires when the acquired frame is out of date |
 | `blade-graphics/` | `blade-graphics 0.7.1` (crates.io) | `src/vulkan/mod.rs`: `Frame::is_out_of_date()` accessor (the field it reads is private upstream) |
+| `lzxd/` | `lzxd 0.2.7` (crates.io) | `src/lib.rs`: three mistakes in reading LZX, see the end of this file |
 
 Everything not needed to *build* was dropped from the copies (gpui's
 `examples/`, `docs/`, `tests/` and their `[[example]]`/`[[test]]` targets;
-blade-graphics's `etc/`; both registry `Cargo.lock`s). The sources are
+blade-graphics's `etc/`; lzxd's `.github/`; the registry `Cargo.lock`s). The sources are
 otherwise untouched, and every patched hunk is marked `DUET PATCH`.
 
-## Why
+## Why (gpui, blade-graphics)
 
 Reported during UAT on 2026-09-03 (GNOME 4x / Mutter, Wayland): maximizing
 the Duet window made it freeze "at a random time" afterwards, the window
@@ -128,3 +129,22 @@ X11 is untouched (`x11-clipboard` serves one target); see
 `documentation/known_issues.md`. Grep for `DUET PATCH (T-5.3.3)` when
 upgrading gpui; upstream tracking issue: none filed yet.
 
+## Patch: lzxd (T-6.1.6, cabinets)
+
+Three things 0.2.7, the latest version, gets wrong. The reference is
+libmspack, the library of `cabextract`.
+
+- **A call target of 0** (`postprocess`): `is_positive()` where the format
+  says `>= 0`. An x86 call to the first byte of the data comes out with a
+  wrong target, without an error.
+- **An uncompressed block of odd size that ends with its chunk**: the byte
+  that pads it was skipped when the next block began, in the next chunk,
+  which is then misread. An intact cabinet was refused.
+- **A match that refers to data before the start** or past the window: it
+  copied whatever the window held (or panicked, with overflow checks). Now
+  `DecodeFailed::InvalidOffset`.
+
+Nothing was reported upstream so far. `duet-archive/tests/cab.rs` has a test
+for each (`lzx_in_every_layout`, `distances_to_nothing_are_errors`) and
+compares with `cabextract` and `bsdtar` on random data
+(`other_programs_translate_calls_alike`); run them on a bump.

@@ -23,6 +23,8 @@ pub enum Method {
 /// Bits, first to last, into bytes or words.
 #[derive(Default)]
 struct Bits {
+    /// What went before `out`: words, and bytes between them.
+    before: Vec<u8>,
     out: Vec<bool>,
 }
 
@@ -35,27 +37,26 @@ impl Bits {
     fn low(&mut self, value: u32, count: u32) {
         self.out.extend((0..count).map(|i| value >> i & 1 == 1));
     }
-    /// Bytes of an uncompressed LZX block.
+    /// Bytes of an uncompressed LZX block, after whole words.
     fn raw(&mut self, bytes: &[u8]) {
-        for w in bytes.chunks(2) {
-            self.high(
-                u32::from(w.get(1).copied().unwrap_or(0)) << 8 | u32::from(w[0]),
-                16,
-            );
-        }
+        assert_eq!(self.out.len() % 16, 0);
+        self.before = self.words();
+        self.before.extend(bytes);
     }
     /// Deflate's bytes: the first bit is the lowest.
     fn bytes(&self) -> Vec<u8> {
         let byte = |b: &[bool]| (0..b.len()).fold(0u8, |n, i| n | u8::from(b[i]) << i);
         self.out.chunks(8).map(byte).collect()
     }
-    /// LZX's little-endian words: the first bit is the highest.
-    fn words(&self) -> Vec<u8> {
+    /// LZX's little-endian words, the first bit the highest, with the bytes
+    /// between them; nothing is left.
+    fn words(&mut self) -> Vec<u8> {
         let word = |b: &[bool]| (0..b.len()).fold(0u16, |n, i| n | u16::from(b[i]) << (15 - i));
-        self.out
-            .chunks(16)
-            .flat_map(|b| word(b).to_le_bytes())
-            .collect()
+        let bits = std::mem::take(&mut self.out);
+        let words = bits.chunks(16).flat_map(|b| word(b).to_le_bytes());
+        let mut all = std::mem::take(&mut self.before);
+        all.extend(words);
+        all
     }
 }
 
@@ -139,11 +140,39 @@ fn mszip(data: &[u8]) -> Vec<Vec<u8>> {
     all.iter().map(one).collect()
 }
 
-/// What the calls of x86 programs are translated against.
-const CALLS: i32 = 12_000_000;
+/// How LZX data is written.
+#[derive(Debug, Clone)]
+pub struct Lz {
+    pub window: u16,
+    /// What the calls of x86 programs are translated against, if they are.
+    pub calls: Option<i32>,
+    /// Whether the data is to come out as given: else the calls in it are
+    /// taken for translated ones, and come out as others.
+    pub translate: bool,
+    /// Blocks: size, kind (1 verbatim, 2 aligned, 3 uncompressed). The last
+    /// ones are repeated.
+    pub blocks: Vec<(usize, u32)>,
+    /// The byte after an uncompressed block of odd size goes to the next
+    /// chunk if the block ends with one.
+    pub late_padding: bool,
+}
+
+impl Lz {
+    /// The three kinds in turn, of a size that is not a chunk's, so that
+    /// blocks and chunks end in different places.
+    pub fn new(window: u16) -> Lz {
+        Lz {
+            window,
+            calls: Some(12_000_000),
+            translate: true,
+            blocks: vec![(20_000, 1), (20_000, 2), (20_000, 3)],
+            late_padding: false,
+        }
+    }
+}
 
 /// Relative call targets made absolute, as the decoder undoes it.
-fn translate(data: &mut [u8]) {
+fn translate(data: &mut [u8], calls: i32) {
     for (n, chunk) in data.chunks_mut(BLOCK).enumerate() {
         let mut i = 0;
         while i + 10 < chunk.len() {
@@ -154,8 +183,8 @@ fn translate(data: &mut [u8]) {
             let at = (n * BLOCK + i) as i32;
             let to = i32::from_le_bytes(chunk[i + 1..i + 5].try_into().unwrap());
             let new = match to {
-                _ if (-at..CALLS - at).contains(&to) => to + at,
-                _ if (CALLS - at..CALLS).contains(&to) => to - CALLS,
+                _ if (-at..calls - at).contains(&to) => to + at,
+                _ if (calls - at..calls).contains(&to) => to - calls,
                 _ => to,
             };
             chunk[i + 1..i + 5].copy_from_slice(&new.to_le_bytes());
@@ -164,38 +193,53 @@ fn translate(data: &mut [u8]) {
     }
 }
 
-/// The bytes of an LZX block, but for the last; it is not a chunk's size, so
-/// that blocks and chunks end in different places.
-const LZX_BLOCK: usize = 20_000;
-
-/// LZX chunks: verbatim, aligned and uncompressed blocks in turn; literals
-/// in nine bits, matches up to 253 back in eight and more.
-fn lzx(data: &[u8], window: u16) -> Vec<Vec<u8>> {
-    let slots = match window {
+/// LZX chunks; literals in nine bits, matches up to 253 back in eight and
+/// more.
+pub fn lzx(data: &[u8], how: &Lz) -> Vec<Vec<u8>> {
+    let slots = match how.window {
         20 => 42,
         21 => 50,
         n => 2 * usize::from(n),
     };
     let mut data = data.to_vec();
-    translate(&mut data);
-    let mut cuts = [ends(data.len(), BLOCK), ends(data.len(), LZX_BLOCK)].concat();
+    if let Some(calls) = how.calls.filter(|_| how.translate) {
+        translate(&mut data, calls);
+    }
+    // Where blocks start, their size and kind.
+    let mut blocks = Vec::new();
+    let mut at = 0;
+    for &(size, kind) in how.blocks.iter().cycle() {
+        if at >= data.len() {
+            break;
+        }
+        blocks.push((at, size.min(data.len() - at), kind));
+        at += size;
+    }
+    let mut cuts = ends(data.len(), BLOCK);
+    cuts.extend(blocks.iter().map(|&(at, size, _)| at + size));
     cuts.sort_unstable();
     cuts.dedup();
     let mut chunks = Vec::new();
     let mut b = Bits::default();
-    b.high(1, 1);
-    b.high(CALLS as u32, 32);
+    b.high(u32::from(how.calls.is_some()), 1);
+    if let Some(calls) = how.calls {
+        b.high(calls as u32, 32);
+    }
+    let mut compressed_before = false;
+    let mut owed = false;
     let mut recent = [1u32; 3];
     let mut start = 0;
     let all = tokens(&data, 253, 257, &cuts);
     for (part, &end) in all.iter().zip(&cuts) {
-        let kind = start / LZX_BLOCK % 3 + 1;
-        if start % LZX_BLOCK == 0 {
-            b.high(kind as u32, 3);
-            b.high((data.len() - start).min(LZX_BLOCK) as u32, 24);
+        let n = blocks.partition_point(|b| b.0 <= start) - 1;
+        let (block, size, kind) = blocks[n];
+        if start == block {
+            b.high(kind, 3);
+            b.high(size as u32, 24);
             // Lengths of codes are the difference to the last block's,
             // modulo 17, each in one bit of a code for two of them.
-            let first = start == 0;
+            let first = !compressed_before;
+            compressed_before |= kind != 3;
             match kind {
                 3 => {
                     b.high(0, 16 - b.out.len() as u32 % 16);
@@ -227,6 +271,12 @@ fn lzx(data: &[u8], window: u16) -> Vec<Vec<u8>> {
         }
         if kind == 3 {
             b.raw(&data[start..end]);
+            if end == block + size && size % 2 == 1 {
+                owed = how.late_padding && end % BLOCK == 0;
+                if !owed {
+                    b.raw(&[0]);
+                }
+            }
         } else {
             for t in part {
                 match *t {
@@ -264,7 +314,9 @@ fn lzx(data: &[u8], window: u16) -> Vec<Vec<u8>> {
         }
         if end % BLOCK == 0 || end == data.len() {
             chunks.push(b.words());
-            b.out.clear();
+            if std::mem::take(&mut owed) {
+                b.raw(&[0]);
+            }
         }
         start = end;
     }
@@ -300,6 +352,8 @@ pub fn checksum(data: &[u8], seed: u32) -> u32 {
 pub struct Fo {
     pub method: Method,
     pub files: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Instead of `Lz::new`.
+    pub lzx: Option<Lz>,
 }
 
 impl Fo {
@@ -307,11 +361,21 @@ impl Fo {
         let owned = files.iter();
         Fo {
             method,
+            lzx: None,
             files: owned
                 .map(|(n, d)| (n.as_bytes().to_vec(), d.to_vec()))
                 .collect(),
         }
     }
+}
+
+/// A cabinet of one file `f`, of LZX data written like that.
+pub fn lzx_cab(data: &[u8], how: &Lz) -> Vec<u8> {
+    let folder = Fo {
+        lzx: Some(how.clone()),
+        ..Fo::new(Method::Lzx(how.window), &[("f", data)])
+    };
+    cab(&[folder], false)
 }
 
 /// Where the blocks of the first folder start, after `cab`'s tables.
@@ -329,7 +393,10 @@ pub fn cab(folders: &[Fo], reserved: bool) -> Vec<u8> {
         let packed = match f.method {
             Method::Stored | Method::Other(_) => data.chunks(BLOCK).map(<[u8]>::to_vec).collect(),
             Method::MsZip => mszip(&data),
-            Method::Lzx(window) => lzx(&data, window),
+            Method::Lzx(window) => match &f.lzx {
+                Some(how) => lzx(&data, how),
+                None => lzx(&data, &Lz::new(window)),
+            },
         };
         let mut out = Vec::new();
         for (packed, plain) in packed.iter().zip(data.chunks(BLOCK)) {

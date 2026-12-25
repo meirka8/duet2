@@ -8,24 +8,28 @@
 //! header only what the payload needs is read. The payload is indexed and
 //! read where it is, by the tar code and with its seek index
 //! ([`crate::tar`]): like a compressed tar it is decompressed once to be
-//! listed.
+//! listed, and held against the header's digest of it. (Before rpm 4.14
+//! there was none.)
 //!
 //! Hostile input: the tables' sizes are checked against the package and
 //! capped before anything is read; every offset and count in them against
 //! the table; the payload is `cpio.rs`'s and the index's business.
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use duet_types::{Caps, Result, VfsError};
 use duet_vfs::AsyncReadSeek;
-use duet_vfs::mount::{BlockingSource, MountSource};
+use duet_vfs::mount::{BlockingSource, CancelToken, MountSource};
+use sha2::{Digest, Sha256};
 
-use crate::cpio::{Listed, Walk};
+use crate::cpio::{Listed, Walk, longest_name};
 use crate::format::{ArchiveFormat, ParseMode, Probe};
 use crate::index::{ArchiveIndex, FileMember, IndexBuilder};
+use crate::limits::ArchiveLimits;
 use crate::member::display_raw;
 use crate::raw::{self, be32, fatal};
 use crate::registry::has_extension;
@@ -40,8 +44,8 @@ const TABLE_MAGIC: &[u8] = &[0x8e, 0xad, 0xe8, 0x01];
 /// below the second.
 const MAX_VALUES: u32 = 65_535;
 const MAX_TABLE: u32 = 256 << 20;
-/// The most of it read for a package with a stripped payload.
-const MAX_FILE_LIST: u32 = 64 << 20;
+/// The most bytes of file names in it, and of folder names.
+const MAX_NAMES: u32 = 64 << 20;
 
 mod tag {
     pub const FILE_SIZES: u32 = 1028;
@@ -56,10 +60,64 @@ mod tag {
     pub const PAYLOAD_FORMAT: u32 = 1124;
     pub const PAYLOAD_COMPRESSOR: u32 = 1125;
     pub const LONG_FILE_SIZES: u32 = 5008;
+    pub const PAYLOAD_DIGEST: u32 = 5092;
+    pub const PAYLOAD_DIGEST_KIND: u32 = 5093;
 }
 
 /// A file that is not in the payload.
 const GHOST: u32 = 1 << 6;
+
+/// OpenPGP's number for SHA-256, which is what rpm writes.
+const SHA_256: u64 = 8;
+
+/// A payload that is hashed while it is read.
+struct Hashed<R> {
+    inner: R,
+    pos: u64,
+    /// Everything up to here is in the hash.
+    done: u64,
+    hash: Sha256,
+}
+
+impl<R: Read> Read for Hashed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let got = self.inner.read(buf)?;
+        let from = self.pos;
+        self.pos += got as u64;
+        if from <= self.done && self.pos > self.done {
+            self.hash.update(&buf[(self.done - from) as usize..got]);
+            self.done = self.pos;
+        }
+        Ok(got)
+    }
+}
+
+impl<R: Seek> Seek for Hashed<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.pos = self.inner.seek(to)?;
+        Ok(self.pos)
+    }
+}
+
+impl<R: Read + Seek> Hashed<R> {
+    /// The hash of it all, in hexadecimal, after reading what was skipped.
+    fn finish(mut self, cancel: &CancelToken) -> Result<String> {
+        self.seek(SeekFrom::Start(self.done))
+            .map_err(BlockingSource::io_error)?;
+        let mut buf = vec![0; 256 * 1024];
+        loop {
+            cancel.check()?;
+            match self.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(BlockingSource::io_error(e)),
+            }
+        }
+        let hash = self.hash.finalize();
+        Ok(hash.iter().map(|b| format!("{b:02x}")).collect())
+    }
+}
 
 /// The RPM package format.
 #[derive(Debug, Clone, Copy, Default)]
@@ -129,67 +187,99 @@ impl Table {
         let Some(&(offset, _)) = self.values.get(&tag) else {
             return Ok(None);
         };
-        let left = self.len.saturating_sub(offset).min(32) as usize;
+        let left = self.len.saturating_sub(offset).min(128) as usize;
         let mut v = read_at(input, self.at + u64::from(offset.min(self.len)), left)?;
         v.truncate(v.iter().position(|&b| b == 0).unwrap_or(v.len()));
         Ok(Some(v))
     }
 
-    /// The files the header lists, for a payload that does not describe
-    /// them itself.
+    fn damaged(&self) -> Box<VfsError> {
+        corrupt(self.at, "its list of files is damaged")
+    }
+
+    /// `count` numbers of `width` bytes.
+    fn numbers(
+        &self,
+        input: &mut BlockingSource,
+        tag: u32,
+        width: usize,
+        count: usize,
+    ) -> Result<Vec<u64>> {
+        let &(offset, n) = self.values.get(&tag).ok_or_else(|| self.damaged())?;
+        let len = count * width;
+        if n as usize != count || u64::from(offset) + len as u64 > u64::from(self.len) {
+            return Err(self.damaged());
+        }
+        let bytes = read_at(input, self.at + u64::from(offset), len)?;
+        let number = |b: &[u8]| b.iter().fold(0, |n, &b| n << 8 | u64::from(b));
+        Ok(bytes.chunks_exact(width).map(number).collect())
+    }
+
+    /// The texts of a tag, each with a NUL; how many are to be expected.
+    fn texts(
+        &self,
+        input: &mut BlockingSource,
+        tag: u32,
+        limits: &ArchiveLimits,
+    ) -> Result<(Vec<u8>, usize)> {
+        let &(offset, n) = self.values.get(&tag).ok_or_else(|| self.damaged())?;
+        if u64::from(n) > limits.max_members {
+            return Err(limits.over_members());
+        }
+        // They end where the next values start.
+        let next = self.values.values().map(|v| v.0).filter(|&o| o > offset);
+        let end = next.min().unwrap_or(self.len).min(self.len);
+        let len = end.checked_sub(offset).ok_or_else(|| self.damaged())?;
+        if len > MAX_NAMES {
+            return Err(corrupt(self.at, "its list of files is too large"));
+        }
+        if n > len {
+            return Err(self.damaged());
+        }
+        let bytes = read_at(input, self.at + u64::from(offset), len as usize)?;
+        Ok((bytes, n as usize))
+    }
+
+    /// The files the header lists. If they are `needed`, for a payload that
+    /// does not describe them itself, all about them must be there.
     fn files(
         &self,
         input: &mut BlockingSource,
-        limits: &crate::ArchiveLimits,
+        limits: &ArchiveLimits,
+        needed: bool,
     ) -> Result<Vec<Listed>> {
-        if self.len > MAX_FILE_LIST {
-            return Err(corrupt(self.at, "its list of files is too large"));
-        }
-        let store = read_at(input, self.at, self.len as usize)?;
-        let bad = || corrupt(self.at, "its list of files is damaged");
-        let place = |tag: u32| self.values.get(&tag).copied().ok_or_else(bad);
-        // `count` numbers of `width` bytes.
-        let numbers = |tag: u32, width: usize, count: usize| -> Result<Vec<u64>> {
-            let (offset, n) = place(tag)?;
-            let bytes = store
-                .get(offset as usize..)
-                .filter(|_| n as usize == count)
-                .and_then(|s| s.get(..count * width))
-                .ok_or_else(bad)?;
-            let number = |b: &[u8]| b.iter().fold(0, |n, &b| n << 8 | u64::from(b));
-            Ok(bytes.chunks_exact(width).map(number).collect())
-        };
-        // `count` texts, each with a NUL.
-        let texts = |tag: u32| -> Result<Vec<&[u8]>> {
-            let (offset, n) = place(tag)?;
-            let mut rest = store.get(offset as usize..).ok_or_else(bad)?;
-            if n as usize > rest.len() {
-                return Err(bad());
-            }
-            let mut all = Vec::with_capacity(n as usize);
-            for _ in 0..n {
-                let end = rest.iter().position(|&b| b == 0).ok_or_else(bad)?;
-                all.push(&rest[..end]);
-                rest = &rest[end + 1..];
+        let bad = || self.damaged();
+        let split = |(bytes, n): &(Vec<u8>, usize)| -> Result<Vec<Range<usize>>> {
+            let mut all = Vec::with_capacity(*n);
+            let mut at = 0;
+            for _ in 0..*n {
+                let end = bytes[at..].iter().position(|&b| b == 0).ok_or_else(bad)?;
+                all.push(at..at + end);
+                at += end + 1;
             }
             Ok(all)
         };
-        let names = texts(tag::BASE_NAMES)?;
+        let base_names = self.texts(input, tag::BASE_NAMES, limits)?;
+        let names = split(&base_names)?;
         let count = names.len();
-        if count as u64 > limits.max_members {
-            return Err(limits.over_members());
-        }
-        let dirs = texts(tag::DIR_NAMES)?;
-        let dir_of = numbers(tag::DIR_INDEXES, 4, count)?;
+        let dir_names = self.texts(input, tag::DIR_NAMES, limits)?;
+        let dirs = split(&dir_names)?;
+        let mut numbers = |tag, width| self.numbers(input, tag, width, count);
+        let dir_of = numbers(tag::DIR_INDEXES, 4)?;
         let sizes = match self.values.contains_key(&tag::LONG_FILE_SIZES) {
-            true => numbers(tag::LONG_FILE_SIZES, 8, count)?,
-            false => numbers(tag::FILE_SIZES, 4, count)?,
+            true => numbers(tag::LONG_FILE_SIZES, 8)?,
+            false => numbers(tag::FILE_SIZES, 4)?,
         };
-        let modes = numbers(tag::FILE_MODES, 2, count)?;
-        let times = numbers(tag::FILE_TIMES, 4, count)?;
-        let flags = numbers(tag::FILE_FLAGS, 4, count)?;
-        let devices = numbers(tag::FILE_DEVICES, 4, count)?;
-        let inodes = numbers(tag::FILE_INODES, 4, count)?;
+        let modes = numbers(tag::FILE_MODES, 2)?;
+        // Not every program that makes packages writes these.
+        let mut others = |tag, width| match needed || self.values.contains_key(&tag) {
+            true => numbers(tag, width),
+            false => Ok(vec![0; count]),
+        };
+        let times = others(tag::FILE_TIMES, 4)?;
+        let flags = others(tag::FILE_FLAGS, 4)?;
+        let devices = others(tag::FILE_DEVICES, 4)?;
+        let inodes = others(tag::FILE_INODES, 4)?;
         // Only regular files of the payload are links of each other.
         let inode = |i: usize| {
             let linked = modes[i] & 0o170_000 == 0o100_000 && flags[i] as u32 & GHOST == 0;
@@ -204,12 +294,17 @@ impl Table {
         (0..count)
             .map(|i| {
                 let dir = dirs.get(dir_of[i] as usize).ok_or_else(bad)?;
-                bytes += (dir.len() + names[i].len()) as u64;
-                if bytes > limits.max_name_bytes {
+                let (dir, name) = (&dir_names.0[dir.clone()], &base_names.0[names[i].clone()]);
+                let len = dir.len() + name.len();
+                bytes += len as u64;
+                // Each may be copied for an entry of the payload.
+                if len > longest_name(limits) || bytes > limits.max_name_bytes {
                     return Err(bad());
                 }
-                // Absolute there, relative in the other form.
-                let name = [b".", *dir, names[i]].concat();
+                // Absolute there, relative in the other form. (Those of a source
+                // package are in no folder in both.)
+                let root: &[u8] = if dir.starts_with(b"/") { b"." } else { b"" };
+                let name = [root, dir, name].concat();
                 let links = inode(i).map(|id| (id, last[&id])).filter(|l| l.1.1 > 1);
                 Ok(Listed {
                     name,
@@ -218,6 +313,7 @@ impl Table {
                     mtime: times[i] as i64,
                     inode: links.map(|(id, _)| id),
                     data_elsewhere: links.is_some_and(|(_, (last, _))| last != i),
+                    ghost: flags[i] as u32 & GHOST != 0,
                 })
             })
             .collect()
@@ -300,12 +396,27 @@ impl ArchiveFormat for RpmFormat {
                 _ => corrupt(base, "its files are missing or damaged"),
             });
         }
-        // Every package with a stripped payload has these.
-        let listed = match header.values.contains_key(&tag::LONG_FILE_SIZES) {
-            true => header.files(input, out.limits())?,
+        // Every package with a stripped payload has the first; those of
+        // before 2000, and those without files, have neither.
+        let needed = header.values.contains_key(&tag::LONG_FILE_SIZES);
+        let listed = match needed || header.values.contains_key(&tag::BASE_NAMES) {
+            true => header.files(input, out.limits(), needed)?,
             false => Vec::new(),
         };
-        let mut r = Windowed::new(&mut *input, window).map_err(BlockingSource::io_error)?;
+        let digest = header.text(input, tag::PAYLOAD_DIGEST)?;
+        let digest = match header.values.contains_key(&tag::PAYLOAD_DIGEST_KIND) {
+            true => {
+                let kind = header.numbers(input, tag::PAYLOAD_DIGEST_KIND, 4, 1)?;
+                digest.filter(|_| kind == [SHA_256])
+            }
+            false => digest,
+        };
+        let mut r = Hashed {
+            inner: Windowed::new(&mut *input, window).map_err(BlockingSource::io_error)?,
+            pos: 0,
+            done: 0,
+            hash: Sha256::new(),
+        };
         let shared = Arc::new(SeekShared::within(window));
         self.tar
             .index_with(src, &mut r, window.len, &shared, &mut |input, plain| {
@@ -321,7 +432,18 @@ impl ArchiveFormat for RpmFormat {
                 };
                 walk.run()?;
                 Ok(walk.pos)
-            })
+            })?;
+        // What the pass over an uncompressed payload skipped is read for
+        // this, too: no more than unpacking a compressed one takes.
+        if let Some(digest) = digest
+            && !r
+                .finish(&src.options.cancel)?
+                .as_bytes()
+                .eq_ignore_ascii_case(&digest)
+        {
+            return Err(corrupt(base, "its files are damaged (wrong checksum)"));
+        }
+        Ok(())
     }
 
     fn locator_bytes(&self, index: &ArchiveIndex<TarData>) -> u64 {

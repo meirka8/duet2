@@ -21,8 +21,8 @@
 //! - **loops**: a directory is read once. A second entry for it (its
 //!   parent, itself, one of a million aliases) is left out;
 //! - **sizes**: a directory or file that reaches past the image's end fails
-//!   the open. All directories together are read up to
-//!   an allowance per entry (`ALLOWED`), so overlapping ones do not add up;
+//!   the open. Directories are read up to an allowance that grows with
+//!   their entries (`ALLOWED`), so overlapping ones do not add up;
 //! - **bombs**: many files may share the same bytes (that is how hard links
 //!   are stored); what they add up to is the index's to limit;
 //! - **names** with a slash, or `..` from Rock Ridge, are left out: each

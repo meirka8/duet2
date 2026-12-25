@@ -49,6 +49,7 @@ impl ReadOnlyBackend for CabBackend {
         let folder = Fo {
             method: self.0,
             files: files.collect(),
+            lzx: None,
         };
         let mem = match self.1 {
             true => {
@@ -209,24 +210,186 @@ async fn other_programs_agree() {
         }
         let m = members();
         for method in METHODS {
-            let dir = tempfile::tempdir().unwrap();
-            let file = dir.path().join("t.cab");
-            let to = dir.path().join("out");
-            std::fs::create_dir(&to).unwrap();
-            std::fs::write(&file, cab(&[Fo::new(method, &borrowed(&m))], reserved)).unwrap();
-            let mut run = Command::new(program);
-            match reserved {
-                true => run.arg("-xf").arg(&file).arg("-C").arg(&to),
-                false => run.arg("-q").arg("-d").args([&to, &file]),
-            };
-            let out = run.output().unwrap();
-            assert!(out.status.success(), "{program} {method:?}: {out:?}");
+            let bytes = cab(&[Fo::new(method, &borrowed(&m))], reserved);
+            let to = unpack_with(program, &bytes);
             for (name, data) in &m {
-                let got = std::fs::read(to.join(name.replace('\\', "/")));
+                let got = std::fs::read(to.path().join(name.replace('\\', "/")));
                 assert!(&got.unwrap() == data, "{program} {method:?}: {name}");
             }
         }
+        let mut cases = calls_to_the_start().map(|d| (d, Lz::new(15))).to_vec();
+        cases.push((text(90_000), odd_at_the_border(false)));
+        for (n, (data, how)) in cases.iter().enumerate() {
+            let to = unpack_with(program, &lzx_cab(data, how));
+            assert!(
+                &std::fs::read(to.path().join("f")).unwrap() == data,
+                "{program} {n}"
+            );
+        }
     }
+}
+
+/// A generator of numbers that are the same every time.
+fn numbers(mut x: u64) -> impl FnMut(u64) -> u64 {
+    move |below| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 11) % below
+    }
+}
+
+/// Bytes full of x86 calls, with targets around everything a target is
+/// compared with.
+fn soup(len: usize, size: i32, next: &mut impl FnMut(u64) -> u64) -> Vec<u8> {
+    let mut data = Vec::with_capacity(len + 5);
+    while data.len() < len {
+        match next(4) {
+            0 => data.extend((0..next(9)).map(|_| 0x20)),
+            1 => data.push(next(256) as u8),
+            _ => {
+                let at = data.len() as i32;
+                let near = [0, size, -size, -at, size - at, i32::MIN, i32::MAX];
+                let target = match next(4) {
+                    0 => 0,
+                    1 => next(1 << 32) as i32,
+                    _ => near[next(7) as usize].wrapping_add(next(5) as i32 - 2),
+                };
+                data.push(0xe8);
+                data.extend(target.to_le_bytes());
+            }
+        }
+    }
+    data.truncate(len);
+    data
+}
+
+/// LZX blocks of all sizes and kinds, ending with chunks and not.
+fn layout(next: &mut impl FnMut(u64) -> u64, size: i32) -> Lz {
+    let mut blocks = Vec::new();
+    let mut at = 0;
+    while at < 3 * BLOCK {
+        let left = BLOCK - at % BLOCK;
+        let size = match next(3) {
+            0 => left,
+            1 => 1 + next(50_000) as usize,
+            _ => 1 + next(300) as usize,
+        };
+        at += size;
+        blocks.push((size, 1 + next(3) as u32));
+    }
+    Lz {
+        window: 15 + next(7) as u16,
+        calls: (next(8) > 0).then_some(size),
+        translate: false,
+        blocks,
+        late_padding: false,
+    }
+}
+
+/// Calls to where the program starts, and just before, from its first bytes
+/// and from byte 5000.
+fn calls_to_the_start() -> [Vec<u8>; 2] {
+    [(0, 0), (5000, -5000)].map(|(at, target): (usize, i32)| {
+        let mut data = text(70_000);
+        data[at] = 0xe8;
+        data[at + 1..at + 5].copy_from_slice(&target.to_le_bytes());
+        data
+    })
+}
+
+/// An uncompressed block of odd size that ends with the first chunk.
+fn odd_at_the_border(late_padding: bool) -> Lz {
+    Lz {
+        blocks: vec![(12_001, 1), (BLOCK - 12_001, 3), (20_001, 3), (20_000, 2)],
+        late_padding,
+        ..Lz::new(15)
+    }
+}
+
+/// What LZX decoders get wrong: it comes out as it went in.
+#[tokio::test]
+async fn lzx_in_every_layout() {
+    for data in calls_to_the_start() {
+        assert!(read(&lzx_cab(&data, &Lz::new(15)), "f").await == Ok(data));
+    }
+    let data = text(90_000);
+    for late in [false, true] {
+        let got = read(&lzx_cab(&data, &odd_at_the_border(late)), "f").await;
+        assert!(got.as_ref() == Ok(&data), "{late}: {:?}", got.err());
+    }
+    let mut next = numbers(7);
+    for n in 0..40 {
+        let size = [1, 30_000, 70_000, 12_000_000][n % 4];
+        let len = 60_000 + next(40_000) as usize;
+        let data = soup(len, size, &mut next);
+        let mut how = layout(&mut next, size);
+        (how.translate, how.late_padding) = (true, n % 2 == 1);
+        let got = read(&lzx_cab(&data, &how), "f").await;
+        assert!(got.as_ref() == Ok(&data), "{n} {how:?}: {:?}", got.err());
+    }
+}
+
+/// Bytes taken for translated calls come out as from other decoders.
+#[tokio::test]
+async fn other_programs_translate_calls_alike() {
+    let mut next = numbers(11);
+    let mut folders = Vec::new();
+    for n in 0..70 {
+        let size = [1, 30_000, 70_000, 12_000_000, i32::MAX, -5, 0][n % 7];
+        // The last chunk may be too short for a call.
+        let len = [BLOCK + 8, 2 * BLOCK + 11, 90_000][n % 3] + next(8) as usize;
+        let data = soup(len, size, &mut next);
+        let how = layout(&mut next, size);
+        folders.push(Fo {
+            lzx: Some(how.clone()),
+            ..Fo::new(Method::Lzx(how.window), &[(&format!("f{n}"), &data)])
+        });
+    }
+    let bytes = cab(&folders, false);
+    let mut ours = Vec::new();
+    for n in 0..folders.len() {
+        ours.push(read(&bytes, &format!("f{n}")).await.unwrap());
+    }
+    let changed = ours
+        .iter()
+        .zip(&folders)
+        .filter(|(o, f)| **o != f.files[0].1);
+    assert!(changed.count() > 40);
+    for program in ["cabextract", "bsdtar"] {
+        if !have_tool(program) {
+            continue;
+        }
+        // bsdtar refuses sizes that are not a program's.
+        let real = |how: &Lz| how.calls.is_none_or(|n| (0..i32::MAX).contains(&n));
+        let mut folders = folders.clone();
+        folders.retain(|f| program == "cabextract" || f.lzx.as_ref().is_some_and(real));
+        let theirs = unpack_with(program, &cab(&folders, false));
+        for f in &folders {
+            let n: usize = std::str::from_utf8(&f.files[0].0[1..])
+                .unwrap()
+                .parse()
+                .unwrap();
+            let ours = &ours[n];
+            let theirs = std::fs::read(theirs.path().join(format!("f{n}"))).unwrap();
+            assert!(theirs == *ours, "{program} f{n}");
+        }
+    }
+}
+
+/// Unpacks a cabinet with another program.
+fn unpack_with(program: &str, bytes: &[u8]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), bytes).unwrap();
+    let mut run = Command::new(program);
+    match program {
+        "cabextract" => run.arg("-q").arg("-d").args([dir.path(), file.path()]),
+        _ => run.arg("-xf").arg(file.path()).arg("-C").arg(dir.path()),
+    };
+    let out = run.output().unwrap();
+    assert!(out.status.success(), "{program}: {out:?}");
+    dir
 }
 
 /// Read in order, a folder is unpacked once; the folders do not mix.
@@ -234,6 +397,7 @@ async fn other_programs_agree() {
 async fn a_folder_is_unpacked_once() {
     let folder = |method, seed: u64| Fo {
         method,
+        lzx: None,
         files: (0..50)
             .map(|n| {
                 let name = format!("{seed}\\f{n}").into_bytes();
@@ -391,6 +555,15 @@ async fn hostile_names_are_left_out() {
     assert_eq!(i.rejected_total(), 6);
 }
 
+/// Names without UTF-8 are in the code page of Windows.
+#[tokio::test]
+async fn names_of_windows() {
+    let mut folder = Fo::new(Method::Stored, &[("", b"x")]);
+    folder.files[0].0 = b"\x80 M\xfcller\\a".to_vec();
+    let bytes = cab(&[folder], false);
+    assert_eq!(read(&bytes, "\u{20ac} M\u{fc}ller/a").await.unwrap(), b"x");
+}
+
 #[tokio::test]
 async fn tables_that_lie_are_refused() {
     let good = cab(&[Fo::new(Method::Stored, &[("f", b"12345")])], false);
@@ -484,7 +657,7 @@ async fn any_bit_of_a_block_changed() {
                 bad[i] ^= 1 << bit;
                 match read(&bad, "f").await {
                     Ok(got) => assert_eq!(got.len(), data.len()),
-                    Err(e) => assert!(!e.contains("makes no sense"), "{e}"),
+                    Err(e) => assert!(!e.contains("panic"), "{e}"),
                 }
             }
         }
@@ -509,7 +682,7 @@ async fn damaged_blocks_of_every_kind() {
             Ok(got) => assert_eq!(got.len(), data.len()),
             Err(e) => {
                 errors += 1;
-                assert!(!e.contains("makes no sense"), "{e}");
+                assert!(!e.contains("panic"), "{e}");
             }
         }
     }
@@ -517,11 +690,9 @@ async fn damaged_blocks_of_every_kind() {
 }
 
 /// An uncompressed block sets the distances the next ones may repeat: here
-/// farther than there is anything. What comes out is as wrong as with any
-/// other damage a block has no checksum against, but the decoder must not
-/// panic on it (nor on the changed bits above).
+/// to none, and farther than there is anything.
 #[tokio::test]
-async fn distances_past_the_window_do_not_panic() {
+async fn distances_to_nothing_are_errors() {
     let data = text(70_000);
     let mut bad = cab(&[Fo::new(Method::Lzx(15), &[("f", &data)])], false);
     let mut at = data_start(&bad);
@@ -531,12 +702,58 @@ async fn distances_past_the_window_do_not_panic() {
     }
     let distances = |b: &[u8]| (0..12).all(|i| (b[i] == 0) == (i % 4 != 0));
     let at = bad.windows(12).rposition(distances).unwrap();
-    for value in [0, 0x7f, 0xff] {
+    for value in [0, 0x01, 0x7f, 0xff] {
         bad[at..at + 12].fill(value);
-        let got = read(&bad, "f").await.unwrap();
-        assert_eq!(got.len(), data.len());
-        assert!(got != data);
+        let e = read(&bad, "f").await.unwrap_err();
+        assert!(e.contains("match offset"), "{e}");
     }
+    // After the start, but past the window.
+    bad[at..at + 12].copy_from_slice(&[40_000u32.to_le_bytes(); 3].concat());
+    let e = read(&bad, "f").await.unwrap_err();
+    assert!(e.contains("match offset 40000"), "{e}");
+    // In a window of 128 KiB, but before the start: the second block repeats
+    // the distance the first one gives, 70 000.
+    let how = Lz {
+        blocks: vec![(20_000, 3), (20_000, 1)],
+        ..Lz::new(17)
+    };
+    let mut bad = lzx_cab(&[b'a'; 50_000], &how);
+    let at = data_start(&bad);
+    bad[at..at + 4].fill(0);
+    // After the header of the chunk, 33 bits of the stream's and 27 of the
+    // block's.
+    bad[at + 16..at + 28].copy_from_slice(&[70_000u32.to_le_bytes(); 3].concat());
+    let e = read(&bad, "f").await.unwrap_err();
+    assert!(e.contains("match offset"), "{e}");
+}
+
+/// The last match of a folder whose size is one less than it needs; and a
+/// chunk that lacks its last words.
+#[tokio::test]
+async fn matches_and_chunks_that_do_not_fit() {
+    let data = vec![b'a'; 1000];
+    let how = Lz {
+        blocks: vec![(1000, 1)],
+        ..Lz::new(15)
+    };
+    let mut bad = lzx_cab(&data, &how);
+    let at = data_start(&bad);
+    bad[at..at + 4].fill(0);
+    bad[at + 6..at + 8].copy_from_slice(&999u16.to_le_bytes());
+    let size = bad.windows(4).position(|w| w == 1000u32.to_le_bytes());
+    bad[size.unwrap()..][..4].copy_from_slice(&999u32.to_le_bytes());
+    let e = read(&bad, "f").await.unwrap_err();
+    assert!(e.contains("corrupt cabinet"), "{e}");
+
+    let mut bad = lzx_cab(&data, &how);
+    bad[at..at + 4].fill(0);
+    let packed = u16::from_le_bytes([bad[at + 4], bad[at + 5]]) - 2;
+    bad[at + 4..at + 6].copy_from_slice(&packed.to_le_bytes());
+    bad.truncate(bad.len() - 2);
+    let len = bad.len() as u32;
+    bad[8..12].copy_from_slice(&len.to_le_bytes());
+    let e = read(&bad, "f").await.unwrap_err();
+    assert!(e.contains("end of chunk"), "{e}");
 }
 
 #[tokio::test]
@@ -571,7 +788,7 @@ async fn overlapping_files_count_in_full() {
 /// table alone.
 #[tokio::test]
 async fn the_largest_table_is_listed() {
-    let one = |i: u32| Fo::new(Method::Lzx(21), &[(&format!("f{i:05}"), b"x")]);
+    let one = |i: u32| Fo::new(Method::Stored, &[(&format!("f{i:05}"), b"x")]);
     let folders: Vec<Fo> = (0..65_535).map(one).collect();
     let mut bytes = cab(&folders, false);
     let first = data_start(&bytes) as u32;

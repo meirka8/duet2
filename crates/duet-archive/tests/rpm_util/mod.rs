@@ -4,6 +4,8 @@
 
 #![allow(dead_code)]
 
+use sha2::Digest;
+
 use crate::tar_util::{Comp, compress};
 
 /// A file of a package.
@@ -141,14 +143,26 @@ pub fn table(values: &[V]) -> Vec<u8> {
     out
 }
 
-/// What the header says of `files` (`./dir/name`), as rpm does.
+/// Whether the package's header has the value `tag`.
+pub fn has_tag(rpm: &[u8], tag: u32) -> bool {
+    let be32 = |at: usize| u32::from_be_bytes(rpm[at..at + 4].try_into().unwrap()) as usize;
+    let end = |at: usize| at + 16 + 16 * be32(at + 8) + be32(at + 12);
+    let header = end(96).next_multiple_of(8);
+    (0..be32(header + 8)).any(|i| be32(header + 16 + 16 * i) == tag as usize)
+}
+
+/// What the header says of `files`, as rpm does: `./dir/name`, or `name` in
+/// a source package.
 pub fn file_tags(files: &[F]) -> Vec<V> {
     let mut dirs: Vec<&str> = Vec::new();
     let mut dir_of = Vec::new();
     let mut names = Vec::new();
     for f in files {
-        let p = f.name.strip_prefix('.').unwrap();
-        let (dir, name) = p.split_at(p.rfind('/').unwrap() + 1);
+        let p = match f.name.strip_prefix("./") {
+            Some(_) => &f.name[1..],
+            None => &f.name,
+        };
+        let (dir, name) = p.split_at(p.rfind('/').map_or(0, |i| i + 1));
         let at = dirs.iter().position(|d| *d == dir).unwrap_or_else(|| {
             dirs.push(dir);
             dirs.len() - 1
@@ -195,13 +209,44 @@ pub fn package(values: &[V], payload: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn rpm(files: &[F], comp: Comp) -> Vec<u8> {
-    let values = [text(1000, "demo"), text(1124, "cpio"), text(1125, "x")];
-    package(&values, &compress(comp, &cpio(files)))
+/// The payload's SHA-256, as rpm 4.14 and later have it.
+pub fn digest_tags(payload: &[u8]) -> Vec<V> {
+    let hash = sha2::Sha256::digest(payload);
+    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    vec![texts(5092, &[&hex]), ints(5093, [8])]
 }
 
-/// As rpm writes it for a package with a file over 4 GiB.
+/// What the header says of `files` in format 4.
+pub fn old_file_tags(files: &[F]) -> Vec<V> {
+    let mut tags = file_tags(files);
+    let sizes = std::mem::take(&mut tags[0].3);
+    let sizes = sizes
+        .chunks(8)
+        .map(|b| u32::from_be_bytes(b[4..].try_into().unwrap()));
+    tags[0] = ints(1028, sizes.collect::<Vec<_>>());
+    tags
+}
+
+/// A package of format 4.
+pub fn rpm(files: &[F], comp: Comp) -> Vec<u8> {
+    let values = [text(1000, "demo"), text(1124, "cpio"), text(1125, "x")];
+    let payload = compress(comp, &cpio(files));
+    let values = [values.to_vec(), old_file_tags(files), digest_tags(&payload)];
+    package(&values.concat(), &payload)
+}
+
+/// An old one, without a digest and a list of files Duet knows.
+pub fn rpm_unlisted(files: &[F], comp: Comp) -> Vec<u8> {
+    package(&[text(1124, "cpio")], &compress(comp, &cpio(files)))
+}
+
+/// Of format 6, and as rpm writes it for a package with a file over 4 GiB.
 pub fn rpm_stripped(files: &[F], comp: Comp) -> Vec<u8> {
-    let values = [vec![text(1124, "cpio")], file_tags(files)].concat();
-    package(&values, &compress(comp, &stripped(files)))
+    let payload = compress(comp, &stripped(files));
+    let values = [
+        vec![text(1124, "cpio")],
+        file_tags(files),
+        digest_tags(&payload),
+    ];
+    package(&values.concat(), &payload)
 }

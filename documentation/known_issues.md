@@ -2221,8 +2221,9 @@ listings add at planning; forward `confined` through the test wrappers.
   `data.tar`.
 - **Links in `data/` lead where they would on an installed system:** `/` and
   any `..` too many end at `data/`, so none leads into `control/`.
-- **An `.rpm` compressed with lzma** (some distributions did this around 2009, before xz) and
-  delta packages (`.drpm`) do not open. The message says which it is.
+- **An `.rpm` compressed with lzma** (some distributions did this around
+  2009, before xz) and delta packages (`.drpm`) do not open. The message
+  says which it is.
 - **An `.rpm` shows the files it installs,** not its scripts and other
   metadata. Files it only names (`%ghost`) are not shown.
 - **Files in a cabinet that are compressed with Quantum** are listed but do
@@ -2230,8 +2231,19 @@ listings add at planning; forward `confined` through the test wrappers.
   messages say so. No Rust crate reads Quantum.
 - **Reading one file near the end of a large cabinet folder** unpacks what
   is before it: the format has no place to start in the middle.
+- **Names in a cabinet that are not UTF-8** are taken for Windows-1252,
+  the code page of Western European Windows. The cabinet does not say which
+  it was: names from, say, a Russian or Japanese one look wrong.
 - **Damage in a cabinet whose blocks have no checksums** may show as wrong
   contents instead of an error. Cabinets normally have them.
+- **Damage in a cabinet's table of files** may show as wrong names or
+  contents instead of an error: the format has no checksum for it.
+- **Damage in an old RPM package** (from before rpm 4.14, 2017) may show as
+  wrong contents instead of an error: there is no digest of the files in
+  its header. With one, it is checked when the package is opened, for which
+  the whole package is read, also if it is not compressed.
+  Damage in the header itself (names, sizes) is only noticed where it
+  contradicts the files: its signature is not checked.
 - **Discs with only a UDF file system do not open** (most DVD and Blu-ray
   images, Windows installation images). The message says so. Where a disc
   has both file systems, the ISO 9660 one is shown, even if it holds fewer

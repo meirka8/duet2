@@ -179,6 +179,19 @@ async fn hard_links_all_have_the_data() {
     }
 }
 
+/// A source package has its files in no folder, in both forms.
+#[tokio::test]
+async fn names_of_a_source_package() {
+    let files = [F::file("demo.spec", b"spec"), F::file("a.patch", b"patch")];
+    let forms = [rpm(&files, Comp::Gz), rpm_stripped(&files, Comp::Gz)];
+    assert_eq!(forms.each_ref().map(|f| has_tag(f, 5008)), [false, true]);
+    for bytes in forms {
+        assert_eq!(names(&*parse(&bytes).await), ["a.patch", "demo.spec"]);
+        let (k, root) = open(&bytes).await;
+        assert_eq!(read(&k, &below(&root, "demo.spec")).await, b"spec");
+    }
+}
+
 #[test]
 fn detection() {
     let f = Formats::builtin();
@@ -197,7 +210,7 @@ async fn packages_made_by_rpmbuild() {
     std::fs::write(dir.path().join("data"), &data).unwrap();
     std::fs::write(
         &spec,
-        "Name: demo\nVersion: 1\nRelease: 1\nSummary: a test\nLicense: MIT\nBuildArch: noarch\n\
+        "Name: demo\nVersion: 1\nSource0: data\nRelease: 1\nSummary: a test\nLicense: MIT\nBuildArch: noarch\n\
          %description\na test\n%install\nmkdir -p %{buildroot}/usr/share/demo\n\
          cp %{_sourcedir}/data '%{buildroot}/usr/share/demo/big file'\n\
          ln '%{buildroot}/usr/share/demo/big file' %{buildroot}/usr/share/demo/again\n\
@@ -210,19 +223,34 @@ async fn packages_made_by_rpmbuild() {
     // payload.
     for format in ["4", "6"] {
         for payload in ["w6.gzdio", "w1.bzdio", "w1.xzdio", "w3.zstdio", "w.ufdio"] {
-            let out = Command::new("rpmbuild")
-                .args(["-bb", "--define", &format!("_binary_payload {payload}")])
-                .args(["--define", &format!("_rpmformat {format}")])
-                .args(["--define", &format!("_topdir {d}")])
-                .args(["--define", &format!("_sourcedir {d}")])
-                .args(["--define", &format!("_rpmdir {d}")])
-                .args(["--define", &format!("_dbpath {d}/db")])
-                .arg(&spec)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{payload}: {out:?}");
-            let made = dir.path().join("noarch/demo-1-1.noarch.rpm");
-            let bytes = std::fs::read(&made).unwrap();
+            let make = |what: &str, made: &str| {
+                let out = Command::new("rpmbuild")
+                    .args([what, "--define", &format!("_binary_payload {payload}")])
+                    .args(["--define", &format!("_source_payload {payload}")])
+                    .args(["--define", &format!("_rpmformat {format}")])
+                    .args(["--define", &format!("_topdir {d}")])
+                    .args(["--define", &format!("_sourcedir {d}")])
+                    .args(["--define", &format!("_rpmdir {d}")])
+                    .args(["--define", &format!("_srcrpmdir {d}")])
+                    .args(["--define", &format!("_dbpath {d}/db")])
+                    .arg(&spec)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{payload}: {out:?}");
+                let bytes = std::fs::read(dir.path().join(made)).unwrap();
+                // The sizes format 6 has; what was asked for may be ignored.
+                let six = has_tag(&bytes, 5008);
+                assert!(!six || format == "6");
+                if format == "6" && !six {
+                    eprintln!("NOT COVERED: this rpmbuild has no format 6 ({what})");
+                }
+                bytes
+            };
+            let source = make("-bs", "demo-1-1.src.rpm");
+            assert_eq!(names(&*parse(&source).await), ["data", "demo.spec"]);
+            let (k, root) = open(&source).await;
+            assert!(read(&k, &below(&root, "data")).await == data, "{payload}");
+            let bytes = make("-bb", "noarch/demo-1-1.noarch.rpm");
             let i = parse(&bytes).await;
             assert_eq!(i.rejected_total(), 0);
             assert_eq!(names(&i), ["usr"]);
@@ -406,6 +434,9 @@ async fn a_stripped_payload_is_held_against_the_header() {
     let mut wrong = payload.clone();
     wrong[13] = b'2';
     fatal(&package(&file_tags(&files), &wrong), "does not list").await;
+    let again = [&payload[..20], &payload[..]].concat();
+    let i = parse(&package(&file_tags(&files), &again)).await;
+    assert_eq!(i.rejected_total(), 1);
     let damaged = "list of files is damaged";
     for tag in 0..file_tags(&files).len() {
         // Without it (but for the sizes, whose absence is the case above),
@@ -421,15 +452,143 @@ async fn a_stripped_payload_is_held_against_the_header() {
             if (bad[tag].0, count) == (1118, 1) {
                 continue; // One folder is all there is.
             }
-            fatal(&package(&bad, &payload), damaged).await;
+            let needle = match count {
+                u32::MAX if matches!(bad[tag].0, 1117 | 1118) => "entries",
+                _ => damaged,
+            };
+            fatal(&package(&bad, &payload), needle).await;
         }
     }
+    // The times go on where the header ends.
+    let mut past = file_tags(&files);
+    past.retain(|t| t.0 != 1034);
+    past.push((1034, 4, 2, vec![0; 4]));
+    fatal(&package(&past, &payload), damaged).await;
     let mut outside = file_tags(&files);
     outside[6] = ints(1116, [0, 9]);
     fatal(&package(&outside, &payload), damaged).await;
     let evil = [F::file("./../a", b""), F::file("./b/../../c", b"")];
     let i = parse(&rpm_stripped(&evil, Comp::Plain)).await;
     assert_eq!((names(&i).len(), i.rejected_total()), (0, 2));
+}
+
+/// One bit of the payload, compressed or not, in both forms.
+#[tokio::test]
+async fn damage_in_the_payload_is_noticed() {
+    let files: Vec<F> = (0..40)
+        .map(|i| F::file(&format!("./f{i}"), pattern(3000, i)))
+        .collect();
+    let len = |b: &[u8]| {
+        let be32 = |at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+        let end = |at: usize| at + 16 + 16 * be32(at + 8) + be32(at + 12);
+        b.len() - end(end(96).next_multiple_of(8))
+    };
+    for comp in [Comp::Zst, Comp::Plain, Comp::Gz] {
+        for good in [rpm(&files, comp), rpm_stripped(&files, comp)] {
+            parse(&good).await;
+            let payload = len(&good);
+            for n in 0..60 {
+                let mut bad = good.clone();
+                let at = bad.len() - 1 - n * (payload - 1) / 59;
+                bad[at] ^= 1 << (n % 8);
+                fatal(&bad, "").await;
+            }
+            // Past the end of the cpio stream, too.
+            fatal(&[&good[..], b"x"].concat(), "").await;
+        }
+    }
+    // In the contents of a file nothing else notices it.
+    let mut bad = rpm(&files, Comp::Plain);
+    let at = bad.len() - 1000;
+    bad[at] ^= 1;
+    fatal(&bad, "wrong checksum").await;
+
+    // A digest of another kind is not taken for this one; upper case is one.
+    let payload = cpio(&files);
+    let mut tags = digest_tags(&payload);
+    tags[0].3.make_ascii_uppercase();
+    parse(&package(&tags, &payload)).await;
+    tags[0] = text(5092, "00");
+    fatal(&package(&tags, &payload), "wrong checksum").await;
+    fatal(&package(&tags[..1], &payload), "wrong checksum").await;
+    tags[1] = ints(5093, [10]);
+    parse(&package(&tags, &payload)).await;
+}
+
+/// What the header lists and the payload lacks: a file, and the one name of
+/// a file that has the data.
+#[tokio::test]
+async fn files_that_are_missing_are_noticed() {
+    let files = [
+        F::hard("./usr/a", 7, b""),
+        F::file("./usr/other", b"other"),
+        F::hard("./usr/b", 7, b"twelve bytes"),
+    ];
+    let both = |payload: &[F]| {
+        let old = package(&old_file_tags(&files), &cpio(payload));
+        // The numbers of a stripped stream stay right without the last ones.
+        [old, package(&file_tags(&files), &stripped(payload))]
+    };
+    for good in both(&files) {
+        assert_eq!(parse(&good).await.rejected_total(), 0);
+    }
+    for bad in both(&files[..2]) {
+        fatal(&bad, "/usr/b\u{201d} is missing").await;
+    }
+    fatal(&both(&files[1..])[0], "/usr/a\u{201d} is missing").await;
+    // All names are there, none has the data.
+    let empty = files.clone().map(|f| F {
+        data: Vec::new(),
+        ..f
+    });
+    fatal(&both(&empty)[0], "is missing").await;
+
+    // One that is not to be there (a "ghost"), in both forms.
+    let mut tags = [old_file_tags(&files), file_tags(&files)];
+    let payloads = [cpio(&files[..2]), stripped(&files[..2])];
+    for (tags, payload) in tags.iter_mut().zip(payloads) {
+        tags[3] = ints(1037, [0, 0, 1 << 6]);
+        if tags[0].0 == 1028 {
+            tags[0] = ints(1028, [0, 5, 0]);
+        } else {
+            // The one that is left has the data.
+            continue;
+        }
+        parse(&package(tags, &payload)).await;
+    }
+
+    // Names as other programs write them, and without what rpm has.
+    let mut plain = files.clone();
+    plain[1].name = "/usr/other".to_owned();
+    plain[2].name = "usr/b".to_owned();
+    let mut tags = old_file_tags(&files);
+    tags.retain(|t| ![1034, 1037, 1095, 1096].contains(&t.0));
+    parse(&package(&tags, &cpio(&plain))).await;
+}
+
+/// Lists of names that would take a lot of memory or time.
+#[tokio::test]
+async fn huge_lists_of_names_are_refused_early() {
+    let files = [F::file("./a", b"")];
+    for tag in [1117, 1118] {
+        // Ten million empty names in ten megabytes.
+        let mut tags = old_file_tags(&files);
+        let at = tags.iter().position(|t| t.0 == tag).unwrap();
+        tags[at] = (tag, 8, 10_000_000, vec![0; 10_000_000]);
+        fatal(&package(&tags, &cpio(&files)), "entries").await;
+        // A name of twenty megabytes, and then two thousand times.
+        let mut tags = file_tags(&vec![files[0].clone(); 2000]);
+        let long = "n".repeat(20 << 20);
+        if tag == 1117 {
+            tags[at] = texts(tag, &[vec![&long[..]], vec!["a"; 1999]].concat());
+        } else {
+            tags[at] = texts(tag, &[&long]);
+        }
+        let payload = stripped(&vec![files[0].clone(); 2000]);
+        let start = std::time::Instant::now();
+        fatal(&package(&tags, &payload), "list of files is damaged").await;
+        assert!(start.elapsed().as_secs() < 5);
+    }
 }
 
 #[tokio::test]
@@ -445,7 +604,7 @@ async fn bombs_and_floods_are_refused() {
     };
     // Also when they are links that wait for a file.
     for f in [F::file("./f", b""), F::hard("./f", 3, b"")] {
-        let flood = rpm(&vec![f; 60], Comp::Gz);
+        let flood = rpm_unlisted(&vec![f; 60], Comp::Gz);
         let e = parse_with(&flood, limits).await.unwrap_err();
         assert!(e.message().contains("50"), "{e}");
     }
@@ -461,7 +620,7 @@ async fn bombs_and_floods_are_refused() {
         ..ArchiveLimits::DEFAULT
     };
     let long = F::hard(&"n".repeat(200), 3, b"");
-    let e = parse_with(&rpm(&vec![long; 6], Comp::Gz), limits).await;
+    let e = parse_with(&rpm_unlisted(&vec![long; 6], Comp::Gz), limits).await;
     let e = e.unwrap_err();
     assert!(e.message().contains("links without a file"), "{e}");
 }

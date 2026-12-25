@@ -86,7 +86,7 @@ mod format {
     use super::*;
     use crate::format::{ArchiveFormat, ParseMode, Probe};
     use crate::index::{ArchiveIndex, FileMember, IndexBuilder, MemberMeta, RawKind, RawMember};
-    use crate::member::NameOptions;
+    use crate::member::{NameEncoding, NameOptions};
     use crate::raw::{fatal, le16, le32};
     use crate::registry::has_extension;
     use crate::tar::{Codec, SeekShared, TarData, TarFormat, TarState, Window};
@@ -234,9 +234,10 @@ mod format {
 
         fn name_options(&self) -> NameOptions {
             // A flag says whether a name is UTF-8; it is not always right.
+            // The others are in the code page of the Windows they come from.
             NameOptions {
+                encoding: NameEncoding::Utf8OrWindows1252,
                 backslash_is_separator: true,
-                ..NameOptions::UNIX
             }
         }
 
@@ -343,7 +344,7 @@ mod unpack {
     }
 
     /// Runs the LZX decoder, which is made for data that is what it should
-    /// be. None is known that makes it panic (see `Cargo.toml`), so one that
+    /// be. None is known that makes it panic, so one that
     /// does is a mistake worth the crash file Duet writes of it, but not
     /// worth more than this file. The decoder is not used again after it.
     fn guarded(f: impl FnOnce() -> Result<(), lzxd::DecompressError>) -> Result<(), String> {
