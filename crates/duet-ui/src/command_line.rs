@@ -29,16 +29,20 @@
 //! - **How text gets into the field**, and why it stays one line, for the
 //!   folder it was meant for. The field takes no line break, whoever brings
 //!   it ([`has_line_break`]), so nothing drops one and joins two lines.
-//!   - Typing and input methods: only into the
-//!     line being typed; text with a line break is not taken at all.
+//!   - Typing and input methods: only into the line being typed; text with
+//!     a line break is not taken at all.
 //!   - Paste (key and menu): [`pasted_line`]; several lines are refused.
 //!     There is no middle-click paste and nothing can be dropped here.
-//!   - Tab: only if the field still holds the line the key was pressed on.
-//!   - Up, Down, Undo, Redo: whole lines, as [`Draft`]s, which know when
+//!   - Tab, Shift+Tab: only if the field still holds the line the key was
+//!     pressed on, and not while a `cd` or lines wait: the names would be
+//!     the old folder's. Further presses change the same line's last word;
+//!     Enter and every edit end that.
+//!   - Up, Down, Alt+F8, Undo, Redo: whole lines, as [`Draft`]s, which know when
 //!     they were begun for a `cd` that failed. Undo is not the widget's,
 //!     which mixes up lines; it ends at the last Enter.
-//!   - Ctrl+Enter, Ctrl+Shift+Enter: one quoted name at the end of the line
-//!     being typed, with a space between; a name with a line break is refused.
+//!   - Ctrl+Enter, Ctrl+Shift+Enter, `cmdline.insert_current_path`: one
+//!     quoted name at the end of the line being typed, with a space between;
+//!     a name with a line break is refused.
 //!   - Nothing else: after an error no line is put back.
 //! - **Shift+Enter** runs the same line in a terminal window instead
 //!   (`duet_meta::TerminalLauncher`, held open until a key, surviving a
@@ -84,7 +88,7 @@ use gpui::{
     WeakEntity, Window, actions, div, px, relative,
 };
 
-use duet_meta::run::{Interrupt, OutputTail, RunControl, RunEvent};
+use duet_meta::run::{Interrupt, OutputTail, RunControl, RunEvent, is_secret_prompt};
 
 use crate::location::{LocalAction, PanelLocation, escape_for_display};
 use crate::path_bar::{HINT_VISIBLE, common_prefix, cycle_index, scroll_hint_window};
@@ -158,35 +162,6 @@ pub(crate) fn ellipsize(text: &str, max: usize) -> String {
         Some((cut, _)) => format!("{}…", &text[..cut]),
         None => text.to_string(),
     }
-}
-
-/// Whether a prompt asks for a secret, so the reply is masked. The
-/// words are `password`, `passphrase`, `PIN` and `token`, whole words,
-/// case-insensitively: the prompt ends with one (ignoring a `:` and
-/// blanks: `Password:`, `API token`), or it ends with `:` and has one
-/// earlier (`[sudo] password for me:`, `Enter passphrase for key 'k':`).
-pub(crate) fn is_secret_prompt(prompt: &str) -> bool {
-    const WORDS: [&str; 4] = ["password", "passphrase", "pin", "token"];
-    let trimmed = prompt.trim_end();
-    let colon = trimmed.ends_with(':');
-    let lower = trimmed.trim_end_matches(':').trim_end().to_lowercase();
-    let words: Vec<&str> = lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    match words.last() {
-        Some(last) if WORDS.contains(last) => true,
-        _ => colon && words.iter().any(|w| WORDS.contains(w)),
-    }
-}
-
-/// The same for a finished output line, where a password typed ahead may
-/// already have come too late: a prompt left behind (`Password:`), or `sudo`
-/// saying that it could not ask for one.
-fn is_missed_secret_prompt(line: &str) -> bool {
-    let line = line.trim();
-    (line.ends_with(':') && is_secret_prompt(line))
-        || (line.starts_with("sudo:") && line.to_lowercase().contains("password"))
 }
 
 /// Whether the command field, which holds one line, must refuse `text`.
@@ -457,14 +432,29 @@ impl History {
         self.entries.get(ix).map(String::as_str)
     }
 
+    /// Reads the file, and makes it private if it is not: a command may hold
+    /// a secret, and earlier versions left it readable to everybody.
     pub(crate) fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
+        use std::io::Read as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let read = || -> std::io::Result<String> {
+            let mut file = std::fs::File::open(path)?;
+            if file.metadata()?.permissions().mode() & 0o077 != 0
+                && let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            {
+                tracing::warn!(target: "duet_ui::command_line", "the command history stays readable to others: {err}");
+            }
+            let mut text = String::new();
+            file.read_to_string(&mut text)?;
+            Ok(text)
+        };
+        read()
             .map(|text| Self::from_lines(&text))
             .unwrap_or_default()
     }
 
     pub(crate) fn save(&self, path: &Path) -> duet_config::Result<()> {
-        duet_config::atomic_write(path, &self.to_text())
+        duet_config::atomic_write_private(path, &self.to_text())
     }
 }
 
@@ -1174,9 +1164,7 @@ impl CommandLineState {
             // Ctrl+Enter inside the field: TC's "insert the name under the
             // cursor" works while typing, not only from the panel.
             InputEvent::PressEnter { secondary: true } => {
-                let _ = self.workspace.update(cx, |ws, cx| {
-                    ws.insert_cursor_name_into_command_line(false, window, cx);
-                });
+                self.insert_cursor_name(false, window, cx);
             }
             InputEvent::Change => {
                 if !self.waiting.is_empty() {
@@ -1201,6 +1189,17 @@ impl CommandLineState {
             }
             _ => {}
         }
+    }
+
+    /// Ctrl+Enter, Ctrl+Shift+Enter in the field. Once this update is over:
+    /// the workspace updates the command line in turn.
+    fn insert_cursor_name(&self, full_path: bool, window: &Window, cx: &mut Context<Self>) {
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = workspace.update(cx, |ws, cx| {
+                ws.insert_cursor_name_into_command_line(full_path, window, cx);
+            });
+        });
     }
 
     /// The active panel's location and cursor entry, from the workspace.
@@ -1315,6 +1314,14 @@ impl CommandLineState {
         let lines: Vec<String> = self.waiting.drain(..).map(|w| w.line).collect();
         self.refresh_waiting(cx);
         self.not_run(lines, cx);
+    }
+
+    /// [`Self::forget_waiting`] if the running command has asked for a
+    /// secret, whether or not its prompt was ever shown.
+    fn forget_if_asked(&mut self, cx: &mut Context<Self>) {
+        if self.control.is_some() && self.tail.as_ref().is_some_and(OutputTail::asked_for_secret) {
+            self.forget_waiting(cx);
+        }
     }
 
     /// The running command asks, or asked, for a secret: a line waiting
@@ -1586,7 +1593,9 @@ impl CommandLineState {
     /// Re-reads the unterminated tail (after a `Partial` or a `Line`).
     fn refresh_partial(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.tail.as_ref().and_then(OutputTail::text);
-        let secret = self.control.is_some() && text.as_deref().is_some_and(is_secret_prompt);
+        let secret = self.control.is_some()
+            && text.is_some()
+            && self.tail.as_ref().is_some_and(OutputTail::at_secret_prompt);
         self.partial = text.map(|t| {
             if t.len() > LINE_CAP {
                 SharedString::from(ellipsize(&t, LINE_CAP))
@@ -1597,18 +1606,14 @@ impl CommandLineState {
         if secret {
             self.mask_answer(window, cx);
         }
-        if self.partial.as_ref().is_some_and(|p| is_secret_prompt(p)) {
-            self.forget_waiting(cx);
-        }
         self.output_scroll.scroll_to_bottom();
     }
 
     fn apply_run_event(&mut self, event: RunEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Before anything else: at the exit the next line would run.
+        self.forget_if_asked(cx);
         match event {
             RunEvent::Line(text) => {
-                if is_missed_secret_prompt(&text) {
-                    self.forget_waiting(cx);
-                }
                 self.push_output_line(text.into());
                 self.refresh_partial(window, cx);
             }
@@ -1735,13 +1740,19 @@ impl CommandLineState {
         // arrives: drop it.
         let value = self.answer_text(cx);
         let text = value.trim_end_matches(['\r', '\n']);
+        let at_secret = self.tail.as_ref().is_some_and(OutputTail::at_secret_prompt);
         let prompt = control.send_line(text);
+        let secret = at_secret || is_secret_prompt(&prompt);
         let masked = self.answer.as_ref().is_some_and(|a| a.masked);
-        let echo = if masked || is_secret_prompt(&prompt) {
+        let echo = if masked || secret {
             format!("{prompt}••••")
         } else {
             format!("{prompt}{text}")
         };
+        // Enter may come before the prompt was heard of; it takes it away.
+        if secret {
+            self.forget_waiting(cx);
+        }
         self.partial = None;
         self.push_output_line(echo.into());
         self.output_visible = true;
@@ -1768,6 +1779,7 @@ impl CommandLineState {
     /// are given up in any case, also when it has just ended by itself: the
     /// key was meant for what the user saw running.
     pub(crate) fn interrupt(&mut self, cx: &mut Context<Self>) -> bool {
+        self.forget_if_asked(cx);
         let Some(control) = self.control.as_ref() else {
             return false;
         };
@@ -1903,6 +1915,7 @@ impl CommandLineState {
         if pending.is_none() && self.waiting.is_empty() {
             return false;
         }
+        self.forget_if_asked(cx);
         let mut lines: Vec<String> = self.waiting.drain(..).map(|w| w.line).collect();
         let draft = self.value(cx).trim().to_string();
         if !draft.is_empty() {
@@ -1969,6 +1982,10 @@ impl CommandLineState {
     ) {
         // Never on the answer field: a reply (a password) is not a path.
         if self.answer.is_some() {
+            return;
+        }
+        // The line is for a folder the panel may not show yet.
+        if self.pending_cd.is_some() || !self.waiting.is_empty() {
             return;
         }
         if self.completion.is_some() {
@@ -2287,9 +2304,7 @@ impl Render for CommandLineState {
                 this.execute(true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &InsertPath, window, cx| {
-                let _ = this.workspace.update(cx, |ws, cx| {
-                    ws.insert_cursor_name_into_command_line(true, window, cx);
-                });
+                this.insert_cursor_name(true, window, cx);
             }))
             .when_some(output, |this, output| this.child(output))
             .when_some(self.not_run_text.clone(), |this, text| {
@@ -2364,21 +2379,6 @@ mod tests {
         }
         assert_eq!(pasted_line("a\n\nb"), Err(3));
         assert_eq!(pasted_line("\r\n"), Ok(""));
-    }
-
-    #[test]
-    fn a_missed_secret_prompt_is_told_from_other_output() {
-        for line in [
-            "Password: ",
-            "[sudo] password for me:",
-            "sudo: a terminal is required to read the password; use -S",
-            "sudo: a password is required",
-        ] {
-            assert!(is_missed_secret_prompt(line), "{line:?}");
-        }
-        for line in ["password", "my token", "password.txt", "sudo: x: not found"] {
-            assert!(!is_missed_secret_prompt(line), "{line:?}");
-        }
     }
 
     #[test]
@@ -2567,6 +2567,22 @@ mod tests {
             History::load(&dir.path().join("missing")),
             History::default()
         );
+        // A command may hold a secret: nobody else reads the file.
+        let mode = || {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777
+        };
+        let open = || {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        };
+        assert_eq!(mode(), 0o600, "new");
+        open();
+        small.save(&path).unwrap();
+        assert_eq!(mode(), 0o600, "saved over");
+        open();
+        assert_eq!(History::load(&path), small);
+        assert_eq!(mode(), 0o600, "loaded");
 
         let mut r = Recall::default();
         assert_eq!(r.prev(&small, &"draft".into()), Some("echo two"));

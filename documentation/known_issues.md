@@ -304,18 +304,23 @@ Enter shows it again. What the pane still cannot do:
   waiting lines don't start by themselves once something was typed since
   the last Enter, even if it was cleared again, because a command takes the
   keyboard for its input: the label says so, and Enter (also in the empty
-  field) starts them.
+  field) starts them. Tab completes nothing while a `cd` or lines wait.
 - **A password typed ahead**, straight after a slow `cd` and before the
   command that will ask for it even runs, is a waiting line like any other
   at first, and shown as one. As soon as a command before it shows a
-  password prompt (the words above), or leaves one behind, or `sudo` says
-  that it could not ask, all the lines still waiting are dropped: not run,
-  not in the history, and no longer shown ("2 lines were not run: …"). It
-  is not recognised, and so runs as a command and is kept in the history,
-  when the command asks in other words or another language, or fails
-  without a prompt that Duet can see (`ssh`, which wants a terminal). And
-  if the `cd` fails, the lines after it are listed as "Not run" and kept in
-  the history, the password with them: nothing has asked for one then.
+  password prompt (the words above), or leaves one behind, or `sudo` or
+  `doas` prints any message of its own, all the lines still waiting are
+  dropped: not run, not in the history, and no longer shown ("2 lines were
+  not run: …"). That is a guess from the output, and in these cases the
+  password does run as a command, or is kept in the history:
+  - other programs that ask in other words or another language, or fail
+    without a prompt that Duet can see (`ssh`, which wants a terminal);
+  - `sudo` that still remembers the password and doesn't ask: the line runs
+    as a command, as it would in a terminal;
+  - the `cd` fails, or Esc or Ctrl+C gives the lines up before the command
+    has asked: they are listed as "Not run", and Up recalls them.
+
+  The history file is readable to its owner only (`0600`).
 - **The command line holds one line.** Pasting several is refused with a
   notice, in the answer field too; line breaks at the ends are dropped. A
   file name with a line break in it can't be inserted. Undo and Redo work
@@ -359,7 +364,9 @@ Enter shows it again. What the pane still cannot do:
   first instant of a command (before the shell has started the
   program) can be absorbed by dash, which catches SIGINT in `-c` mode;
   the second press (SIGKILL) always works. Any terminal running dash
-  has the same race.
+  has the same race, and `fish` can lose a Ctrl+C that comes while it is
+  just being started. The lines waiting behind the command are given up
+  on the first press all the same.
 - Output is plain text (no colours, no cursor control): the last 2000
   lines, each cut at 4 KiB; a `\r` progress bar shows only its latest
   state.

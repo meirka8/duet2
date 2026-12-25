@@ -608,6 +608,47 @@ fn undo_ends_at_enter(cx: &mut TestAppContext) {
         assert_eq!(t.field(), "./say A");
         t.keys("ctrl-z enter");
         t.wait_log(&["A@root", "B@root"]);
+        // Two steps before Enter: the text, then a name put in.
+        t.table.update(t.vcx, |table, cx| {
+            table.select_file_by_name("say", cx);
+        });
+        t.type_text("./say C");
+        t.keys("ctrl-enter");
+        assert_eq!(t.field(), "./say C say ");
+        t.keys("enter");
+        t.wait_log(&["A@root", "B@root", "C say@root"]);
+        t.keys("ctrl-z");
+        assert_eq!(t.field(), "");
+        t.keys("ctrl-shift-enter");
+        assert!(t.field().ends_with("/root/say "), "{}", t.field());
+    });
+}
+
+/// Tab does nothing while a `cd` or lines wait: it would look in a folder
+/// the line is not for.
+#[gpui::test]
+fn nothing_is_completed_from_the_old_folder(cx: &mut TestAppContext) {
+    with_lines(cx, |mut t| {
+        let slow = t.slow("sub");
+        t.enter("cd sub");
+        t.type_text("./say sub/de");
+        t.keys("tab");
+        t.settle();
+        assert_eq!(t.field(), "./say sub/de");
+        t.keys("escape");
+        drop(slow);
+        let slow = t.slow("sub");
+        t.enter("cd sub");
+        t.enter("./say A");
+        t.type_text("./say de");
+        drop(slow);
+        t.wait_at("sub");
+        t.keys("tab");
+        t.settle();
+        assert_eq!(t.waiting(), ["./say A"]);
+        assert_eq!(t.field(), "./say de");
+        t.keys("enter");
+        t.wait_log(&["A@sub", "de@sub"]);
     });
 }
 
@@ -662,6 +703,46 @@ fn files_below(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// Enter, for the password typed ahead or by impatience, comes before the
+/// window has heard of the prompt, or between two parts of it, and takes the
+/// prompt away: the line behind it may still be the password.
+#[gpui::test]
+fn an_enter_before_the_prompt_is_heard_of_runs_no_password(cx: &mut TestAppContext) {
+    with_lines(cx, |mut t| {
+        let whole = "printf 'Password: '; read x; ./say \"got $x\"";
+        let halves = "printf Pass; until [ -e ../go ]; do sleep 0.02; done; \
+                      printf 'word: '; read x; ./say \"got $x\"";
+        for (command, keys, log) in [
+            (whole, "enter", "got @sub"),
+            (whole, "y enter", "got y@sub"),
+            (halves, "enter", "got @sub"),
+        ] {
+            let _ = std::fs::remove_file(t._tmp.path().join("log"));
+            let slow = t.slow("sub");
+            t.enter("cd sub");
+            t.enter(command);
+            t.enter("./say hunter2");
+            drop(slow);
+            wait_until_no_draw(t.vcx, |vcx| t.cl.read_with(vcx, |cl, _| cl.is_running()));
+            // The window's thread does nothing meanwhile.
+            std::thread::sleep(Duration::from_millis(1500));
+            assert_eq!(t.waiting(), ["./say hunter2"], "not heard of");
+            t.keys(keys);
+            std::fs::write(t.root.join("go"), "").unwrap();
+            t.wait_log(&[log]);
+            assert_eq!(t.log(), [log]);
+            assert!(t.waiting().is_empty());
+            assert!(t.not_run().starts_with("1 line was not run: "));
+            assert!(!t.history().iter().any(|l| l.contains("hunter2")));
+            std::fs::remove_file(t.root.join("go")).unwrap();
+            t.keys("escape");
+            t.enter("cd ..");
+            let (table, root) = (t.table.clone(), t.root.clone());
+            wait_at(t.vcx, &table, &root);
+        }
+    });
+}
+
 /// A password typed before the command that will ask for it even runs: once
 /// that command asks, or `sudo` says it couldn't, the lines behind it may be
 /// the password. They are not run, kept in the history or shown.
@@ -670,7 +751,9 @@ fn a_password_typed_ahead_is_neither_run_nor_recorded(cx: &mut TestAppContext) {
     with_lines(cx, |mut t| {
         let asks = "printf 'Password: '; read x; ./say \"got $x\"";
         let missed = "echo 'sudo: a password is required'; ./say none";
-        for command in [asks, missed] {
+        // Over at once, and no colon: only the missing line break tells.
+        let gone = "./say none; printf 'Enter PIN'";
+        for command in [asks, missed, gone] {
             let _ = std::fs::remove_file(t._tmp.path().join("log"));
             let slow = t.slow("sub");
             t.enter("cd sub");
@@ -703,7 +786,7 @@ fn a_password_typed_ahead_is_neither_run_nor_recorded(cx: &mut TestAppContext) {
         }
         let history = duet_config::paths::cmdline_history_path().unwrap();
         wait_until_no_draw(t.vcx, |_| {
-            std::fs::read_to_string(&history).is_ok_and(|h| h.contains("a password is required"))
+            std::fs::read_to_string(&history).is_ok_and(|h| h.contains("Enter PIN"))
         });
         for var in ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"] {
             let dir = PathBuf::from(std::env::var_os(var).unwrap());
