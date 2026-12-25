@@ -728,6 +728,24 @@ fn two_files_without_a_number_are_not_one() {
     }
 }
 
+/// The same where the link cannot be used: it stays, and is not kept quiet.
+#[test]
+fn a_link_that_changed_numbers_is_not_kept_quiet() {
+    let f = Fake {
+        own_numbers: true,
+        set_aside: Err(Errno::PERM),
+        ..Fake::new()
+    };
+    // At its first look the link has the file's number, then one of its own.
+    f.meddle.set(Some(("link", "to", 1)));
+    f.then.set(Some(("set_aside", "to", 1001)));
+    let known = Known::new();
+    known.learn(Some(7), |links| links.numbers = Some(true));
+    let r = run(&f, &known);
+    assert_eq!(r, Err(Failed::BothNames(Errno::PERM)));
+    assert_eq!((f.at("from"), f.at("to")), (Some(1), Some(1001)));
+}
+
 /// The link is taken back only if it is known to be the one that was made.
 #[test]
 fn a_file_without_a_number_at_the_new_name_is_not_removed() {

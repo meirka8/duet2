@@ -32,8 +32,12 @@
 //! queued, so a symlink loop (with `follow_symlinks`), a bind mount of an
 //! ancestor, or two overlapping roots never walk the same directory
 //! twice. A directory without an inode number (0: some FUSE drivers give it
-//! to all) goes in by its path with every symlink resolved: loops end there
-//! too, but what a bind mount shows again is walked again. Crossing into another filesystem is refused outright with
+//! to all) goes in by its path with every symlink resolved: loops of symlinks
+//! end there too, but what a bind mount shows again is walked again. (A
+//! driver that follows links itself and gives no numbers would show a loop
+//! as ordinary directories, down to the longest path; none is known.)
+//!
+//! Crossing into another filesystem is refused outright with
 //! `one_filesystem`; otherwise it is allowed except into kernel pseudo-
 //! filesystems (/proc, /sys, cgroups, debugfs, ...), which hold no user
 //! files and can hang a reader. Searching *from* such a mount still

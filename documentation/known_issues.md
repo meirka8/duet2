@@ -885,9 +885,9 @@ its last step; the sources stayed. Now:
 - **A file without a number** (0) on a drive that numbers others is renamed
   plainly as well. Two files without one are never taken for the same.
 - **If a driver's numbers stop telling files apart** after Duet looked at the
-  scratch files, or a file has no number any more, the first file moved there keeps both names, and the step
-  fails saying so. Delete the old name by hand. The files after it are renamed
-  plainly.
+  scratch files, or a file has no number any more, the first file moved there
+  keeps both names, and the step fails saying so. Delete the old name by hand.
+  The files after it are renamed plainly.
 - **Killed right after the link**, a file being moved has both names, whole
   under each. Two hard links that were there before the job look exactly the
   same, so neither a resumed job nor "discard" removes one: the resumed job

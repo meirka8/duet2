@@ -523,7 +523,8 @@ fn undo_link(fs: &impl Calls, linked: Id, e: Errno) -> Failed {
     let undone = match fs.at_new() {
         Ok(new) => match same_file(new, linked) {
             Some(true) => matches!(fs.unlink_new(), Ok(()) | Err(Errno::NOENT)),
-            Some(false) => true,
+            // Another file's, unless the numbers no longer say so.
+            Some(false) => fs.numbers_tell_files() != Ok(false),
             None => false,
         },
         Err(Errno::NOENT) => true,
