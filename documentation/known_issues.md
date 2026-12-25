@@ -2293,19 +2293,49 @@ listings add at planning; forward `confined` through the test wrappers.
   (name, method, encryption flag, CRC, compressed size) is listed but
   fails to open.
 
-## T-6.1.6: what the disc image and Debian package backends do not do
+## T-6.1.6: what the disc image, package and cabinet backends do not do
 
-**Found during:** T-6.1.6, first half (branch `feature/phase-6-containers`,
-2026-12-25, Phase 6 plan B9). rpm and cab are the second half.
+**Found during:** T-6.1.6 (branches `feature/phase-6-containers` and
+`feature/phase-6-rpm-cab`, 2026-12-25, Phase 6 plan B9).
 
-- **Opening a large `.deb` takes as long as unpacking it once.** The files
-  are in a compressed tar, which has no table of contents. A package with an
-  uncompressed one (`dpkg-deb -Znone`) is listed without being read whole.
+- **Opening a large `.deb` or `.rpm` takes as long as unpacking it once.**
+  The files are in a compressed tar or cpio stream, which has no table of
+  contents. Measured (release build, a `.deb` of 38 000 files, 925 MB
+  unpacked): 9 to 12 s in xz, just under 2 s in zstd. Nothing shows how far
+  it is. A package with an uncompressed tar (`dpkg-deb -Znone`) is listed
+  without being read whole.
 - **A `.deb` whose `data.tar` or `control.tar` is compressed with `.lzma`**
   (dpkg wrote these until about 2011) does not open: it is said to have no
   `data.tar`.
 - **Links in `data/` lead where they would on an installed system:** `/` and
   any `..` too many end at `data/`, so none leads into `control/`.
+- **An `.rpm` compressed with lzma** (some distributions did this around
+  2009, before xz) and delta packages (`.drpm`) do not open. The message
+  says which it is.
+- **An `.rpm` shows the files it installs,** not its scripts and other
+  metadata. Files it only names (`%ghost`) are not shown.
+- **Files in a cabinet that are compressed with Quantum** are listed but do
+  not open, and **split cabinets** (parts of a set) do not open at all. The
+  messages say so. No Rust crate reads Quantum.
+- **Reading one file near the end of a large cabinet folder** unpacks what
+  is before it: the format has no place to start in the middle.
+- **Names in a cabinet that are not UTF-8** are taken for Windows-1252,
+  the code page of Western European Windows. The cabinet does not say which
+  it was: names from, say, a Russian or Japanese one look wrong.
+- **Damage in a cabinet whose blocks have no checksums** may show as wrong
+  contents instead of an error. Cabinets normally have them.
+- **Damage in a cabinet's table of files** may show as wrong names or
+  contents instead of an error: the format has no checksum for it.
+- **Damage in an old RPM package** (from before rpm 4.14, 2017) may show as
+  wrong names or contents instead of an error: it has no SHA-256 of its
+  header and none of its files. With them, both are checked when the package
+  is opened, for which the whole package is read, also if it is not
+  compressed. Who signed a package is not checked. Nor is a digest of the
+  files in an algorithm other than SHA-256, and two damages at once (the tag
+  of a digest and what it is for) can go unnoticed.
+- **Very old RPM packages** (rpm 3, early rpm 4) with a `Prefix:` may be
+  refused ("... is missing"), if the names in their two lists of files
+  differ by it. Not confirmed: there was no such package to try.
 - **Discs with only a UDF file system do not open** (most DVD and Blu-ray
   images, Windows installation images). The message says so. Where a disc
   has both file systems, the ISO 9660 one is shown, even if it holds fewer
@@ -2320,6 +2350,8 @@ listings add at planning; forward `confined` through the test wrappers.
   mostly in capitals, without the version (`;1`).
 - **An empty folder `rr_moved`** is shown in images that genisoimage made of
   deeply nested folders. What was in it is where it belongs.
+- **Images with very deep folders open slowly:** 80 000 files 200 levels
+  down take about 2 s, since each is looked up from the top.
 - **A folder that is in an image twice is shown once,** the second one is
   counted as left out. That is what ends a folder that contains itself.
 
@@ -2396,6 +2428,42 @@ second half; writing 7z is B13.
 - **A name that is not valid UTF-16 refuses the whole archive.** Windows
   allows such names; they are very rare.
 - **Times are exact, owners are not stored** (a limit of the format).
+
+## T-6.1.5 (read): the sandbox for RAR unpacking programs
+
+**Found during:** T-6.1.5 read part, RAR half (branch
+`feature/phase-6-rar-read`, 2026-12-25; safety audit of the same day). RAR
+is not registered yet, so none of this reaches a user so far.
+
+- **A program taken over by an archive can still look around.** It reads the
+  contents of no file but the archive, itself and the system's libraries, but
+  it can tell which paths exist, sizes and times of files and which processes
+  run: Landlock does not cover that, and `unrar` and `7z` do not work without
+  `stat`. It has no way to send this anywhere except into the file it
+  unpacks, which it could also falsify as far as the checksum lets it.
+  Looking up a path below a network mount reaches that server.
+- **Kernels other than 6.18 are untested.** Landlock is there from 5.13 on.
+  Before 6.2 (truncating), 6.7 (TCP) and 6.12 (signals, abstract sockets)
+  the list of system calls is the only thing in the way; the tests show that
+  it refuses these calls, not how such a kernel behaves.
+- **Threads are not available to the programs,** because one could be used to
+  outlive Duet. `unrar` has to be told (`-mt1`). Only archives with stored
+  members were tried; compressed ones have to be before RAR is registered.
+- **Where core dumps are disabled with a hard limit of 0,** the kernel still
+  offers a crashed program's dump to a handler such as `systemd-coredump`.
+  Duet has the kernel leave all memory out of it; processor registers stay in.
+  Elsewhere Duet sets a limit (1) that keeps the kernel from offering a dump.
+- **At most four such programs run at once,** each with up to 1 GiB of memory
+  by default. A fifth waits five seconds and then says so.
+- **Members whose dictionary is over 1 GiB do not open** (RAR 5 can write up
+  to 4 GiB, RAR 7 more).
+- **A stored member with neither a CRC-32 nor a BLAKE2 checksum is read
+  unchecked:** there is nothing to notice damage by. (RAR 5 allows it.) A
+  compressed one without either does not open.
+- **What RAR writes as the size and checksum of a hard link is not known
+  here.** Duet takes 0 as "not given" and leaves a link out whose size or
+  CRC-32 is not that of its file. If RAR writes something else there, such
+  links are missing from the listing (counted with the hidden members).
 
 ## T-6.1.4: what the tar family does not do yet
 

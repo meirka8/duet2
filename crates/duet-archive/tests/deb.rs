@@ -375,10 +375,7 @@ async fn files_are_read_from_a_checkpoint_not_from_the_start() {
 
 #[tokio::test]
 async fn packages_made_by_dpkg_deb() {
-    if Command::new("dpkg-deb").arg("--version").output().is_err() {
-        let required = std::env::var_os("DUET_REQUIRE_IMAGE_TOOLS").is_some();
-        assert!(!required, "dpkg-deb is not installed");
-        eprintln!("SKIPPED packages_made_by_dpkg_deb: dpkg-deb is not installed");
+    if !have_tool("dpkg-deb") {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
