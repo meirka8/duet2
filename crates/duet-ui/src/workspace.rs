@@ -3085,7 +3085,12 @@ impl Workspace {
     }
 
     /// Which folder `side` shows as `dir`, by its listing.
-    fn shown_folder(&self, side: PanelSide, dir: &Path, cx: &App) -> Option<ShownFolder> {
+    pub(crate) fn shown_folder(
+        &self,
+        side: PanelSide,
+        dir: &Path,
+        cx: &App,
+    ) -> Option<ShownFolder> {
         self.table_on(side, cx).read(cx).shown_folder(dir)
     }
 
@@ -4059,7 +4064,7 @@ impl Workspace {
             state.set_flat_source(flat);
             state.set_why(chosen.why());
             state.set_shown(shown);
-            state.set_shown_folder(dest_shown);
+            state.set_shown_folder(dest_side, dest_shown);
             state.set_one_folder(
                 matches!(&chosen.files[..], [only] if only.kind == duet_types::EntryKind::Directory),
             );
@@ -6078,11 +6083,11 @@ impl Workspace {
         };
         let lookup = self
             .tokio_handle
-            .spawn_blocking(move || crate::space_pause::filesystem_label(&path));
+            .spawn_blocking(move || crate::space_pause::full_drive(&path));
         cx.spawn(async move |this, cx| {
-            let label = lookup.await.ok();
+            let drive = lookup.await.ok();
             let _ = this.update(cx, |this, cx| {
-                this.space_pause.resolved(generation, label, shows_free);
+                this.space_pause.resolved(generation, drive, shows_free);
                 cx.notify();
             });
         })
@@ -13627,7 +13632,7 @@ mod tests {
             );
 
             // The notice names the filesystem holding the destination.
-            let expected = crate::space_pause::filesystem_label(&dst_a);
+            let expected = crate::space_pause::full_drive(&dst_a).name;
             wait_until(vcx, |vcx| {
                 workspace.read_with(vcx, |ws, _| {
                     ws.space_pause.is_paused() && ws.space_pause.notice_text().contains(&expected)

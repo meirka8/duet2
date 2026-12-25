@@ -81,6 +81,8 @@ struct NotPasted {
     message: String,
     /// Or `message` is all there is to say.
     whole: bool,
+    /// The folder it goes to was replaced: the panel may not know yet.
+    other_destination: bool,
     /// Files that were cut are not the ones that are there.
     replaced: bool,
 }
@@ -90,6 +92,7 @@ impl From<String> for NotPasted {
         Self {
             message,
             whole: false,
+            other_destination: false,
             replaced: false,
         }
     }
@@ -99,11 +102,27 @@ impl From<NoPlan> for NotPasted {
     fn from(why: NoPlan) -> Self {
         match why {
             NoPlan::Because(why) => why.into(),
-            NoPlan::Whole(message) => Self {
-                message,
-                whole: true,
-                replaced: false,
-            },
+            NoPlan::DestinationGone {
+                why,
+                kind,
+                replaced,
+            } => {
+                let done = match kind {
+                    JobKind::Move => "moved",
+                    _ => "copied",
+                };
+                let mut message = format!("{why}. Nothing was {done}.");
+                if replaced {
+                    message
+                        .push_str(" The panel is being read again: look at it, then paste again.");
+                }
+                Self {
+                    message,
+                    whole: true,
+                    other_destination: replaced,
+                    replaced: false,
+                }
+            }
         }
     }
 }
@@ -113,6 +132,7 @@ impl From<Replaced> for NotPasted {
         Self {
             message,
             whole: false,
+            other_destination: false,
             replaced: true,
         }
     }
@@ -120,8 +140,8 @@ impl From<Replaced> for NotPasted {
 
 impl Workspace {
     /// Copies or moves `sources`, those of the clipboard's `files` that are
-    /// not there yet, into `dest`, the folder the panel shows: prepared off the UI thread and then put in
-    /// the queue, as the copy/move dialog does.
+    /// not there yet, into `dest`, the folder the panel shows: prepared off the
+    /// UI thread and then put in the queue, as the copy/move dialog does.
     pub(super) fn start_paste(
         &mut self,
         kind: JobKind,
@@ -227,6 +247,9 @@ impl Workspace {
                             format!("Couldn't paste: {}", why.message)
                         };
                         this.push_pending_notice(NoticeLevel::Error, message, cx);
+                        if why.other_destination {
+                            this.request_panel_refresh(cx);
+                        }
                         if why.replaced {
                             // Nor compared with a later cut of the same path,
                             // which another program may make. The panel may

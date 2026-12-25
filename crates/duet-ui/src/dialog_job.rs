@@ -320,7 +320,7 @@ impl Planning {
         self.end();
         self.failed = Some(Failed {
             at: cx.background_executor().now(),
-            message: why.0,
+            message: why.message,
         });
     }
 
@@ -402,6 +402,9 @@ impl Planning {
 /// A dialog that prepares a job on Enter.
 pub(crate) trait Plans: Sized + 'static {
     fn planning(&mut self) -> &mut Planning;
+
+    /// The user is told that the folder the job goes to was replaced.
+    fn destination_was_replaced(&mut self, _cx: &mut Context<Self>) {}
 }
 
 /// Marks `dialog`'s job as being prepared; `handover` is what the worker asks
@@ -504,8 +507,12 @@ pub(crate) fn start_job<D: Plans, E: Into<NotPrepared> + Send + 'static>(
             match outcome {
                 Ok(_) => planning.end(),
                 Err(why) => {
+                    let other_destination = why.other_destination;
                     planning.fail(why, cx);
                     planning.pass_the_keyboard_on(window);
+                    if other_destination {
+                        this.destination_was_replaced(cx);
+                    }
                 }
             }
             cx.notify();
@@ -568,21 +575,24 @@ pub(crate) fn prepare_and_queue<E: Send + 'static>(
 pub(crate) enum NoPlan {
     /// A reason, to be told after what could not be done.
     Because(String),
-    /// All there is to say.
-    Whole(String),
+    /// The folder it goes to is not there, or not the one that was shown.
+    DestinationGone {
+        why: String,
+        kind: JobKind,
+        replaced: bool,
+    },
 }
 
 impl NoPlan {
     /// Of a job of this `kind`.
     pub(crate) fn of(kind: JobKind, err: &PlannerError) -> Self {
         let why = describe_planner_error(err);
-        match (err, kind) {
-            (PlannerError::DestinationGone { .. }, JobKind::Move) => {
-                Self::Whole(format!("{why}. Nothing was moved."))
-            }
-            (PlannerError::DestinationGone { .. }, _) => {
-                Self::Whole(format!("{why}. Nothing was copied."))
-            }
+        match *err {
+            PlannerError::DestinationGone { replaced, .. } => Self::DestinationGone {
+                why,
+                kind,
+                replaced,
+            },
             _ => Self::Because(why),
         }
     }
@@ -595,11 +605,25 @@ impl From<String> for NoPlan {
 }
 
 /// Why there is no job, as the user is told.
-pub(crate) struct NotPrepared(String);
+pub(crate) struct NotPrepared {
+    message: String,
+    /// The folder it goes to was replaced: Enter is now about the one the panel
+    /// shows then.
+    other_destination: bool,
+}
+
+impl NotPrepared {
+    fn new(message: String) -> Self {
+        Self {
+            message,
+            other_destination: false,
+        }
+    }
+}
 
 impl From<String> for NotPrepared {
     fn from(why: String) -> Self {
-        Self(format!("Couldn't plan the operation: {why}"))
+        Self::new(format!("Couldn't plan the operation: {why}"))
     }
 }
 
@@ -607,14 +631,33 @@ impl From<NoPlan> for NotPrepared {
     fn from(why: NoPlan) -> Self {
         match why {
             NoPlan::Because(why) => why.into(),
-            NoPlan::Whole(message) => Self(message),
+            NoPlan::DestinationGone {
+                why,
+                kind,
+                replaced,
+            } => {
+                let (done, act) = match kind {
+                    JobKind::Move => ("moved", "move"),
+                    _ => ("copied", "copy"),
+                };
+                let mut message = format!("{why}. Nothing was {done}.");
+                if replaced {
+                    message.push_str(&format!(
+                        " Press Enter to {act} into the one the panel shows now, Esc to cancel."
+                    ));
+                }
+                Self {
+                    message,
+                    other_destination: replaced,
+                }
+            }
         }
     }
 }
 
 impl From<Replaced> for NotPrepared {
     fn from(Replaced(message): Replaced) -> Self {
-        Self(message)
+        Self::new(message)
     }
 }
 
@@ -774,7 +817,7 @@ pub(crate) fn outcome_of<E: Into<NotPrepared>>(
 ) -> Result<JobId, NotPrepared> {
     match outcome {
         Ok(outcome) => outcome.map_err(Into::into),
-        Err(_) => Err(NotPrepared(NOT_STARTED.to_string())),
+        Err(_) => Err(NotPrepared::new(NOT_STARTED.to_string())),
     }
 }
 
@@ -785,7 +828,7 @@ pub(crate) fn outcome_of<E: Into<NotPrepared>>(
 /// `window.push_notification` because its call site is an async
 /// continuation with no live `Window` (see that method's own doc comment).
 pub(crate) fn tell_not_prepared(
-    NotPrepared(message): NotPrepared,
+    NotPrepared { message, .. }: NotPrepared,
     workspace: &WeakEntity<Workspace>,
     cx: &mut AsyncApp,
 ) {

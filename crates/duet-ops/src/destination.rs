@@ -14,7 +14,7 @@ use duet_vfs::FileSystem;
 use duet_vfs::local::local_path;
 
 use crate::anchor::AnchorRole;
-use crate::plan::{NO_MOUNT_IDS, Plan, birth_of, is_within};
+use crate::plan::{JobRoot, NO_MOUNT_IDS, Plan, birth_of, is_within};
 use crate::planner::{CancelToken, PlannerError, is_another, numbers, same_inode};
 use crate::step::Step;
 
@@ -55,12 +55,17 @@ pub struct ShownFolder {
 impl ShownFolder {
     /// Whether the folder `path`, which looks like `now`, can be this one.
     async fn is(self, fs: &dyn FileSystem, path: &VPath, now: &Metadata) -> bool {
-        let born = duet_vfs::known_birth(self.created);
-        now.dev.is_none_or(|dev| dev == self.dev)
-            && (!differ(born, birth_of(now)) || births_change(path).await)
-            // (FAT gives a folder another number each time it is loaded.)
-            && (now.ino.is_none_or(|ino| ino == self.ino)
-                || !fs.exchange_replace_supported(path).await)
+        let other_dev = differ(Some(self.dev), now.dev);
+        let other_ino = differ(Some(self.ino), now.ino);
+        let other_born = differ(duet_vfs::known_birth(self.created), birth_of(now));
+        if other_dev || !(other_ino || other_born) {
+            return !other_dev;
+        }
+        if births_change(path).await {
+            return !(other_ino && other_born);
+        }
+        // (FAT gives a folder another number each time it is loaded.)
+        !other_born && !fs.exchange_replace_supported(path).await
     }
 }
 
@@ -195,11 +200,30 @@ pub(crate) fn a_link_in_the_way(link: &VPath) -> Box<VfsError> {
 /// A folder, as far as that can be compared.
 struct Seen {
     dev: Option<u64>,
-    /// If it is certain to keep it.
+    /// If it is certain to keep it, or `born_changes`.
     ino: Option<u64>,
-    /// Unless that can change.
     born: Option<Timestamp>,
+    /// See [`duet_vfs::local::births_change`]: only with another number as well is
+    /// another time of birth another folder.
+    born_changes: bool,
     mount: Option<u64>,
+}
+
+impl Seen {
+    /// Whether `root` was recorded of another folder.
+    fn is_not(&self, root: &JobRoot) -> bool {
+        let (dev, ino) = root.identity.unzip();
+        let mount = root.mount.as_ref().map(|mount| mount.id);
+        let other_ino = differ(self.ino, ino);
+        let other_born = differ(self.born, root.born);
+        differ(self.dev, dev)
+            || differ(self.mount, mount.filter(|id| *id != NO_MOUNT_IDS))
+            || if self.born_changes {
+                other_ino && other_born
+            } else {
+                other_ino || other_born
+            }
+    }
 }
 
 /// The destination of a job, and every folder it is in.
@@ -268,14 +292,12 @@ impl Destination {
             return Err(PlannerError::Vfs(not_a_folder(&nearest.at)));
         }
         let numbers_tell = fs.exchange_replace_supported(&nearest.at).await;
-        let born = birth_of(&meta);
+        let born_changes = births_change(&nearest.at).await;
         let seen = Seen {
             dev: meta.dev,
-            ino: meta.ino.filter(|_| numbers_tell),
-            born: match born {
-                Some(_) if births_change(&nearest.at).await => None,
-                born => born,
-            },
+            ino: meta.ino.filter(|_| numbers_tell || born_changes),
+            born: birth_of(&meta),
+            born_changes,
             mount: fs
                 .device_of(&nearest.at)
                 .await
@@ -345,21 +367,12 @@ impl Destination {
             folder: Box::new(self.there.clone()),
             replaced,
         };
-        let seen = &self.seen;
         if let Some(root) = root {
-            let Some((dev, ino)) = root.identity else {
-                // (Or the backend has no numbers.)
-                return match self.has_numbers {
-                    true => Err(gone(false)),
-                    false => Ok(plan),
-                };
-            };
-            let mount = root.mount.as_ref().map(|mount| mount.id);
-            if differ(seen.dev, Some(dev))
-                || differ(seen.ino, Some(ino))
-                || differ(seen.born, root.born)
-                || differ(seen.mount, mount.filter(|id| *id != NO_MOUNT_IDS))
-            {
+            // (Or the backend has no numbers.)
+            if root.identity.is_none() && self.has_numbers {
+                return Err(gone(false));
+            }
+            if self.seen.is_not(root) {
                 return Err(gone(true));
             }
         }
@@ -467,6 +480,90 @@ mod tests {
     use duet_platform::mounts::mountinfo::parse_mountinfo;
 
     use super::*;
+    use crate::plan::RootMount;
+
+    /// Each thing on its own: the others are the same, or not known.
+    #[test]
+    fn another_folder_is_told_by_each_thing_that_is_known() {
+        let at = |secs| Timestamp { secs, nanos: 0 };
+        let (old, new) = (Some(at(1_700_000_000)), Some(at(1_700_000_001)));
+        let recorded = |(dev, ino), born, mount: Option<u64>| JobRoot {
+            path: VPath::local(UnixPathBuf::new("/d").unwrap()),
+            identity: Some((dev, ino)),
+            born,
+            mount: mount.map(|id| RootMount {
+                id,
+                boot: String::new(),
+                lent: false,
+            }),
+            role: AnchorRole::Destination,
+        };
+        let seen = |ino, born, mount, born_changes| Seen {
+            dev: Some(1),
+            ino,
+            born,
+            born_changes,
+            mount,
+        };
+        let is_other = |seen: Seen, root| seen.is_not(&root);
+        // The number.
+        assert!(!is_other(
+            seen(Some(2), None, None, false),
+            recorded((1, 2), None, None)
+        ));
+        assert!(is_other(
+            seen(Some(2), None, None, false),
+            recorded((1, 3), None, None)
+        ));
+        assert!(is_other(
+            seen(Some(2), old, None, false),
+            recorded((1, 3), old, None)
+        ));
+        assert!(!is_other(
+            seen(None, old, None, false),
+            recorded((1, 3), old, None)
+        ));
+        // The mount.
+        assert!(!is_other(
+            seen(None, None, Some(7), false),
+            recorded((1, 2), None, Some(7))
+        ));
+        assert!(is_other(
+            seen(None, None, Some(7), false),
+            recorded((1, 2), None, Some(8))
+        ));
+        assert!(!is_other(
+            seen(None, None, Some(7), false),
+            recorded((1, 2), None, None)
+        ));
+        let none = Some(NO_MOUNT_IDS);
+        assert!(!is_other(
+            seen(None, None, Some(7), false),
+            recorded((1, 2), None, none)
+        ));
+        // The time of birth, and the device.
+        assert!(is_other(
+            seen(None, old, None, false),
+            recorded((1, 2), new, None)
+        ));
+        assert!(is_other(
+            seen(None, None, None, false),
+            recorded((9, 2), None, None)
+        ));
+        // Where that time changes: only with the number.
+        assert!(!is_other(
+            seen(Some(2), old, None, true),
+            recorded((1, 2), new, None)
+        ));
+        assert!(!is_other(
+            seen(Some(2), old, None, true),
+            recorded((1, 3), old, None)
+        ));
+        assert!(is_other(
+            seen(Some(2), old, None, true),
+            recorded((1, 3), new, None)
+        ));
+    }
 
     #[test]
     fn a_folder_has_a_name_under_every_mount_that_shows_it() {

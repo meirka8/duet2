@@ -140,7 +140,7 @@ use crate::dialog_job::{
 use crate::file_table::local_vpath;
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, single_name};
 use crate::location::{name_for_title, title_line};
-use crate::workspace::Workspace;
+use crate::workspace::{PanelSide, Workspace};
 
 // This dialog's own options -- see the module doc comment's "Catching
 // Enter/Escape/Tab" section for why Enter/Escape/Tab themselves need no
@@ -322,6 +322,11 @@ pub(crate) struct CopyMoveDialogState {
     /// The folder that is, and which one it was: as the other
     /// panel shows it. Only what is typed after it is made.
     starts_in: Option<(VPath, Option<ShownFolder>)>,
+    /// The panel that shows that folder.
+    dest_side: Option<PanelSide>,
+    /// The user was told that another folder is there: the next Enter is about
+    /// the one the panel shows by then.
+    other_destination: bool,
     /// The only source is a folder, as its panel shows it.
     one_folder: bool,
     /// Keeps `destination`'s `PressEnter` subscription alive for as long
@@ -333,6 +338,13 @@ pub(crate) struct CopyMoveDialogState {
 impl Plans for CopyMoveDialogState {
     fn planning(&mut self) -> &mut Planning {
         &mut self.planning
+    }
+
+    fn destination_was_replaced(&mut self, cx: &mut Context<Self>) {
+        self.other_destination = true;
+        let _ = self
+            .workspace
+            .update(cx, |workspace, cx| workspace.request_panel_refresh(cx));
     }
 }
 
@@ -374,6 +386,8 @@ impl CopyMoveDialogState {
             flat: None,
             shown: None,
             why: Vec::new(),
+            dest_side: None,
+            other_destination: false,
             starts_in: local_vpath(Path::new(&initial_destination))
                 .ok()
                 .map(|folder| (folder, None)),
@@ -405,9 +419,28 @@ impl CopyMoveDialogState {
     }
 
     /// Which folder the one the field started with is.
-    pub(crate) fn set_shown_folder(&mut self, which: Option<ShownFolder>) {
+    /// `side`: the panel that shows it.
+    pub(crate) fn set_shown_folder(&mut self, side: PanelSide, which: Option<ShownFolder>) {
+        self.dest_side = Some(side);
         if let Some((_, shown)) = &mut self.starts_in {
             *shown = which;
+        }
+    }
+
+    /// After the user was told that the folder was replaced, it is the one the
+    /// panel shows now. (Until that has read it again, it is refused once more.)
+    fn take_the_other_destination(&mut self, cx: &App) {
+        if !std::mem::take(&mut self.other_destination) {
+            return;
+        }
+        if let (Some(workspace), Some(side), Some((folder, which))) = (
+            self.workspace.upgrade(),
+            self.dest_side,
+            &mut self.starts_in,
+        ) && let Ok(dir) = duet_vfs::local::local_path(folder)
+            && let Some(now) = workspace.read(cx).shown_folder(side, &dir, cx)
+        {
+            *which = Some(now);
         }
     }
 
@@ -599,6 +632,7 @@ impl CopyMoveDialogState {
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
         let flat = self.flat.clone();
         let moved = self.sources.clone();
+        self.take_the_other_destination(cx);
         let starts_in = self.starts_in.clone();
 
         let handover = Handover::new();
@@ -871,7 +905,7 @@ pub(crate) fn describe_planner_error(err: &PlannerError) -> String {
             if *replaced {
                 format!(
                     "The folder \u{201c}{folder}\u{201d} is not the one that was shown: it was \
-                     replaced, or its drive taken out or changed. Look at the panel and try again"
+                     replaced, or its drive taken out or changed"
                 )
             } else {
                 format!("The folder \u{201c}{folder}\u{201d} is no longer there")

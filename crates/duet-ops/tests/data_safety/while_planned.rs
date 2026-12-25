@@ -129,17 +129,28 @@ fn planned(
 ) -> Option<Result<Plan, PlannerError>> {
     let calls = AtomicUsize::new(0);
     let fs = ActsAt { at, act, calls };
+    let plan = plan_into(&fs, kind, from, (folder, which), to);
+    (fs.calls.into_inner() > at).then_some(plan)
+}
+
+/// Plans `from` into `to`, below `folder`, which is to be `which`.
+pub fn plan_into(
+    fs: &dyn FileSystem,
+    kind: JobKind,
+    from: &Path,
+    (folder, which): (&Path, ShownFolder),
+    to: &Path,
+) -> Result<Plan, PlannerError> {
     let (folder, path) = (vp(folder), vp(to));
     let target = Target::typed(&path, "/").starting_from(&folder, Some(which));
     let (options, cancel) = (PlanOptions::default(), CancelToken::new());
     let sources = [vp(from)];
-    let plan = block_on(async {
+    block_on(async {
         match kind {
-            JobKind::Move => plan_move(&fs, &sources, target, options, &cancel).await,
-            _ => plan_copy(&fs, &sources, target, options, &cancel).await,
+            JobKind::Move => plan_move(fs, &sources, target, options, &cancel).await,
+            _ => plan_copy(fs, &sources, target, options, &cancel).await,
         }
-    });
-    (fs.calls.into_inner() > at).then_some(plan)
+    })
 }
 
 /// `make` prepares a drive or folder and gives the folder and what `act` does to
@@ -276,6 +287,20 @@ pub fn an_overlay(small: &Path) {
     assert_ne!(shown(&photos).created, which.created, "it was copied up");
     let from = small.join("from");
     write_file(&from.join("f"), b"mine");
+    // Another one there is told all the same.
+    let other = merged.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let before = shown(&other);
+    std::fs::rename(&other, merged.join("away")).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let refused = plan_into(&LocalFs, JobKind::Copy, &from, (&other, before), &other);
+    assert!(
+        matches!(
+            refused,
+            Err(PlannerError::DestinationGone { replaced: true, .. })
+        ),
+        "{refused:?}"
+    );
     let (dest, cancel) = (vp(&photos), CancelToken::new());
     let target = Target::from(&dest).starting_from(&dest, Some(which));
     let options = PlanOptions::default();

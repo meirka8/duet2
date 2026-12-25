@@ -909,7 +909,13 @@ and what is left:
     the system's drive if that can be written to. There is no warning, although
     a panel, the hotlist or the drive list may know that a drive was there.
   - If a network or cloud folder was mounted again since the panel listed it, it
-    counts as another one. Reload the panel (Ctrl+R) and open the dialog again.
+    counts as another one. The dialog says so and has the panel read it again;
+    the next Enter goes there. After a paste, paste again.
+  - Files that were cut in another program are not compared before the paste:
+    what has their names by then is moved. Only what was cut in Duet is known.
+  - FAT and exFAT keep a folder's time of birth in steps of 10 ms, and nothing
+    else tells two folders there: one that took the place of another within that
+    time counts as the same.
   - The top folder of a FAT32 stick has no number of its own and no time of
     birth. If a stick is taken out and another one put in at the same path and
     under the same device number after the panel listed the first, but before the
