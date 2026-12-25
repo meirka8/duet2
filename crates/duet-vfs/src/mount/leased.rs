@@ -18,7 +18,9 @@ use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 
 use super::table::MountLease;
-use crate::{AsyncReadSeek, AsyncWriteCommit, CommitOutcome, SyncHandle};
+use crate::{
+    AsyncReadSeek, AsyncWriteCommit, CommitOutcome, EntryIdentity, SyncHandle, WriterHold,
+};
 
 /// A reader that holds a lease on the mount it reads from.
 pub(crate) struct LeasedReader {
@@ -97,6 +99,21 @@ impl SyncHandle for LeasedSyncHandle {
 
     fn sync_data(&self) -> Result<()> {
         self.inner.sync_data()
+    }
+}
+
+pub(crate) struct LeasedHold {
+    pub(crate) inner: Box<dyn WriterHold>,
+    pub(crate) _lease: MountLease,
+}
+
+impl WriterHold for LeasedHold {
+    fn entry(&self) -> EntryIdentity {
+        self.inner.entry()
+    }
+
+    fn is_undisturbed(&self) -> bool {
+        self.inner.is_undisturbed()
     }
 }
 

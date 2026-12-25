@@ -1072,8 +1072,30 @@ it was copied, or still has the copy's content.
   destination has the older content. The user moves it again.
 - **A hard link that is another file by then is copied itself**, so the names
   are no longer links of each other at the destination.
-- **A moment remains.** A save between the last look and the removal right
-  after it is lost: no call does both.
+- **A source that a program has open for writing stays**, and the report says
+  so: the program would go on writing into the removed file. Close it there and
+  re-run the skipped items in the report. So stay databases, torrent
+  downloads, virtual machines and documents some editors keep open, where they
+  were removed before. Programs that only read (players, running programs,
+  libraries, fonts) are no reason.
+  From the last look until the file is gone, a program that opens it for writing
+  has to wait, for well under a millisecond as a rule (at most about 45 s,
+  `lease-break-time`, if Duet is stopped or the drive hangs at that moment; what
+  it writes then is lost), and not while files are compared; one that asks not to wait (`O_NONBLOCK`) gets an error in that
+  moment. If one is waiting already, the file stays.
+  This is known on ext2/3/4, btrfs, XFS, F2FS, tmpfs, FAT, exFAT, NTFS (ntfs3)
+  and FUSE drives (ntfs-3g, sshfs), for programs on this machine and files of
+  one's own. (Of two hard links on a FUSE drive only the one that was opened
+  may stay; what is written then goes there.) Elsewhere (NFS, SMB, ZFS,
+  overlayfs) and for other users' files a program that has the file open goes
+  on writing into the removed one, as with `mv`.
+  Asking opens the file twice more. That is some 2 s for 100,000 files on a
+  local drive, but on a slow network drive behind FUSE (sshfs, rclone) two
+  more answers from the server for every file moved off it.
+- **A moment remains.** A file *renamed* over the source, as many editors save,
+  between the last look and the removal right after it is lost, and so is what
+  a program writes that opened the file for writing in the instant between the
+  two last calls: no call does both.
 - **Changes that do not show are not noticed.** On ext2/3/4, btrfs, XFS, F2FS
   and tmpfs a look compares size, modification time, change time and file
   number, and a save escapes it only within the same clock tick (some
@@ -1086,16 +1108,15 @@ it was copied, or still has the copy's content.
   being compared is not noticed.
 - **Two saves within 2 s on a FAT drive**: a file saved, moved at once and
   saved again with the same length while Duet compares it has the same time
-  both times, and the second save is lost (safety audit, 1 of 12 with a
+  both times, and the second save is lost (safety audits, up to 3 of 12 with a
   150 MB file). exFAT and ext4 were not affected.
 - **A program that keeps a file mapped into memory** (databases, some editors
   and virtual machines) can go on writing to it without the time changing,
   until the system has written the pages out, which can take half a minute.
-  Such a write after the copy is not noticed. Close the program first.
-  A program that holds a file open goes on writing into the removed one, as
-  with `mv`: torrent downloads and databases in use should not be moved. To
-  come: a write lease on the source, which the kernel refuses while a file
-  is open for writing or mapped.
+  Where it can be told that a file is open for writing (above), such a file
+  stays, and one that was open so when it was copied is compared before it is
+  removed. Elsewhere such a write after the copy is not noticed: close the
+  program first.
 - **Another hard link of the same file**: once the job has removed one name,
   the change time says nothing about the others, only size, time and number.
 - **Hard links are read again on those other drives**: each is compared with the copy
