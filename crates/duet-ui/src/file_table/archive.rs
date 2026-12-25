@@ -75,6 +75,9 @@ pub(super) struct Opening {
     file: Option<PathBuf>,
     /// It takes long enough to say so.
     shown: bool,
+    /// What the tab showed when it was asked for is gone
+    /// ([`FileTable::keeping_opening`]).
+    left_behind: bool,
 }
 
 impl Drop for Opening {
@@ -193,6 +196,8 @@ impl FileTable {
             _ => None,
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
+        #[cfg(test)]
+        let gate = file.as_deref().map(super::listing_gate::opening);
         let task = self.tokio_handle.spawn({
             let (ticket, to) = (ticket.clone(), to.clone());
             async move {
@@ -205,7 +210,12 @@ impl FileTable {
                         return;
                     }
                 }
-                let _ = tx.send(archives.open(to, &ticket).await);
+                let opened = archives.open(to, &ticket).await;
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    super::listing_gate::pass(&gate).await;
+                }
+                let _ = tx.send(opened);
             }
         });
         self.opening = Some(Opening {
@@ -216,6 +226,7 @@ impl FileTable {
             name: name.clone(),
             file,
             shown: false,
+            left_behind: false,
         });
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SHOW_OPENING_AFTER).await;
@@ -246,7 +257,7 @@ impl FileTable {
                     // opened, if it was, closes here.
                     return Err(OpenError::Cancelled);
                 }
-                this.opening = None;
+                let left_behind = this.opening.take().is_some_and(|o| o.left_behind);
                 cx.notify();
                 match result {
                     Ok(arrival) => {
@@ -254,6 +265,13 @@ impl FileTable {
                         Ok(())
                     }
                     Err(err) => {
+                        // A file that went with its folder is not launched.
+                        let launch = matches!(on_failure, OnFailure::Launch(_));
+                        let (err, on_failure) = if left_behind && launch {
+                            (OpenError::Missing, OnFailure::Stay)
+                        } else {
+                            (err, on_failure)
+                        };
                         let place = (history, in_place);
                         this.not_opened(&err, &name, place, on_failure, window, cx);
                         Err(err)
@@ -487,6 +505,23 @@ impl FileTable {
         self.opening_seq += 1;
         if self.opening.take().is_some() {
             cx.notify();
+        }
+    }
+
+    /// The tab leaves a place that is gone, on its own: what the user asked
+    /// to open from there is opened all the same, or they hear why not.
+    pub(super) fn keeping_opening(
+        &mut self,
+        cx: &mut Context<Self>,
+        leave: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        let (opening, seq) = (self.opening.take(), self.opening_seq);
+        leave(self, cx);
+        if let Some(mut opening) = opening {
+            opening.left_behind = true;
+            self.opening = Some(opening);
+            // The one its task goes by.
+            self.opening_seq = seq;
         }
     }
 
@@ -854,14 +889,14 @@ impl FileTable {
             self.lock_root = Some(landed);
             cx.emit(FileTableEvent::LockRootMoved);
         }
-        match arrival {
+        self.keeping_opening(cx, |this, cx| match arrival {
             Arrival::Folder(dir) => {
-                self.navigate_in_place(dir.into(), History::Keep, NextCursor::Parent, cx);
+                this.navigate_in_place(dir.into(), History::Keep, NextCursor::Parent, cx);
             }
             Arrival::Archive(opened) => {
-                self.show_opened(opened, History::Keep, NextCursor::Parent, cx);
+                this.show_opened(opened, History::Keep, NextCursor::Parent, cx);
             }
-        }
+        });
         self.live_notice(message, Notice::Info, cx);
     }
 }

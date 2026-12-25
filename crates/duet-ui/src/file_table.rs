@@ -6620,7 +6620,9 @@ impl FileTable {
                     this.lock_root = Some(target.clone().into());
                     cx.emit(FileTableEvent::LockRootMoved);
                 }
-                this.navigate_in_place(target.into(), History::Keep, NextCursor::Parent, cx);
+                this.keeping_opening(cx, |this, cx| {
+                    this.navigate_in_place(target.into(), History::Keep, NextCursor::Parent, cx);
+                });
                 this.live_notice(message, Notice::Info, cx);
             });
         })
@@ -8110,6 +8112,12 @@ pub(crate) mod listing_gate {
     use tokio::sync::Semaphore;
 
     static HELD: Mutex<Vec<(PathBuf, Arc<Semaphore>)>> = Mutex::new(Vec::new());
+
+    /// What [`hold`] takes to keep back the answer to opening the archive
+    /// `file` instead of a listing.
+    pub(crate) fn opening(file: &Path) -> PathBuf {
+        file.join("\0opening")
+    }
 
     /// Listings of the folder wait until this is dropped.
     pub(crate) struct Held(Arc<Semaphore>);

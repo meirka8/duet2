@@ -90,6 +90,115 @@ fn an_archive_opened_late_does_not_replace_search_results(cx: &mut TestAppContex
     });
 }
 
+/// The panel in `shown`, a folder or an archive, asked for the archive
+/// `wanted`; `shown` goes away before that is open, and the panel moves on
+/// its own to the folder that was around it, still opening.
+fn shown_goes_while_opening(
+    workspace: &Entity<Workspace>,
+    vcx: &mut VisualTestContext,
+    table: &Entity<FileTable>,
+    (shown, wanted): (&Path, &Path),
+) {
+    assert_eq!(Path::new(&where_is(vcx, table)), shown);
+    let to = wanted.to_path_buf();
+    workspace.update_in(vcx, |ws, window, cx| {
+        ws.go_to_typed_path(PanelSide::Left, to, |_, _, _| {}, window, cx);
+    });
+    assert!(table.read_with(vcx, |t, _| t.is_opening()));
+    goes(vcx, table, shown);
+    assert!(table.read_with(vcx, |t, _| t.is_opening()));
+}
+
+/// `shown` goes away and the panel goes to the folder around it.
+fn goes(vcx: &mut VisualTestContext, table: &Entity<FileTable>, shown: &Path) {
+    if shown.is_dir() {
+        std::fs::remove_dir_all(shown).unwrap();
+    } else {
+        std::fs::remove_file(shown).unwrap();
+    }
+    vcx.simulate_keystrokes("f2");
+    let around = shown.parent().unwrap().to_string_lossy().into_owned();
+    wait_until_live(vcx, |vcx| where_is(vcx, table) == around);
+}
+
+/// The user asked for an archive; what the panel shows meanwhile goes away.
+/// The archive is still opened, and Alt+Left leads from it to where
+/// the panel had gone.
+#[gpui::test]
+fn an_archive_is_opened_though_the_shown_place_goes(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        for shows_archive in [true, false] {
+            let (_root, dir, file) = box_beside_same_names();
+            let (_root2, _dir2, wanted) = box_beside_same_names();
+            let sub = dir.join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            focus_left_panel_at(&workspace, vcx, &dir);
+            let (table, shown) = if shows_archive {
+                (left_in(&workspace, vcx, &file), file)
+            } else {
+                (left_in(&workspace, vcx, &sub), sub)
+            };
+            let held = listing_gate::hold(&listing_gate::opening(&wanted));
+            shown_goes_while_opening(&workspace, vcx, &table, (&shown, &wanted));
+            drop(held);
+            wait_at(vcx, &table, &wanted);
+            vcx.simulate_keystrokes("alt-left");
+            wait_at(vcx, &table, &dir);
+        }
+        wait_all_closed(&workspace, vcx);
+    });
+}
+
+/// Once the panel has moved on its own, Esc and going elsewhere still give
+/// up the archive.
+#[gpui::test]
+fn an_opening_kept_when_the_shown_place_goes_can_be_given_up(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        for (key, up) in [("escape", false), ("backspace", true)] {
+            let (_root, dir, file) = box_beside_same_names();
+            let (_root2, _dir2, wanted) = box_beside_same_names();
+            let table = left_in(&workspace, vcx, &file);
+            let held = listing_gate::hold(&listing_gate::opening(&wanted));
+            shown_goes_while_opening(&workspace, vcx, &table, (&file, &wanted));
+            vcx.simulate_keystrokes(key);
+            assert!(!table.read_with(vcx, |t, _| t.is_opening()));
+            drop(held);
+            let end = if up { dir.parent().unwrap() } else { &dir };
+            wait_at(vcx, &table, end);
+            give_it_time(vcx, Duration::from_millis(200));
+            assert_eq!(Path::new(&where_is(vcx, &table)), end);
+        }
+        wait_all_closed(&workspace, vcx);
+    });
+}
+
+/// Enter on a file that only has an archive's name would launch it. Gone
+/// with its folder, it is not launched, and the user hears that it is gone.
+#[gpui::test]
+fn a_file_that_went_with_its_folder_is_not_launched(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let (_root, dir, _) = box_beside_same_names();
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let fake = sub.join("fake.zip");
+        std::fs::write(&fake, "no archive").unwrap();
+        focus_left_panel_at(&workspace, vcx, &sub);
+        let table = left_active_table(&workspace, vcx);
+        let held = listing_gate::hold(&listing_gate::opening(&fake));
+        press_on(vcx, &table, "fake.zip", "enter");
+        assert!(table.read_with(vcx, |t, _| t.is_opening()));
+        // It has been read when the folder goes.
+        give_it_time(vcx, Duration::from_millis(300));
+        goes(vcx, &table, &sub);
+        drop(held);
+        wait_until_live(vcx, |vcx| !table.read_with(vcx, |t, _| t.is_opening()));
+        let said = table.read_with(vcx, |t, _| t.last_live_notice().map(str::to_string));
+        let said = said.unwrap_or_default();
+        assert_eq!(said, "\u{201c}fake.zip\u{201d} no longer exists.");
+        assert_eq!(Path::new(&where_is(vcx, &table)), dir);
+    });
+}
+
 /// A quick filter typed while the folder is read again still filters the
 /// new rows, and what the footer says of it is true.
 #[gpui::test]
