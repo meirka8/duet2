@@ -68,7 +68,9 @@ impl Formats {
         let formats = Self::empty()
             .with(crate::ar::ArFormat)
             .with(crate::zip::ZipFormat)
-            .with(crate::tar::TarFormat::default());
+            .with(crate::tar::TarFormat::default())
+            .with(crate::deb::DebFormat::default())
+            .with(crate::iso::IsoFormat);
         #[cfg(feature = "sevenz")]
         let formats = formats.with(crate::sevenz::SevenZFormat::default());
         formats

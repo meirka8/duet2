@@ -2187,10 +2187,14 @@ listings add at planning; forward `confined` through the test wrappers.
   listing itself never looks. An inner archive that was copied to the cache
   folder (inside a deflated or ZipCrypto member) keeps showing the copy,
   which was checked.
-- **Decrypted data can stay on the disk.** An archive inside a deflated or
-  ZipCrypto member is copied, decrypted, to `$XDG_CACHE_HOME/duet/mounts`
-  while it is open; a compressed tar keeps parts of its data there too. The
-  files have no name and are freed when the archive is closed or Duet
+- **Decrypted data can stay on the disk.** An archive inside an encrypted
+  member is copied whole, decrypted, to `$XDG_CACHE_HOME/duet/mounts` while
+  it is open, unless that member is stored with AES in a zip: only there can
+  it be read in place. That holds for encrypted members of a 7z too. The
+  spill caches add nothing to it: files in a compressed tar or a 7z that a
+  password protects, at whatever level, are not kept there, so reading
+  backwards in them unpacks the archive again (about once per 768 KiB). The
+  copies have no name and are freed when the archive is closed or Duet
   exits, but freed blocks are not overwritten, and swap or hibernation can
   hold the data and keys. If the cache folder is on NFS, a `.nfs*` file
   with the data is visible there until the archive is closed.
@@ -2230,6 +2234,36 @@ listings add at planning; forward `confined` through the test wrappers.
 - **A member whose local header disagrees with the central directory**
   (name, method, encryption flag, CRC, compressed size) is listed but
   fails to open.
+
+## T-6.1.6: what the disc image and Debian package backends do not do
+
+**Found during:** T-6.1.6, first half (branch `feature/phase-6-containers`,
+2026-12-25, Phase 6 plan B9). rpm and cab are the second half.
+
+- **Opening a large `.deb` takes as long as unpacking it once.** The files
+  are in a compressed tar, which has no table of contents. A package with an
+  uncompressed one (`dpkg-deb -Znone`) is listed without being read whole.
+- **A `.deb` whose `data.tar` or `control.tar` is compressed with `.lzma`**
+  (dpkg wrote these until about 2011) does not open: it is said to have no
+  `data.tar`.
+- **Links in `data/` lead where they would on an installed system:** `/` and
+  any `..` too many end at `data/`, so none leads into `control/`.
+- **Discs with only a UDF file system do not open** (most DVD and Blu-ray
+  images, Windows installation images). The message says so. Where a disc
+  has both file systems, the ISO 9660 one is shown, even if it holds fewer
+  files, unless it is empty or only has a `README.TXT`.
+- **Raw CD images** (2352-byte sectors, `.bin`), a second session of a
+  multi-session disc and the boot image of a bootable one are not shown.
+- **Files compressed with zisofs, stored interleaved, or on another disc of
+  a set are listed but do not open.** The message names the reason.
+- **An image that is cut short** (a download that did not finish) does not
+  open at all if a file reaches past its end.
+- **Names without Rock Ridge or Joliet** are shown as they are stored,
+  mostly in capitals, without the version (`;1`).
+- **An empty folder `rr_moved`** is shown in images that genisoimage made of
+  deeply nested folders. What was in it is where it belongs.
+- **A folder that is in an image twice is shown once,** the second one is
+  counted as left out. That is what ends a folder that contains itself.
 
 ## T-6.1.5 (read): what the 7z backend does not do yet
 
@@ -2306,7 +2340,8 @@ second half; writing 7z is B13.
   as that read decodes it (at most **512 MiB and 128 files per mount**,
   least recently used evicted); later reads and backward seeks in it come
   from the spill. A plain forward read of every member (a copy-out)
-  spills nothing. **Still slow:** the first read of a member before the
+  spills nothing, and neither does anything in an archive inside an
+  encrypted one. **Still slow:** the first read of a member before the
   ring decompresses from the start of the stream (forward reads reuse the
   decoder, so reading in order stays O(n)), and so does the second (it
   fills the spill); a member under 1 MiB or over 256 MiB outside the ring,
