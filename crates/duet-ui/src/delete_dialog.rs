@@ -109,7 +109,7 @@ use tokio::sync::watch;
 use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
 use crate::dialog_job::report_job_outcome;
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, scope_lines, single_name};
-use crate::location::{escape_for_display, name_for_title};
+use crate::location::{escape_for_display, name_for_title, title_line};
 use crate::workspace::{NoticeLevel, Workspace};
 
 // This dialog's own three actions. Enter/Escape are the same
@@ -162,7 +162,7 @@ pub(crate) fn bind_delete_dialog_keys(cx: &mut App) {
 pub(crate) struct DeleteDialogState {
     /// Resolved once, at open time, by `Workspace::open_delete_dialog` --
     /// the same selection-or-cursor-fallback logic F5/F6 use
-    /// (`crate::copy_move_dialog::resolve_source_names`), not a second,
+    /// (`FileTableDelegate::file_targets`), not a second,
     /// parallel answer to "what am I operating on".
     targets: Vec<VPath>,
     /// The dialog's current choice: `true` removes content, `false` trashes
@@ -211,14 +211,17 @@ pub(crate) struct DeleteDialogState {
     in_flight: Option<CancelToken>,
     /// T-6.1.13: the flat listing the targets come from, if any.
     flat: Option<FlatSource>,
-    /// See [`Self::set_slid_from`].
-    slid_from: Option<String>,
+    /// See [`crate::file_table::FileTargets::why`].
+    why: Vec<String>,
     /// What the targets were when the question was asked.
     seen: Seen,
     /// Targets that turned out to be something else on Enter.
-    replaced: Vec<VPath>,
+    replaced: Vec<ReplacedTarget>,
     /// See [`Self::hold_enter`].
     enter_held_until: Option<Instant>,
+    /// An Enter was not taken for the answer; the dialog says how to give
+    /// one.
+    enter_ignored: bool,
 }
 
 /// A question that comes later than this after its key was not waited for.
@@ -283,9 +286,19 @@ pub(crate) enum DeleteStart {
         permanent: bool,
     },
     /// Nothing enqueued: these are not the files the user was asked about.
-    Replaced(Vec<VPath>),
+    Replaced(Vec<ReplacedTarget>),
     /// The request was cancelled; nothing enqueued.
     Cancelled,
+}
+
+/// A target that is not the file the user was asked about any more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReplacedTarget {
+    path: VPath,
+    /// It is a folder now, and was not one.
+    now_folder: bool,
+    /// It is a folder with something in it.
+    non_empty: bool,
 }
 
 /// An answer to the write-protected prompt, with the files it was given
@@ -331,10 +344,11 @@ impl DeleteDialogState {
             write_protected: None,
             in_flight: None,
             flat: None,
-            slid_from: None,
+            why: Vec::new(),
             seen,
             replaced: Vec::new(),
             enter_held_until: None,
+            enter_ignored: false,
         }
     }
 
@@ -351,14 +365,6 @@ impl DeleteDialogState {
         self.enter_held_until = Some(cx.background_executor().now() + ENTER_HELD);
     }
 
-    /// [`Self::hold_enter`] for the answer to a key pressed at `since`, if
-    /// it took a while.
-    pub(crate) fn hold_enter_if_late(&mut self, since: Instant, cx: &App) {
-        if cx.background_executor().now() >= since + LATE {
-            self.hold_enter(cx);
-        }
-    }
-
     /// What to delete, as asked about.
     fn request(&self, permanent: bool) -> DeleteRequest {
         DeleteRequest {
@@ -369,26 +375,54 @@ impl DeleteDialogState {
         }
     }
 
+    /// An Enter pressed for this question before it was there is not the
+    /// answer to it.
+    pub(crate) fn ignore_early_enter(&mut self, cx: &mut Context<Self>) {
+        self.hold_enter(cx);
+        self.enter_ignored = true;
+        cx.notify();
+    }
+
     /// Some targets are not what the user was asked about any more: the
     /// dialog says so and asks again, about what is there now.
-    fn ask_about_replaced(&mut self, replaced: Vec<VPath>, cx: &mut Context<Self>) {
+    fn ask_about_replaced(&mut self, replaced: Vec<ReplacedTarget>, cx: &mut Context<Self>) {
+        for target in &replaced {
+            let Some(name) = self.shown_name(&target.path) else {
+                continue;
+            };
+            // What the warning said was about the old one.
+            self.non_empty_dir_names.retain(|other| *other != name);
+            if target.non_empty {
+                self.non_empty_dir_names.push(name);
+            }
+        }
         self.replaced = replaced;
+        // Not the second half of a double Enter, however quick this was.
+        self.hold_enter(cx);
         self.write_protected = None;
         self.seen = look_at(&self.tokio_handle, self.targets.clone());
         cx.notify();
     }
 
-    /// FR-SEL-04: the file the cursor slid from onto the one asked about.
-    pub(crate) fn set_slid_from(&mut self, slid_from: Option<String>) {
-        self.slid_from = slid_from;
+    /// FR-SEL-04: why the question is about a file the user did not choose,
+    /// if it is.
+    pub(crate) fn set_why(&mut self, why: Vec<String>) {
+        self.why = why;
     }
 
     /// A single target's name, in a flat listing its path.
     fn single_name(&self) -> Option<String> {
-        match (&self.flat, self.targets.as_slice()) {
-            (Some(flat), targets) => single_name(&flat.root, targets),
-            (None, [only]) => only.inner().file_name().map(str::to_string),
-            (None, _) => None,
+        match self.targets.as_slice() {
+            [only] => self.shown_name(only),
+            _ => None,
+        }
+    }
+
+    /// The name of `target` in the listing it comes from.
+    fn shown_name(&self, target: &VPath) -> Option<String> {
+        match &self.flat {
+            Some(flat) => single_name(&flat.root, std::slice::from_ref(target)),
+            None => target.inner().file_name().map(str::to_string),
         }
     }
 
@@ -402,14 +436,22 @@ impl DeleteDialogState {
         )
     }
 
+    /// The keys, and that an Enter was not taken.
+    pub(crate) fn hint(&self) -> &'static str {
+        if self.enter_ignored {
+            "Press Enter again to confirm, Esc to cancel"
+        } else {
+            "Enter to confirm, Esc to cancel"
+        }
+    }
+
     /// The whole name when the headline has it shortened.
     pub(crate) fn whole_name(&self) -> Option<String> {
         name_for_title(&self.single_name()?).1
     }
 
     /// Where a flat listing's targets come from, and whether it is still
-    /// listing (see `crate::flat_source::scope_lines`); and why the user is
-    /// asked at all, when that is because the cursor's file is gone.
+    /// listing (see `crate::flat_source::scope_lines`).
     pub(crate) fn scope_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         if let Some(flat) = &self.flat {
@@ -417,12 +459,6 @@ impl DeleteDialogState {
             if flat.still_listing {
                 lines.push(STILL_LISTING.to_string());
             }
-        }
-        if let Some(lost) = &self.slid_from {
-            lines.push(format!(
-                "The cursor was on \u{201c}{}\u{201d}, which is no longer there.",
-                name_for_title(lost).0
-            ));
         }
         lines
     }
@@ -439,6 +475,8 @@ impl DeleteDialogState {
         cx: &mut Context<Self>,
     ) {
         self.permanent = permanent;
+        // The Enter that asked for the delete may have been a double one.
+        self.hold_enter(cx);
         self.write_protected = Some(WriteProtectedPrompt {
             plan: Some(plan),
             paths,
@@ -487,6 +525,11 @@ impl DeleteDialogState {
     #[cfg(test)]
     pub(crate) fn replaced_text(&self) -> Option<String> {
         replaced_line(&self.replaced)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn why(&self) -> &[String] {
+        &self.why
     }
 
     #[cfg(test)]
@@ -561,6 +604,8 @@ impl DeleteDialogState {
         if let Some(until) = self.enter_held_until
             && cx.background_executor().now() < until
         {
+            self.enter_ignored = true;
+            cx.notify();
             return;
         }
         if let Some(prompt) = &self.write_protected {
@@ -579,11 +624,6 @@ impl DeleteDialogState {
             });
             return;
         };
-
-        let targets = self.targets.clone();
-        let _ = self.workspace.update(cx, |workspace, cx| {
-            workspace.delete_confirmed(&targets, cx);
-        });
 
         let cancel = CancelToken::new();
         let rx = spawn_delete_job(
@@ -608,9 +648,10 @@ impl DeleteDialogState {
     ) {
         self.planning_in_progress = true;
         self.in_flight = Some(cancel);
-        let since = cx.background_executor().now();
+        self.enter_ignored = false;
         cx.notify();
         let workspace = self.workspace.clone();
+        let targets = self.targets.clone();
         // Weak, so that a closed dialog is dropped (and its request
         // cancelled) without waiting for this task.
         cx.spawn(async move |this, cx| {
@@ -624,7 +665,6 @@ impl DeleteDialogState {
                         this.planning_in_progress = false;
                         this.in_flight = None;
                         this.ask_about_write_protected(*plan, paths, permanent, cx);
-                        this.hold_enter_if_late(since, cx);
                     });
                     return;
                 }
@@ -633,12 +673,18 @@ impl DeleteDialogState {
                         this.planning_in_progress = false;
                         this.in_flight = None;
                         this.ask_about_replaced(paths, cx);
-                        this.hold_enter_if_late(since, cx);
                     });
                     return;
                 }
                 Ok(Ok(DeleteStart::Cancelled)) => return,
-                Ok(Ok(DeleteStart::Enqueued(job))) => Ok(Ok(job)),
+                Ok(Ok(DeleteStart::Enqueued(job))) => {
+                    // Only now: until here nothing was done to them, and the
+                    // user could still say no.
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        workspace.files_go(&targets, job, cx);
+                    });
+                    Ok(Ok(job))
+                }
                 Ok(Err(message)) => Ok(Err(message)),
                 Err(e) => Err(e),
             };
@@ -881,7 +927,7 @@ fn look_at(tokio_handle: &tokio::runtime::Handle, targets: Vec<VPath>) -> Seen {
 
 /// The targets that are there and are not what they were when the user was
 /// asked. One that is gone is left for the plan to report.
-async fn replaced_targets(request: &DeleteRequest) -> Vec<VPath> {
+async fn replaced_targets(request: &DeleteRequest) -> Vec<ReplacedTarget> {
     let Some(mut seen) = request.seen.clone() else {
         return Vec::new();
     };
@@ -894,33 +940,55 @@ async fn replaced_targets(request: &DeleteRequest) -> Vec<VPath> {
         return Vec::new();
     };
     let targets = request.targets.clone();
-    let look = move || -> Vec<VPath> {
-        let was = |(path, then): &(VPath, &Option<Identity>)| match (then, Identity::of(path)) {
-            (_, None) => true,
-            (None, Some(_)) => false,
-            (Some(then), Some(now)) => then.is_the_file(&now),
-        };
+    // With whether it is a folder now, and was before.
+    let look = move || -> Vec<(VPath, bool, bool)> {
         let pairs = targets.into_iter().zip(before.iter());
         pairs
-            .filter(|pair| !was(pair))
-            .map(|(path, _)| path)
+            .filter_map(|(path, then)| {
+                let now = Identity::of(&path)?;
+                let then = then.as_ref();
+                if then.is_some_and(|then| then.is_the_file(&now)) {
+                    return None;
+                }
+                let was_folder = then.is_some_and(|then| then.kind.is_dir());
+                Some((path, now.kind.is_dir(), was_folder))
+            })
             .collect()
     };
-    tokio::task::spawn_blocking(look).await.unwrap_or_default()
+    let found = tokio::task::spawn_blocking(look).await.unwrap_or_default();
+    let mut replaced = Vec::with_capacity(found.len());
+    for (path, folder, was_folder) in found {
+        let non_empty = folder && directory_is_non_empty(&LocalFs, &path).await;
+        replaced.push(ReplacedTarget {
+            path,
+            now_folder: folder && !was_folder,
+            non_empty,
+        });
+    }
+    replaced
 }
 
 /// What the dialog says about targets that were replaced while it was open.
-fn replaced_line(replaced: &[VPath]) -> Option<String> {
+fn replaced_line(replaced: &[ReplacedTarget]) -> Option<String> {
     match replaced {
         [] => None,
-        [only] => Some(format!(
-            "\u{201c}{}\u{201d} was replaced by another file while this question was open. \
-             Enter now goes for the new one.",
-            name_for_title(only.inner().file_name().unwrap_or_default()).0
-        )),
+        [only] => {
+            let name = name_for_title(only.path.inner().file_name().unwrap_or_default()).0;
+            Some(if only.now_folder {
+                format!(
+                    "\u{201c}{name}\u{201d} is now a folder. Deleting it removes everything in \
+                     it. Press Enter again to delete it, Esc to keep it."
+                )
+            } else {
+                format!(
+                    "\u{201c}{name}\u{201d} was replaced while this question was open. Press \
+                     Enter again to delete the new one, Esc to keep it."
+                )
+            })
+        }
         many => Some(format!(
-            "{} of the files were replaced by others while this question was open. Enter now \
-             goes for the new ones.",
+            "{} of the items were replaced while this question was open. Press Enter again to \
+             delete the new ones, Esc to keep them.",
             many.len()
         )),
     }
@@ -954,10 +1022,8 @@ fn delete_title(name: Option<&str>, count: usize, permanent: bool) -> String {
 
 /// T-5.2.6's "non-empty directory warning" line, or `None` when there is
 /// nothing to warn about. Names the directory when there's exactly one
-/// (the overwhelmingly common case, and the only one where a name is
-/// short enough to be more useful than a count); counts them otherwise,
-/// rather than rendering an unbounded list of names into a fixed-width
-/// dialog card.
+/// (the overwhelmingly common case); counts them otherwise and names the
+/// first few, so that a large selection cannot overflow the card.
 fn non_empty_warning(names: &[String]) -> Option<String> {
     match names {
         [] => None,
@@ -966,22 +1032,32 @@ fn non_empty_warning(names: &[String]) -> Option<String> {
             escape_for_display(only)
         )),
         many => Some(format!(
-            "Warning: {} of the selected directories are not empty ({}) \u{2014} their whole \
+            "Warning: {} of the selected folders are not empty ({}) \u{2014} their whole \
              contents go too.",
             many.len(),
-            many.iter()
-                .map(|name| escape_for_display(name))
-                .collect::<Vec<_>>()
-                .join(", ")
+            first_few(
+                many.iter()
+                    .map(|name| escape_for_display(name).into_owned())
+            ),
         )),
     }
+}
+
+/// The first five of `names`, then "and N more".
+fn first_few(names: impl ExactSizeIterator<Item = String>) -> String {
+    const LISTED: usize = 5;
+    let more = names.len().saturating_sub(LISTED);
+    let mut listed: Vec<String> = names.take(LISTED).collect();
+    if more > 0 {
+        listed.push(format!("and {more} more"));
+    }
+    listed.join(", ")
 }
 
 /// The write-protected prompt's question: which files, then whether to
 /// delete them. Names a single file; for several, lists the first few and
 /// counts the rest, so a large selection cannot overflow the card.
 fn write_protected_question(paths: &[VPath]) -> (String, String) {
-    const LISTED: usize = 5;
     let name = |p: &VPath| {
         let name = p.inner().as_str().rsplit('/').next().unwrap_or_default();
         escape_for_display(name).into_owned()
@@ -991,20 +1067,14 @@ fn write_protected_question(paths: &[VPath]) -> (String, String) {
             format!("\u{201c}{}\u{201d} is write-protected.", name(only)),
             "Delete it anyway?".to_string(),
         ),
-        many => {
-            let mut listed: Vec<String> = many.iter().take(LISTED).map(name).collect();
-            if many.len() > LISTED {
-                listed.push(format!("and {} more", many.len() - LISTED));
-            }
-            (
-                format!(
-                    "{} of the selected files are write-protected: {}.",
-                    many.len(),
-                    listed.join(", ")
-                ),
-                "Delete them anyway?".to_string(),
-            )
-        }
+        many => (
+            format!(
+                "{} of the selected files are write-protected: {}.",
+                many.len(),
+                first_few(many.iter().map(name)),
+            ),
+            "Delete them anyway?".to_string(),
+        ),
     }
 }
 
@@ -1098,10 +1168,14 @@ impl Render for DeleteDialogState {
                     div()
                         .text_size(px(11.))
                         .text_color(tokens.color.statusbar_fg)
-                        .child(
+                        .child(if self.enter_ignored {
                             "Skipped files stay where they are and are listed in the job's \
-                             report. Tab or arrows to choose, Enter to confirm.",
-                        ),
+                             report. Tab or arrows to choose. Press Enter again to confirm, \
+                             Esc to cancel."
+                        } else {
+                            "Skipped files stay where they are and are listed in the job's \
+                             report. Tab or arrows to choose, Enter to confirm."
+                        }),
                 )
                 .on_action(
                     cx.listener(|this, _: &ConfirmDelete, window, cx| this.confirm(window, cx)),
@@ -1146,7 +1220,8 @@ impl Render for DeleteDialogState {
             .flex_col()
             .gap_2()
             .p_3()
-            .child(div().font_weight(FontWeight::BOLD).child(title))
+            .child(title_line(title).font_weight(FontWeight::BOLD))
+            .children(self.why.iter().cloned().map(|why| why_line(why, tokens)))
             .children(whole_name.map(whole_name_line))
             .children(scope.into_iter().map(|line| {
                 // "Still listing" is a warning, as in the F5/F6 dialog.
@@ -1183,7 +1258,7 @@ impl Render for DeleteDialogState {
                 div()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
-                    .child("Enter to confirm, Esc to cancel"),
+                    .child(self.hint()),
             )
             .on_action(cx.listener(|this, _: &ToggleTrashPermanent, _window, cx| {
                 this.toggle_trash_permanent(cx);
@@ -1191,6 +1266,16 @@ impl Render for DeleteDialogState {
             .on_action(cx.listener(|this, _: &ConfirmDelete, window, cx| this.confirm(window, cx)))
             .on_action(cx.listener(|this, _: &CancelDelete, window, cx| this.cancel(window, cx)))
     }
+}
+
+/// Right below the title: why the dialog is about a file the user did not
+/// choose.
+pub(crate) fn why_line(why: String, tokens: &TokenPalette) -> impl IntoElement + use<> {
+    div()
+        .text_size(px(11.))
+        .min_w(px(0.))
+        .text_color(tokens.color.warning_fg)
+        .child(why)
 }
 
 /// The whole of a name the title has shortened, below it. A path can be
@@ -1354,7 +1439,7 @@ mod tests {
         // A name cannot break the line or show as another.
         assert_eq!(
             title("a\n\u{202e}txt.exe", false),
-            "Move \u{201c}a\\n\\u{202e}txt.exe\u{201d} to trash?"
+            "Move \u{201c}a[U+000A][U+202E]txt.exe\u{201d} to trash?"
         );
     }
 

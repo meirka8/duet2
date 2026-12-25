@@ -130,7 +130,7 @@ Requirement IDs are stable and referenced by every task in `task.md`. Priority: 
 | FR-SEL-01 | Cursor and selection are independent concepts, as in TC: the cursor is a position, the selection is a set. | P0 |
 | FR-SEL-02 | Insert toggles selection and advances; Space toggles selection and computes directory size for the entry under the cursor. | P0 |
 | FR-SEL-03 | Select/unselect by wildcard mask, with mask history; invert selection; select all; select same extension; select all with same name. | P0 |
-| FR-SEL-04 | Selection persists across sort changes and refreshes where entries still exist; restore-selection-after-operation is configurable. When the cursor's entry is gone after a refresh, the cursor moves to its neighbour; if no job of the user's removed it, delete asks there whatever `confirm_delete` says, and the cursor returns to the entry if it reappears, until the user moves the cursor or marks something. | P0 |
+| FR-SEL-04 | Selection persists across sort changes and refreshes where entries still exist; restore-selection-after-operation is configurable. When the cursor's entry is gone after a refresh, the cursor moves to its neighbour, or to the entry's new name if the user renamed it. If no job of the user's removed it, or if all marked entries are gone the same way, delete asks there whatever `confirm_delete` says, and the cursor returns to its entry if that reappears, until the user moves the cursor, marks something, or views, opens or confirms the entry under it. | P0 |
 | FR-SEL-05 | Selection statistics in the panel footer: n of m files selected, x of y bytes, live-updating. | P0 |
 | FR-SEL-06 | Mouse selection modes: left-click-select (Windows style) and right-click-select (Norton style), configurable. | P1 |
 

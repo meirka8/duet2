@@ -9,12 +9,12 @@
 //! reports: it looks at the job queue itself, where every job is, with all
 //! the paths of its plan, before its first step runs.
 
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use duet_ops::{Job, JobOutcome, JobState, QueueManager, Step};
-use duet_types::{Timestamp, VPath};
+use duet_types::{MountId, Timestamp, VPath};
 use gpui::{App, Global};
 
 /// The queues of the open windows.
@@ -31,74 +31,181 @@ pub(crate) fn register(queue: &Arc<QueueManager>, cx: &mut App) {
     queues.push(Arc::downgrade(queue));
 }
 
-/// What the user's jobs removed from a folder since some moment.
+/// The user's jobs that may have removed something from a folder since some
+/// moment: those running, and those that ended after it. A job that was
+/// over before a listing was read cannot have taken a file it shows.
+pub(crate) struct OwnJobs {
+    /// The folder's path.
+    dir: String,
+    since: Timestamp,
+    jobs: Vec<Job>,
+}
+
+impl OwnJobs {
+    pub(crate) fn since(since: Timestamp, dir: &Path, cx: &App) -> Self {
+        let queues = cx.try_global::<JobQueues>().map(|queues| &queues.0);
+        let jobs = queues
+            .into_iter()
+            .flatten()
+            .filter_map(Weak::upgrade)
+            .flat_map(|queue| queue.snapshot())
+            .filter(|job| steps_not_run(job, since).is_some())
+            .collect();
+        Self {
+            // A path that is not UTF-8 has no jobs.
+            dir: dir.to_str().unwrap_or_default().to_string(),
+            since,
+            jobs,
+        }
+    }
+
+    /// What they removed. A plan has a step per file, so it is gone through
+    /// off the UI thread.
+    pub(crate) async fn removals(self, tokio: &tokio::runtime::Handle) -> OwnRemovals {
+        if self.jobs.is_empty() || self.dir.is_empty() {
+            return OwnRemovals::default();
+        }
+        tokio
+            .spawn_blocking(move || self.look_through())
+            .await
+            .unwrap_or_default()
+    }
+
+    fn look_through(&self) -> OwnRemovals {
+        let mut own = self.renames();
+        for job in &self.jobs {
+            removed_by(job, self.since, &self.dir, &mut own.gone);
+        }
+        own
+    }
+
+    /// Only which files were renamed in place (Shift+F6). Quick: a plan with
+    /// more than one step is no rename.
+    pub(crate) fn renames(&self) -> OwnRemovals {
+        OwnRemovals {
+            gone: HashSet::new(),
+            renamed: self
+                .jobs
+                .iter()
+                .filter_map(|job| self.rename(job))
+                .collect(),
+        }
+    }
+
+    /// The old and the new name.
+    fn rename(&self, job: &Job) -> Option<(String, String)> {
+        let [Step::Rename { source, dest, .. }] = job.plan.steps.as_slice() else {
+            return None;
+        };
+        if source.parent() != dest.parent() || steps_not_run(job, self.since)?.contains(&0) {
+            return None;
+        }
+        // The answer to a conflict may have been a third name.
+        let dest = match &job.state {
+            JobState::Terminal { report, .. } => {
+                report.landed.first().map_or(dest, |landing| &landing.dest)
+            }
+            _ => dest,
+        };
+        let name = |path| below(&self.dir, path).map(str::to_string);
+        Some((name(source)?, name(dest)?))
+    }
+}
+
+/// What the user's jobs removed from a folder: paths below it.
 #[derive(Default)]
 pub(crate) struct OwnRemovals {
-    dir: PathBuf,
-    gone: HashSet<VPath>,
+    gone: HashSet<String>,
+    renamed: HashMap<String, String>,
 }
 
 impl OwnRemovals {
-    /// From `dir`, by the jobs that are running or that ended after `since`, the moment
-    /// the listing being replaced was read: a job that was over by then
-    /// cannot have taken a file that listing still shows.
-    pub(crate) fn since(since: Timestamp, dir: &Path, cx: &App) -> Self {
-        let Some(queues) = cx.try_global::<JobQueues>() else {
-            return Self::default();
-        };
-        let mut gone = HashSet::new();
-        for queue in queues.0.iter().filter_map(Weak::upgrade) {
-            for job in queue.snapshot() {
-                removed_by(&job, since, &mut gone);
-            }
-        }
-        Self {
-            dir: dir.to_path_buf(),
-            gone,
-        }
-    }
-
     /// Whether `name` -- in a flat listing a path below the folder -- or a
     /// folder it is in was removed.
     pub(crate) fn has(&self, name: &str) -> bool {
-        let removed = |name: &str| {
-            crate::file_table::local_vpath(&self.dir.join(name))
-                .is_ok_and(|path| self.gone.contains(&path))
-        };
         !self.gone.is_empty()
-            && (removed(name)
+            && (self.gone.contains(name)
                 || name
                     .match_indices('/')
-                    .any(|(slash, _)| removed(&name[..slash])))
+                    .any(|(slash, _)| self.gone.contains(&name[..slash])))
+    }
+
+    /// The name `name` has now, if the user renamed it, however often.
+    pub(crate) fn new_name(&self, name: &str) -> Option<&str> {
+        /// `a` to `b` and back to `a` goes round in a circle.
+        const TIMES: usize = 8;
+        let mut now = self.renamed.get(name)?;
+        for _ in 0..TIMES {
+            match self.renamed.get(now) {
+                Some(next) if next != name => now = next,
+                _ => break,
+            }
+        }
+        Some(now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        Self {
+            gone: names.into_iter().map(str::to_string).collect(),
+            renamed: HashMap::new(),
+        }
     }
 }
 
-/// Adds the paths `job` takes away. A job still running counts with its
-/// whole plan, the state it reports being behind what it does; one that
-/// failed or was cancelled not at all, and one that skipped files without
-/// those.
-fn removed_by(job: &Job, since: Timestamp, gone: &mut HashSet<VPath>) {
-    let kept: HashSet<u32> = match &job.state {
-        JobState::Running { .. } | JobState::Paused { .. } => HashSet::new(),
+/// `path` relative to the folder `dir` on this machine, if it is below it.
+fn below<'a>(dir: &str, path: &'a VPath) -> Option<&'a str> {
+    if *path.mount() != MountId::local() {
+        return None;
+    }
+    let rest = path.inner().as_str().strip_prefix(dir)?;
+    // "/" ends with the slash already.
+    let rest = if dir.ends_with('/') {
+        rest
+    } else {
+        rest.strip_prefix('/')?
+    };
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// The steps of `job` that did not do their work, or `None` if none did
+/// since `since`. A job still running counts with its whole plan, the state
+/// it reports being behind what it does; one that failed or was cancelled
+/// not at all, and one that skipped files without those.
+fn steps_not_run(job: &Job, since: Timestamp) -> Option<HashSet<u32>> {
+    match &job.state {
+        JobState::Running { .. } | JobState::Paused { .. } => Some(HashSet::new()),
         JobState::Terminal {
             outcome: JobOutcome::Completed | JobOutcome::CompletedWithSkips,
             report,
-        } if report.finished_at.is_some_and(|at| at >= since) => report
-            .skipped
-            .iter()
-            .map(|skip| skip.step_index)
-            .chain(report.errors.iter().map(|error| error.step_index))
-            .collect(),
-        _ => return,
+        } if report.finished_at.is_some_and(|at| at >= since) => Some(
+            report
+                .skipped
+                .iter()
+                .map(|skip| skip.step_index)
+                .chain(report.errors.iter().map(|error| error.step_index))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// Adds the paths `job` takes away from below `dir`.
+fn removed_by(job: &Job, since: Timestamp, dir: &str, gone: &mut HashSet<String>) {
+    let Some(kept) = steps_not_run(job, since) else {
+        return;
     };
     for (index, step) in job.plan.steps.iter().enumerate() {
         let (Step::Rename { source: path, .. } | Step::Remove { target: path, .. }) = step else {
             continue;
         };
+        let Some(name) = below(dir, path) else {
+            continue;
+        };
         let kept = |index| kept.contains(&index);
         // A step whose copy was not made does not run either.
         if !u32::try_from(index).is_ok_and(kept) && !step.depends_on().is_some_and(kept) {
-            gone.insert(path.clone());
+            gone.insert(name.to_string());
         }
     }
 }
@@ -163,10 +270,10 @@ mod tests {
     /// What a job in `state` took from `/d` since second 10.
     fn taken(state: JobState) -> Vec<&'static str> {
         let mut gone = HashSet::new();
-        removed_by(&job(state), Timestamp::new(10, 0), &mut gone);
+        removed_by(&job(state), Timestamp::new(10, 0), "/d", &mut gone);
         let own = OwnRemovals {
-            dir: PathBuf::from("/d"),
             gone,
+            ..OwnRemovals::default()
         };
         ["a", "b", "c", "sub", "sub/deep/x", "subway", "other"]
             .into_iter()
@@ -196,5 +303,74 @@ mod tests {
         ] {
             assert!(taken(state.clone()).is_empty(), "{state:?}");
         }
+    }
+
+    #[test]
+    fn only_what_is_below_the_folder_counts() {
+        for (dir, path, name) in [
+            ("/d", "/d/a", Some("a")),
+            ("/d", "/d/sub/a", Some("sub/a")),
+            ("/", "/a", Some("a")),
+            ("/d", "/d", None),
+            ("/", "/", None),
+            ("/d", "/dd/a", None),
+            ("/d", "/e/a", None),
+        ] {
+            assert_eq!(below(dir, &vpath(path)), name, "{path} in {dir}");
+        }
+        let mut gone = HashSet::new();
+        let job = job(JobState::Running { current_step: 0 });
+        removed_by(&job, Timestamp::EPOCH, "/d/sub", &mut gone);
+        assert!(gone.is_empty());
+    }
+
+    #[test]
+    fn a_renamed_file_is_followed() {
+        let rename = |from: &str, to: &str, landed: Option<&str>| {
+            let step = Step::Rename {
+                source: vpath(from),
+                dest: vpath(to),
+                conflict: None,
+                depends_on: None,
+            };
+            let mut state = over(JobOutcome::Completed, 10, &[]);
+            if let JobState::Terminal { report, .. } = &mut state {
+                report.landed = landed
+                    .map(|dest| duet_ops::Landing {
+                        step_index: 0,
+                        dest: vpath(dest),
+                    })
+                    .into_iter()
+                    .collect();
+            }
+            Job {
+                plan: Arc::new(Plan::new(vec![step], PlanOptions::default())),
+                ..job(state)
+            }
+        };
+        let now = |jobs: Vec<Job>, name: &str| {
+            let jobs = OwnJobs {
+                dir: "/d".to_string(),
+                since: Timestamp::new(10, 0),
+                jobs,
+            };
+            jobs.renames().new_name(name).map(str::to_string)
+        };
+        let one = || rename("/d/a", "/d/b", None);
+        assert_eq!(now(vec![one()], "a").as_deref(), Some("b"));
+        assert_eq!(now(vec![one()], "b"), None);
+        let twice = vec![one(), rename("/d/b", "/d/c", None)];
+        assert_eq!(now(twice, "a").as_deref(), Some("c"));
+        let circle = vec![one(), rename("/d/b", "/d/a", None)];
+        assert_eq!(now(circle, "a").as_deref(), Some("b"));
+        let landed = vec![rename("/d/a", "/d/b", Some("/d/b (2)"))];
+        assert_eq!(now(landed, "a").as_deref(), Some("b (2)"));
+        // A move elsewhere is none, nor is a job of several steps.
+        assert_eq!(now(vec![rename("/d/a", "/e/a", None)], "a"), None);
+        assert_eq!(now(vec![rename("/d/a", "/d/sub/a", None)], "a"), None);
+        assert_eq!(
+            now(vec![job(over(JobOutcome::Completed, 10, &[]))], "sub"),
+            None
+        );
     }
 }

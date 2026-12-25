@@ -318,14 +318,15 @@ fn virtual_text(at: &VPath) -> String {
 }
 
 /// `text` with every character that shows as nothing, or that changes how
-/// others show, written out (`\n`, `\u{200b}`, `\u{202e}`), and a space at
-/// either end (`\u{20}`), so that a hostile name can neither break the line
-/// nor display as a different one. Joiners and variation selectors stay
+/// others show, written out (`[U+000A]`, `[U+200B]`), and a space at either
+/// end (`[space]`), so that a hostile name can neither break the line nor
+/// display as a different one. A name that has such a text in it for real
+/// shows with its bracket written out (`[U+005B]space]`). Joiners and variation selectors stay
 /// where a script or an emoji needs them ([`is_hidden`]).
 ///
-/// Text without any, nearly all there is, comes back as it is.
+/// Text without any of this, nearly all there is, comes back as it is.
 pub(crate) fn escape_for_display(text: &str) -> Cow<'_, str> {
-    // Every one of them is a control byte, DEL, or begins with one of
+    // Every one of them is a control byte, DEL, `[`, or begins with one of
     // these: 0xC2 (U+0080..), 0xCD (U+034F), 0xD8 (U+061C), 0xE1 (U+115F..),
     // 0xE2 (U+2000..), 0xE3 (U+3164), 0xEF (U+FE00..), 0xF0 (U+1D173..),
     // 0xF3 (U+E0000..).
@@ -333,7 +334,7 @@ pub(crate) fn escape_for_display(text: &str) -> Cow<'_, str> {
         b < 0x20
             || matches!(
                 b,
-                0x7f | 0xc2 | 0xcd | 0xd8 | 0xe1 | 0xe2 | 0xe3 | 0xef | 0xf0 | 0xf3
+                0x7f | b'[' | 0xc2 | 0xcd | 0xd8 | 0xe1 | 0xe2 | 0xe3 | 0xef | 0xf0 | 0xf3
             )
     };
     let at_an_end = text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace);
@@ -348,11 +349,16 @@ pub(crate) fn escape_for_display(text: &str) -> Cow<'_, str> {
     let mut before = None;
     for (at, c) in text.char_indices() {
         let end = at + c.len_utf8();
-        if at < first || at >= last || is_hidden(c, before, text[end..].chars().next()) {
+        if at < first
+            || at >= last
+            || c == '[' && written_out(&text[at..]).is_some()
+            || is_hidden(c, before, text[end..].chars().next())
+        {
             out.push_str(&text[done..at]);
-            match c {
-                '\0'..='\u{1f}' | '\u{7f}' => out.extend(c.escape_default()),
-                _ => out.extend(c.escape_unicode()),
+            if c == ' ' {
+                out.push_str("[space]");
+            } else {
+                out.push_str(&format!("[U+{:04X}]", u32::from(c)));
             }
             done = end;
         }
@@ -367,6 +373,18 @@ pub(crate) fn escape_for_display(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// How long the character is that `text` begins with as
+/// [`escape_for_display`] writes it out, if it does.
+fn written_out(text: &str) -> Option<usize> {
+    if text.starts_with("[space]") {
+        return Some("[space]".len());
+    }
+    let digits = text.strip_prefix("[U+")?;
+    let count = digits.bytes().take_while(u8::is_ascii_hexdigit).count();
+    ((4..=6).contains(&count) && digits[count..].starts_with(']'))
+        .then_some("[U+".len() + count + 1)
+}
+
 /// A name as a dialog's title says it, and the whole of it when that is
 /// not what the title shows: two names that differ in the middle must not
 /// look alike where one of them is about to be deleted.
@@ -378,6 +396,51 @@ pub(crate) fn name_for_title(name: &str) -> (String, Option<String>) {
         Cow::Borrowed(_) => (whole.into_owned(), None),
         Cow::Owned(short) => (short, Some(whole.into_owned())),
     }
+}
+
+/// `text`, a name as [`escape_for_display`] has it in a sentence, cut into
+/// the pieces a line may break between: each written-out character
+/// (`[U+0001]`) is one. Text without any comes back whole.
+fn unbroken_pieces(text: &str) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    // Up to where `pieces` have it.
+    let mut done = 0;
+    for (at, _) in text.match_indices('[') {
+        if let Some(len) = written_out(&text[at..]) {
+            if at > done {
+                pieces.push(&text[done..at]);
+            }
+            pieces.push(&text[at..at + len]);
+            done = at + len;
+        }
+    }
+    if done < text.len() {
+        pieces.push(&text[done..]);
+    }
+    pieces
+}
+
+/// A dialog's title with a name in it. GPUI breaks lines at punctuation,
+/// so a written-out character could end one line and begin the next; here
+/// each is an element of its own, which does not break.
+pub(crate) fn title_line(title: String) -> gpui::Div {
+    use gpui::prelude::FluentBuilder as _;
+    use gpui::{ParentElement as _, Styled as _};
+    let line = gpui::div();
+    let pieces = unbroken_pieces(&title);
+    if pieces.len() < 2 {
+        return line.child(title);
+    }
+    // Words, so that lines are filled as usual.
+    let words = pieces
+        .into_iter()
+        .flat_map(|piece| piece.split_inclusive(' '));
+    line.flex().flex_wrap().children(words.map(|word| {
+        gpui::div()
+            .max_w_full()
+            .when(written_out(word).is_some(), |word| word.whitespace_nowrap())
+            .child(word.to_string())
+    }))
 }
 
 /// `text` in at most `budget` characters: the middle gives way, so that
@@ -452,6 +515,7 @@ fn is_hidden(c: char, before: Option<char>, after: Option<char>) -> bool {
                         | '\u{feff}'
                         | '\u{ffa0}'
                         | '\u{fff0}'..='\u{fffb}'
+                        | '\u{1bca0}'..='\u{1bca3}'
                         | '\u{1d173}'..='\u{1d17a}'
                         | '\u{e0000}'..='\u{e0fff}'
                 )
@@ -688,7 +752,7 @@ mod tests {
                 .join("ev\u{202e}gpj\n\u{2067}\u{7f}caf\u{e9}")
                 .unwrap(),
         );
-        let shown = "ev\\u{202e}gpj\\n\\u{2067}\\u{7f}caf\u{e9}";
+        let shown = "ev[U+202E]gpj[U+000A][U+2067][U+007F]caf\u{e9}";
         assert_eq!(hostile.label(), shown);
         assert_eq!(hostile.display_text(), format!("/u/a.zip/{shown}"));
         assert_eq!(hostile.segments().last().unwrap().0, shown);
@@ -715,21 +779,73 @@ mod tests {
 
     #[test]
     fn characters_that_show_as_nothing_are_written_out() {
-        for c in "\u{200b}\u{2060}\u{feff}\u{ad}\u{3164}\u{e0041}\u{200c}\u{200d}\u{fe0f}\u{e0100}"
+        for c in "\u{200b}\u{2060}\u{feff}\u{ad}\u{3164}\u{1bca0}\u{e0041}\u{200c}\u{200d}\u{fe0f}\u{e0100}"
             .chars()
         {
-            let shown = format!("a\\u{{{:x}}}.txt", c as u32);
+            let shown = format!("a[U+{:04X}].txt", c as u32);
             assert_eq!(escape_for_display(&format!("a{c}.txt")), shown);
         }
         // A name can hide nothing at its ends either, nor in an emoji.
-        assert_eq!(escape_for_display(" a b "), "\\u{20}a b\\u{20}");
-        assert_eq!(escape_for_display("a.txt  "), "a.txt\\u{20}\\u{20}");
-        assert_eq!(escape_for_display("\u{a0}"), "\\u{a0}");
-        assert_eq!(escape_for_display("a\u{200d}"), "a\\u{200d}");
+        assert_eq!(escape_for_display(" a b "), "[space]a b[space]");
+        assert_eq!(escape_for_display("a.txt  "), "a.txt[space][space]");
+        assert_eq!(escape_for_display("\u{a0}"), "[U+00A0]");
+        assert_eq!(escape_for_display("a\u{200d}"), "a[U+200D]");
         assert_eq!(
             escape_for_display("\u{1f468}\u{200d}\u{200d}\u{1f467}"),
-            "\u{1f468}\\u{200d}\\u{200d}\u{1f467}"
+            "\u{1f468}[U+200D][U+200D]\u{1f467}"
         );
+    }
+
+    /// A name that really has "[space]" in it does not look like one with a
+    /// space at its end.
+    #[test]
+    fn a_name_that_looks_written_out_is_told_apart() {
+        for (name, shown) in [
+            ("a[space]", "a[U+005B]space]"),
+            ("a[U+200B]", "a[U+005B]U+200B]"),
+            ("a[U+005B]space]", "a[U+005B]U+005B]space]"),
+            ("[[U+1bca0]", "[[U+005B]U+1bca0]"),
+        ] {
+            assert_eq!(escape_for_display(name), shown);
+        }
+        for name in [
+            "[2020] album",
+            "a[U+20]",
+            "a[U+200Bx]",
+            "a[ space]",
+            "[",
+            "x[U+",
+        ] {
+            assert!(
+                matches!(escape_for_display(name), Cow::Borrowed(_)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_does_not_break_in_a_written_out_character() {
+        for (text, pieces) in [
+            ("", &[][..]),
+            ("Delete a.txt?", &["Delete a.txt?"][..]),
+            (
+                "Move a[U+0001]b.txt[U+202E][space] to trash?",
+                &[
+                    "Move a",
+                    "[U+0001]",
+                    "b.txt",
+                    "[U+202E]",
+                    "[space]",
+                    " to trash?",
+                ][..],
+            ),
+            ("[U+0001]", &["[U+0001]"][..]),
+            // Not one, or cut short.
+            ("[U+zz] [U+20[U+007F]", &["[U+zz] [U+20", "[U+007F]"][..]),
+        ] {
+            assert_eq!(unbroken_pieces(text), pieces, "{text}");
+            assert_eq!(pieces.concat(), text);
+        }
     }
 
     /// Joiners and variation selectors where they belong.

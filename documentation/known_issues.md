@@ -1193,9 +1193,9 @@ PR #101 (both merged 2026-12-18).
   Duet's rules: the active sort's key reverses it; date and size start
   newest / largest first, name, extension and attributes A to Z (header
   clicks too); Ctrl+F7 always selects unsorted and never reverses.
-- **Brief and Thumbnails do not show the sort.** Only Full view has a
-  header, and its arrow is the only indicator; in the other two modes
-  nothing on screen says which column or direction is active.
+- **Brief and Thumbnails show the sort in the footer only,** in words, and
+  so does Full view when the sorted column is hidden (Ext and Attr are by
+  default). By name, A to Z, nothing is said.
 - **Unsorted keeps directories first** when `sort_directories_first` is
   on. A Duet choice, not checked against TC. It is the order the
   filesystem returned, not creation order, and shows no header arrow.
@@ -1323,25 +1323,35 @@ does not do:
 
 ## T-3.2.5: when the file under the cursor is deleted by another program
 
-The cursor stays on its row, which is then another file, as after a delete
-in Duet. F8 and Shift+F8 without a selection ask there and name the file,
-even with `confirm_delete = "never"`, until the user moves the cursor or
-marks something; if the lost file comes back before that, the cursor goes
-back to it. After the user's own delete or move there is no question. What
-that leaves:
+The cursor moves to the neighbour, as after a delete in Duet. F8 and Shift+F8
+without a selection ask there and name the file, even with
+`confirm_delete = "never"`, until the user moves the cursor, marks something,
+or views or opens the file; if the lost file comes back before that, the
+cursor goes back to it. The same when all the marked files are gone: F8 would
+then be about the file under the cursor. After the user's own delete or move
+there is no question, and after Shift+F6 the cursor stays on the renamed
+file. What that leaves:
 
 - **A job that failed or was cancelled part of the way asks once more than
   needed.** Its files do not count as removed by the user, not even those it
   did remove, unless the panel saw them go while the job was still running.
 - **Search results do not get a lost file back.** A reread only drops
   entries from them, so the cursor cannot return.
+- **Marks do not come back** with a marked file that disappears and returns.
+- **With `restore_selection_after_operation = false`** F8 asks after every
+  finished copy that ended the marks, since it is then about another file.
 - **Only delete asks.** F5, F6, Shift+F6 and Ctrl+A open a dialog that names
-  the file in any case; Ctrl+X takes the file under the cursor without one.
+  the file in any case (F5 and F6 also say why it is this one); Ctrl+X takes
+  the file under the cursor without one.
+- **A file deleted with F8 and made anew by another program before the panel
+  has read the folder again** stays under the cursor. The panel never saw it
+  gone, so the next F8 does not ask.
 
 ## T-5.2.6: what the delete question does and does not notice
 
 If a file is replaced by another of its name while its delete dialog is
-open, Enter does not delete the new one but asks again. Compared are the
+open, Enter does not delete the new one but asks again, and takes no Enter
+for the first 300 ms. Compared are the
 file's device, inode, kind and time of creation; a file that is only written
 to is still the one asked about. On a filesystem that keeps no time of
 creation, its modification time and size are compared instead, so a file
@@ -1351,6 +1361,10 @@ that is being written to is asked about again. What is left:
 - With `confirm_delete = "never"` there is no question, and what is deleted
   is what has the name when the job runs, even if the panel has not shown
   the new file yet.
+- A file that was already a folder when its question opened, though the panel
+  still showed the file, is not said to be one.
+- An Enter key held down for longer than 300 ms confirms the second question
+  as well.
 - F5, F6 and the other dialogs act on whatever has the name on Enter.
 - Of a selected folder only the folder itself is compared, not its contents.
 - A name that differs from another only in a kind of space (U+00A0 or U+202F
@@ -1660,6 +1674,9 @@ that does not do yet is the next section.
   navigation takes over, or the user has gone to the other panel or tab,
   the command is not run and stays typed. A line changed meanwhile is
   not run either.
+- **Esc right after `cd` goes back to the panel and the `cd` goes on.** Once
+  the footer says that the folder is being opened (after 300 ms), Esc
+  cancels it instead. Until the panel is there, file keys do nothing.
 - **When an archive goes away by itself** (deleted, or its drive is
   unmounted) the panel shows the folder it was in with the cursor on `..`,
   not on the archive, so that a key pressed at that moment hits no file.

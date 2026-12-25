@@ -98,12 +98,11 @@ fn take_open_dialog(
     })
 }
 
-/// Presses every file key while the listing is held back, and returns
-/// what each one picked up. Must be nothing.
-pub(super) fn press_file_keys(
+/// Presses every file key in the left panel, and returns what each one
+/// picked up.
+pub(super) fn what_file_keys_do(
     workspace: &Entity<Workspace>,
     vcx: &mut VisualTestContext,
-    table: &Entity<FileTable>,
 ) -> Vec<String> {
     let mut acted = Vec::new();
     for key in FILE_KEYS {
@@ -130,6 +129,17 @@ pub(super) fn press_file_keys(
             acted.push(format!("{key}: \"{typed}\" in the command line"));
         }
     }
+    acted
+}
+
+/// [`what_file_keys_do`] while the listing is held back, and the rows there
+/// are for them. Must be nothing.
+pub(super) fn press_file_keys(
+    workspace: &Entity<Workspace>,
+    vcx: &mut VisualTestContext,
+    table: &Entity<FileTable>,
+) -> Vec<String> {
+    let mut acted = what_file_keys_do(workspace, vcx);
     table.read_with(vcx, |t, cx| {
         for (what, found) in [
             ("open", !t.open_targets(cx).is_empty()),

@@ -516,7 +516,7 @@ fn a_dialog_on_its_way_is_not_dropped_in_silence(cx: &mut TestAppContext) {
         focus_left_panel_at(&workspace, vcx, root.path());
         let table = left_active_table(&workspace, vcx);
         table.update(vcx, |t, cx| t.move_cursor_to(0, cx));
-        let given_up = "The dialog for \u{201c}sub\u{201d} was given up; nothing was done.";
+        let given_up = "Cancelled the dialog for \u{201c}sub\u{201d}; nothing was done.";
         let preparing = |vcx: &mut VisualTestContext| {
             workspace.read_with(vcx, |ws, _| ws.preparing_dialog.is_some())
         };
@@ -666,7 +666,7 @@ fn the_write_protected_question_leaves_another_delete_dialog_as_it_is(cx: &mut T
                 false,
                 vec![],
                 None,
-                None,
+                vec![],
                 window,
                 cx,
             );

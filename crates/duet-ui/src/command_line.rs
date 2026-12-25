@@ -1475,9 +1475,26 @@ impl CommandLineState {
 
     /// Esc: one layer at a time -- a `cd` on its way, hint, text, output pane, then focus
     /// back to the panel.
-    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A `cd` on its way first; what waits for it stays typed.
-        if let Some(pending) = self.pending_cd.take() {
+    pub(crate) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A `cd` on its way first; what waits for it stays typed. But Esc
+        // right after `cd` is the way back to the panel: a `cd` that has
+        // only just been entered goes on.
+        let opening = self
+            .pending_cd
+            .as_ref()
+            .zip(self.workspace.upgrade())
+            .and_then(|(pending, ws)| ws.read(cx).opening_is_shown(pending.side, cx));
+        if let Some(pending) = self
+            .pending_cd
+            .take_if(|pending| pending.next.is_some() || opening == Some(true))
+        {
+            if opening.is_some() {
+                let message = format!(
+                    "\u{201c}{}\u{201d} was given up.",
+                    ellipsize(&escape_for_display(&pending.line), 48)
+                );
+                self.push_notice(&message, cx);
+            }
             if let Some((line, _)) = pending.next {
                 self.set_text(line, window, cx);
             }

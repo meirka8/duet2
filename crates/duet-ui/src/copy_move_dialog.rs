@@ -130,10 +130,10 @@ use gpui::{
 
 use gpui::prelude::FluentBuilder as _;
 
-use crate::delete_dialog::whole_name_line;
-use crate::file_table::{FileTableDelegate, local_vpath};
+use crate::delete_dialog::{whole_name_line, why_line};
+use crate::file_table::local_vpath;
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, single_name};
-use crate::location::name_for_title;
+use crate::location::{name_for_title, title_line};
 use crate::workspace::Workspace;
 
 // This dialog's own options -- see the module doc comment's "Catching
@@ -274,7 +274,7 @@ impl ConflictChoice {
 pub(crate) struct CopyMoveDialogState {
     kind: JobKind,
     /// Resolved once, at open time, by `Workspace::open_copy_move_dialog`
-    /// -- see `resolve_source_names`'s doc comment for the selection-or-
+    /// -- see `FileTableDelegate::file_targets`'s doc comment for the selection-or-
     /// cursor-fallback logic that produced these.
     sources: Vec<VPath>,
     destination: Entity<InputState>,
@@ -311,6 +311,8 @@ pub(crate) struct CopyMoveDialogState {
     /// T-6.1.13: set when the sources come from a flat listing (a branch
     /// view or fed search results) -- see `crate::flat_source`.
     flat: Option<FlatSource>,
+    /// See [`crate::file_table::FileTargets::why`].
+    why: Vec<String>,
     /// Keeps `destination`'s `PressEnter` subscription alive for as long
     /// as this view exists -- dropped (and the subscription cancelled)
     /// when `Workspace` sets `copy_move_dialog` back to `None`.
@@ -355,6 +357,7 @@ impl CopyMoveDialogState {
             state_dir,
             conflict_resolver,
             flat: None,
+            why: Vec::new(),
             _subscriptions,
         }
     }
@@ -364,6 +367,16 @@ impl CopyMoveDialogState {
     /// dialog says when the listing is not complete yet.
     pub(crate) fn set_flat_source(&mut self, flat: Option<FlatSource>) {
         self.flat = flat;
+    }
+
+    /// Why the dialog is about a file the user did not choose, if it is.
+    pub(crate) fn set_why(&mut self, why: Vec<String>) {
+        self.why = why;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn why(&self) -> &[String] {
+        &self.why
     }
 
     /// Test-only: exposes `kind`/`sources`/`destination`'s live text so
@@ -527,6 +540,7 @@ impl CopyMoveDialogState {
         let workspace = self.workspace.clone();
         let this_entity = cx.entity();
         let flat = self.flat.clone();
+        let moved = self.sources.clone();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
@@ -571,8 +585,11 @@ impl CopyMoveDialogState {
                 cx.notify();
             });
             match outcome {
-                Ok(Ok(_job_id)) => {
+                Ok(Ok(job)) => {
                     let _ = workspace.update(cx, |workspace, cx| {
+                        if kind == JobKind::Move {
+                            workspace.files_go(&moved, job, cx);
+                        }
                         workspace.close_copy_move_dialog_deferred(cx);
                     });
                 }
@@ -645,7 +662,8 @@ impl Render for CopyMoveDialogState {
             .flex_col()
             .gap_2()
             .p_3()
-            .child(div().font_weight(FontWeight::BOLD).child(title))
+            .child(title_line(title).font_weight(FontWeight::BOLD))
+            .children(self.why.iter().cloned().map(|why| why_line(why, tokens)))
             .children(whole_name.map(whole_name_line))
             .when(
                 self.flat.as_ref().is_some_and(|f| f.still_listing),
@@ -708,40 +726,6 @@ impl Render for CopyMoveDialogState {
     }
 }
 
-/// F5/F6's "what to operate on" resolution (T-5.2.1): every selected
-/// entry's name, in display order, or -- if nothing is selected -- the
-/// cursor row's own entry, matching how Total Commander (and this app's
-/// own context menu, `FileTableDelegate::context_menu`) already treat "no
-/// explicit selection" as "the thing the cursor is on." Returns an empty
-/// `Vec` if there's nothing usable either way (an empty listing, or the
-/// cursor parked on the synthetic ".." row -- see
-/// `FileTableDelegate::cursor_entry_name`'s own doc comment for why that
-/// case deliberately returns `None` rather than the parent directory's
-/// own name).
-///
-/// A plain function over `&FileTableDelegate` rather than a `Workspace`
-/// method specifically so it's unit-testable without any GPUI harness --
-/// `FileTableDelegate::new` and every method this calls are plain,
-/// GPUI-free Rust (confirmed by reading `file_table.rs`'s own test
-/// module, which already constructs delegates this way).
-pub(crate) fn resolve_source_names(delegate: &FileTableDelegate) -> Vec<String> {
-    let model = delegate.model();
-    let selected: Vec<String> = model
-        .order()
-        .iter()
-        .filter_map(|&ix| {
-            let id = duet_types::EntryId::new(ix);
-            model
-                .is_selected(id)
-                .then(|| model.entries().name(id).to_string())
-        })
-        .collect();
-    if !selected.is_empty() {
-        return selected;
-    }
-    delegate.cursor_entry_name().into_iter().collect()
-}
-
 /// Splits the destination field's current text into a candidate parent
 /// directory and the partial last segment to complete -- see the module
 /// doc comment's "Tab-completion" section. A trailing `/` means the user
@@ -762,7 +746,7 @@ fn split_parent_prefix(text: &str) -> Option<(PathBuf, String)> {
 /// The actual "does exactly one name in `model` start with `prefix`"
 /// check -- factored out from `Workspace::completion_candidate` so it's
 /// unit-testable against a plain `DirectoryModel` with no live panel/
-/// GPUI state needed, same reasoning as `resolve_source_names`.
+/// GPUI state needed.
 /// Case-sensitive, matching the Linux filesystem itself.
 pub(crate) fn complete_against_model(
     model: &DirectoryModel,
@@ -806,7 +790,6 @@ mod tests {
     use duet_types::{EntryKind as Kind, Metadata, Timestamp};
 
     use super::*;
-    use crate::file_table::FileTableDelegate;
 
     fn meta(kind: Kind, size: u64) -> Metadata {
         let mut m = Metadata::minimal(kind);
@@ -822,60 +805,6 @@ mod tests {
         }
         model.sort_by(duet_index::SortColumn::Name, true);
         model
-    }
-
-    // -- resolve_source_names --------------------------------------------
-
-    #[test]
-    fn resolve_source_names_prefers_the_real_selection() {
-        let model = model_with(&[
-            ("a.txt", Kind::File),
-            ("b.txt", Kind::File),
-            ("c.txt", Kind::File),
-        ]);
-        let mut delegate = FileTableDelegate::new(model);
-        // Select "a.txt" and "c.txt" (rows 0 and 2 in name-ascending
-        // order) directly on the model -- `toggle_cursor_selection` is
-        // private to `file_table` (keyboard-only), so this goes through
-        // `model_mut()` instead, same as `examples/bench_file_table.rs`
-        // already does for the same reason (see that method's own doc
-        // comment).
-        let order = delegate.model().order().to_vec();
-        delegate
-            .model_mut()
-            .select(duet_types::EntryId::new(order[0]));
-        delegate
-            .model_mut()
-            .select(duet_types::EntryId::new(order[2]));
-
-        let mut names = resolve_source_names(&delegate);
-        names.sort();
-        assert_eq!(names, vec!["a.txt".to_string(), "c.txt".to_string()]);
-    }
-
-    #[test]
-    fn resolve_source_names_falls_back_to_the_cursor_row_when_nothing_selected() {
-        let model = model_with(&[("only.txt", Kind::File)]);
-        let delegate = FileTableDelegate::new(model);
-        assert_eq!(
-            resolve_source_names(&delegate),
-            vec!["only.txt".to_string()]
-        );
-    }
-
-    #[test]
-    fn resolve_source_names_is_empty_when_cursor_is_on_the_parent_row() {
-        let model = model_with(&[("dir", Kind::Directory)]);
-        let mut delegate = FileTableDelegate::new(model);
-        delegate.set_has_parent_row(true);
-        delegate.move_cursor_to(0); // lands on the synthetic ".." row
-        assert!(resolve_source_names(&delegate).is_empty());
-    }
-
-    #[test]
-    fn resolve_source_names_is_empty_for_an_empty_listing() {
-        let delegate = FileTableDelegate::new(DirectoryModel::new());
-        assert!(resolve_source_names(&delegate).is_empty());
     }
 
     // -- split_parent_prefix ---------------------------------------------

@@ -3,7 +3,7 @@
 //! (FR-SEL-04): F8 asks there, whatever `confirm_delete` says -- unless
 //! the user's own job took the file away.
 
-use super::fast_keys::{asked_about, branch_view_at, dialogs, settle, walked};
+use super::fast_keys::{asked_about, branch_view_at, dialogs, settle, told, walked};
 use super::stale_rows::with_no_confirmation;
 use super::*;
 
@@ -51,6 +51,23 @@ fn deleted_elsewhere(
             t.state().read(cx).delegate().display_row_of(name).is_none()
         })
     });
+}
+
+const B_IS_GONE: &str = "\u{201c}b\u{201d} is gone, so the cursor moved to this file.";
+
+/// Why the delete dialog asks about a file the user did not choose.
+fn why(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Vec<String> {
+    open_delete_dialog_state(workspace, vcx).read_with(vcx, |d, _| d.why().to_vec())
+}
+
+/// Whether a file key is about a file the user did not choose.
+fn by_itself(vcx: &mut VisualTestContext, table: &Entity<FileTable>) -> bool {
+    table.read_with(vcx, |t, cx| {
+        matches!(
+            t.file_targets(cx).chosen,
+            crate::file_table::Chosen::ByItself { .. }
+        )
+    })
 }
 
 pub(super) fn question(name: &str) -> String {
@@ -157,12 +174,7 @@ fn the_question_says_why_it_is_asked(cx: &mut TestAppContext) {
         let table = at(&workspace, vcx, dir.path(), "b");
         deleted_elsewhere(vcx, &table, dir.path(), "b");
         vcx.simulate_keystrokes("f8");
-        let lines =
-            open_delete_dialog_state(&workspace, vcx).read_with(vcx, |d, _| d.scope_lines());
-        assert_eq!(
-            lines,
-            ["The cursor was on \u{201c}b\u{201d}, which is no longer there."]
-        );
+        assert_eq!(why(&workspace, vcx), [B_IS_GONE]);
     });
 }
 
@@ -174,19 +186,12 @@ fn a_confirmed_file_keeps_the_cursor(cx: &mut TestAppContext) {
         let dir = folder();
         let table = at(&workspace, vcx, dir.path(), "b");
         deleted_elsewhere(vcx, &table, dir.path(), "b");
-        let slid = |vcx: &mut VisualTestContext| {
-            table.read_with(vcx, |t, cx| {
-                let slid = t.state().read(cx).delegate().slid_from();
-                slid.map(str::to_string)
-            })
-        };
         vcx.simulate_keystrokes("f8");
-        assert_eq!(slid(vcx).as_deref(), Some("b"));
-        let dialog = open_delete_dialog_state(&workspace, vcx);
-        dialog.update_in(vcx, |dialog, window, cx| {
-            dialog.confirm_for_test(window, cx);
-        });
-        assert_eq!(slid(vcx), None);
+        assert!(by_itself(vcx, &table));
+        vcx.dispatch_action(ConfirmDelete);
+        // The dialog closes once the job is in the queue.
+        wait_until(vcx, |vcx| dialogs(&workspace, vcx).is_empty());
+        assert!(!by_itself(vcx, &table));
     });
 }
 
@@ -351,7 +356,6 @@ fn names_of_an_earlier_job_do_not_linger(cx: &mut TestAppContext) {
         vcx.simulate_keystrokes("f8");
         jobs_over(&workspace, vcx, 1);
         mode(0o755);
-        settle(vcx);
         assert!(dir.path().join("b").exists(), "the delete must have failed");
         deleted_elsewhere(vcx, &table, dir.path(), "b");
         f8_asks(&workspace, vcx, &table, dir.path(), "c");
@@ -361,7 +365,9 @@ fn names_of_an_earlier_job_do_not_linger(cx: &mut TestAppContext) {
         wait_for_cursor(vcx, &table, "d");
         settle(vcx);
         std::fs::write(dir.path().join("c"), "c").unwrap();
-        settle(vcx);
+        wait_until_live(vcx, |vcx| {
+            table_names(vcx, &table).contains(&"c".to_string())
+        });
         table.update(vcx, |t, cx| t.select_file_by_name("c", cx));
         deleted_elsewhere(vcx, &table, dir.path(), "c");
         f8_asks(&workspace, vcx, &table, dir.path(), "d");
@@ -399,16 +405,24 @@ fn the_copy_and_move_dialogs_name_the_file(cx: &mut TestAppContext) {
         deleted_elsewhere(vcx, &table, dir.path(), "b");
         let title = |vcx: &mut VisualTestContext, key: &str| {
             vcx.simulate_keystrokes(key);
-            let title = workspace.read_with(vcx, |ws, cx| {
-                ws.copy_move_dialog.as_ref().unwrap().read(cx).headline()
+            let said = workspace.read_with(vcx, |ws, cx| {
+                let dialog = ws.copy_move_dialog.as_ref().unwrap().read(cx);
+                (dialog.headline(), dialog.why().to_vec())
             });
             vcx.simulate_keystrokes("escape");
-            title
+            said
         };
-        assert_eq!(title(vcx, "f5"), "Copy \u{201c}c\u{201d} to:");
-        assert_eq!(title(vcx, "f6"), "Move \u{201c}c\u{201d} to:");
+        let gone = vec![B_IS_GONE.to_string()];
+        assert_eq!(
+            title(vcx, "f5"),
+            ("Copy \u{201c}c\u{201d} to:".into(), gone.clone())
+        );
+        assert_eq!(
+            title(vcx, "f6"),
+            ("Move \u{201c}c\u{201d} to:".into(), gone)
+        );
         vcx.simulate_keystrokes("insert insert");
-        assert_eq!(title(vcx, "f6"), "Move 2 items to:");
+        assert_eq!(title(vcx, "f6"), ("Move 2 items to:".into(), vec![]));
     });
 }
 
@@ -479,5 +493,214 @@ fn a_stopped_reread_asks_as_well(cx: &mut TestAppContext) {
             assert!(t.stop_branch_walk(cx));
         });
         f8_asks(&workspace, vcx, &table, dir.path(), "a");
+    });
+}
+
+/// The cursor is on one of the marked files that F8 deletes: it goes to the
+/// next file, not down by as many rows, and the next F8 deletes that one.
+#[gpui::test]
+fn the_cursor_stays_beside_the_marked_files_it_was_on(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let dir = folder();
+        let table = at(&workspace, vcx, dir.path(), "a");
+        vcx.simulate_keystrokes("insert insert insert");
+        table.update(vcx, |t, cx| t.select_file_by_name("c", cx));
+        vcx.simulate_keystrokes("f8");
+        wait_until_live(vcx, |vcx| {
+            !table_names(vcx, &table).contains(&"c".to_string())
+        });
+        assert_eq!(cursor_of(vcx, &table).as_deref(), Some("d"));
+        f8_deletes(&workspace, vcx, &table, dir.path(), "d");
+        wait_for_cursor(vcx, &table, "e");
+
+        // The same while another program makes a file further up.
+        std::fs::write(dir.path().join("aa"), "").unwrap();
+        vcx.simulate_keystrokes("f8");
+        wait_until_live(vcx, |vcx| {
+            let names = table_names(vcx, &table);
+            names.contains(&"aa".to_string()) && !names.contains(&"e".to_string())
+        });
+        assert_eq!(cursor_of(vcx, &table).as_deref(), Some("f"));
+        assert_eq!(table_names(vcx, &table), ["aa", "f", "g", "h"]);
+    });
+}
+
+/// The marked files are gone before F8: it asks about the one under the
+/// cursor, and says why.
+#[gpui::test]
+fn f8_asks_when_the_marked_files_are_gone(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let dir = folder();
+        let table = at(&workspace, vcx, dir.path(), "a");
+        vcx.simulate_keystrokes("insert insert");
+        deleted_elsewhere(vcx, &table, dir.path(), "a");
+        deleted_elsewhere(vcx, &table, dir.path(), "b");
+        f8_asks(&workspace, vcx, &table, dir.path(), "c");
+        vcx.simulate_keystrokes("f8");
+        assert_eq!(
+            why(&workspace, vcx),
+            [
+                "\u{201c}b\u{201d} was marked but is gone, so this is about the item under \
+                 the cursor."
+            ]
+        );
+        vcx.simulate_keystrokes("escape down up");
+        f8_deletes(&workspace, vcx, &table, dir.path(), "c");
+    });
+}
+
+/// Marks that the quick filter hides do not count, for F8 as for the
+/// question whether the user chose the file under the cursor.
+#[gpui::test]
+fn marks_a_filter_hides_do_not_vouch_for_the_cursor(cx: &mut TestAppContext) {
+    use crate::file_table::listing_gate;
+    with_no_confirmation(cx, |workspace, vcx| {
+        let dir = folder();
+        for name in ["x1", "x2"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let table = at(&workspace, vcx, dir.path(), "a");
+        vcx.simulate_keystrokes("insert");
+        table.update(vcx, |t, cx| t.select_file_by_name("x1", cx));
+        // A filter holds live refreshes back, but not a reread under way.
+        let held = listing_gate::hold(dir.path());
+        vcx.simulate_keystrokes("f2 ctrl-p x");
+        assert_eq!(table_names(vcx, &table), ["x1", "x2"]);
+        std::fs::remove_file(dir.path().join("x1")).unwrap();
+        drop(held);
+        wait_until(vcx, |vcx| table_names(vcx, &table) == ["x2"]);
+        assert_eq!(selected_names_of(vcx, &table), ["a"]);
+        f8_asks(&workspace, vcx, &table, dir.path(), "x2");
+    });
+}
+
+/// Shift+F6: the cursor stays on the file under its new name, and F8 is
+/// about that one.
+#[gpui::test]
+fn the_cursor_follows_a_renamed_file(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let dir = folder();
+        let table = at(&workspace, vcx, dir.path(), "b");
+        vcx.simulate_keystrokes("shift-f6");
+        let dialog = workspace.read_with(vcx, |ws, _| ws.rename_dialog.clone().unwrap());
+        dialog.update_in(vcx, |dialog, window, cx| {
+            dialog.set_stem_value("gg", window, cx);
+        });
+        vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+        wait_for_cursor(vcx, &table, "gg");
+        settle(vcx);
+        f8_deletes(&workspace, vcx, &table, dir.path(), "gg");
+        assert!(dir.path().join("c").exists());
+    });
+}
+
+/// F3 on a file the cursor moved to by itself: the user has seen it.
+#[gpui::test]
+fn viewing_a_file_is_choosing_it(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let dir = folder();
+        let table = at(&workspace, vcx, dir.path(), "b");
+        deleted_elsewhere(vcx, &table, dir.path(), "b");
+        assert!(by_itself(vcx, &table));
+        vcx.simulate_keystrokes("f3");
+        assert_eq!(dialogs(&workspace, vcx), ["viewer"]);
+        vcx.simulate_keystrokes("escape");
+        assert!(!by_itself(vcx, &table));
+        f8_deletes(&workspace, vcx, &table, dir.path(), "c");
+    });
+}
+
+/// F8 again before the panel shows what the first one did: the same file is
+/// not deleted a second time, nor asked about.
+#[gpui::test]
+fn a_file_on_its_way_out_is_not_deleted_again(cx: &mut TestAppContext) {
+    let already = |name: &str| {
+        format!("\u{201c}{name}\u{201d} is already being deleted or moved; nothing was done.")
+    };
+    with_no_confirmation(cx, |workspace, vcx| {
+        let dir = folder();
+        let table = at(&workspace, vcx, dir.path(), "b");
+        told(&workspace, vcx);
+        // One turn: the first is still being planned.
+        workspace.update_in(vcx, |ws, window, cx| {
+            ws.open_delete_dialog(false, window, cx);
+            ws.open_delete_dialog(false, window, cx);
+        });
+        assert_eq!(told(&workspace, vcx), [already("b")]);
+        wait_for_cursor(vcx, &table, "c");
+        jobs_over(&workspace, vcx, 1);
+
+        // With a question, and the panel slow to follow.
+        workspace.update(vcx, |ws, _| ws.confirm_delete = "always".into());
+        let held = crate::file_table::listing_gate::hold(dir.path());
+        vcx.simulate_keystrokes("f8");
+        assert_eq!(asked_about(&workspace, vcx), question("c"));
+        vcx.dispatch_action(ConfirmDelete);
+        wait_until(vcx, |vcx| dialogs(&workspace, vcx).is_empty());
+        jobs_over(&workspace, vcx, 2);
+        assert_eq!(cursor_of(vcx, &table).as_deref(), Some("c"), "still shown");
+        vcx.simulate_keystrokes("f8");
+        assert_eq!(dialogs(&workspace, vcx), Vec::<&str>::new());
+        assert_eq!(told(&workspace, vcx), [already("c")]);
+        drop(held);
+        wait_for_cursor(vcx, &table, "d");
+        vcx.simulate_keystrokes("f8");
+        assert_eq!(asked_about(&workspace, vcx), question("d"));
+    });
+}
+
+/// Marks that go in a branch view and in search results, and a branch view
+/// whose reread is stopped before they came back.
+#[gpui::test]
+fn lost_marks_in_a_flat_listing_ask_as_well(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        fill(&sub);
+        let table = branch_view_at(&workspace, vcx, dir.path());
+        let mark = |vcx: &mut VisualTestContext, table: &Entity<FileTable>, name: &str| {
+            table.update(vcx, |t, cx| t.select_file_by_name(name, cx));
+            vcx.simulate_keystrokes("insert");
+        };
+        mark(vcx, &table, "sub/a");
+        std::fs::remove_file(sub.join("a")).unwrap();
+        vcx.simulate_keystrokes("f2");
+        walked(vcx, &table);
+        f8_asks(&workspace, vcx, &table, dir.path(), "sub/b");
+
+        // Its own marks deleted, the cursor among them: no question.
+        mark(vcx, &table, "sub/b");
+        mark(vcx, &table, "sub/c");
+        table.update(vcx, |t, cx| t.select_file_by_name("sub/c", cx));
+        vcx.simulate_keystrokes("f8");
+        wait_for_cursor(vcx, &table, "sub/d");
+        walked(vcx, &table);
+        assert!(!by_itself(vcx, &table));
+
+        mark(vcx, &table, "sub/h");
+        table.update(vcx, |t, cx| t.select_file_by_name("sub/d", cx));
+        table.update(vcx, |t, cx| {
+            t.reread_current_dir(true, cx);
+            assert!(t.stop_branch_walk(cx));
+        });
+        let why = table.read_with(vcx, |t, cx| t.file_targets(cx).why());
+        assert_eq!(why.len(), 2, "the cursor and the mark: {why:?}");
+
+        let found = ["sub/e", "sub/f"].map(|name| {
+            let meta = std::fs::symlink_metadata(dir.path().join(name)).unwrap();
+            (name.to_string(), duet_search::metadata_from_std(&meta))
+        });
+        let panel = workspace.read_with(vcx, |ws, _| ws.left_panel.clone());
+        panel.update_in(vcx, |panel, window, cx| {
+            let root = dir.path().to_path_buf();
+            panel.feed_listing(root, "found".into(), found.to_vec(), window, cx);
+        });
+        let table = left_active_table(&workspace, vcx);
+        mark(vcx, &table, "sub/e");
+        std::fs::remove_file(sub.join("e")).unwrap();
+        vcx.simulate_keystrokes("f2");
+        wait_until(vcx, |vcx| table_names(vcx, &table) == ["sub/f"]);
+        f8_asks(&workspace, vcx, &table, dir.path(), "sub/f");
     });
 }

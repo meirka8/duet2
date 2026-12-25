@@ -166,7 +166,7 @@ pub(crate) struct AttributesPrefill {
 /// and has already resolved everything below.
 pub(crate) struct AttributesDialogState {
     /// Every selected entry (or the cursor row, if nothing is selected) --
-    /// `crate::copy_move_dialog::resolve_source_names`' own
+    /// `FileTableDelegate::file_targets`' own
     /// selection-or-cursor fallback, the same one F5/F6/F8 use, matching
     /// `docs/commands.md`'s `panel && selection.nonempty` precondition for
     /// `file.attributes`.

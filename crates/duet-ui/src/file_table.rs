@@ -88,7 +88,7 @@ use crate::live_refresh::{
     ThrottleStep,
 };
 use crate::location::{LocalAction, PanelLocation, escape_for_display, require_local};
-use crate::own_removals::OwnRemovals;
+use crate::own_removals::{OwnJobs, OwnRemovals};
 use crate::tree_view::{EnterHandler, TreeView};
 use crate::view_mode::{
     BRIEF_COLUMN_WIDTH, BRIEF_ROW_HEIGHT, BriefGeometry, GridGeometry, THUMB_CELL_HEIGHT,
@@ -97,6 +97,9 @@ use crate::view_mode::{
 
 mod archive;
 mod branch;
+mod targets;
+
+pub(crate) use targets::{Chosen, FileTargets};
 
 pub(crate) use archive::AfterOpening;
 
@@ -272,6 +275,26 @@ fn next_sort(current: (SortColumn, bool), clicked: SortColumn) -> (SortColumn, b
     } else {
         (clicked, first_direction(clicked))
     }
+}
+
+/// [`FileTable::unseen_order_text`]: one whole phrase per case, ready to
+/// become Fluent messages (T-9.1.14).
+fn order_text(order: (SortColumn, bool)) -> Option<&'static str> {
+    Some(match order {
+        (SortColumn::Name, true) => return None,
+        (SortColumn::Name, false) => "sorted by name, Z to A",
+        (SortColumn::Extension, true) => "sorted by extension, A to Z",
+        (SortColumn::Extension, false) => "sorted by extension, Z to A",
+        (SortColumn::Size, true) => "sorted by size, smallest first",
+        (SortColumn::Size, false) => "sorted by size, largest first",
+        (SortColumn::Modified, true) => "sorted by date, oldest first",
+        (SortColumn::Modified, false) => "sorted by date, newest first",
+        (SortColumn::Kind, true) => "sorted by kind",
+        (SortColumn::Kind, false) => "sorted by kind, reversed",
+        (SortColumn::Attributes, true) => "sorted by attributes",
+        (SortColumn::Attributes, false) => "sorted by attributes, reversed",
+        (SortColumn::Unsorted, _) => "unsorted",
+    })
 }
 
 /// The direction a column starts in when first chosen: `false`
@@ -568,8 +591,8 @@ pub struct FileTableDelegate {
     /// state, so a change that leaves the state as it was still counts.
     user_moved_cursor: bool,
     user_changed_selection: bool,
-    /// See [`FileTableDelegate::slid_from`].
-    slid_from: Option<String>,
+    /// What about the cursor and the marks is not the user's choice.
+    unchosen: targets::Unchosen,
     /// When the listing last started was, and when the one shown was: a
     /// job that ended before that did not take away what it shows.
     reading_since: Timestamp,
@@ -611,19 +634,6 @@ impl NextCursor {
     fn restored(name: Option<String>) -> Self {
         name.map_or(Self::First, Self::Restored)
     }
-}
-
-/// The cursor across a reread: see [`FileTableDelegate::keep_cursor`].
-struct KeptCursor {
-    /// Its entry; `None` on `..`.
-    name: Option<String>,
-    /// Its display row.
-    row: Option<usize>,
-    /// See [`FileTableDelegate::slid_from`].
-    slid_from: Option<String>,
-    /// The first entry from the cursor on that no job of the user's took
-    /// away: the cursor's own, or where they expect it to go.
-    expected: Option<String>,
 }
 
 /// One size walk Space started (FR-SEL-02).
@@ -709,7 +719,7 @@ impl FileTableDelegate {
             next_dir_size_request: 0,
             user_moved_cursor: false,
             user_changed_selection: false,
-            slid_from: None,
+            unchosen: targets::Unchosen::default(),
             reading_since: Timestamp::EPOCH,
             listed_since: Timestamp::EPOCH,
             left_rows: None,
@@ -978,7 +988,7 @@ impl FileTableDelegate {
     ) {
         self.left_rows = None;
         self.model = model;
-        self.slid_from = None;
+        self.unchosen = targets::Unchosen::default();
         self.listed_since = self.reading_since;
         // Pending and partial sizes were for the old listing's ids; their
         // walks are of no use any more.
@@ -1013,8 +1023,8 @@ impl FileTableDelegate {
 
     /// T-3.2.5: replaces the listing with `entries`, a fresh read of the
     /// same directory, keeping what the user had in it, by name: the
-    /// selection (with `keep_selection`), the cursor (on the same row if
-    /// its entry is gone), the Shift range anchor, the walks still
+    /// selection (with `keep_selection`), the cursor (on its neighbour if
+    /// its entry is gone, see [`Self::put_back`]), the Shift range anchor, the walks still
     /// computing directory sizes, and the sizes already computed -- except
     /// for a directory that is named in `changed` or whose modification
     /// time moved (`changed` is `None` when the watcher could not say what
@@ -1037,8 +1047,8 @@ impl FileTableDelegate {
         if self.has_parent_row && !self.awaiting_listing() && self.model.entries().is_empty() {
             self.cursor_on_parent = true;
         }
-        let cursor = self.keep_cursor(own);
-        let no_cursor = cursor.row.is_none() && !self.model.order().is_empty();
+        let place = self.keep_place(own);
+        let no_cursor = self.display_row().is_none() && !self.model.order().is_empty();
         let selected = if keep_selection {
             self.selected_names()
         } else {
@@ -1106,7 +1116,7 @@ impl FileTableDelegate {
         self.keep_quick_filter(&mut model);
         self.set_model_carrying(model, partial, pending);
         self.set_has_parent_row(has_parent);
-        self.put_cursor_back(cursor);
+        self.put_back(place, own);
         if no_cursor {
             self.set_cursor_row(None);
         }
@@ -1198,90 +1208,6 @@ impl FileTableDelegate {
         self.user_moved_cursor = false;
         self.user_changed_selection = false;
         touch
-    }
-
-    /// The cursor was put somewhere: it is no longer on a file it slid to.
-    fn touch_cursor(&mut self) {
-        self.user_moved_cursor = true;
-        self.slid_from = None;
-    }
-
-    /// The user marked or unmarked something: the cursor stays where it is
-    /// from now on.
-    fn touch_selection(&mut self) {
-        self.user_changed_selection = true;
-        self.slid_from = None;
-    }
-
-    /// The file the cursor was on, when it is gone and the cursor slid to
-    /// the one it is on now, which nobody chose: F8 asks there, whatever
-    /// `confirm_delete` says.
-    pub(crate) fn slid_from(&self) -> Option<&str> {
-        self.slid_from.as_deref()
-    }
-
-    /// The cursor was to be on `name`, and is not.
-    fn slide_from(&mut self, name: String) {
-        self.slid_from.get_or_insert(name);
-    }
-
-    /// The user confirmed doing something to the file under the cursor.
-    pub(crate) fn accept_cursor(&mut self) {
-        self.slid_from = None;
-    }
-
-    /// The cursor as it is, for [`Self::put_cursor_back`] once another
-    /// listing of the folder has replaced this one. `own`: what the user's
-    /// jobs removed since this one was read.
-    fn keep_cursor(&self, own: &OwnRemovals) -> KeptCursor {
-        let entries = self.model.entries();
-        let below = self
-            .cursor_row
-            .map_or(&[][..], |row| &self.model.order()[row..]);
-        KeptCursor {
-            name: self.cursor_entry_name(),
-            row: self.display_row(),
-            slid_from: self.slid_from.clone(),
-            expected: below
-                .iter()
-                .map(|&ix| entries.name(EntryId::new(ix)))
-                .find(|name| !own.has(name))
-                .map(str::to_string),
-        }
-    }
-
-    /// FR-SEL-04, after a reread: the cursor on the entry it was on or, if
-    /// that is gone, on the same row. Unless the user's own job took it
-    /// away, the lost name is remembered: the cursor goes back to it if it
-    /// returns before the user moves the cursor or marks something.
-    fn put_cursor_back(&mut self, kept: KeptCursor) {
-        let KeptCursor {
-            name,
-            row,
-            slid_from,
-            expected,
-        } = kept;
-        if slid_from
-            .as_deref()
-            .is_some_and(|lost| self.select_row_by_name(lost))
-        {
-            return;
-        }
-        let found = name
-            .as_deref()
-            .is_some_and(|name| self.select_row_by_name(name));
-        if !found && let Some(row) = row {
-            self.move_cursor_to(row);
-        }
-        self.slid_from = if found || name.is_none() {
-            slid_from
-        } else if expected == name {
-            slid_from.or(name)
-        } else {
-            // The user's own job: the cursor is where they expect it, on
-            // the next file the job leaves -- if that is still there.
-            expected.filter(|next| self.model_row_of(next).is_none())
-        };
     }
 
     /// See [`Self::take_user_touch`]: for selection changes made outside
@@ -1690,7 +1616,7 @@ impl FileTableDelegate {
     /// display row so `FileTable::apply_quick_search` can scroll it into
     /// view, same as `apply_quick_search_jump`.
     fn apply_quick_search_filter(&mut self, query: &str) -> Option<usize> {
-        self.touch_cursor();
+        self.user_moved_cursor = true;
         self.model.set_filter(Some(Self::quick_filter(query)));
         self.rebuild_row_text();
         self.sync_cursor_row_from_model();
@@ -1698,6 +1624,9 @@ impl FileTableDelegate {
         // opening and cancelling the filter must not aim at a file.
         let stays_on_parent = self.cursor_on_parent && query.is_empty();
         if self.cursor_row.is_none() && !stays_on_parent && !self.model.order().is_empty() {
+            // The user typed what leads there; a filter that leaves the
+            // cursor where it is points at nothing.
+            self.touch_cursor();
             self.cursor_on_parent = false;
             self.set_cursor_row(Some(0));
         }
@@ -1837,7 +1766,7 @@ impl FileTableDelegate {
     /// range-select session, same as `move_cursor_by`. `pub(crate)` (not
     /// just used within this module any more) -- `copy_move_dialog.rs`'s
     /// own tests (T-5.2.1) need it to park the cursor on the synthetic
-    /// ".." row and confirm `resolve_source_names` correctly treats that
+    /// ".." row and confirm `file_targets` correctly treats that
     /// as "nothing usable," same reasoning as `local_vpath`'s own
     /// visibility bump.
     pub(crate) fn move_cursor_to(&mut self, row: usize) -> Option<usize> {
@@ -1971,44 +1900,12 @@ impl FileTableDelegate {
         ))
     }
 
-    /// What "Open"/"Open With" act on: every selected entry, in display
-    /// order, when the cursor entry is part of a selection (Total
-    /// Commander's rule for selection-aware commands); else the cursor
-    /// entry alone. Directories are left out -- a launch opens files.
-    pub(crate) fn open_targets_info(&self) -> Vec<(String, EntryKind, Option<u32>)> {
-        let mut targets = self.selection_or_cursor_info();
-        targets.retain(|(_, kind, _)| *kind != EntryKind::Directory);
-        targets
-    }
-
-    /// Every selected entry (display order) when anything is selected,
-    /// else the cursor entry; directories included. Total Commander's
-    /// rule for every selection-aware command, the same one F5/F6 use
-    /// (`copy_move_dialog::resolve_source_names`): `Insert` selects and
-    /// moves the cursor on, so the cursor is normally *not* on a selected
-    /// row when the user has finished selecting -- the selection still
-    /// wins (UAT of T-5.3.3 caught the earlier "only if the cursor is in
-    /// it" rule copying the wrong file).
-    pub(crate) fn selection_or_cursor_info(&self) -> Vec<(String, EntryKind, Option<u32>)> {
-        let entries = self.model.entries();
-        let selected: Vec<(String, EntryKind, Option<u32>)> = self
-            .model
-            .order()
-            .iter()
-            .map(|&ix| EntryId::new(ix))
-            .filter(|&id| self.model.is_selected(id))
-            .map(|id| {
-                (
-                    entries.name(id).to_string(),
-                    entries.kind(id),
-                    entries.mode(id),
-                )
-            })
-            .collect();
-        if !selected.is_empty() {
-            return selected;
-        }
-        self.cursor_entry_info().into_iter().collect()
+    /// What "Open"/"Open With" act on: [`Self::file_targets`] without the
+    /// directories -- a launch opens files.
+    pub(crate) fn open_targets_info(&self) -> Vec<targets::TargetFile> {
+        let mut files = self.file_targets().files;
+        files.retain(|file| file.kind != EntryKind::Directory);
+        files
     }
 
     /// See the `cut_names` field.
@@ -5365,6 +5262,22 @@ impl FileTable {
         self.state.read(cx).delegate().file_names()
     }
 
+    /// What this panel's commands act on now, and how that was chosen.
+    pub(crate) fn file_targets(&self, cx: &App) -> FileTargets {
+        self.state.read(cx).delegate().file_targets()
+    }
+
+    /// When the listing shown was read.
+    pub(crate) fn listed_since(&self, cx: &App) -> Timestamp {
+        self.state.read(cx).delegate().listed_since
+    }
+
+    /// The user has the file under the cursor shown: they chose it.
+    pub(crate) fn accept_cursor(&mut self, cx: &mut Context<Self>) {
+        self.state
+            .update(cx, |state, _| state.delegate_mut().accept_cursor());
+    }
+
     /// The user confirmed what a job is to do to `targets`: if that is the
     /// file under the cursor, the cursor is where they want it.
     pub(crate) fn accept_cursor_on(&mut self, targets: &[VPath], cx: &mut Context<Self>) {
@@ -5375,8 +5288,7 @@ impl FileTable {
             .cursor_entry_name(cx)
             .is_some_and(|name| local_vpath(&dir.join(name)).is_ok_and(|path| path == *target));
         if on_it {
-            self.state
-                .update(cx, |state, _| state.delegate_mut().accept_cursor());
+            self.accept_cursor(cx);
         }
     }
 
@@ -5403,6 +5315,23 @@ impl FileTable {
     pub(crate) fn sort_state(&self, cx: &App) -> (SortColumn, bool) {
         let options = self.state.read(cx).delegate().model().sort_options();
         (options.column, options.ascending)
+    }
+
+    /// The order of the listing in words, for the footer, when no column
+    /// header has the arrow: its column is not shown (Ext and Attr are not
+    /// by default), there is none (Ctrl+F7), or the view has no headers.
+    /// By name, A to Z, there is nothing to say.
+    pub(crate) fn unseen_order_text(&self, cx: &App) -> Option<&'static str> {
+        let delegate = self.state.read(cx).delegate();
+        let options = delegate.model().sort_options();
+        let order = (options.column, options.ascending);
+        let columns = delegate.layout.columns();
+        let has_arrow = self.view_mode == ViewMode::Full
+            && columns.iter().any(|c| c.kind.sort_column() == order.0);
+        if has_arrow || self.view_mode == ViewMode::Tree {
+            return None;
+        }
+        order_text(order)
     }
 
     /// FR-NAV-06's sort keys (`sort.by_name` and its siblings): sorts by
@@ -5715,7 +5644,7 @@ impl FileTable {
         if self.state.read(cx).delegate().quick_search.is_some() {
             self.exit_quick_search(cx);
         // T-6.1.13: Esc first stops a branch view still listing.
-        } else if !self.cancel_opening(cx)
+        } else if (self.is_leaving() || !self.cancel_opening(cx))
             && !self.stop_branch_walk(cx)
             && !self.cancel_dir_sizes(cx)
         {
@@ -6814,7 +6743,8 @@ impl FileTable {
         });
     }
 
-    /// Whether the panel's folder is still being read; then a key that
+    /// Whether the panel's folder is still being read, or left for a path
+    /// just entered ([`Self::is_leaving`]); then a key that
     /// needs an entry does nothing, and this says so. Once per key: a key
     /// held down does not say it over and over.
     pub(crate) fn tell_still_reading(
@@ -6822,13 +6752,16 @@ impl FileTable {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.state.read(cx).delegate().awaiting_listing() {
+        let message = if self.is_leaving() {
+            "Still going to the folder you entered; nothing was done."
+        } else if self.state.read(cx).delegate().awaiting_listing() {
+            "Still reading this folder; nothing was done."
+        } else {
             return false;
-        }
+        };
         let now = cx.background_executor().now();
         let last = self.told_reading.replace(now);
         if last.is_none_or(|last| now.saturating_duration_since(last) > KEY_HELD) {
-            let message = "Still reading this folder; nothing was done.";
             self.record_notice(message);
             window.push_notification(toast::info(message).id::<StillReadingNotice>(), cx);
         }
@@ -7034,7 +6967,7 @@ impl FileTable {
             return;
         };
         self.exit_quick_search(cx);
-        let (generation, names, selected) = self.state.update(cx, |state, cx| {
+        let (generation, names) = self.state.update(cx, |state, cx| {
             let delegate = state.delegate_mut();
             let generation = delegate.bump_nav_generation();
             let model = delegate.model();
@@ -7044,14 +6977,9 @@ impl FileTable {
                 .iter()
                 .map(|&ix| entries.name(EntryId::new(ix)).to_string())
                 .collect();
-            let selected = if keep_selection {
-                delegate.selected_names()
-            } else {
-                HashSet::new()
-            };
             delegate.set_loading(true);
             cx.notify();
-            (generation, names, selected)
+            (generation, names)
         });
         let (tx, rx) = tokio::sync::oneshot::channel();
         let dir = root.clone();
@@ -7066,15 +6994,26 @@ impl FileTable {
             let _ = tx.send(fresh);
         });
         let state = self.state.clone();
+        let tokio = self.tokio_handle.clone();
         cx.spawn(async move |_this, cx| {
             let Ok(fresh) = rx.await else {
                 return;
             };
+            let named = fresh.iter().map(|(name, _)| name.as_str());
+            let own = jobs_removed(&state, &dir, named, keep_selection, &tokio, cx).await;
             let _ = state.update(cx, |state, cx| {
                 let delegate = state.delegate_mut();
                 if delegate.nav_generation() != generation {
                     return;
                 }
+                // Now, not when the entries began to be checked: what the
+                // user did meanwhile counts.
+                let place = delegate.keep_place(&own);
+                let selected = if keep_selection {
+                    delegate.selected_names()
+                } else {
+                    HashSet::new()
+                };
                 let sort = delegate.model().sort_options();
                 let mut model = DirectoryModel::new();
                 let mut keep = Vec::new();
@@ -7087,11 +7026,9 @@ impl FileTable {
                 model.set_sort_options(sort);
                 model.select_many(keep);
                 delegate.keep_quick_filter(&mut model);
-                let own = OwnRemovals::since(delegate.listed_since, &dir, cx);
-                let cursor = delegate.keep_cursor(&own);
                 delegate.set_model(model);
                 delegate.set_has_parent_row(true);
-                delegate.put_cursor_back(cursor);
+                delegate.put_back(place, &own);
                 delegate.refresh_quick_search();
                 delegate.set_loading(false);
                 if let Some(row) = delegate.display_row() {
@@ -7311,9 +7248,9 @@ impl FileTable {
             .delegate()
             .open_targets_info()
             .into_iter()
-            .map(|(name, _, mode)| OpenTarget {
-                path: dir.join(name),
-                executable: mode.is_some_and(|m| m & 0o111 != 0),
+            .map(|file| OpenTarget {
+                path: dir.join(file.name),
+                executable: file.mode.is_some_and(|m| m & 0o111 != 0),
             })
             .collect()
     }
@@ -7335,9 +7272,10 @@ impl FileTable {
         self.state
             .read(cx)
             .delegate()
-            .selection_or_cursor_info()
+            .file_targets()
+            .files
             .into_iter()
-            .filter_map(|(name, _, _)| self.location.join(&name))
+            .filter_map(|file| self.location.join(&file.name))
             .collect()
     }
 
@@ -7353,6 +7291,7 @@ impl FileTable {
         let Some(dir) = require_local(&self.location, LocalAction::Open, window, cx) else {
             return;
         };
+        self.accept_cursor(cx);
         let target = OpenTarget {
             path: dir.join(&name),
             executable: mode.is_some_and(|m| m & 0o111 != 0),
@@ -7364,6 +7303,9 @@ impl FileTable {
     /// see [`Self::open_targets`].
     pub(crate) fn open_selection_or_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if require_local(&self.location, LocalAction::Open, window, cx).is_none() {
+            return;
+        }
+        if self.tell_still_reading(window, cx) {
             return;
         }
         let targets = self.open_targets(cx);
@@ -8342,6 +8284,14 @@ fn spawn_reread(
                 None
             }
         };
+        let own = match &listing {
+            Some((entries, _)) => {
+                let named = entries.iter().map(|entry| entry.name.as_str());
+                let keep = reread.keep_selection;
+                jobs_removed(&state, &reread.dir, named, keep, &tokio_handle, cx).await
+            }
+            None => OwnRemovals::default(),
+        };
         let started = Instant::now();
         let mut snap = None;
         let applied = listing.and_then(|(entries, listed)| {
@@ -8361,7 +8311,7 @@ fn spawn_reread(
             };
             cx.update(|cx| {
                 swap_listing(
-                    &state, entries, &reread, replaced, has_parent, generation, cx,
+                    &state, entries, &own, &reread, replaced, has_parent, generation, cx,
                 )
             })
             .ok()
@@ -8379,6 +8329,29 @@ fn spawn_reread(
     .detach();
 }
 
+/// What the user's jobs removed from `dir` since the listing `state` shows
+/// was read, if [`FileTableDelegate::put_back`] will ask, for the entries
+/// `named` there are now.
+async fn jobs_removed<'a>(
+    state: &Entity<TableState<FileTableDelegate>>,
+    dir: &Path,
+    named: impl Iterator<Item = &'a str>,
+    keep_marks: bool,
+    tokio: &tokio::runtime::Handle,
+    cx: &mut gpui::AsyncApp,
+) -> OwnRemovals {
+    let jobs = cx.update(|cx| {
+        let delegate = state.read(cx).delegate();
+        delegate
+            .asks_what_jobs_removed(named, keep_marks)
+            .then(|| OwnJobs::since(delegate.listed_since, dir, cx))
+    });
+    match jobs {
+        Ok(Some(jobs)) => jobs.removals(tokio).await,
+        _ => OwnRemovals::default(),
+    }
+}
+
 /// Whether a reread found something else under the name that was shown.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Replaced {
@@ -8391,9 +8364,11 @@ enum Replaced {
 /// [`FileTableDelegate::apply_live_listing`] -- see [`spawn_reread`].
 /// `replaced`: it is another folder, or another archive, under the same
 /// name: nothing marked, no range and no open menu carries over.
+#[allow(clippy::too_many_arguments)]
 fn swap_listing(
     state: &Entity<TableState<FileTableDelegate>>,
     entries: Vec<DirEntry>,
+    own: &OwnRemovals,
     reread: &RereadKind,
     replaced: Replaced,
     has_parent: bool,
@@ -8413,22 +8388,13 @@ fn swap_listing(
         let top_before = (!visible.is_empty())
             .then(|| delegate.display_row_name(visible.start))
             .flatten();
-        // Looked up only when it matters: a plan can be long.
-        let cursor_gone = delegate
-            .cursor_entry_name()
-            .is_some_and(|name| !entries.iter().any(|entry| entry.name == name));
-        let own = if cursor_gone {
-            OwnRemovals::since(delegate.listed_since, &reread.dir, cx)
-        } else {
-            OwnRemovals::default()
-        };
         delegate.apply_live_listing(
             entries,
             reread.changed.as_ref(),
             reread.keep_selection && replaced == Replaced::No,
             sort,
             has_parent,
-            &own,
+            own,
         );
         if replaced != Replaced::No {
             // Another folder or archive under the same name: nothing
@@ -9929,7 +9895,7 @@ mod tests {
     }
 
     /// The selection is kept by name (or dropped when asked), the cursor
-    /// stays on its entry or, if that is gone, on the same row, and the
+    /// stays on its entry or, if that is gone, on its neighbour, and the
     /// Shift range anchor follows its entry to its new row.
     #[test]
     fn a_live_swap_keeps_selection_cursor_and_range_anchor() {
@@ -9961,8 +9927,8 @@ mod tests {
         delegate.extend_selection_to(delegate.display_row_of("a").unwrap());
         assert_eq!(sorted(&delegate), ["a", "dir", "other"]);
 
-        // The cursor's entry ("a", the last row) vanishes: same row,
-        // clamped; and without keep_selection nothing stays selected.
+        // The cursor's entry ("a", the last row) vanishes: the one before
+        // it; and without keep_selection nothing stays selected.
         let row = delegate.display_row().unwrap();
         let without_a = relisted(&[("0dir", EntryKind::Directory, 0)], &["a"]);
         delegate.apply_live_listing(

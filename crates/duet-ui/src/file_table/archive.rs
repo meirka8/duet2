@@ -73,6 +73,8 @@ pub(super) struct Opening {
     name: String,
     /// The file on disk it is (in), or a typed path that goes on inside it.
     file: Option<PathBuf>,
+    /// Asked for with a path (`cd`, the path bar, the hotlist).
+    by_path: bool,
     /// It takes long enough to say so.
     shown: bool,
 }
@@ -215,6 +217,7 @@ impl FileTable {
             task: task.abort_handle(),
             name: name.clone(),
             file,
+            by_path: after.is_some(),
             shown: false,
         });
         cx.spawn(async move |this, cx| {
@@ -480,6 +483,15 @@ impl FileTable {
     /// Whether an archive is being opened for this tab.
     pub(crate) fn is_opening(&self) -> bool {
         self.opening.is_some()
+    }
+
+    /// A path was entered and is being looked up, and nothing on the screen
+    /// says so yet. For the user the panel is already on its way there: the
+    /// rows are still the old folder's, but no key is meant for them, and
+    /// Esc is not meant to stop it. Once the footer says what is being
+    /// opened, the panel is again where it says it is, and Esc cancels.
+    pub(crate) fn is_leaving(&self) -> bool {
+        self.opening.as_ref().is_some_and(|o| o.by_path && !o.shown)
     }
 
     /// Drops whatever is being opened, silently: a navigation takes over.
@@ -806,8 +818,10 @@ impl FileTable {
             } else {
                 Replaced::No
             };
+            // No job changes an archive.
+            let own = crate::own_removals::OwnRemovals::default();
             swap_listing(
-                &state, entries, &reread, replaced, has_parent, generation, cx,
+                &state, entries, &own, &reread, replaced, has_parent, generation, cx,
             );
         }
         if let Some(seq) = self.live.pending_ready.take() {

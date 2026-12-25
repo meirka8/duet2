@@ -22,7 +22,9 @@ use std::time::{Duration, Instant};
 
 use duet_archive::{ArchiveLimits, Formats, has_extension};
 use duet_types::{EntryKind, ErrorKind, MountId, Scheme, UnixPathBuf, VPath, VfsError};
-use duet_vfs::mount::{CancelToken, MountOptions, OpenPhase, OpenProgress};
+use duet_vfs::mount::{
+    CacheDirProblem, CacheDirRefused, CancelToken, MountOptions, OpenPhase, OpenProgress,
+};
 use duet_vfs::{
     DirEntry, FileSystem, ListFields, ListOpts, LocalFs, MountLease, MountTable, MountTableConfig,
     Vfs,
@@ -170,6 +172,35 @@ impl OpenError {
     /// `None` when there is nothing to say (the user cancelled).
     pub(crate) fn message(&self, name: &str) -> Option<String> {
         let name = escape_for_display(name);
+        // Not the archive but the folder its temporary copy would go to.
+        if let OpenError::Failed(err) = self
+            && let Some(refused) = std::error::Error::source(&**err)
+                .and_then(|source| source.downcast_ref::<CacheDirRefused>())
+        {
+            let dir = refused.dir.to_string_lossy();
+            let dir = escape_for_display(&dir);
+            return Some(match refused.problem {
+                CacheDirProblem::OthersCanChangeIt => format!(
+                    "\u{201c}{name}\u{201d} can\u{2019}t be opened: Duet keeps its temporary \
+                     copies in \u{201c}{dir}\u{201d}, and other users can change that folder. \
+                     Take their write permission away and try again."
+                ),
+                CacheDirProblem::BelongsToAnotherUser => format!(
+                    "\u{201c}{name}\u{201d} can\u{2019}t be opened: Duet keeps its temporary \
+                     copies in \u{201c}{dir}\u{201d}, and that folder belongs to another user."
+                ),
+                CacheDirProblem::NotAFolder => format!(
+                    "\u{201c}{name}\u{201d} can\u{2019}t be opened: Duet keeps its temporary \
+                     copies in \u{201c}{dir}\u{201d}, and that is a link or a file, not a \
+                     folder."
+                ),
+                CacheDirProblem::NoAccess => format!(
+                    "\u{201c}{name}\u{201d} can\u{2019}t be opened: Duet keeps its temporary \
+                     copies in \u{201c}{dir}\u{201d}, and you don\u{2019}t have permission \
+                     to use that folder."
+                ),
+            });
+        }
         Some(match self {
             OpenError::Cancelled => return None,
             OpenError::NotAnArchive => {
