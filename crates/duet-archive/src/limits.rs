@@ -8,6 +8,8 @@
 //! breach fails the whole open with `ErrorKind::Fatal` and a message that
 //! names the limit, never a panic or an allocation the header asked for.
 
+use duet_types::{ErrorKind, VfsError};
+
 /// Caps on what one archive may make the index hold.
 ///
 /// The defaults are generous for real archives (a Linux source tarball has
@@ -80,6 +82,56 @@ impl Default for ArchiveLimits {
     }
 }
 
+/// An archive is over a limit the user can raise: `what` it does, whole and
+/// starting with "it", and the setting in `[vfs]`. Shown after
+/// "“a.zip” can't be opened: ".
+fn over(what: String, setting: &str) -> Box<VfsError> {
+    Box::new(VfsError::new(
+        ErrorKind::Fatal,
+        format!(
+            "{what}. To open it, raise {setting} under [vfs] in settings.toml, then restart Duet."
+        ),
+    ))
+}
+
+impl ArchiveLimits {
+    /// The most `max_members` the settings allow.
+    pub const MOST_MEMBERS: u64 = 2_000_000;
+
+    pub(crate) fn over_members(&self) -> Box<VfsError> {
+        let what = format!("it has more than {} entries", self.max_members);
+        if self.max_members >= Self::MOST_MEMBERS {
+            return Box::new(VfsError::new(
+                ErrorKind::Fatal,
+                format!("{what}. Duet can\u{2019}t open archives that large."),
+            ));
+        }
+        over(what, "archive_max_members")
+    }
+
+    pub(crate) fn over_total_size(&self) -> Box<VfsError> {
+        let what = format!("it unpacks to more than {} bytes", self.max_total_size);
+        over(what, "archive_max_total_size")
+    }
+
+    /// The most `max_ratio` the settings allow.
+    pub const MOST_RATIO: u64 = 1_000_000;
+
+    pub(crate) fn over_ratio(&self) -> Box<VfsError> {
+        let what = format!(
+            "it expands more than {} times, as a decompression bomb would",
+            self.max_ratio
+        );
+        if self.max_ratio >= Self::MOST_RATIO {
+            return Box::new(VfsError::new(
+                ErrorKind::Fatal,
+                format!("{what}. Duet can\u{2019}t open such archives."),
+            ));
+        }
+        over(what, "archive_max_ratio")
+    }
+}
+
 /// Whether `uncompressed` bytes from `compressed` exceeds `limits`' ratio.
 pub(crate) fn ratio_exceeded(limits: &ArchiveLimits, uncompressed: u64, compressed: u64) -> bool {
     if uncompressed <= limits.ratio_floor {
@@ -93,6 +145,32 @@ pub(crate) fn ratio_exceeded(limits: &ArchiveLimits, uncompressed: u64, compress
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Raising a setting that is at its maximum already is no advice.
+    #[test]
+    fn a_limit_at_its_maximum_is_not_to_be_raised() {
+        let limits = |max_members, max_ratio| ArchiveLimits {
+            max_members,
+            max_ratio,
+            ..ArchiveLimits::DEFAULT
+        };
+        let (members, ratio) = (ArchiveLimits::MOST_MEMBERS, ArchiveLimits::MOST_RATIO);
+        let most = limits(members, ratio);
+        let text = "it has more than 2000000 entries. Duet can\u{2019}t open archives that large.";
+        assert!(most.over_members().to_string().contains(text));
+        assert!(!most.over_ratio().to_string().contains("raise"));
+        let less = limits(members - 1, ratio - 1);
+        assert!(
+            less.over_members()
+                .to_string()
+                .contains("raise archive_max_members")
+        );
+        assert!(
+            less.over_ratio()
+                .to_string()
+                .contains("raise archive_max_ratio")
+        );
+    }
 
     #[test]
     fn ratio_floor_exempts_small_members() {

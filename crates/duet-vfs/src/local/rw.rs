@@ -21,7 +21,7 @@
 //! called the one function that ever touches `dest_path`.
 
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -29,7 +29,7 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use duet_types::{ErrorKind, Result, VPath, VfsError};
-use rustix::fs::{self, AtFlags, FileType, Mode as RustixMode, OFlags, RenameFlags};
+use rustix::fs::{self, AtFlags, FileType, Mode as RustixMode, OFlags};
 use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
 
 use super::beneath::Loc;
@@ -303,21 +303,27 @@ impl AsyncWriteCommit for LocalWriteHandle {
         // but not yet published under the destination name.
         crate::failpoint::hit("vfs.write.before_publish", 0);
 
-        let mut flags = RenameFlags::empty();
-        if this.no_replace {
-            flags |= RenameFlags::NOREPLACE;
-        }
-        if let Err(e) = fs::renameat_with(
-            &*this.dir,
-            &this.temp_name,
-            &*this.dir,
-            &this.dest_name,
-            flags,
-        ) {
-            // Best-effort cleanup: don't leave the temp sibling behind if
-            // we know for certain the publish never happened.
+        let published = if this.no_replace {
+            super::norepl::rename_no_replace(
+                &super::norepl::Names {
+                    from_dir: this.dir.as_fd(),
+                    from: &this.temp_name,
+                    to_dir: this.dir.as_fd(),
+                    to: &this.dest_name,
+                    same_folder: true,
+                },
+                "renameat2(commit)",
+                &this.dest_vpath,
+            )
+        } else {
+            fs::renameat(&*this.dir, &this.temp_name, &*this.dir, &this.dest_name)
+                .map_err(|e| rustix_err("renameat(commit)", &this.dest_vpath, e))
+        };
+        if let Err(e) = published {
+            // Best-effort cleanup: don't leave the temp sibling behind.
+            // Only that name goes, never what is at the destination.
             let _ = fs::unlinkat(&*this.dir, &this.temp_name, AtFlags::empty());
-            return Err(rustix_err("renameat2(commit)", &this.dest_vpath, e));
+            return Err(e);
         }
         Ok(CommitOutcome {
             atomic: true,

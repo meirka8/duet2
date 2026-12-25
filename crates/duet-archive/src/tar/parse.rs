@@ -222,14 +222,11 @@ impl<'a> Walk<'a> {
             .compressed_pos()
             .map_or(self.container_size, |p| p.min(self.container_size));
         if self.container.is_none() && ratio_exceeded(limits, self.pos, read) {
-            return Err(Box::new(VfsError::new(
-                ErrorKind::Fatal,
-                format!(
-                    "the archive's first {read} compressed bytes expand to more than {} bytes, \
-                     over {}:1 (vfs.archive_max_ratio): refusing a possible decompression bomb",
-                    self.pos, limits.max_ratio
-                ),
-            )));
+            tracing::warn!(
+                "the archive's first {read} compressed bytes expand to more than {} bytes",
+                self.pos
+            );
+            return Err(limits.over_ratio());
         }
         Ok(())
     }

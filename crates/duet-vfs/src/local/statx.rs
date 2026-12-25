@@ -236,10 +236,49 @@ pub fn device_of(
     guard::assert_not_ui_thread();
     let mask = fs::StatxFlags::MNT_ID | fs::StatxFlags::from_bits_retain(STATX_MNT_ID_UNIQUE);
     let st = fs::statx(dir_fd.as_fd(), name, AtFlags::STATX_DONT_SYNC, mask)?;
-    let got = st.stx_mask;
-    let mount_id =
-        (got & (STATX_MNT_ID_UNIQUE | fs::StatxFlags::MNT_ID.bits()) != 0).then_some(st.stx_mnt_id);
-    Ok((fs::makedev(st.stx_dev_major, st.stx_dev_minor), mount_id))
+    let dev = fs::makedev(st.stx_dev_major, st.stx_dev_minor);
+    Ok((dev, mount_id_of(&st)))
+}
+
+fn mount_id_of(st: &rustix::fs::Statx) -> Option<u64> {
+    (st.stx_mask & (STATX_MNT_ID_UNIQUE | fs::StatxFlags::MNT_ID.bits()) != 0)
+        .then_some(st.stx_mnt_id)
+}
+
+/// Whether two mount ids ([`device_of`]) say that it is one mount: `None` if
+/// they do not say. The unique ones start above every classic one, and those
+/// are used again: a stick mounted in another's place often gets its id.
+pub fn same_mount(a: Option<u64>, b: Option<u64>) -> Option<bool> {
+    const FIRST_UNIQUE: u64 = 1 << 31;
+    match (a, b) {
+        (None, None) => None,
+        (Some(a), Some(b)) if a == b => (a >= FIRST_UNIQUE).then_some(true),
+        _ => Some(false),
+    }
+}
+
+/// What `local::norepl` needs to know of `name` itself (a symlink is not
+/// followed): the never reused id of its mount (`None` before Linux 6.8),
+/// device, inode and whether it is a directory. One `statx`.
+pub fn rename_source(
+    dir_fd: impl AsFd,
+    name: impl rustix::path::Arg,
+) -> Result<(Option<u64>, u64, Option<u64>, bool), Errno> {
+    let st = fs::statx(
+        dir_fd.as_fd(),
+        name,
+        AtFlags::STATX_DONT_SYNC | AtFlags::SYMLINK_NOFOLLOW,
+        fs::StatxFlags::INO
+            | fs::StatxFlags::TYPE
+            | fs::StatxFlags::from_bits_retain(STATX_MNT_ID_UNIQUE),
+    )?;
+    let got = |mask: u32| st.stx_mask & mask != 0;
+    Ok((
+        got(STATX_MNT_ID_UNIQUE).then_some(st.stx_mnt_id),
+        fs::makedev(st.stx_dev_major, st.stx_dev_minor),
+        got(fs::StatxFlags::INO.bits()).then_some(st.stx_ino),
+        fs::FileType::from_raw_mode(u32::from(st.stx_mode)) == fs::FileType::Directory,
+    ))
 }
 
 /// The device and inode of `name` itself (a symlink is not followed),
@@ -253,23 +292,32 @@ pub fn entry_identity(
     let st = fs::statx(
         dir_fd.as_fd(),
         name,
-        AtFlags::STATX_DONT_SYNC | AtFlags::SYMLINK_NOFOLLOW,
+        AtFlags::SYMLINK_NOFOLLOW,
         fs::StatxFlags::INO | fs::StatxFlags::TYPE | fs::StatxFlags::BTIME,
     )?;
     Ok(identity_of(&st))
 }
 
-/// What the open file or folder `fd` is, asked of the descriptor itself:
-/// no path is looked up.
+/// What the open file or folder `fd` is, and on which mount, asked of the
+/// descriptor itself: no path is looked up.
 pub fn opened_identity(fd: impl AsFd) -> Result<crate::EntryIdentity, Errno> {
     guard::assert_not_ui_thread();
     let st = fs::statx(
         fd.as_fd(),
         "",
-        AtFlags::STATX_DONT_SYNC | AtFlags::EMPTY_PATH,
-        fs::StatxFlags::INO | fs::StatxFlags::TYPE | fs::StatxFlags::BTIME,
+        // (Not `STATX_DONT_SYNC`: until a FUSE driver has been asked, the
+        // kernel makes up the number of its top folder.)
+        AtFlags::EMPTY_PATH,
+        fs::StatxFlags::INO
+            | fs::StatxFlags::TYPE
+            | fs::StatxFlags::BTIME
+            | fs::StatxFlags::MNT_ID
+            | fs::StatxFlags::from_bits_retain(STATX_MNT_ID_UNIQUE),
     )?;
-    Ok(identity_of(&st))
+    Ok(crate::EntryIdentity {
+        mount: mount_id_of(&st),
+        ..identity_of(&st)
+    })
 }
 
 /// The answer to a `statx` that asked for `INO | TYPE | BTIME`.
@@ -281,10 +329,8 @@ fn identity_of(st: &rustix::fs::Statx) -> crate::EntryIdentity {
         is_dir: got(fs::StatxFlags::TYPE).then(|| {
             fs::FileType::from_raw_mode(u32::from(st.stx_mode)) == fs::FileType::Directory
         }),
-        // The root folder of a FAT drive answers 0.
-        born: got(fs::StatxFlags::BTIME)
-            .then(|| statx_ts(st.stx_btime))
-            .filter(|born| born.secs > 0),
+        born: crate::known_birth(got(fs::StatxFlags::BTIME).then(|| statx_ts(st.stx_btime))),
+        mount: None,
     }
 }
 

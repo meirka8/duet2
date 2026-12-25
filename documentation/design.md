@@ -906,7 +906,7 @@ Every row below is sourced directly from `docs/keymap-tc.csv`; the **Duet decisi
 | Enter | panel | `nav.open_or_enter` | Open the file under cursor (execute/associated app) or enter the directory under cursor | known | Adopt |  |
 | Backspace | panel | `nav.parent` | Go up to the parent directory | known | Adopt |  |
 | Ctrl+PgUp | panel | `nav.parent` | Go up to the parent directory (same as Backspace) | known | Adopt | Matches design.md section 9.4 seed table |
-| Ctrl+PgDn | panel | `nav.enter_dir` | Enter the directory under the cursor (same as Enter on a directory) | known | Adopt |  |
+| Ctrl+PgDn | panel | `nav.enter_dir` | Enter the directory under the cursor (same as Enter on a directory), or the archive under it (`archive.enter`) | known | Adopt | On a file it opens the archive in it (`archive.enter`), whatever the name says. Enter opens plain archives (.zip and .tar with its compressed forms) and launches files that are archives only inside (.jar, .docx, .odt, .epub, .deb), as TC does; an association override wins over Enter |
 | Ctrl+\ | panel | `nav.root` | Jump to the root of the active drive | known | Adopt | Matches design.md section 9.4 seed table; backslash is the literal key |
 | Ctrl+D | panel | `hotlist.open` | Open the Directory Hotlist popup (favourites list with add/organize) | known | Adopt | Matches design.md section 9.4 seed table |
 | Alt+Left | panel | `nav.history_back` | Go back in per-panel directory navigation history | inferred | Adopt | Browser-style history nav was added in a later TC version; default binding believed but not hand-verified |

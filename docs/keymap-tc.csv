@@ -28,7 +28,7 @@ Tab,focus.other_panel,navigation,panel,Switch keyboard focus between left and ri
 Enter,nav.open_or_enter,navigation,panel,Open the file under cursor (execute/associated app) or enter the directory under cursor,known,
 Backspace,nav.parent,navigation,panel,Go up to the parent directory,known,
 Ctrl+PgUp,nav.parent,navigation,panel,Go up to the parent directory (same as Backspace),known,Matches design.md section 9.4 seed table
-Ctrl+PgDn,nav.enter_dir,navigation,panel,Enter the directory under the cursor (same as Enter on a directory),known,
+Ctrl+PgDn,nav.enter_dir,navigation,panel,"Enter the directory under the cursor (same as Enter on a directory), or the archive under it (archive.enter)",known,"On a file it opens the archive in it (archive.enter), whatever the name says. Enter opens plain archives (.zip and .tar with its compressed forms) and launches files that are archives only inside (.jar, .docx, .odt, .epub, .deb), as TC does; an association override wins over Enter"
 Ctrl+\,nav.root,navigation,panel,Jump to the root of the active drive,known,Matches design.md section 9.4 seed table; backslash is the literal key
 Ctrl+D,hotlist.open,navigation,panel,Open the Directory Hotlist popup (favourites list with add/organize),known,Matches design.md section 9.4 seed table
 Alt+Left,nav.history_back,navigation,panel,Go back in per-panel directory navigation history,inferred,Browser-style history nav was added in a later TC version; default binding believed but not hand-verified

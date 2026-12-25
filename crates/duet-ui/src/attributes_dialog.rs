@@ -554,12 +554,7 @@ impl AttributesDialogState {
         }
 
         let Some(state_dir) = self.state_dir.clone() else {
-            self.reject(
-                "Can't run the operation: no writable state directory found \
-                 (is $HOME/$XDG_STATE_HOME set?)."
-                    .to_string(),
-                cx,
-            );
+            self.reject(crate::dialog_job::NO_STATE_DIR.to_string(), cx);
             return;
         };
 

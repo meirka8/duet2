@@ -189,10 +189,30 @@ pub struct Plan {
     pub roots: Vec<JobRoot>,
 }
 
-/// When `meta`'s entry was made. The epoch is what a filesystem without
-/// birth times, or a root folder without one (FAT), gives: no evidence.
+/// When `meta`'s entry was made, if that says anything.
 fn birth_of(meta: &Metadata) -> Option<Timestamp> {
-    meta.created.filter(|t| t.secs > 0)
+    duet_vfs::known_birth(meta.created)
+}
+
+/// The mount a [`JobRoot`] was on when it was recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootMount {
+    /// `duet_vfs::DeviceIdentity::mount_id`.
+    pub id: u64,
+    /// The boot it is an id of: the next one counts from the start again.
+    pub boot: String,
+}
+
+/// No mount has this id.
+const NO_MOUNT: u64 = u64::MAX;
+
+/// The kernel's name for this boot; empty if it does not tell.
+fn this_boot() -> &'static str {
+    static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BOOT.get_or_init(|| {
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id");
+        id.unwrap_or_default().trim().to_string()
+    })
 }
 
 /// One of a plan's [`Plan::roots`].
@@ -208,7 +228,7 @@ pub struct JobRoot {
     /// whose device number changed across a remount then refuses the
     /// re-run too: plan the operation again; a resume knows the folder by
     /// `born`, and on FAT and exFAT, where a folder's number changes while
-    /// a job runs, so does the guard). `None` when not recorded --
+    /// a job runs, the guard does by `born` and `mount`). `None` when not recorded --
     /// a root added after planning, or one that could not be looked at --
     /// and then recorded when the job starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,6 +240,14 @@ pub struct JobRoot {
     /// where it is not known, and in journals from before the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub born: Option<Timestamp>,
+    /// The mount that folder was on. On FAT and exFAT, where the kernel only
+    /// lends folders their numbers and a camera may date every folder 1980,
+    /// nothing else tells one stick from the next in its place: there the
+    /// guard refuses a folder on another mount, also in a re-run or resume
+    /// (the same stick plugged in again as well). `None` where the backend
+    /// does not say, and in journals from before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount: Option<RootMount>,
     /// Which side of the job the folder is on: [`Plan::list_sources_from`]
     /// replaces source roots only.
     pub role: AnchorRole,
@@ -236,6 +264,7 @@ pub(crate) fn roots_of(sources: &[VPath], dest: Option<&VPath>) -> Vec<JobRoot> 
                 role,
                 identity: None,
                 born: None,
+                mount: None,
             });
         }
     };
@@ -411,6 +440,7 @@ impl Plan {
             role: AnchorRole::Source,
             identity: None,
             born: None,
+            mount: None,
         });
     }
 
@@ -422,11 +452,21 @@ impl Plan {
     /// backend reports no inode, stays unrecorded.
     pub async fn record_root_identities(&mut self, fs: &dyn FileSystem) {
         for root in &mut self.roots {
-            if root.identity.is_none()
-                && let Ok(meta) = fs.stat(&root.path, true).await
-            {
+            if root.identity.is_some() {
+                continue;
+            }
+            // The mount first: if another drive takes its place in between,
+            // what is recorded is on no mount that is there.
+            let mount = fs.device_of(&root.path).await.ok();
+            if let Ok(meta) = fs.stat(&root.path, true).await {
                 root.identity = meta.dev.zip(meta.ino);
                 root.born = root.identity.and(birth_of(&meta));
+                root.mount = root.identity.and(mount).and_then(|on| {
+                    Some(RootMount {
+                        id: on.mount_id?,
+                        boot: this_boot().to_string(),
+                    })
+                });
             }
         }
     }
@@ -468,6 +508,13 @@ impl Plan {
                     ino: Some(ino),
                     is_dir: None,
                     born: r.born,
+                    mount: r.mount.as_ref().map(|mount| {
+                        if mount.boot == this_boot() {
+                            mount.id
+                        } else {
+                            NO_MOUNT
+                        }
+                    }),
                 }),
             })
             .collect()
@@ -549,6 +596,7 @@ mod tests {
             role: AnchorRole::Source,
             identity: Some((1, 2)),
             born: None,
+            mount: None,
         }];
         let text = serde_json::to_string(&plan).unwrap();
         let back: super::Plan = serde_json::from_str(&text).unwrap();
@@ -620,6 +668,7 @@ mod tests {
             role: AnchorRole::Destination,
             identity: Some((1, 2)),
             born: None,
+            mount: None,
         }];
         let rebuilt = crate::rerun::rebuild_subset(&plan, [0].into_iter().collect(), &[]);
         assert_eq!(rebuilt.roots, plan.roots);

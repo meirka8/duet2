@@ -65,11 +65,26 @@ const FAT: i64 = 0x4d44;
 /// `EXFAT_SUPER_MAGIC`.
 const EXFAT: i64 = 0x2011_bab0;
 
-/// Whether, on this filesystem, an entry has no number of its own: the
-/// kernel gives it one when it loads it, and another one when it loads it
-/// again after dropping it from its cache.
-pub(super) fn numbers_change(f_type: i64) -> bool {
-    matches!(f_type, FAT | EXFAT)
+/// What an entry's inode number means on a filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Numbers {
+    /// It is the entry's own.
+    Own,
+    /// The kernel gives it one when it loads it, and another one when it
+    /// loads it again after dropping it from its cache.
+    Lent {
+        /// A folder keeps its time of birth. exFAT sets it anew whenever an
+        /// entry is renamed in the folder (Linux 6.6 to 6.18).
+        birth_stays: bool,
+    },
+}
+
+pub(super) fn numbers(f_type: i64) -> Numbers {
+    match f_type {
+        FAT => Numbers::Lent { birth_stays: true },
+        EXFAT => Numbers::Lent { birth_stays: false },
+        _ => Numbers::Own,
+    }
 }
 
 /// Flushes the open file or folder `fd`: `fsync`, and for a folder on FAT

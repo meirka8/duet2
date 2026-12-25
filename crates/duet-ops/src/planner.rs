@@ -213,11 +213,13 @@ pub(crate) async fn refuse_same_file(
         // FAT and exFAT give an entry another number when it is loaded
         // again, which can happen between the two answers. Two numbers are
         // two entries only if the first is still what it was.
-        let now = fs
-            .entry_identity(source)
-            .await
-            .map_err(PlannerError::Vfs)?
-            .ino;
+        let now = match fs.entry_identity(source).await {
+            Ok(id) => id.ino,
+            // Gone since it was listed: the job reports it, like any other
+            // item that is, and the rest goes on.
+            Err(e) if e.kind() == duet_types::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(PlannerError::Vfs(e)),
+        };
         if now == source_ino {
             return Ok(());
         }
@@ -862,6 +864,21 @@ pub(crate) mod tests {
             .status()
             .expect("mkfifo must be runnable");
         assert!(status.success(), "mkfifo {} failed", path.display());
+    }
+
+    /// A source removed while the job was being planned: that item fails
+    /// when its turn comes, and the others are planned.
+    #[tokio::test]
+    async fn a_source_gone_meanwhile_does_not_stop_the_plan() {
+        let dir = TempDir::new().unwrap();
+        let at = |name: &str| vpath_for(&dir).join(name).unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let a = LocalFs.stat(&at("a"), false).await.unwrap();
+        std::fs::remove_file(dir.path().join("a")).unwrap();
+        let refused = refuse_same_file(&LocalFs, &at("a"), &a, &at("b")).await;
+        assert!(refused.is_ok(), "{refused:?}");
     }
 
     #[tokio::test]

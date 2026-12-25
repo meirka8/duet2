@@ -328,12 +328,14 @@ fn installed(tool: &str) -> bool {
     found
 }
 
-/// A prepared trash on a real NTFS filesystem mounted with ntfs-3g. The part
-/// that matters there is purging: restoring fails in any case, for want of a
-/// no-replace rename (`drive_trash`). Skipped where ntfs-3g is not installed.
+/// Every kind of job on a real NTFS filesystem mounted with ntfs-3g, which
+/// refuses `renameat2`'s flags: before the fallback every copy there failed
+/// at its last step. Skipped where ntfs-3g is not installed; the same cases
+/// run everywhere against `LocalFs` told to act like it
+/// (`no_rename_flags`).
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
-fn ntfs_3g_a_prepared_trash_reaches_nothing() {
+fn ntfs_3g_every_kind_of_job_works() {
     if !installed("ntfs-3g") || !installed("mkfs.ntfs") {
         eprintln!("skipped: ntfs-3g or mkfs.ntfs is not installed");
         return;
@@ -352,7 +354,103 @@ fn ntfs_3g_a_prepared_trash_reaches_nothing() {
         _scratch: scratch,
         mnt,
     };
+    // The premise: a flag is refused, a plain rename is not.
+    let (a, b) = (fs.mnt.join("a"), fs.mnt.join("b"));
+    std::fs::write(&a, b"a").unwrap();
+    let cwd = rustix::fs::CWD;
+    let flag = rustix::fs::RenameFlags::NOREPLACE;
+    let refused = rustix::fs::renameat_with(cwd, &a, cwd, &b, flag);
+    assert_eq!(refused, Err(rustix::io::Errno::INVAL));
+    std::fs::remove_file(&a).unwrap();
+    crate::no_rename_flags::run_all(&fs.mnt);
     crate::drive_trash::run_hostile_trash(&fs.mnt);
+}
+
+/// The trash of a drive that is pulled out before the job got to it, with the
+/// file in the drive's top folder, which then is the job's only folder: a
+/// resume waits, also when the mount point is gone as well.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn trashing_from_a_drives_top_folder_waits_for_the_drive() {
+    let world = World::new();
+    let fs = LoopFs::new(16);
+    let file = fs.mnt.join("file");
+    std::fs::write(&file, b"mine").unwrap();
+    let (plan, entry) = crate::drive_trash::plan_trashing(&file, &world.state);
+    assert!(entry.content_path.starts_with(&fs.mnt), "{entry:?}");
+    let kind = JobKind::Delete { permanent: false };
+    let report = crate::drive_trash::interrupted(kind, plan);
+    assert!(block_on(duet_ops::prepare_resume(&LocalFs, &report)).is_ok());
+    device(&["loop-down", fs.mnt.to_str().unwrap()]);
+    assert!(!file.exists());
+    crate::drive_trash::assert_waits_for_the_drive(&report);
+    std::fs::remove_dir(&fs.mnt).unwrap();
+    crate::drive_trash::assert_waits_for_the_drive(&report);
+    std::fs::create_dir(&fs.mnt).unwrap();
+}
+
+/// lowntfs-3g with `ignore_case`, where `a.txt` and `A.txt` are one entry
+/// that may count two links (a short name): F2 from one to the other, told
+/// to overwrite, must not call it a second hard link to delete, and must not
+/// claim to have done what it has not.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn lowntfs_3g_another_case_is_not_another_file() {
+    if !installed("lowntfs-3g") || !installed("mkfs.ntfs") {
+        eprintln!("skipped: lowntfs-3g or mkfs.ntfs is not installed");
+        return;
+    }
+    let scratch = scratch();
+    let image = scratch.path().join("fs.img");
+    let mnt = scratch.path().join("mnt");
+    device(&[
+        "ntfs-ignore-case-up",
+        image.to_str().unwrap(),
+        mnt.to_str().unwrap(),
+        "64",
+    ]);
+    let fs = LoopFs {
+        _scratch: scratch,
+        mnt,
+    };
+    for name in ["a.txt", "a rather long name.txt"] {
+        let (from, to) = (fs.mnt.join(name), fs.mnt.join(name.to_uppercase()));
+        std::fs::write(&from, b"mine").unwrap();
+        let options = PlanOptions {
+            default_conflict: duet_ops::ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let step = Step::Rename {
+            source: vp(&from),
+            dest: vp(&to),
+            conflict: Some(duet_ops::ConflictPolicy::Overwrite),
+            depends_on: None,
+        };
+        let state = World::new();
+        let report = crate::harness::run_job(
+            std::sync::Arc::new(LocalFs),
+            &state.state,
+            JOB,
+            JobKind::Move,
+            duet_ops::Plan::new(vec![step], options),
+            1,
+        );
+        let names: Vec<_> = std::fs::read_dir(&fs.mnt)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        eprintln!("{name}: {names:?} {report:?}");
+        assert_eq!(names.len(), 1, "{names:?}");
+        let renamed = names[0] == to.file_name().unwrap();
+        let said = format!("{:?} {:?}", report.errors, report.skipped);
+        assert_eq!(
+            report.errors.is_empty() && report.skipped.is_empty(),
+            renamed
+        );
+        assert!(!said.contains("delete one"), "{said}");
+        assert_eq!(std::fs::read(&from).unwrap(), b"mine");
+        std::fs::remove_file(&from).unwrap();
+    }
 }
 
 /// The trash of an ext4 drive: made, used again, listed; and one that
@@ -497,13 +595,22 @@ fn fat_jobs_finish_while_the_drive_renumbers_its_folders() {
             let number = || std::os::unix::fs::MetadataExt::ino(&on_drive.metadata().unwrap());
             let first = number();
             write_out(&drive.mnt);
-            let pressure = MemoryPressure::start();
-            // The folder has another number before the job's first step.
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while number() == first {
-                assert!(Instant::now() < deadline, "{context}: never renumbered");
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            let pressure = if mounts_are_told_apart() {
+                let pressure = MemoryPressure::start();
+                // The folder has another number before the job's first step.
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while number() == first {
+                    assert!(Instant::now() < deadline, "{context}: never renumbered");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::spawn(move || pressure)
+            } else {
+                let state = world.state.clone();
+                std::thread::spawn(move || {
+                    wait_for_journal(&state, 4);
+                    MemoryPressure::start()
+                })
+            };
             let report = crate::harness::run_job(
                 std::sync::Arc::new(LocalFs),
                 &world.state,
@@ -512,7 +619,7 @@ fn fat_jobs_finish_while_the_drive_renumbers_its_folders() {
                 plan,
                 4,
             );
-            drop(pressure);
+            drop(pressure.join().unwrap());
             assert!(
                 report.errors.is_empty() && report.skipped.is_empty(),
                 "{context}: {} errors, first {:?}, skipped {:?}",
@@ -581,6 +688,11 @@ fn fat_a_killed_move_is_known_again_under_another_number() {
             let left = || Tree::capture(std::slice::from_ref(&dst)).partials();
             assert!(!left().is_empty(), "{context}: no partial to remove");
             let report = world.scan(JOB).expect("an interrupted job");
+            if !mounts_are_told_apart() {
+                crate::drive_trash::assert_waits_for_the_drive(&report);
+                assert!(!left().is_empty(), "{context}");
+                continue;
+            }
             if resumed {
                 resume_in(&world.state, Backend::Local, &report);
                 for i in 0..40u64 {
@@ -597,6 +709,237 @@ fn fat_a_killed_move_is_known_again_under_another_number() {
             }
             assert!(left().is_empty(), "{context}: {:?}", left());
         }
+    }
+}
+
+/// Files renamed to another case on a drive where case does not count, with
+/// "overwrite", while the kernel drops its cache: each is renamed, or reported
+/// as it is, and nobody is told that there are two of it and to delete one.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn fat_another_case_is_never_called_a_second_file() {
+    for fat in ["vfat", "exfat"] {
+        if !installed(&format!("mkfs.{fat}")) {
+            eprintln!("skipped: mkfs.{fat} is not installed");
+            continue;
+        }
+        let drive = LoopFs::fat(fat);
+        let folder = drive.mnt.join("folder");
+        let names: Vec<String> = (0..400).map(|i| format!("a name {i}.txt")).collect();
+        for name in &names {
+            write_file(&folder.join(name), name.as_bytes());
+        }
+        write_out(&drive.mnt);
+        let rename = |name: &String| Step::Rename {
+            source: vp(&folder.join(name)),
+            dest: vp(&folder.join(name.to_uppercase())),
+            conflict: Some(duet_ops::ConflictPolicy::Overwrite),
+            depends_on: None,
+        };
+        let steps = names.iter().map(rename).collect();
+        let world = World::new();
+        let pressure = MemoryPressure::start();
+        let report = crate::harness::run_job(
+            std::sync::Arc::new(LocalFs),
+            &world.state,
+            JOB,
+            JobKind::Move,
+            duet_ops::Plan::new(steps, PlanOptions::default()),
+            4,
+        );
+        drop(pressure);
+        let told = |why: &str| why.contains("delete") || why.contains("second");
+        assert!(
+            !report.skipped.iter().any(|s| told(&s.reason)),
+            "{report:?}"
+        );
+        assert!(report.errors.is_empty(), "{report:?}");
+        let listed: Vec<String> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(listed.len(), names.len(), "{fat}");
+        for name in &names {
+            let content = std::fs::read(folder.join(name)).unwrap();
+            assert_eq!(content, name.as_bytes(), "{fat}");
+            let skipped = report
+                .skipped
+                .iter()
+                .any(|s| s.path == vp(&folder.join(name.to_uppercase())));
+            assert_eq!(
+                listed.contains(&name.to_uppercase()),
+                !skipped,
+                "{fat} {name}"
+            );
+        }
+    }
+}
+
+/// Whether the kernel never gives one mount the id of another (Linux 6.8).
+/// Before that a folder on FAT or exFAT that has another number since the job
+/// was planned is refused.
+fn mounts_are_told_apart() -> bool {
+    let on = block_on(LocalFs.device_of(&vp(Path::new("/")))).unwrap();
+    on.mount_id.is_some_and(|id| id >= 1 << 31)
+}
+
+/// Clears the time of birth of the folder `name` (a short name) in the image
+/// of an unmounted FAT drive, as a camera without a clock leaves it.
+fn forget_birth(image: &Path, name: &str) {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(image)
+        .unwrap();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    // Its entry: the name padded to 11 bytes, and "is a folder".
+    let mut entry = format!("{name:<11}").into_bytes();
+    entry.push(0x10);
+    let at = bytes.windows(12).position(|w| w == entry);
+    let at = at.expect("the folder's entry") as u64;
+    file.seek(SeekFrom::Start(at + 13)).unwrap();
+    file.write_all(&[0; 5]).unwrap();
+}
+
+/// A job planned on one memory stick touches nothing on another one that is
+/// in its place when the job runs, is resumed, discarded or run again: not
+/// if the two have the same folders made at the same time (one is a copy of
+/// the other), nor if a camera dated them all 1980. The first one plugged in
+/// again is refused as well: nothing tells the two apart yet.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn fat_a_job_planned_on_one_stick_touches_nothing_on_another() {
+    use duet_ops::{ConflictPolicy, DeleteMode, plan_delete, plan_from_report, prepare_resume};
+    use std::os::unix::fs::MetadataExt;
+    for (fat, dated) in [("vfat", true), ("vfat", false), ("exfat", true)] {
+        if !installed(&format!("mkfs.{fat}")) {
+            eprintln!("skipped: mkfs.{fat} is not installed");
+            continue;
+        }
+        let drive = LoopFs::fat(fat);
+        let world = World::new();
+        let mnt = drive.mnt.to_str().unwrap();
+        let first = drive.mnt.with_file_name("fs.img");
+        let second = drive.mnt.with_file_name("second.img");
+        let pull = || {
+            write_out(&drive.mnt);
+            device(&["loop-down", mnt]);
+        };
+        let plug = |image: &Path| device(&["fat-again", image.to_str().unwrap(), mnt, fat]);
+        let folder = drive.mnt.join("DCIM/100");
+        let (photo, top) = (folder.join("DSC1.JPG"), drive.mnt.join("DSC0.JPG"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&photo, b"first").unwrap();
+        std::fs::write(&top, b"first").unwrap();
+        pull();
+        if !dated {
+            forget_birth(&first, "100");
+        }
+        std::fs::copy(&first, &second).unwrap();
+        plug(&second);
+        std::fs::write(&photo, b"other").unwrap();
+        std::fs::write(&top, b"other").unwrap();
+        pull();
+        plug(&first);
+        let is = folder.metadata().unwrap();
+        let born = is.created().unwrap();
+        let born = born.duration_since(std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(born.as_secs() == 315_532_800, !dated, "{born:?}");
+
+        let new = world.root.join("DSC1.JPG");
+        write_file(&new, b"new");
+        let options = PlanOptions {
+            default_conflict: ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let cancel = CancelToken::new();
+        let delete = |file: &Path| {
+            let (files, mode) = ([vp(file)], DeleteMode::Permanent);
+            block_on(plan_delete(&LocalFs, &files, mode, options, &cancel)).unwrap()
+        };
+        let mut plans = vec![
+            (JobKind::Delete { permanent: true }, delete(&photo)),
+            (
+                JobKind::Copy,
+                block_on(plan_copy(
+                    &LocalFs,
+                    &[vp(&new)],
+                    &vp(&folder),
+                    options,
+                    &cancel,
+                ))
+                .unwrap(),
+            ),
+            (
+                JobKind::Move,
+                block_on(plan_move(
+                    &LocalFs,
+                    &[vp(&photo)],
+                    &vp(&world.root),
+                    options,
+                    &cancel,
+                ))
+                .unwrap(),
+            ),
+        ];
+        // The top folder has the same number on every drive.
+        if mounts_are_told_apart() {
+            plans.push((JobKind::Delete { permanent: true }, delete(&top)));
+        }
+        // One that is under way, and waits.
+        let waiting = plans[0].1.confined(&LocalFs).expect("a guarded view");
+        assert!(block_on(waiting.stat(&vp(&photo), false)).is_ok());
+
+        for (image, content) in [(&second, b"other"), (&first, b"first")] {
+            pull();
+            plug(image);
+            let now = folder.metadata().unwrap();
+            assert_eq!(now.dev(), is.dev(), "the premise: one device number");
+            assert_eq!(now.created().ok(), is.created().ok(), "and one birth");
+            let untouched = |what: &str| {
+                let context = format!("{fat}, dated: {dated}, {what}, {image:?}");
+                assert_eq!(std::fs::read(&photo).unwrap(), content, "{context}");
+                assert_eq!(std::fs::read(&top).unwrap(), content, "{context}");
+                assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "{context}");
+                assert_eq!(std::fs::read(&new).unwrap(), b"new", "{context}");
+            };
+            for (kind, plan) in &plans {
+                let mut plan = plan.clone();
+                for run in ["run", "run again"] {
+                    let state = World::new();
+                    let fs = std::sync::Arc::new(LocalFs);
+                    let report =
+                        crate::harness::run_job(fs, &state.state, JOB, *kind, plan.clone(), 2);
+                    untouched(run);
+                    assert!(!report.errors.is_empty(), "{kind:?} {run}: {report:?}");
+                    plan = plan_from_report(&plan, &report);
+                }
+                // Through the journal, as after a crash.
+                let text = serde_json::to_string(&plan).unwrap();
+                let plan = serde_json::from_str(&text).unwrap();
+                let report = crate::drive_trash::interrupted(*kind, plan);
+                let resumed = block_on(prepare_resume(&LocalFs, &report));
+                assert!(resumed.is_err(), "{kind:?}: {resumed:?}");
+                let _ = block_on(duet_ops::discard_orphaned_partials(&LocalFs, &report));
+                untouched("resumed or discarded");
+            }
+            let e = block_on(waiting.remove(&vp(&photo), duet_vfs::RemoveKind::File)).unwrap_err();
+            assert_eq!(e.kind(), duet_types::ErrorKind::Fatal, "{e}");
+            untouched("waiting");
+        }
+        // Planned anew, it works.
+        let fs = std::sync::Arc::new(LocalFs);
+        let report = crate::harness::run_job(
+            fs,
+            &world.state,
+            JOB,
+            JobKind::Delete { permanent: true },
+            delete(&photo),
+            2,
+        );
+        assert!(report.errors.is_empty() && !photo.exists(), "{report:?}");
     }
 }
 

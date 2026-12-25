@@ -78,7 +78,7 @@
 //! task doesn't ask for in enough detail to justify: on Tab, split the
 //! current text into a candidate parent directory and a partial last
 //! segment ([`split_parent_prefix`]); if that parent exactly equals
-//! either panel's *already-loaded* `current_dir()`, look up that panel's
+//! either panel's *already-loaded* folder, look up that panel's
 //! already-in-memory `DirectoryModel::ordered_names()` for names starting
 //! with the prefix ([`complete_against_model`]). Exactly one match
 //! completes the field (plus a trailing `/` for a directory); zero or
@@ -501,9 +501,7 @@ impl CopyMoveDialogState {
             let _ = workspace.update(cx, |workspace, cx| {
                 workspace.push_pending_notice(
                     crate::workspace::NoticeLevel::Error,
-                    "Can't run the operation: no writable state directory found \
-                     (is $HOME/$XDG_STATE_HOME set?)."
-                        .to_string(),
+                    crate::dialog_job::NO_STATE_DIR.to_string(),
                     cx,
                 );
             });
@@ -589,7 +587,7 @@ impl CopyMoveDialogState {
                     let _ = workspace.update(cx, |workspace, cx| {
                         workspace.push_pending_notice(
                             crate::workspace::NoticeLevel::Error,
-                            "The planning task was dropped before completing.".to_string(),
+                            crate::dialog_job::NOT_STARTED.to_string(),
                             cx,
                         );
                     });

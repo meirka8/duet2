@@ -121,6 +121,25 @@ pub fn plan_from_report(original: &Plan, report: &JobReport) -> Plan {
 /// plan is complete in itself. Shared by [`plan_from_report`] and
 /// [`crate::recovery::prepare_resume`].
 pub(crate) fn include_consequences(original: &Plan, redo: &mut BTreeSet<u32>) {
+    // A move into the trash that came to nothing takes its `.trashinfo`
+    // away again, so repeating it starts with that (writing one that is
+    // still there does nothing).
+    let sidecars: Vec<u32> = redo
+        .iter()
+        .filter_map(|&index| match original.steps.get(index as usize) {
+            Some(Step::Rename {
+                depends_on: Some(gate),
+                ..
+            }) => Some(*gate),
+            _ => None,
+        })
+        .filter(|&gate| {
+            let step = original.steps.get(gate as usize);
+            matches!(step, Some(Step::WriteTrashInfo { .. }))
+        })
+        .collect();
+    redo.extend(sidecars);
+
     // Redoing a step means redoing what is gated on it. The executor does
     // not list a step in the report when it was held back only because its
     // prerequisite was *skipped* (that would report one decision as

@@ -41,3 +41,5 @@ gpui-component = "0.5.1"
 # connection needed), same reasoning `duet-ui`'s own `[dev-dependencies]`
 # gpui override already documents.
 gpui = { version = "0.2.2", features = ["test-support"] }
+# Draws every icon of `assets.rs` once; the version `gpui` builds already.
+resvg = { version = "0.45", default-features = false }

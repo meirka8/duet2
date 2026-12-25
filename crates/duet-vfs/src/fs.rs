@@ -43,6 +43,19 @@ pub struct EntryIdentity {
     /// share it, and exFAT sets a folder's anew when an entry is renamed in
     /// it.
     pub born: Option<Timestamp>,
+    /// The mount it is on ([`DeviceIdentity::mount_id`]), where the backend
+    /// was asked for it: in a [`ConfineRoot`], and nowhere else.
+    pub mount: Option<u64>,
+}
+
+/// `born` unless it says nothing. A filesystem without times of birth, or a
+/// folder without one (the root folder of a FAT drive), gives the epoch; FAT
+/// and exFAT give the first days of 1980 for a folder made by something that
+/// had no clock, as many cameras do. Any number of drives share those.
+pub fn known_birth(born: Option<Timestamp>) -> Option<Timestamp> {
+    /// 1980-01-02T00:00:00Z.
+    const FIRST: i64 = 315_619_200;
+    born.filter(|t| t.secs >= FIRST)
 }
 
 /// One of the roots of [`FileSystem::confined`]: a folder a job's paths
@@ -50,8 +63,8 @@ pub struct EntryIdentity {
 /// must still resolve to ([`EntryIdentity`] of the path with symlinks
 /// followed, recorded when the job was planned). A root whose path now
 /// resolves to another folder fails every call below it. With
-/// [`EntryIdentity::born`] a folder on FAT or exFAT is known again after
-/// the kernel gave it another number.
+/// [`EntryIdentity::born`] and [`EntryIdentity::mount`] a folder on FAT or
+/// exFAT is known again after the kernel gave it another number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfineRoot {
     pub path: VPath,
@@ -697,7 +710,8 @@ pub trait FileSystem: Send + Sync {
             dev: meta.dev,
             ino: meta.ino,
             is_dir: Some(meta.is_dir()),
-            born: meta.created.filter(|t| t.secs > 0),
+            born: known_birth(meta.created),
+            mount: None,
         })
     }
 

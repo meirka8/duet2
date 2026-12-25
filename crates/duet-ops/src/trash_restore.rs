@@ -152,6 +152,7 @@ pub async fn plan_trash_restore(
                     role: crate::AnchorRole::Destination,
                     identity: None,
                     born: None,
+                    mount: None,
                 });
             }
             if !on_drive {
@@ -267,9 +268,13 @@ fn entry_roots(content: &VPath, info: &VPath) -> Vec<crate::JobRoot> {
     match drive_root(content) {
         Some(path) => vec![crate::JobRoot {
             path,
-            role: crate::AnchorRole::Source,
+            // Written into by all three jobs on it, and the only root they
+            // have: with a source's role an interrupted one would be found
+            // finished while the drive is away.
+            role: crate::AnchorRole::Destination,
             identity: None,
             born: None,
+            mount: None,
         }],
         None => crate::plan::roots_of(&[content.clone(), info.clone()], None),
     }

@@ -7,12 +7,19 @@
 //!
 //! [`ByteSource`] is the seam the pure engine (`text.rs`, `search.rs`,
 //! `hex.rs`) is written against; `Vec<u8>` implements it for the unit
-//! tests, [`FileSource`] for real files.
+//! tests, [`FileSource`] for real files and, through the archive's
+//! filesystem, for files inside archives ([`ViewFile`]).
 
 use std::fs::File;
+use std::io::SeekFrom;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
+
+use duet_types::{ErrorKind, VPath, VfsError};
+use duet_vfs::{AsyncReadSeek, MountLease};
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+use tokio::sync::watch;
 
 /// Chunk granularity of the cache and of every streaming scan (the
 /// index builder, search).
@@ -42,26 +49,98 @@ impl ByteSource for Vec<u8> {
     }
 }
 
+/// What a viewer opens. One per open file, so its size does not matter.
+#[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum ViewFile {
+    /// A file on disk.
+    Local(PathBuf),
+    /// A file inside an archive, read through `lease`, which keeps the
+    /// archive open for as long as the viewer shows it.
+    Archived {
+        at: VPath,
+        lease: MountLease,
+        runtime: tokio::runtime::Handle,
+    },
+}
+
+impl ViewFile {
+    /// The file's own name, for its extension.
+    pub(crate) fn name(&self) -> String {
+        match self {
+            ViewFile::Local(path) => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            ViewFile::Archived { at, .. } => at.inner().file_name().unwrap_or_default().to_string(),
+        }
+    }
+}
+
+/// Never sent on; every [`FileSource`] gives up its read when the sender is
+/// dropped, however slow the archive behind it is.
+pub(crate) type StopSignal = watch::Receiver<()>;
+
+enum Reader {
+    File(File),
+    Member {
+        reader: Box<dyn AsyncReadSeek>,
+        /// Where `reader` is. A compressed member is cheap to read on and
+        /// dear to rewind, so a read that continues does not seek.
+        pos: u64,
+        runtime: tokio::runtime::Handle,
+        stop: StopSignal,
+        /// Dropped last: closes the archive when nothing else uses it.
+        _lease: MountLease,
+    },
+}
+
 pub(crate) struct FileSource {
-    file: File,
+    reader: Reader,
     len: u64,
     /// Most recently used last.
     cache: Vec<(u64, Arc<Vec<u8>>)>,
 }
 
 impl FileSource {
-    pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
-        let file = File::open(path)?;
-        let meta = file.metadata()?;
-        if meta.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::IsADirectory,
-                "is a directory",
-            ));
-        }
+    /// Opens `file`. Blocking: from the viewer's own threads only.
+    pub(crate) fn open(file: &ViewFile, stop: &StopSignal) -> std::io::Result<Self> {
+        let is_a_directory =
+            || std::io::Error::new(std::io::ErrorKind::IsADirectory, "is a directory");
+        let (reader, len) = match file {
+            ViewFile::Local(path) => {
+                let file = File::open(path)?;
+                let meta = file.metadata()?;
+                if meta.is_dir() {
+                    return Err(is_a_directory());
+                }
+                (Reader::File(file), meta.len())
+            }
+            ViewFile::Archived { at, lease, runtime } => {
+                let open = async {
+                    let meta = lease.fs().stat(at, true).await?;
+                    if meta.kind == duet_types::EntryKind::Directory {
+                        return Ok(None);
+                    }
+                    let reader = lease.fs().open_read(at).await?;
+                    Ok::<_, Box<VfsError>>(Some((reader, meta.size)))
+                };
+                let (reader, len) = until_stopped(runtime, stop, open)?
+                    .map_err(|e| std::io::Error::other(*e))?
+                    .ok_or_else(is_a_directory)?;
+                let reader = Reader::Member {
+                    reader,
+                    pos: 0,
+                    runtime: runtime.clone(),
+                    stop: stop.clone(),
+                    _lease: lease.clone(),
+                };
+                (reader, len)
+            }
+        };
         Ok(Self {
-            file,
-            len: meta.len(),
+            reader,
+            len,
             cache: Vec::new(),
         })
     }
@@ -78,7 +157,10 @@ impl FileSource {
         let mut buf = vec![0u8; want];
         let mut filled = 0;
         while filled < want {
-            match self.file.read_at(&mut buf[filled..], start + filled as u64) {
+            match self
+                .reader
+                .read_at(&mut buf[filled..], start + filled as u64)
+            {
                 Ok(0) => break,
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -92,6 +174,67 @@ impl FileSource {
         }
         self.cache.push((index, data.clone()));
         Ok(data)
+    }
+}
+
+impl Reader {
+    fn read_at(&mut self, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
+        match self {
+            Reader::File(file) => file.read_at(buf, at),
+            Reader::Member {
+                reader,
+                pos,
+                runtime,
+                stop,
+                ..
+            } => {
+                let from = *pos;
+                let read = async {
+                    if from != at {
+                        reader.seek(SeekFrom::Start(at)).await?;
+                    }
+                    reader.read(buf).await
+                };
+                // Where a failed read left the stream is anyone's guess:
+                // the next one seeks.
+                *pos = u64::MAX;
+                let n = until_stopped(runtime, stop, read)??;
+                *pos = at + n as u64;
+                Ok(n)
+            }
+        }
+    }
+}
+
+/// Runs `work` to its end on `runtime`, or gives up when the viewer closes.
+fn until_stopped<T>(
+    runtime: &tokio::runtime::Handle,
+    stop: &StopSignal,
+    work: impl Future<Output = T>,
+) -> std::io::Result<T> {
+    let mut stop = stop.clone();
+    runtime.block_on(async {
+        tokio::select! {
+            done = work => Ok(done),
+            _ = stop.changed() => Err(std::io::Error::other("the viewer was closed")),
+        }
+    })
+}
+
+/// `err` as the viewer says it. What an archive's filesystem reports (it
+/// travels inside the `io::Error`) is put in the user's terms.
+pub(crate) fn read_error_text(err: &std::io::Error) -> String {
+    let vfs = err.get_ref().and_then(|e| e.downcast_ref::<VfsError>());
+    match vfs.map(|e| (e.kind(), e)) {
+        Some((ErrorKind::NeedsPassword | ErrorKind::BadPassword, _)) => {
+            "This file is password-protected. Duet can\u{2019}t open password-protected files yet."
+                .to_string()
+        }
+        Some((ErrorKind::Retryable, _)) => {
+            "The archive changed. Close the viewer and open the file again.".to_string()
+        }
+        Some((_, e)) => format!("Can\u{2019}t read this file: {}", e.message()),
+        None => format!("Can\u{2019}t read this file: {err}"),
     }
 }
 
@@ -135,7 +278,8 @@ mod tests {
             .map(|i| (i % 251) as u8)
             .collect();
         std::fs::write(&path, &data).unwrap();
-        let mut src = FileSource::open(&path).unwrap();
+        let (_keep, stop) = watch::channel(());
+        let mut src = FileSource::open(&ViewFile::Local(path), &stop).unwrap();
         assert_eq!(src.len(), data.len() as u64);
         let span = src.read(CHUNK - 10, 20).unwrap();
         assert_eq!(span, &data[(CHUNK as usize - 10)..(CHUNK as usize + 10)]);
@@ -150,6 +294,8 @@ mod tests {
     #[test]
     fn opening_a_directory_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(FileSource::open(dir.path()).is_err());
+        let folder = ViewFile::Local(dir.path().to_path_buf());
+        let (_running, stop) = watch::channel(());
+        assert!(FileSource::open(&folder, &stop).is_err());
     }
 }
