@@ -20,7 +20,7 @@ use duet_ops::{
 use duet_types::{Caps, ErrorKind, MetaPatch, Metadata, Result as VfsResult, VPath, VfsError};
 use duet_vfs::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
-    LocalFs, Mode, RemoveKind, RenameFlags, SyncFsOutcome, VolumeStats, WriteOpts,
+    LocalFs, Mode, RemoveKind, RenameFlags, SyncFsOutcome, VolumeStats, WriteOpts, Writers,
 };
 use futures_util::StreamExt as _;
 use futures_util::stream::BoxStream;
@@ -48,10 +48,14 @@ struct MeanwhileFs {
     numbers: Numbers,
     /// It keeps no times.
     timeless: bool,
+    /// It cannot tell whether a file is open for writing.
+    no_holds: bool,
     looks: AtomicU64,
     /// `(moment, what then happens)`, one after the other: `read <name>` (its content was
     /// copied), `made <name>` (the copy, link or symlink has its name),
-    /// `hash <name>` (it was opened to be compared), each just after.
+    /// `hash <name>` (it was opened to be compared), `held <name>` (writers
+    /// are held off, or were asked for), each just after; `removing <name>`
+    /// just before.
     meanwhile: Mutex<VecDeque<(String, Action)>>,
     /// Every moment, in order: which copy of a batch comes first is not
     /// fixed.
@@ -65,6 +69,7 @@ impl MeanwhileFs {
         MeanwhileFs {
             numbers,
             timeless: false,
+            no_holds: false,
             looks: AtomicU64::new(1 << 40),
             meanwhile: Mutex::default(),
             moments: Arc::default(),
@@ -139,6 +144,14 @@ impl FileSystem for MeanwhileFs {
         self.reached("hash", p);
         opened
     }
+    async fn hold_off_writers(&self, p: &VPath) -> VfsResult<Writers> {
+        let found = match self.no_holds {
+            true => Ok(Writers::Unsupported),
+            false => LocalFs.hold_off_writers(p).await,
+        };
+        self.reached("held", p);
+        found
+    }
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> VfsResult<Box<dyn AsyncWriteCommit>> {
         LocalFs.open_write(p, o).await
     }
@@ -151,6 +164,7 @@ impl FileSystem for MeanwhileFs {
             let e = VfsError::new(ErrorKind::Permission, "injected").with_path(p.clone());
             return Err(Box::new(e));
         }
+        self.reached("removing", p);
         LocalFs.remove(p, kind).await
     }
     async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> VfsResult<()> {
@@ -299,6 +313,25 @@ impl Move {
             if !left {
                 assert!(self.to(file).exists(), "{context}: {file}, {report:?}");
             }
+        }
+    }
+}
+
+impl Move {
+    /// The comparison (a re-run's, or a second resume's) or the removal said
+    /// why.
+    #[track_caller]
+    fn assert_only_left_after(&self, report: &JobReport, name: &str, context: bool) {
+        for source in &self.sources {
+            assert_eq!(source.exists(), source.ends_with(name), "{report:?}");
+        }
+        let told = report.errors.iter().map(|e| &e.message);
+        let told: Vec<_> = told
+            .chain(report.skipped.iter().map(|s| &s.reason))
+            .collect();
+        assert!(!told.is_empty(), "{context}: {report:?}");
+        for message in told {
+            assert!(message.contains("open for writing"), "{context}: {message}");
         }
     }
 }
@@ -1156,4 +1189,349 @@ fn a_move_killed_before_its_link_and_resumed_loses_no_content() {
             assert_eq!(still, left, "{context}: {report:?}");
         }
     }
+}
+
+/// How a program has a file open, without changing it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Use {
+    Read,
+    /// As a library or a running program is.
+    MapToRead,
+    Write,
+    /// Mapped to be written to, and closed.
+    MapToWrite,
+}
+
+struct InUse {
+    _file: Option<std::fs::File>,
+    map: Option<*mut libc::c_void>,
+}
+
+// SAFETY: the mapping belongs to the process, not to a thread.
+unsafe impl Send for InUse {}
+
+impl InUse {
+    fn new(at: &Path, how: Use) -> InUse {
+        use std::os::fd::AsRawFd as _;
+        let write = matches!(how, Use::Write | Use::MapToWrite);
+        let file = std::fs::File::options().read(true).write(write).open(at);
+        let file = file.unwrap();
+        let (prot, flags) = match how {
+            Use::Read | Use::Write => {
+                return InUse {
+                    _file: Some(file),
+                    map: None,
+                };
+            }
+            Use::MapToRead => (libc::PROT_READ | libc::PROT_EXEC, libc::MAP_PRIVATE),
+            Use::MapToWrite => (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED),
+        };
+        // SAFETY: a new mapping, wherever the kernel likes.
+        let map = unsafe { libc::mmap(std::ptr::null_mut(), 8, prot, flags, file.as_raw_fd(), 0) };
+        assert_ne!(map, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
+        InUse {
+            _file: None,
+            map: Some(map),
+        }
+    }
+
+    fn write(&self, content: &[u8; 8]) {
+        let map = self.map.unwrap().cast::<[u8; 8]>();
+        // SAFETY: the 8 bytes mapped above, for writing in `MapToWrite` only.
+        unsafe { map.write_volatile(*content) };
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        if let Some(map) = self.map {
+            // SAFETY: made in `new`, and used through `self` only.
+            unsafe { libc::munmap(map, 8) };
+        }
+    }
+}
+
+fn new_content() -> &'static [u8; 8] {
+    NEW.try_into().unwrap()
+}
+
+/// A program that has a source open for writing will write to it, and nothing
+/// shows that yet. One that only reads is no reason to leave it.
+#[test]
+fn a_source_open_for_writing_stays_and_one_that_is_read_does_not() {
+    for how in [Use::Read, Use::MapToRead, Use::Write, Use::MapToWrite] {
+        for verify in [false, true] {
+            for moment in ["before", "read single", "made single"] {
+                let context = format!("{how:?} {moment}, verify {verify}");
+                let moved = Move::of(&["a", "b"], Some("single"));
+                let plan = moved.plan(&LocalFs, verify);
+                let at = moved.from("single");
+                old_enough(&at);
+                let in_use = Arc::new(Mutex::new(None));
+                let mut fs = MeanwhileFs::new(Numbers::Kept);
+                if moment == "before" {
+                    *in_use.lock().unwrap() = Some(InUse::new(&at, how));
+                } else {
+                    let in_use = Arc::clone(&in_use);
+                    fs = fs.then(moment, move || {
+                        *in_use.lock().unwrap() = Some(InUse::new(&at, how));
+                    });
+                }
+                let moments = Arc::clone(&fs.moments);
+                let report = moved.run(fs, plan);
+                assert!(in_use.lock().unwrap().is_some(), "{context}");
+                let writes = matches!(how, Use::Write | Use::MapToWrite);
+                moved.assert_only_left(&report, writes.then_some("single"), &context);
+                if writes {
+                    let reason = &report.skipped[0].reason;
+                    assert!(reason.contains("open for writing"), "{context}: {reason}");
+                }
+                // Neither is a reason to read it again.
+                let moments = moments.lock().unwrap();
+                let read = moments.iter().any(|m| m == "hash single");
+                assert_eq!(read, verify, "{context}: {moments:?}");
+            }
+        }
+    }
+}
+
+/// A write lease (Samba takes them) says that its holder can have changes yet
+/// to be written.
+#[test]
+fn a_source_with_a_write_lease_on_it_stays() {
+    use std::os::fd::AsRawFd as _;
+    const F_SETSIG: libc::c_int = 10;
+    let moved = Move::of(&["a", "b"], Some("single"));
+    let plan = moved.plan(&LocalFs, false);
+    let at = moved.from("single");
+    old_enough(&at);
+    let holder = Arc::new(Mutex::new(None));
+    let told = Arc::clone(&holder);
+    let fs = MeanwhileFs::new(Numbers::Kept).then("made single", move || {
+        let options = std::fs::File::options().read(true).write(true).clone();
+        let file = options.open(&at).unwrap();
+        // SAFETY: an open descriptor and arguments that are numbers. (SIGURG:
+        // the default ends the process when the lease is asked back.)
+        let leased = unsafe {
+            libc::fcntl(file.as_raw_fd(), F_SETSIG, libc::SIGURG) == 0
+                && libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) == 0
+        };
+        *told.lock().unwrap() = Some((file, leased));
+    });
+    let report = moved.run(fs, plan);
+    let (_file, leased) = holder.lock().unwrap().take().unwrap();
+    if !leased {
+        eprintln!("no leases here: not tested");
+        return;
+    }
+    moved.assert_only_left(&report, Some("single"), "write lease");
+    let reason = &report.skipped[0].reason;
+    assert!(reason.contains("open for writing"), "{reason}");
+}
+
+/// Mapped and written to before the copy, written to again after it, which
+/// gives the file no new time, and gone before the removal.
+#[test]
+fn a_write_through_an_older_mapping_is_not_lost() {
+    for name in ["a", "b", "single"] {
+        let moved = Move::of(&["a", "b"], Some("single"));
+        let plan = moved.plan(&LocalFs, false);
+        let at = moved.from(name);
+        let in_use = InUse::new(&at, Use::MapToWrite);
+        in_use.write(OLD.try_into().unwrap());
+        set_mtime(&at, 1_000_000_000);
+        old_enough(&at);
+        let times = |at: &Path| {
+            let meta = std::fs::metadata(at).unwrap();
+            (meta.modified().unwrap(), meta.len())
+        };
+        let before = times(&at);
+        let read = if name == "single" {
+            "read single"
+        } else {
+            "read a"
+        };
+        let fs = MeanwhileFs::new(Numbers::Kept).then(read, move || {
+            in_use.write(new_content());
+            drop(in_use);
+            assert_eq!(times(&at), before, "the trap");
+        });
+        let report = moved.run(fs, plan);
+        nothing_lost_of(&moved, name, &report);
+    }
+}
+
+/// The new content of `name` is under one of its two names, and if it was
+/// left the report says so.
+#[track_caller]
+fn nothing_lost_of(moved: &Move, name: &str, report: &JobReport) {
+    let left = moved.from(name).exists();
+    let at = if left {
+        moved.from(name)
+    } else {
+        moved.to(name)
+    };
+    assert_eq!(std::fs::read(at).unwrap(), NEW, "{name}: {report:?}");
+    let told = report.skipped.len() + report.errors.len();
+    assert!(told > 0 || !left, "{name}: {report:?}");
+}
+
+/// A program opens the source for writing between the last look and the
+/// removal: it waits for a moment, gets the file, and the file stays.
+#[test]
+fn a_program_that_opens_the_source_before_its_removal_keeps_it() {
+    for name in ["single", "b"] {
+        let moved = Move::of(&["a", "b"], Some("single"));
+        let plan = moved.plan(&LocalFs, false);
+        for file in ["a", "single"] {
+            old_enough(&moved.from(file));
+        }
+        let at = moved.from(name);
+        let (writer, written) = std::sync::mpsc::channel();
+        let held = format!("held {name}");
+        // (First before it was copied; `b` is linked and not read.)
+        let fs = MeanwhileFs::new(Numbers::Kept);
+        let made = format!("made {name}");
+        let fs = fs.then(&made, || {}).then(&held, move || {
+            use std::io::Write as _;
+            use std::os::unix::fs::MetadataExt as _;
+            let ino = std::fs::metadata(&at).unwrap().ino();
+            let program = std::thread::spawn(move || {
+                let mut file = std::fs::File::options().write(true).open(&at).unwrap();
+                file.write_all(NEW).unwrap();
+            });
+            // Until the kernel has it waiting, or lets it through where there
+            // are no leases.
+            let waits = |line: &str| {
+                line.contains("LEASE") && line.contains("BREAKING") && {
+                    line.contains(&format!(":{ino} "))
+                }
+            };
+            while !program.is_finished()
+                && !std::fs::read_to_string("/proc/locks")
+                    .unwrap()
+                    .lines()
+                    .any(waits)
+            {
+                std::thread::yield_now();
+            }
+            writer.send(program).unwrap();
+        });
+        let report = moved.run(fs, plan);
+        written.recv().unwrap().join().unwrap();
+        assert!(moved.from(name).exists(), "{name}: {report:?}");
+        nothing_lost_of(&moved, name, &report);
+    }
+}
+
+/// Up to the removal itself nobody gets the source to write to it.
+#[test]
+fn writers_are_held_off_until_the_source_is_gone() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let moved = Move::of(&["a"], Some("single"));
+    let plan = moved.plan(&LocalFs, false);
+    let at = moved.from("single");
+    let answer = Arc::new(Mutex::new(None));
+    let told = Arc::clone(&answer);
+    let fs = MeanwhileFs::new(Numbers::Kept).then("removing single", move || {
+        let mut options = std::fs::File::options();
+        let opened = options.write(true).custom_flags(libc::O_NONBLOCK).open(&at);
+        *told.lock().unwrap() = Some(opened.map(drop).map_err(|e| e.raw_os_error()));
+    });
+    let report = moved.run(fs, plan);
+    moved.assert_only_left(&report, None, "held off");
+    let answer = answer.lock().unwrap().take();
+    assert_eq!(answer, Some(Err(Some(libc::EAGAIN))));
+}
+
+/// A file is open under each of its names.
+#[test]
+fn an_open_hard_link_keeps_all_names() {
+    let moved = Move::of(&["a", "b"], Some("single"));
+    let plan = moved.plan(&LocalFs, false);
+    let in_use = InUse::new(&moved.from("b"), Use::Write);
+    let report = moved.run(MeanwhileFs::new(Numbers::Kept), plan);
+    drop(in_use);
+    assert_eq!(report.skipped.len(), 2, "{report:?}");
+    assert!(moved.from("a").exists() && moved.from("b").exists());
+    assert!(!moved.from("single").exists());
+}
+
+/// "Re-run failed" and a resume leave it as well, and take it once it is
+/// closed.
+#[test]
+fn a_rerun_and_a_resume_leave_an_open_source_until_it_is_closed() {
+    for resumed in [false, true] {
+        let moved = Move::of(&["a"], Some("single"));
+        let plan = moved.plan(&LocalFs, false);
+        let state = &moved.world.state;
+        let mut plan = if resumed {
+            let is_removal = |step: &Step| matches!(step, Step::Remove { .. });
+            let removal = plan.steps.iter().position(is_removal).unwrap();
+            let spec = ChildSpec {
+                kind: JobKind::Move,
+                plan,
+                backend: Backend::Local,
+                concurrency: 1,
+                job_id: JOB,
+                state_dir: state.clone(),
+                linger: false,
+            };
+            let at = format!("step.before_effect@{removal}");
+            crash_at(&moved.world, &spec, &at);
+            let report = moved.world.scan(JOB).unwrap();
+            block_on(duet_ops::prepare_resume(&LocalFs, &report))
+                .unwrap()
+                .plan
+        } else {
+            let fs = MeanwhileFs::new(Numbers::Kept);
+            *fs.stuck.lock().unwrap() = vec!["a", "single"];
+            let report = moved.run(fs, plan.clone());
+            plan_from_report(&plan, &report)
+        };
+        let in_use = InUse::new(&moved.from("single"), Use::MapToWrite);
+        let run = |plan: Plan, job| {
+            let fs = Arc::new(MeanwhileFs::new(Numbers::Kept));
+            run_job(fs, state, job, JobKind::Move, plan, 1)
+        };
+        let report = run(plan.clone(), RESUME_JOB);
+        moved.assert_only_left_after(&report, "single", resumed);
+        plan = plan_from_report(&plan, &report);
+        drop(in_use);
+        let report = run(plan, RESUME_JOB + 1);
+        assert!(!moved.from("single").exists(), "{resumed}: {report:?}");
+        assert!(report.errors.is_empty() && report.skipped.is_empty());
+    }
+}
+
+/// A filesystem that cannot tell is asked once, not for every file, and
+/// everything is moved as if there were no such question. A copy never asks.
+#[test]
+fn only_a_move_asks_and_only_where_it_is_answered() {
+    let names: Vec<String> = (0..20).map(|i| format!("link{i:02}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let moved = Move::of(&names, Some("single"));
+    let mut fs = MeanwhileFs::new(Numbers::Kept);
+    fs.no_holds = true;
+    let moments = Arc::clone(&fs.moments);
+    let plan = moved.plan(&LocalFs, false);
+    let report = moved.run(fs, plan);
+    moved.assert_only_left(&report, None, "cannot tell");
+    let asked = |moments: &Mutex<Vec<String>>| {
+        let moments = moments.lock().unwrap();
+        moments.iter().filter(|m| m.starts_with("held")).count()
+    };
+    assert_eq!(asked(&moments), 1);
+
+    let copied = Move::of(&["a", "b"], None);
+    let sources: Vec<VPath> = copied.sources.iter().map(|p| vp(p)).collect();
+    let to = vp(copied.world.far());
+    let options = PlanOptions::default();
+    let cancel = CancelToken::new();
+    let plan = block_on(plan_copy(&LocalFs, &sources, &to, options, &cancel)).unwrap();
+    let fs = MeanwhileFs::new(Numbers::Kept);
+    let moments = Arc::clone(&fs.moments);
+    let state = &copied.world.state;
+    run_job(Arc::new(fs), state, JOB, JobKind::Copy, plan, 1);
+    assert_eq!(asked(&moments), 0);
 }
