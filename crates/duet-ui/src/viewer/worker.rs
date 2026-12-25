@@ -31,7 +31,7 @@ use super::hex::{self, HexLayout, HexRow};
 use super::image::Decoded;
 use super::index::{self, LineIndex};
 use super::search::{self, SearchSpec};
-use super::source::{ByteSource, FileSource, StopSignal, ViewFile, read_error_text};
+use super::source::{ByteSource, CHUNK, FileSource, StopSignal, ViewFile, read_error_text};
 use super::text::{self, Detected, HEAD_BYTES, Page, Pager, Position, TextEncoding, Walker};
 
 /// Where a text page should start.
@@ -202,6 +202,27 @@ pub(crate) fn spawn(file: ViewFile, replies: ReplySender, build_index: bool) -> 
 
 /// The largest image file that is opened.
 const MAX_IMAGE_BYTES: u64 = 256 << 20;
+
+/// All of `src`, or `None` once it is `unwanted`: a large member of a slow
+/// archive takes a while, and a page of text may be waiting.
+fn read_while_wanted(
+    src: &mut impl ByteSource,
+    unwanted: &dyn Fn() -> bool,
+) -> Option<std::io::Result<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    while (bytes.len() as u64) < src.len() {
+        if unwanted() {
+            return None;
+        }
+        match src.read(bytes.len() as u64, CHUNK as usize) {
+            // It shrank meanwhile: what there is.
+            Ok(read) if read.is_empty() => break,
+            Ok(read) => bytes.extend_from_slice(&read),
+            Err(err) => return Some(Err(err)),
+        }
+    }
+    Some(Ok(bytes))
+}
 
 struct Worker {
     svg_by_name: bool,
@@ -568,10 +589,9 @@ impl Worker {
         // Through the file already open, not by its path once more: another
         // file may have taken its place.
         let bytes = match len {
-            0..=MAX_IMAGE_BYTES => self
-                .src
-                .read(0, len as usize)
-                .map_err(|e| read_error_text(&e)),
+            0..=MAX_IMAGE_BYTES => {
+                read_while_wanted(&mut self.src, &unwanted)?.map_err(|e| read_error_text(&e))
+            }
             _ => Err("Image is larger than 256 MiB".to_string()),
         };
         let decoded = match bytes {
@@ -905,6 +925,32 @@ mod tests {
         wait_for_children(handle.thread, 0);
         handle.send(Request::Image);
         wait_for_children(handle.thread, 1);
+    }
+
+    /// Text mode while a picture of many chunks is being read.
+    #[test]
+    fn reading_a_picture_stops_when_it_is_no_longer_wanted() {
+        struct Slow<'a> {
+            reads: &'a std::cell::Cell<u64>,
+            len: u64,
+        }
+        impl ByteSource for Slow<'_> {
+            fn len(&self) -> u64 {
+                self.len
+            }
+            fn read(&mut self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+                self.reads.set(self.reads.get() + 1);
+                let left = self.len.saturating_sub(offset);
+                Ok(vec![7; left.min(len as u64) as usize])
+            }
+        }
+        let reads = std::cell::Cell::new(0);
+        let len = 100 * CHUNK + 3;
+        let mut src = Slow { reads: &reads, len };
+        assert!(read_while_wanted(&mut src, &|| reads.get() == 3).is_none());
+        assert_eq!(reads.get(), 3);
+        let all = read_while_wanted(&mut src, &|| false).unwrap().unwrap();
+        assert_eq!(all, vec![7; len as usize]);
     }
 
     /// A worker without its thread, on a file with an SVG.

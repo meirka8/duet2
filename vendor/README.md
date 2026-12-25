@@ -9,7 +9,7 @@ those packages from here instead of the registry.
 
 | Directory | Upstream | Patch |
 |---|---|---|
-| `gpui/` | `gpui 0.2.2` (crates.io) | `src/platform/blade/blade_renderer.rs`: `BladeRenderer::draw` recreates the swapchain and re-acquires when the acquired frame is out of date; plus the three patches described at the end of this file |
+| `gpui/` | `gpui 0.2.2` (crates.io) | `src/platform/blade/blade_renderer.rs`: `BladeRenderer::draw` recreates the swapchain and re-acquires when the acquired frame is out of date; plus the four patches described at the end of this file |
 | `blade-graphics/` | `blade-graphics 0.7.1` (crates.io) | `src/vulkan/mod.rs`: `Frame::is_out_of_date()` accessor (the field it reads is private upstream) |
 | `lzxd/` | `lzxd 0.2.7` (crates.io) | `src/lib.rs`: three mistakes in reading LZX, see the end of this file |
 
@@ -62,7 +62,7 @@ frame from `acquire_frame`.
    directory here and its `[patch.crates-io]` line; if not, copy the new
    source over the directory, re-apply the `DUET PATCH` hunks, and trim the
    same non-build files.
-   `gpui/` can only go when the three patches at the end of this file are
+   `gpui/` can only go when the four patches at the end of this file are
    upstream or no longer needed as well; until then drop just the
    `blade_renderer.rs` hunk.
 3. Rebuild, then run the verification recipe below against the real
@@ -131,6 +131,26 @@ carries:
 X11 is untouched (`x11-clipboard` serves one target); see
 `documentation/known_issues.md`. Grep for `DUET PATCH (T-5.3.3)` when
 upgrading gpui; upstream tracking issue: none filed yet.
+
+## Patch: which key presses are repeats (`DUET PATCH (key repeats)` hunks)
+
+F8 or Enter held down must not delete one file after another or answer a
+question (T-5.2.6), but an action is not told whether its key is held, and
+on X11 `KeyDownEvent::is_held` was always `false`.
+
+- `app.rs`, `window.rs`: `KeystrokeEvent::is_held`, so that a keystroke
+  interceptor, which runs before the key's action, can tell
+  (`duet_widgets::compat::track_key_repeats`).
+- `platform/linux/x11/held_key.rs` (new; tested in
+  `duet_widgets::compat::held_key_tests`), used by `x11/client.rs`:
+  `is_held` for a press at most 40 ms after the key's release, by the
+  server's clock, at most 1 s after its last press if no release was seen,
+  or with a release that `process_x11_events` drops, whatever the delay.
+  Kept when the window loses the keyboard. A key held down while the window
+  is without the keyboard for more than 1 s counts as pressed anew.
+
+Wayland needs nothing: gpui repeats keys itself there and says so. Drop the
+hunks if upstream passes `is_held` on to interceptors or actions.
 
 ## Patch: lzxd (T-6.1.6, cabinets)
 

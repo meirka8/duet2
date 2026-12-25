@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use duet_vfs::LocalFs;
 
+use super::stale_rows::{what_file_keys_do, with_no_confirmation};
 use super::*;
 use crate::archives::Archives;
 
@@ -1497,6 +1498,130 @@ fn a_command_typed_after_a_cd_that_leads_nowhere_does_not_run(cx: &mut TestAppCo
     });
 }
 
+/// The folder for temporary copies can be changed by other users: that is
+/// said, not that the archive cannot be read.
+#[gpui::test]
+fn an_unsafe_cache_folder_is_named(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    with_workspace(cx, |workspace, vcx| {
+        let root = tempfile::tempdir().unwrap();
+        let cache = std::fs::canonicalize(root.path()).unwrap().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o777)).unwrap();
+        workspace.update(vcx, |ws, cx| {
+            let config = duet_vfs::MountTableConfig {
+                spill_root: Some(cache.join("mounts")),
+                ..duet_vfs::MountTableConfig::default()
+            };
+            let limits = duet_archive::ArchiveLimits::DEFAULT;
+            cx.set_global(Archives::new(config, limits, ws.tokio_handle.clone()));
+        });
+        let inner = zip(&[("f", b"f")]);
+        let (_dir, dir) = folder(&[("outer.tar.gz", tar_gz(&[("inner.zip", &inner)]))]);
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "outer.tar.gz", "enter");
+        wait_at(vcx, &table, &dir.join("outer.tar.gz"));
+        // By its path, whose failure is told where the test can read it.
+        let inner = dir.join("outer.tar.gz/inner.zip");
+        run_line(&workspace, vcx, &format!("cd {}", inner.display()));
+        wait_until(vcx, |vcx| {
+            workspace.read_with(vcx, |ws, _| !ws.told.is_empty())
+        });
+        let told = workspace.read_with(vcx, |ws, _| ws.told.join("\n"));
+        assert!(told.contains("inner.zip"), "{told}");
+        assert!(told.contains(&*cache.to_string_lossy()), "{told}");
+        assert!(told.contains("other users can change"), "{told}");
+        assert!(!told.contains("permission to read"), "{told}");
+    });
+}
+
+/// Esc right after `cd` is the way back to the panel: the `cd` goes on.
+#[gpui::test]
+fn esc_right_after_cd_goes_to_the_panel_and_not_back(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = folder(&[]);
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let table = left_at(&workspace, vcx, &dir);
+        let line = workspace.read_with(vcx, |ws, _| ws.command_line.clone());
+        for (cd, place) in [("cd sub", dir.join("sub")), ("cd ..", dir.clone())] {
+            // Both keys before the answer can come.
+            line.update_in(vcx, |line, window, cx| {
+                line.focus(window, cx);
+                line.replace_text(cd.to_string(), window, cx);
+                line.execute(false, window, cx);
+                assert_eq!(line.value(cx), "");
+            });
+            assert!(table.read_with(vcx, |t, _| t.is_leaving() || t.current_dir() == place));
+            line.update_in(vcx, |line, window, cx| line.escape(window, cx));
+            wait_at(vcx, &table, &place);
+            workspace.update_in(vcx, |ws, window, cx| {
+                assert_eq!(
+                    ws.panel_side_with_focus(window, cx),
+                    Some(PanelSide::Left),
+                    "{cd}"
+                );
+            });
+        }
+        assert_eq!(workspace.read_with(vcx, |ws, _| ws.told.clone()), [""; 0]);
+    });
+}
+
+/// `cd` was entered and is being looked up: the panel still has the old
+/// folder's rows, and no file key acts on them. An Esc for the panel does
+/// not stop the `cd`. When it takes long, the footer says so; from then on
+/// the keys work, and Esc gives it up.
+#[gpui::test]
+fn file_keys_do_nothing_until_the_panel_says_where_cd_goes(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let files = [("a.zip", zip(&[("f", b"f")])), ("b.txt", b"b".to_vec())];
+        let (_dir, dir) = folder(&files);
+        let table = left_at(&workspace, vcx, &dir);
+        table.update(vcx, |t, cx| t.select_file_by_name("b.txt", cx));
+        stall(&workspace, vcx);
+        run_line(&workspace, vcx, "cd a.zip");
+        assert!(table.read_with(vcx, |t, _| t.is_leaving()));
+
+        assert_eq!(what_file_keys_do(&workspace, vcx), [""; 0]);
+        vcx.simulate_keystrokes("insert");
+        vcx.simulate_keystrokes("space");
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(selected_names_of(vcx, &table), [""; 0]);
+        assert!(dir.join("b.txt").exists());
+        vcx.simulate_keystrokes("escape");
+        assert!(table.read_with(vcx, |t, _| t.is_leaving()), "goes on");
+
+        let line = workspace.read_with(vcx, |ws, _| ws.command_line.clone());
+        for from in ["the panel", "the command line"] {
+            if from == "the command line" {
+                run_line(&workspace, vcx, "cd a.zip");
+            }
+            vcx.executor().advance_clock(Duration::from_secs(1));
+            vcx.run_until_parked();
+            table.read_with(vcx, |t, _| {
+                assert!(t.is_opening() && !t.is_leaving());
+                assert!(t.archive_status_text().unwrap().contains("a.zip"));
+            });
+            focus_left_panel(&workspace, vcx);
+            vcx.simulate_keystrokes("ctrl-c");
+            let copied = vcx.update(|_, cx| crate::clipboard::read_files(cx));
+            assert!(copied.is_some(), "the panel is where it says");
+            if from == "the command line" {
+                line.update_in(vcx, |line, window, cx| line.focus(window, cx));
+            }
+            vcx.simulate_keystrokes("escape");
+            assert!(!table.read_with(vcx, |t, _| t.is_opening()), "{from}");
+            let told = workspace.read_with(vcx, |ws, _| ws.told.clone());
+            let told = told
+                .iter()
+                .any(|m| m == "\u{201c}cd a.zip\u{201d} was given up.");
+            // Esc in the panel does what the footer says it does.
+            assert_eq!(told, from == "the command line");
+            workspace.update(vcx, |ws, _| ws.told.clear());
+            vcx.run_until_parked();
+        }
+    });
+}
+
 /// The history of a locked tab leads to an archive that is gone: the tab
 /// stays, and a new one shows the folder the archive was in.
 #[gpui::test]
@@ -1653,7 +1778,7 @@ fn control_and_bidi_characters_in_names_are_written_out(cx: &mut TestAppContext)
         wait_at(vcx, &table, &dir.join("a.zip"));
         assert!(names(vcx, &table).contains(&hostile.to_string()));
         let shown = table.read_with(vcx, |t, cx| t.state().read(cx).delegate().shown_names());
-        assert_eq!(shown, ["exe\\u{202e}gpj.\\u{202e}t", "plain.t"]);
+        assert_eq!(shown, ["exe[U+202E]gpj.[U+202E]t", "plain.t"]);
         press_on(vcx, &table, hostile, "f3");
         wait_until(vcx, |vcx| viewed(&workspace, vcx) == ["text"]);
     });
@@ -1683,7 +1808,9 @@ fn reopening_a_slow_archive_backs_off(cx: &mut TestAppContext) {
         vcx.simulate_keystrokes("f2");
         wait_until_live(vcx, |vcx| names(vcx, &table) == ["f", "g"]);
         // Eight times what it took, and beyond what a folder may take.
-        assert!(wait(vcx) > Duration::from_secs(5), "{:?}", wait(vcx));
+        // That look, that is: one after it found nothing new and was quick.
+        let longest = table.read_with(vcx, |t, _| t.longest_archive_interval());
+        assert!(longest > Duration::from_secs(5), "{longest:?}");
         vcx.simulate_keystrokes("backspace");
         wait_at(vcx, &table, &dir);
         assert!(wait(vcx) <= Duration::from_secs(5));
@@ -1866,5 +1993,45 @@ fn closing_waits_for_an_opening_in_progress() {
         assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
         assert!(archives.table().live().is_empty());
         opening.await.unwrap();
+    });
+}
+
+/// An archive inside a compressed one is read through a copy in the cache
+/// folder.
+#[gpui::test]
+fn an_archive_in_a_tar_gz_opens_through_the_cache_folder(cx: &mut TestAppContext) {
+    let cache = tempfile::tempdir().unwrap();
+    with_workspace(cx, |workspace, vcx| {
+        workspace.update(vcx, |ws, cx| {
+            let config = duet_vfs::MountTableConfig {
+                spill_root: Some(cache.path().join("mounts")),
+                ..duet_vfs::MountTableConfig::default()
+            };
+            let limits = duet_archive::ArchiveLimits::DEFAULT;
+            cx.set_global(Archives::new(config, limits, ws.tokio_handle.clone()));
+        });
+        let inner = zip(&[("docs/note.txt", b"first\nsecond"), ("top.txt", b"top")]);
+        let inner_len = inner.len() as u64;
+        let (_dir, dir) = folder(&[("outer.tar.gz", tar_gz(&[("inner.zip", &inner)]))]);
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "outer.tar.gz", "enter");
+        let outer = dir.join("outer.tar.gz");
+        wait_at(vcx, &table, &outer);
+        press_on(vcx, &table, "inner.zip", "enter");
+        let inner = outer.join("inner.zip");
+        wait_at(vcx, &table, &inner);
+        assert_eq!(names(vcx, &table), ["docs", "top.txt"]);
+        let copied = archives(&workspace, vcx).table().spill_bytes();
+        assert_eq!(copied, inner_len, "through the cache folder");
+        press_on(vcx, &table, "docs", "enter");
+        wait_at(vcx, &table, &inner.join("docs"));
+        press_on(vcx, &table, "note.txt", "f3");
+        wait_until(vcx, |vcx| viewed(&workspace, vcx) == ["first", "second"]);
+        vcx.simulate_keystrokes("escape");
+        for place in [&inner, &outer, &dir] {
+            vcx.simulate_keystrokes("backspace");
+            wait_at(vcx, &table, place);
+        }
+        wait_all_closed(&workspace, vcx);
     });
 }

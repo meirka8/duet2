@@ -58,7 +58,7 @@
 //! # Scope: the cursor entry, one at a time
 //!
 //! Unlike F5/F6/F8, this does *not* use
-//! `crate::copy_move_dialog::resolve_source_names`' selection-or-cursor
+//! `FileTableDelegate::file_targets`' selection-or-cursor
 //! fallback. Shift+F6 renames exactly one thing --
 //! `docs/commands.md`'s own row says "Rename the cursor entry in place" --
 //! so `Workspace::open_rename_dialog` resolves
