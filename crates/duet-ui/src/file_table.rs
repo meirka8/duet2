@@ -4709,12 +4709,16 @@ impl FileTable {
         };
         this.set_view_mode(initial_view, cx);
         if let PanelLocation::Virtual(at) = this.location.clone() {
+            let on_failure = match first_cursor {
+                NextCursor::Found(_) => archive::OnFailure::AsFarAsPossible(at.clone()),
+                _ => archive::OnFailure::Beside(this.location.clone()),
+            };
             this.travel(
                 archive::Trip {
                     to: crate::archives::Destination::Place(at),
                     history: History::Keep,
                     next_cursor: first_cursor,
-                    on_failure: archive::OnFailure::Beside(this.location.clone()),
+                    on_failure,
                     after: None,
                     in_place: true,
                 },
@@ -6246,7 +6250,7 @@ impl FileTable {
         let cursor = NextCursor::Found(name);
         match folder {
             PanelLocation::Virtual(at) if !self.holds(&at) => {
-                self.travel(archive::Trip::found(at, cursor), window, cx);
+                self.travel(archive::Trip::found(at, cursor, History::Push), window, cx);
             }
             folder => self.navigate_to(folder, History::Push, cursor, window, cx),
         }

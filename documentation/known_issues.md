@@ -508,8 +508,8 @@ FR-TOOL-05's saved definitions on top of `SearchSpec`.
 **Found during:** T-6.1.11, step 1 (branch `feature/phase-6-archive-search`),
 2026-12-25.
 
-- **Off by default,** as in Total Commander: Alt+A in the dialog turns it
-  on, and the dialog then says what it costs. It stays on until it is
+- **Off by default,** as in Total Commander. Alt+A in the dialog (Duet's own
+  key) turns it on, and the dialog then says what it costs. It stays on until it is
   turned off or Duet is closed, like the dialog's other switches.
 - **Results in archives can't be fed to a panel yet.** Alt+L lists the
   results on disk, and says how many it left out: in a notice, and in the
@@ -517,7 +517,8 @@ FR-TOOL-05's saved definitions on top of `SearchSpec`.
   in archives, it feeds nothing and says why.
 - **Going to a result opens the archive as the panel would.** What changed
   since the search is said, and the panel goes as far as there is a way:
-  to the nearest folder in the archive, or to the folder around it. A file
+  to the nearest folder in the archive, or to the folder around it, there
+  onto the archive if it can't be opened. A file
   replaced by another of the same name is not told apart.
 - **A panel can fail to open an archive the search went into,** and says
   why: it holds the lists of the archives that are open, and a search has

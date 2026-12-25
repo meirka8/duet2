@@ -394,7 +394,14 @@ impl Archives {
         &self,
         runtime: tokio::runtime::Handle,
     ) -> Result<ArchiveSearch, Box<VfsError>> {
-        ArchiveSearch::new(self.config.clone(), self.limits, runtime, enter_opens)
+        #[cfg(test)]
+        let opens = |name: &str| {
+            search_gate::pass(name);
+            enter_opens(name)
+        };
+        #[cfg(not(test))]
+        let opens = enter_opens;
+        ArchiveSearch::new(self.config.clone(), self.limits, runtime, opens)
     }
 
     /// The app's mount table; made here, with the default settings, if
@@ -750,6 +757,50 @@ pub(crate) async fn list_nearest(
                 (ErrorKind::NotFound | ErrorKind::Conflict, Some(up)) => at = up,
                 _ => return Err(err),
             },
+        }
+    }
+}
+
+/// Has a search hang at a file, as on a drive that does not answer: its
+/// thread waits and sees no cancelling.
+#[cfg(test)]
+pub(crate) mod search_gate {
+    use std::sync::{Condvar, Mutex, MutexGuard};
+
+    /// The name searches hang at, and how many do.
+    static HELD: Mutex<(Option<String>, usize)> = Mutex::new((None, 0));
+    static CHANGED: Condvar = Condvar::new();
+
+    fn held() -> MutexGuard<'static, (Option<String>, usize)> {
+        HELD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lets the searches go on when dropped.
+    pub(crate) struct Held;
+
+    pub(crate) fn hold(name: &str) -> Held {
+        held().0 = Some(name.to_string());
+        Held
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            held().0 = None;
+            CHANGED.notify_all();
+        }
+    }
+
+    /// How many searches hang now.
+    pub(crate) fn waiting() -> usize {
+        held().1
+    }
+
+    pub(super) fn pass(name: &str) {
+        let mut state = held();
+        while state.0.as_deref() == Some(name) {
+            state.1 += 1;
+            state = CHANGED.wait(state).unwrap_or_else(|e| e.into_inner());
+            state.1 -= 1;
         }
     }
 }

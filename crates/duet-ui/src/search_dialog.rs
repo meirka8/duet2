@@ -34,7 +34,7 @@
 //! | Alt+H | include hidden entries |
 //! | Alt+Y | follow symlinks |
 //! | Alt+M | stay on one filesystem |
-//! | Alt+A | search archives too (TC's "Search archives"; see below) |
+//! | Alt+A | search archives too (TC's "Search archives", with a letter of Duet's own; see below) |
 //! | Alt+L | feed the results to the panel (TC's "Feed to listbox", same accelerator) |
 //! | Alt+S | the archives that were not searched, instead of the results, and back |
 //!
@@ -504,6 +504,10 @@ pub(crate) struct SearchDialogState {
     skipped: Vec<SkippedArchive>,
     /// Alt+S: [`Self::skipped`] is listed instead of [`Self::results`].
     lists_skipped: bool,
+    /// Some of an archive in [`Self::skipped`] was searched.
+    any_partly: bool,
+    /// The search shown went into archives.
+    searched_archives: bool,
     skipped_cursor: usize,
     skipped_scroll: UniformListScrollHandle,
     viewing: Option<Viewing>,
@@ -527,6 +531,8 @@ pub(crate) struct SearchDialogState {
     first_error: Option<String>,
     /// What is wrong with the fields, shown until the next start.
     form_error: Option<String>,
+    /// [`Self::form_error`] is an answer, not an error.
+    is_hint: bool,
     handle: Option<SearchHandle>,
     /// Bumped per search; events from an older one are dropped.
     generation: u64,
@@ -592,6 +598,8 @@ impl SearchDialogState {
             in_archives: 0,
             skipped: Vec::new(),
             lists_skipped: false,
+            any_partly: false,
+            searched_archives: false,
             skipped_cursor: 0,
             skipped_scroll: UniformListScrollHandle::new(),
             viewing: None,
@@ -608,6 +616,7 @@ impl SearchDialogState {
             progress: SearchProgress::default(),
             first_error: None,
             form_error: None,
+            is_hint: false,
             handle: None,
             generation: 0,
             started: None,
@@ -721,8 +730,7 @@ impl SearchDialogState {
         let (spec, compiled) = match with_archives {
             Ok(pair) => pair,
             Err(message) => {
-                self.form_error = Some(message);
-                cx.notify();
+                self.say(message, cx);
                 return;
             }
         };
@@ -744,6 +752,8 @@ impl SearchDialogState {
         self.in_archives = 0;
         self.skipped.clear();
         self.lists_skipped = false;
+        self.any_partly = false;
+        self.searched_archives = self.options.in_archives;
         self.skipped_cursor = 0;
         self.results_root = common_root(&spec.roots);
         self.results_label = listing_label(&spec);
@@ -799,7 +809,10 @@ impl SearchDialogState {
                         self.first_error = Some(format!("{}: {message}", path.display()));
                     }
                 }
-                SearchEvent::ArchiveSkipped(archive) => self.skipped.push(archive),
+                SearchEvent::ArchiveSkipped(archive) => {
+                    self.any_partly |= archive.partly;
+                    self.skipped.push(archive);
+                }
                 SearchEvent::Finished {
                     progress,
                     elapsed,
@@ -860,19 +873,15 @@ impl SearchDialogState {
     /// Alt+L: hands the results to the panel. See the module doc comment.
     pub(crate) fn feed_to_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.results.is_empty() {
-            self.form_error = Some("Nothing to feed to the panel yet.".to_string());
-            cx.notify();
+            self.say("Nothing to feed to the panel yet.".to_string(), cx);
             return;
         }
         // (What is in an archive comes with T-6.1.11, step 3.)
         let left_out = self.in_archives;
         if left_out == self.results.len() {
-            self.form_error = Some(
-                "All the results are in archives, and a panel can\u{2019}t list results from \
-                 archives yet. Enter on a result goes to it."
-                    .to_string(),
-            );
-            cx.notify();
+            let message = "All the results are in archives, and a panel can\u{2019}t list results \
+                           from archives yet. Enter on a result goes to it.";
+            self.say(message.to_string(), cx);
             return;
         }
         self.stop(cx);
@@ -930,7 +939,7 @@ impl SearchDialogState {
         };
         self.form_error = None;
         if is_folder {
-            self.say(folder_text(&name), cx);
+            self.hint(folder_text(&name), cx);
             return;
         }
         match &found {
@@ -970,7 +979,14 @@ impl SearchDialogState {
 
     fn say(&mut self, message: String, cx: &mut Context<Self>) {
         self.form_error = Some(message);
+        self.is_hint = false;
         cx.notify();
+    }
+
+    /// Answers a key that has nothing to do here; no error.
+    fn hint(&mut self, message: String, cx: &mut Context<Self>) {
+        self.say(message, cx);
+        self.is_hint = true;
     }
 
     /// Opens the archive the file `at` is in, through the panels' own table,
@@ -1046,7 +1062,7 @@ impl SearchDialogState {
                 }
                 cx.notify();
                 match result {
-                    Ok((_, Some(EntryKind::Directory))) => this.say(folder_text(&name), cx),
+                    Ok((_, Some(EntryKind::Directory))) => this.hint(folder_text(&name), cx),
                     Ok((lease, Some(_))) => {
                         let place = ViewPlace {
                             location: folder,
@@ -1077,7 +1093,17 @@ impl SearchDialogState {
     /// again.
     fn toggle_skipped(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.lists_skipped && self.skipped.is_empty() {
-            self.say("No archive was left out of the search.".to_string(), cx);
+            let message = match (self.searched_archives, self.options.in_archives) {
+                (true, _) => "No archive was skipped or searched only in part.",
+                (false, false) => {
+                    "Archives were not searched. Turn on Search archives (Alt+A) and search again."
+                }
+                (false, true) => {
+                    "Archives were not searched yet. Enter in a field starts a search that \
+                     includes them."
+                }
+            };
+            self.hint(message.to_string(), cx);
             return;
         }
         self.lists_skipped = !self.lists_skipped;
@@ -1230,8 +1256,18 @@ impl SearchDialogState {
     pub(crate) fn skipped_line(&self) -> Option<String> {
         let listed = self.skipped.len() as u64;
         let all = self.progress.archives_skipped.max(listed);
+        // Of those that are only counted, nobody knows.
+        let none_partly = !self.any_partly && all == listed;
         Some(match (self.lists_skipped, all) {
             (_, 0) => return None,
+            (false, 1) if none_partly => "1 archive not searched (Alt+S shows it)".to_string(),
+            (false, n) if none_partly => {
+                format!(
+                    "{} archives not searched (Alt+S lists them)",
+                    group_digits(n)
+                )
+            }
+            (true, _) if none_partly => "Archives not searched (Alt+S: results)".to_string(),
             (false, 1) => "1 archive not fully searched (Alt+S shows it)".to_string(),
             (false, n) => format!(
                 "{} archives not fully searched (Alt+S lists them)",
@@ -1733,7 +1769,11 @@ impl Render for SearchDialogState {
             .child(text_switches)
             .child(filters)
             .when_some(cost, |this, (text, warns)| {
-                let color = if warns { tokens.color.warning } else { muted };
+                let color = if warns {
+                    tokens.color.warning_fg
+                } else {
+                    muted
+                };
                 this.child(
                     div()
                         .debug_selector(|| "search-archive-cost".into())
@@ -1747,7 +1787,11 @@ impl Render for SearchDialogState {
                 this.child(
                     div()
                         .text_size(px(12.))
-                        .text_color(tokens.color.error)
+                        .text_color(if self.is_hint {
+                            muted
+                        } else {
+                            tokens.color.error
+                        })
                         .child(SharedString::from(error)),
                 )
             })
@@ -1772,7 +1816,7 @@ impl Render for SearchDialogState {
                                 .debug_selector(|| "search-skipped-line".into())
                                 .flex_none()
                                 .cursor_pointer()
-                                .text_color(tokens.color.warning)
+                                .text_color(tokens.color.warning_fg)
                                 .child(SharedString::from(line))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_skipped(window, cx)
@@ -1785,7 +1829,7 @@ impl Render for SearchDialogState {
                     div()
                         .flex_none()
                         .text_size(px(11.))
-                        .text_color(tokens.color.warning)
+                        .text_color(tokens.color.warning_fg)
                         .truncate()
                         .child(SharedString::from(error)),
                 )
@@ -1802,7 +1846,7 @@ impl Render for SearchDialogState {
                         Some(reason) => reason.into(),
                         None => SharedString::from(
                             "Enter: search, or go to a result \u{b7} F3: view it \u{b7} \
-                             Esc: stop / close \u{b7} Tab: next \u{b7} Alt+L: feed to panel",
+                             Esc: stop / close \u{b7} Tab: next field \u{b7} Alt+L: feed to panel",
                         ),
                     }),
             )

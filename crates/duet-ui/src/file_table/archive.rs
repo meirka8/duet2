@@ -70,10 +70,10 @@ impl Trip {
     /// To a folder in an archive where a search found something. As on the
     /// way to a typed path, no key is meant for the rows shown until then:
     /// that is what `after` stands for here.
-    pub(super) fn found(at: VPath, next_cursor: NextCursor) -> Self {
+    pub(super) fn found(at: VPath, next_cursor: NextCursor, history: History) -> Self {
         Trip {
             to: Destination::Place(at.clone()),
-            history: History::Push,
+            history,
             next_cursor,
             on_failure: OnFailure::AsFarAsPossible(at),
             after: Some(Box::new(|_, _, _| {})),
@@ -525,7 +525,10 @@ impl FileTable {
                     _ => self.navigate_in_place(dir.into(), history, NextCursor::Parent, cx),
                 }
             }
-            OnFailure::AsFarAsPossible(at) => self.go_around(&at, history, window, cx),
+            OnFailure::AsFarAsPossible(at) => {
+                let gone = matches!(err, OpenError::Missing);
+                self.go_around(&at, gone, history, window, cx);
+            }
             OnFailure::Stay | OnFailure::Launch(_) | OnFailure::RefuseLaunch => {}
         }
         if let Some(message) = err.message(name) {
@@ -533,30 +536,32 @@ impl FileTable {
         }
     }
 
-    /// Goes to the folder around the archive `at` is in, on `..`: the
-    /// archive itself is not what was looked for.
+    /// Goes to the folder around the archive `at` is in, onto the archive
+    /// that could not be opened, or onto `..` when it is `gone`.
     fn go_around(
         &mut self,
         at: &VPath,
+        gone: bool,
         history: History,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(folder) = at.mount().parent().and_then(|file| file.parent()) else {
+        let Some(archive) = at.mount().parent() else {
             return;
+        };
+        let Some(folder) = archive.parent() else {
+            return;
+        };
+        let cursor = match archive.inner().file_name() {
+            Some(name) if !gone => NextCursor::Named(vec![name.to_string()]),
+            _ => NextCursor::Parent,
         };
         match duet_vfs::local::local_path(&folder) {
             Err(_) if !self.holds(&folder) => {
-                self.travel(Trip::found(folder, NextCursor::Parent), window, cx);
+                self.travel(Trip::found(folder, cursor, history), window, cx);
             }
-            Err(_) => self.navigate_to(
-                PanelLocation::Virtual(folder),
-                history,
-                NextCursor::Parent,
-                window,
-                cx,
-            ),
-            Ok(dir) => self.navigate_to(dir.into(), history, NextCursor::Parent, window, cx),
+            Err(_) => self.navigate_to(PanelLocation::Virtual(folder), history, cursor, window, cx),
+            Ok(dir) => self.navigate_to(dir.into(), history, cursor, window, cx),
         }
     }
 
