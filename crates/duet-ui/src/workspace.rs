@@ -19402,6 +19402,26 @@ mod tests {
         });
     }
 
+    /// The mark stays below the mistake.
+    #[gpui::test]
+    fn a_bad_regular_expression_is_told_in_lines(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = search_tree();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let dialog = open_search_dialog_state(&workspace, vcx);
+            dialog.update_in(vcx, |dialog, window, cx| {
+                dialog.options_mut().name_regex = true;
+                dialog.set_field(0, "a(\u{202e}", window, cx);
+            });
+            press_enter(vcx);
+            dialog.read_with(vcx, |dialog, _| {
+                let error = dialog.form_error().expect("it isn't one");
+                assert!(error.contains("\n    a([U+202E]\n     ^"), "{error}");
+                assert!(!error.contains("[U+000A]"), "{error}");
+            });
+        });
+    }
+
     #[gpui::test]
     fn feed_to_panel_lists_results_relative_to_the_search_root(cx: &mut TestAppContext) {
         with_workspace(cx, |workspace, vcx| {

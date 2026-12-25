@@ -162,9 +162,14 @@ impl NameField {
 
     /// Why the last text was not taken, until the next edit.
     pub fn refusal(&self) -> Option<SharedString> {
+        self.refusal_of("this field")
+    }
+
+    /// [`Self::refusal`], where it isn't said beside the field.
+    pub fn refusal_of(&self, field: &str) -> Option<SharedString> {
         let code = u32::from(self.refused.get()?);
         Some(SharedString::from(format!(
-            "Not put in: this field can't hold the character U+{code:04X}."
+            "Not put in: {field} can't hold the character U+{code:04X}."
         )))
     }
 
