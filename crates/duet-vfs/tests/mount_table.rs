@@ -1733,7 +1733,13 @@ async fn retire_refresh_and_abandoned_opens_race_without_a_stale_or_leaked_mount
                     5 => held = None,
                     _ => {
                         let at_least = settled.load(Ordering::SeqCst);
-                        let lease = w.table.mount(p.mount(), "tab").await.unwrap();
+                        // Written while it was copied: once more.
+                        let lease = loop {
+                            match w.table.mount(p.mount(), "tab").await {
+                                Ok(lease) => break lease,
+                                Err(e) => assert_eq!(e.kind(), ErrorKind::Retryable, "{e}"),
+                            }
+                        };
                         let got = shown(&lease, p).await;
                         assert!(got >= at_least, "version {got} after {at_least} settled");
                         held = Some((p.clone(), lease, got));
@@ -1797,25 +1803,39 @@ impl TypedProvider for Overtaken {
     }
 }
 
-/// The stamp of an archive that did not hold still while it was opened has
-/// no ctime, so that it is never the `Same` later: nobody can say which
-/// version was read.
+/// An archive that did not hold still while it was opened: a copy of it is
+/// not used. One read in place can be looked at (its members fail to open if
+/// they changed), but its stamp has no ctime, so that it is never the `Same`
+/// later, its index is not kept, and no job reads from it.
 #[tokio::test]
 async fn a_container_changed_while_it_was_opened_is_vouched_for_by_nobody() {
     use duet_types::{ContainerMatch, Timestamp};
-    // The calls in between: before, in and after the open for the copy.
-    let restless = |n: u64| Timestamp::new(5, u32::from((2..=4).contains(&n)));
-    let still = |_: u64| Timestamp::new(5, 0);
-    for (what, ctime, overtaken) in [
+    type Ctime = fn(u64) -> Timestamp;
+    // Which looks find another one. The first two are before the copy, three
+    // in the open for it, and one after it; without a copy the third is
+    // after the parse.
+    let still: Ctime = |_| Timestamp::new(5, 0);
+    let other_opened: Ctime = |n| Timestamp::new(5, u32::from((2..=4).contains(&n)));
+    let while_copied: Ctime = |n| Timestamp::new(5, u32::from(n == 5));
+    let while_parsed: Ctime = |n| Timestamp::new(5, u32::from(n == 2));
+    let (copied, in_place) = (Caps::empty(), MemFs::DEFAULT_CAPS);
+    for (what, caps, ctime, overtaken) in [
+        ("at rest", copied, still, false),
+        ("at rest, in place", in_place, still, false),
+        // The copy stays what it is.
+        ("replaced after it was copied", copied, still, true),
+        ("replaced while it was parsed", in_place, still, true),
+        ("written while it was parsed", in_place, while_parsed, false),
         (
-            "at rest",
-            Box::new(still) as Box<dyn Fn(u64) -> Timestamp + Send + Sync>,
+            "written while it was parsed, shown",
+            in_place,
+            while_parsed,
             false,
         ),
-        ("replaced while it was parsed", Box::new(still), true),
-        ("another file copied", Box::new(restless), false),
+        ("another file copied", copied, other_opened, false),
+        ("written while it was copied", copied, while_copied, false),
     ] {
-        let remote = MemFs::new().with_caps(Caps::empty()).with_ctime(ctime);
+        let remote = MemFs::new().with_caps(caps).with_ctime(ctime);
         let w = world_with(|_| {}, remote);
         w.remote.put("/a.zip", &toy(&[("f", b"one")]));
         if overtaken {
@@ -1823,15 +1843,44 @@ async fn a_container_changed_while_it_was_opened_is_vouched_for_by_nobody() {
             w.table.register_provider(Arc::new(p)).unwrap();
         }
         let id = vp("zip:sftp://host/a.zip!/f");
-        let lease = w.table.mount(id.mount(), "job").await.unwrap();
+        let opened = w.table.mount(id.mount(), "job").await;
+        if what.contains("copied") && !overtaken {
+            let e = opened.map(|_| ()).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Retryable, "{what}");
+            assert!(e.message().contains("open it again"), "{what}: {e}");
+            assert_eq!(w.table.live(), [], "{what}");
+            w.table.mount(id.mount(), "tab").await.unwrap();
+            continue;
+        }
+        let lease = opened.unwrap();
         let stamp = lease.container().unwrap();
-        let (changed, found) = match what {
-            "at rest" => (Some(Timestamp::new(5, 0)), ContainerMatch::Same),
-            _ => (None, ContainerMatch::Perhaps),
+        let settled = !what.contains("parsed");
+        let (changed, found) = match settled {
+            true => (Some(Timestamp::new(5, 0)), ContainerMatch::Same),
+            false => (None, ContainerMatch::Perhaps),
         };
         assert_eq!(stamp.changed, changed, "{what}");
         assert_eq!(stamp.compare(&stamp), found, "{what}");
         assert_eq!(read(lease.fs().as_ref(), &id).await, b"one", "{what}");
+        let vfs = Vfs::new(w.table.clone());
+        let shown = what.ends_with("shown").then(|| lease.clone());
+        let pinned = vfs.pinned([lease]).await;
+        if settled {
+            drop(pinned.unwrap());
+        } else {
+            let e = pinned.map(|_| ()).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Fatal, "{what}");
+            assert!(e.message().contains("kept changing"), "{what}: {e}");
+        }
+        if let Some(shown) = shown {
+            // The file is as it was found, but this mount is not to be had.
+            assert!(w.table.is_current(&shown).await.unwrap());
+            let options = MountOptions::default();
+            let pinned = vfs.pin([id.mount()], "job", options).await.unwrap();
+            assert!(pinned.pins()[0].container().unwrap().changed.is_some());
+            continue;
+        }
+        assert_eq!(w.table.cached_indexes(), usize::from(settled), "{what}");
     }
 }
 

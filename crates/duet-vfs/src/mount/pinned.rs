@@ -10,8 +10,12 @@
 //! What it reads is of the pinned version or an error. The container is
 //! compared when a member is opened (each format does that) and once more
 //! at the member's end, before the reader says so: a file rewritten in
-//! place under an open decoder would pass unseen otherwise. Who reads a
-//! member only in part has no such promise for it.
+//! place under an open decoder would pass unseen otherwise.
+//!
+//! **Who copies a member has to read until the reader says "end"** (a read
+//! that returns no bytes), also when it has as many as the member is long,
+//! and only then publish the copy: what came before that can be of two
+//! versions.
 //!
 //! A container that changed cannot be read again by trying again, so that
 //! is `Fatal` here, with [`ArchiveChanged`] as the reason, and so is
@@ -22,7 +26,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
 use duet_types::{ErrorKind, MountId, Result, VPath, VfsError};
@@ -31,7 +35,7 @@ use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use super::leased::LeasedReader;
 use super::provider::MountOptions;
 use super::router::Vfs;
-use super::table::MountLease;
+use super::table::{MountLease, is_gone};
 use crate::AsyncReadSeek;
 
 /// Why a pinned router ([`Vfs::pinned`]) cannot read an archive any more:
@@ -86,13 +90,24 @@ impl ArchiveChanged {
 }
 
 /// The mounts of a pinned router: those asked for and the ones around them.
-#[derive(Debug)]
-pub(super) struct Pins(Vec<MountLease>);
+pub(super) struct Pins {
+    leases: Vec<MountLease>,
+    /// The archives on disk that are read in place, held open: FAT and
+    /// exFAT give a file nobody has open a new number when memory runs
+    /// short, and it would no longer be known.
+    _held: Mutex<Vec<Box<dyn AsyncReadSeek>>>,
+}
+
+impl fmt::Debug for Pins {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Pins").field(&self.leases).finish()
+    }
+}
 
 impl Pins {
     pub(super) fn get(&self, id: &MountId) -> Option<&MountLease> {
         // A job reads from a handful.
-        self.0.iter().find(|l| l.id() == id)
+        self.leases.iter().find(|l| l.id() == id)
     }
 
     pub(super) fn lease(&self, p: &VPath) -> Result<MountLease> {
@@ -110,15 +125,42 @@ impl Pins {
 
 impl Vfs {
     /// This router, but with every archive read through the mounts of
-    /// `leases` (a tab's own, say, for the version it shows), at any depth
-    /// around them too, and no other archive reachable. Never opens one;
-    /// root mounts are served as ever. The view and its clones hold the
-    /// leases.
+    /// `leases`, at any depth around them too, and no other archive
+    /// reachable. For a job on what a panel shows: it reads that version,
+    /// from the panel's own lease, or fails if the file is another by now.
+    /// ([`Self::pin`] is for the version there is.) Never opens an archive;
+    /// root mounts are served as ever.
+    ///
+    /// The view and its clones hold the leases, and archives that are read
+    /// in place on a local drive open: such a drive cannot be unmounted
+    /// until the job is over.
     ///
     /// # Errors
-    /// `Fatal` with [`ArchiveChanged`] if two of them are on different
-    /// versions of one archive.
-    pub fn pinned(&self, leases: impl IntoIterator<Item = MountLease>) -> Result<Vfs> {
+    /// Those of looking at the files, and
+    /// `Fatal`: with [`ArchiveChanged`] if two of them are on different
+    /// versions of one archive; without if one did not hold still while it
+    /// was opened, so that it may show parts of two versions.
+    pub async fn pinned(&self, leases: impl IntoIterator<Item = MountLease>) -> Result<Vfs> {
+        let leases = self.with_those_around(leases)?;
+        let mut held = Vec::new();
+        // One archive on disk may have many in it.
+        for lease in leases.iter().filter(|l| l.id().depth() == 1) {
+            held.extend(
+                lease
+                    .hold_open()
+                    .await
+                    .map_err(|e| gone_is_changed(lease, e))?,
+            );
+        }
+        let _held = Mutex::new(held);
+        Ok(self.with_pins(Arc::new(Pins { leases, _held })))
+    }
+
+    /// `leases` and those around them, each once, if a job may read there.
+    fn with_those_around(
+        &self,
+        leases: impl IntoIterator<Item = MountLease>,
+    ) -> Result<Vec<MountLease>> {
         let mut pins: Vec<MountLease> = Vec::new();
         for lease in leases {
             if !lease.is_of(self.table()) {
@@ -126,6 +168,9 @@ impl Vfs {
                     ErrorKind::Fatal,
                     "a lease of another mount table cannot be pinned",
                 )));
+            }
+            if lease.unsettled().is_some() {
+                return Err(unsteady(&lease));
             }
             let around = lease.around();
             for l in std::iter::once(lease).chain(around) {
@@ -135,18 +180,20 @@ impl Vfs {
                 match pins.iter().find(|p| p.id() == l.id()) {
                     Some(p) if p.is_same_mount(&l) => {}
                     Some(_) => {
-                        let stamp = l.container().expect("a nested mount has one");
-                        return Err(ArchiveChanged::error(stamp.path));
+                        return Err(changed(&l));
                     }
                     None => pins.push(l),
                 }
             }
         }
-        Ok(self.with_pins(Arc::new(Pins(pins))))
+        Ok(pins)
     }
 
     /// Opens `mounts`, as [`super::MountTable::mount_with`] does, and
-    /// returns [`Self::pinned`] of them.
+    /// returns [`Self::pinned`] of them: the archives as they are now. One
+    /// that is open already (in a panel, say) is opened anew if its file
+    /// changed since, or did not hold still when that was done. A job that
+    /// wants the version a panel shows uses [`Self::pinned`] with its lease.
     ///
     /// # Errors
     /// As for the two.
@@ -158,16 +205,28 @@ impl Vfs {
     ) -> Result<Vfs> {
         let mut leases = Vec::new();
         for id in mounts {
-            leases.push(self.table().mount_with(id, holder, options.clone()).await?);
+            let mut lease = self.table().mount_with(id, holder, options.clone()).await?;
+            let mut current = self.table().refresh(&lease).await?;
+            if let Some((id, serial)) = lease.unsettled() {
+                self.table().retire_inner(&id, Some(serial));
+                current = false;
+            }
+            if !current {
+                lease = self
+                    .table()
+                    .mount_with(lease.id(), holder, options.clone())
+                    .await?;
+            }
+            leases.push(lease);
         }
-        self.pinned(leases)
+        self.pinned(leases).await
     }
 
     /// The leases of a [`Self::pinned`] router, the archives around those
     /// asked for included; none for any other. For
     /// [`MountLease::container`] and [`MountLease::hidden_members`].
     pub fn pins(&self) -> &[MountLease] {
-        self.pin_set().map_or(&[], |p| &p.0)
+        self.pin_set().map_or(&[], |p| &p.leases)
     }
 
     /// `e`, met while reading through `lease`, or what it comes from if
@@ -204,27 +263,45 @@ impl Vfs {
     }
 }
 
+fn unsteady(lease: &MountLease) -> Box<VfsError> {
+    let e = VfsError::new(
+        ErrorKind::Fatal,
+        "the archive kept changing while it was opened, so its files could come from different \
+         versions of it. Try again when nothing writes to it any more; if it is on a remote \
+         drive and this does not help, copy the archive to this computer first",
+    );
+    Box::new(match lease.container() {
+        Some(stamp) => e.with_path(stamp.path),
+        None => e,
+    })
+}
+
 /// Fails with [`ArchiveChanged`] if the container that reads through
 /// `lease` go to is not the one that was opened, or is gone.
 async fn unchanged(lease: &MountLease) -> Result<()> {
-    let Some(stamp) = lease.container() else {
-        return Ok(());
-    };
     match lease.still_reads_what_was_opened().await {
         Ok(true) => Ok(()),
-        Ok(false) => Err(ArchiveChanged::error(stamp.path)),
-        // A file where a folder on the way to it was is a `Conflict`.
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::Conflict) => {
-            Err(ArchiveChanged::error(stamp.path))
-        }
-        Err(e) => Err(e),
+        Ok(false) => Err(changed(lease)),
+        Err(e) => Err(gone_is_changed(lease, e)),
     }
+}
+
+fn changed(lease: &MountLease) -> Box<VfsError> {
+    let stamp = lease.container().expect("a nested mount has one");
+    ArchiveChanged::error(stamp.path)
+}
+
+/// `e`, met while looking at the outermost file that `lease` reads.
+fn gone_is_changed(lease: &MountLease, e: Box<VfsError>) -> Box<VfsError> {
+    if is_gone(&e) { changed(lease) } else { e }
 }
 
 type Check = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 
 /// A member's reader that says it is at the end, or failed, only after it
-/// has looked whether the archive is still the same.
+/// has looked whether the archive is still the same. Until it has said "end"
+/// nothing vouches for the bytes, so a copy is read until then, not until it
+/// is long enough.
 struct PinnedReader {
     inner: LeasedReader,
     /// The look in progress.

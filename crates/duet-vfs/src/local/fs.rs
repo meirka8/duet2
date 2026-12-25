@@ -82,6 +82,10 @@ impl FileSystem for LocalFs {
         UNCONFINED.stat(p, follow).await
     }
 
+    async fn stat_fresh(&self, p: &VPath) -> Result<Metadata> {
+        UNCONFINED.stat_fresh(p).await
+    }
+
     async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
         UNCONFINED.volume_stats(p).await
     }
@@ -257,6 +261,12 @@ impl FileSystem for Confined {
         // enrich separately.
         super::meta::enrich(&mut md, &at.path(), ListFields::all());
         Ok(md)
+    }
+
+    async fn stat_fresh(&self, p: &VPath) -> Result<Metadata> {
+        let at = self.roots.resolve(p)?;
+        let name = at.name().to_str().unwrap_or_default();
+        statx::stat_fresh(at.dirfd(), name).map_err(|e| super::pathutil::rustix_err("statx", p, e))
     }
 
     async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
@@ -805,6 +815,24 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    /// The archive a symlink leads to is what a job reads.
+    #[tokio::test]
+    async fn a_fresh_look_follows_symlinks_and_agrees_with_stat() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a"), b"four").unwrap();
+        std::os::unix::fs::symlink("a", dir.path().join("link")).unwrap();
+        let root = VPath::local(UnixPathBuf::new(dir.path().to_str().unwrap()).unwrap());
+        let view = LocalFs.confined(&[root.clone().into()]).unwrap();
+        for fs in [&LocalFs as &dyn FileSystem, &*view] {
+            for name in ["a", "link"] {
+                let p = root.join(name).unwrap();
+                let (fresh, plain) = (fs.stat_fresh(&p).await, fs.stat(&p, true).await);
+                let which = |m: Metadata| (m.kind, m.size, m.modified, m.changed, m.dev, m.ino);
+                assert_eq!(which(fresh.unwrap()), which(plain.unwrap()), "{name}");
+            }
+        }
+    }
 
     /// What is said about an opened file is of that file, however often
     /// another takes its name meanwhile.

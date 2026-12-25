@@ -273,6 +273,20 @@ pub trait FileSystem: Send + Sync {
     /// - `Retryable` — transient I/O.
     async fn stat(&self, p: &VPath, follow: bool) -> Result<Metadata>;
 
+    /// [`Self::stat`] with symlinks followed, for a caller that has to know
+    /// whether a file changed just now: never from what the system
+    /// remembers of a file on a server (NFS and SMB, for some seconds).
+    /// Extended attributes and the like may be left out.
+    ///
+    /// The provided implementation is `stat`, for a backend that asks its
+    /// server each time.
+    ///
+    /// # Errors
+    /// As for [`Self::stat`].
+    async fn stat_fresh(&self, p: &VPath) -> Result<Metadata> {
+        self.stat(p, true).await
+    }
+
     /// Free/total space for the volume containing `p` (T-4.2.7's per-panel
     /// free-space indicator).
     ///

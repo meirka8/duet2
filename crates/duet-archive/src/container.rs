@@ -176,6 +176,10 @@ impl FileSystem for VerifyingFs {
         self.inner.stat(p, follow).await
     }
 
+    async fn stat_fresh(&self, p: &VPath) -> Result<Metadata> {
+        self.inner.stat_fresh(p).await
+    }
+
     async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
         self.inner.volume_stats(p).await
     }

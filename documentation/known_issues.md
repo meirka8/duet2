@@ -2083,7 +2083,8 @@ size, modification time, ctime, device and inode are the same.
   is `Retryable` ("the archive changed since it was opened"); opening the
   archive again reads its index anew. A job that is pinned to the archive
   (`Vfs::pin`, T-6.1.10) gets a final error instead, for the members it is
-  reading and all that follow, and has to be started again.
+  reading and all that follow; started again, it reads the archive as it is
+  then, also if a panel still shows the old one.
 - **A rewrite in place at the same size within one tick of the
   filesystem's timestamp clock goes unnoticed** (a few milliseconds; a
   second or two on filesystems with coarse timestamps). So does one that
@@ -2098,6 +2099,25 @@ size, modification time, ctime, device and inode are the same.
   the member's bytes then come from the other archive: only the path can be
   looked at there, before and after the open. On local drives the opened
   file itself is compared (T-6.1.10).
+- **On FAT a rewrite in place that puts the modification time back goes
+  unnoticed**, by a job at a member's end too: FAT keeps one time for both,
+  so nothing tells the old version from the new (exFAT is the same once the
+  drive was mounted again, and so is sshfs). A job that is resumed compares
+  each member's size and time there (`ContainerStamp` has no ctime then).
+- **Writes through a memory mapping made before the archive was opened can go
+  unnoticed**: the kernel moves the times when a page is written to for the
+  first time, not for each write after that. A job can then copy a member
+  that is part old and part new. Few programs change archives that way.
+- **On NFS and SMB another computer's rewrite may be seen late.** A job asks
+  the server anew at each member's end (`FileSystem::stat_fresh`), but what
+  the server says of a file somebody is still writing can be some seconds
+  old, and a panel's check goes by what this computer remembers. (From the
+  documentation of the kernel; not tried with a server.)
+- **An archive that is written to while it is opened from a copy** (remote
+  drives, an archive inside a compressed one) fails to open: "open it again
+  once nothing writes to it". A remote file that shows another modification
+  time at every look can be browsed, but no job reads from it; it has to be
+  copied to this computer first.
 - **A member that is being read in a panel or the viewer when its archive is
   rewritten in place can show bytes of both versions**, unless the format's
   own checksum notices. A job looks at the archive again at each member's

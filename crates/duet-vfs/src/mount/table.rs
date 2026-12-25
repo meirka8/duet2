@@ -162,7 +162,8 @@ struct LiveEntry {
     /// When the container was made, where that is known.
     created: Option<Timestamp>,
     /// The container was at rest while it was opened: what is read is of
-    /// the file in `fingerprint`, or fails.
+    /// the file in `fingerprint`, or fails. If not, the mount may be looked
+    /// at, but its index is not kept and no job reads from it.
     settled: bool,
     /// Which parse made `index`: the serial of the mount that ran it, kept
     /// with the index in the cache.
@@ -411,7 +412,9 @@ impl Inner {
             let fits = entry.index_bytes <= self.config.index_cache_bytes;
             // An index of decrypted content is content too: names, and for
             // a compressed tar pieces of the data.
-            let cacheable = cacheable && fits && !entry.confidential;
+            // One whose container did not hold still may be of another file
+            // than its fingerprint says.
+            let cacheable = cacheable && fits && !entry.confidential && entry.settled;
             if cacheable && self.config.index_cache > 0 {
                 if let Some(pos) = st.cache.iter().position(|(cid, _)| cid == id)
                     && let Some((_, old)) = st.cache.remove(pos)
@@ -847,7 +850,7 @@ impl MountTable {
             let spill = match c.spill {
                 Some(s) => Some(s),
                 None if c.spilled || must_spill => Some(
-                    self.spill_copy(&parent_fs, parent, &fingerprint, options, &mut settled)
+                    self.spill_copy(&parent_lease, parent, &fingerprint, options, &mut settled)
                         .await?,
                 ),
                 None => None,
@@ -870,7 +873,7 @@ impl MountTable {
             None => {
                 let spill = if must_spill {
                     Some(
-                        self.spill_copy(&parent_fs, parent, &fingerprint, options, &mut settled)
+                        self.spill_copy(&parent_lease, parent, &fingerprint, options, &mut settled)
                             .await?,
                     )
                 } else {
@@ -883,15 +886,18 @@ impl MountTable {
                 (index, None, spill, src)
             }
         };
+        // A copy was compared when it was made and does not change any more,
+        // whatever becomes of the container.
+        let look_again = spill.is_none() || fingerprint.drifts;
         if fingerprint.drifts {
             // Still? (See `ctime_drifts`.)
             let now = parent_fs.stat(parent, true).await?;
             fingerprint.drifts = ctime_drifts(parent_fs.as_ref(), parent, &now).await?;
         }
-        // If not, its members can be read for as long as they are what was
-        // parsed, but nobody can say of which file they are.
-        let now = parent_fs.stat(parent, true).await;
-        settled &= now.is_ok_and(|now| fingerprint.matches(&now));
+        if look_again {
+            let same = is_unchanged(&parent_lease, parent, &fingerprint).await;
+            settled &= same.is_ok_and(|same| same);
+        }
         // The open is over: the mount does not report to its opener, nor
         // can that one cancel what others may share by now.
         src.options.progress = None;
@@ -1039,7 +1045,7 @@ impl MountTable {
     }
 
     /// [`Self::retire`], only while the live entry of `id` is `serial`.
-    fn retire_inner(&self, id: &MountId, serial: Option<u64>) -> bool {
+    pub(super) fn retire_inner(&self, id: &MountId, serial: Option<u64>) -> bool {
         let mut remains = Remains::default();
         let was_open = {
             let mut st = self.inner.lock();
@@ -1180,16 +1186,21 @@ impl MountTable {
 
     /// Copies the container to a spill file, first dropping the spill
     /// copies of cached indexes if the budget or the disk is short.
-    /// `settled` becomes false if what was opened is not what `found` was
-    /// taken of.
+    ///
+    /// Nobody looks at the container again once there is a copy, so the
+    /// copy has to be of one version: fails with `Retryable` if the
+    /// container is not the one of `found`, or changed while it was read.
+    /// `settled` becomes false if it never holds still, so that nothing can
+    /// be said.
     async fn spill_copy(
         &self,
-        fs: &Arc<dyn FileSystem>,
+        parent: &MountLease,
         path: &VPath,
         found: &Fingerprint,
         options: &MountOptions,
         settled: &mut bool,
     ) -> Result<Arc<SpillFile>> {
+        let fs = parent.fs();
         let area = &self.inner.spill;
         let size = found.size;
         let reservation = match area.reserve(size).await? {
@@ -1229,9 +1240,19 @@ impl MountTable {
                 }
             }
         };
+        let changed = || {
+            Box::new(
+                VfsError::new(
+                    ErrorKind::Retryable,
+                    "the archive was changed while it was being opened; open it again once \
+                     nothing writes to it",
+                )
+                .with_path(path.clone()),
+            )
+        };
         let opened = match fs.open_regular_with_metadata(path).await {
-            // It never holds still. A copy is good all the same: it is of
-            // whatever is opened, which only cannot be named.
+            // It never holds still. That is good enough to look at, but
+            // nobody can say of which version the copy is.
             Err(e) if e.kind().is_retryable() => {
                 let reader = fs.open_regular(path).await?;
                 reader.map(|r| (r, None))
@@ -1247,10 +1268,19 @@ impl MountTable {
                 .with_path(path.clone()),
             ));
         };
-        *settled &= meta.is_some_and(|m| found.matches(&m));
+        if meta.as_ref().is_some_and(|m| !found.matches(m)) {
+            return Err(changed());
+        }
         let (cancel, progress) = (&options.cancel, options.progress.as_ref());
-        area.spill(reservation, reader, path, size, cancel, progress)
-            .await
+        let copy = area
+            .spill(reservation, reader, path, size, cancel, progress)
+            .await?;
+        if meta.is_none() {
+            *settled = false;
+        } else if !is_unchanged(parent, path, found).await? {
+            return Err(changed());
+        }
+        Ok(copy)
     }
 
     /// Deletes the spill copies held only by cached indexes (the indexes
@@ -1476,6 +1506,28 @@ impl MountTable {
     }
 }
 
+/// Whether the container at `path`, read through `parent`, is still the one
+/// `found` was taken of, and the file on disk around it still the one that
+/// `parent` was opened from. Gone is changed.
+async fn is_unchanged(parent: &MountLease, path: &VPath, found: &Fingerprint) -> Result<bool> {
+    let now = parent.fs().stat_fresh(path).await;
+    let same = match now {
+        Ok(now) if found.matches(&now) => parent.still_reads_what_was_opened().await,
+        Ok(_) => Ok(false),
+        Err(e) => Err(e),
+    };
+    match same {
+        Err(e) if is_gone(&e) => Ok(false),
+        same => same,
+    }
+}
+
+/// Whether a container that cannot be looked at because of `e` is no longer
+/// there. (A file where a folder on the way to it was is a `Conflict`.)
+pub(super) fn is_gone(e: &VfsError) -> bool {
+    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::Conflict)
+}
+
 fn root_display(id: &MountId) -> String {
     match id {
         MountId::Root { scheme, authority } => match authority {
@@ -1533,9 +1585,14 @@ impl MountLease {
     /// archive inside others the outermost one's file, which decides
     /// everything nested in it. What is read through this lease comes from
     /// that file or fails; if the file was being changed while it was
-    /// opened that is not certain, and the stamp has no ctime, so that it
-    /// is never taken for the [`duet_types::ContainerMatch::Same`]. `None`
-    /// for a root mount. No I/O.
+    /// opened that is not certain, and a job is refused it
+    /// ([`super::Vfs::pinned`]). `None` for a root mount. No I/O.
+    ///
+    /// The stamp only has a ctime that can tell a rewrite which put the
+    /// modification time back, or it would be taken for the
+    /// [`duet_types::ContainerMatch::Same`]. One that is equal to the
+    /// modification time is left out: FAT has no other (nor has exFAT after
+    /// a remount, nor sshfs), and there it follows a time that is put back.
     pub fn container(&self) -> Option<ContainerStamp> {
         let st = self.inner.lock();
         let (id, entry) = self.levels(&st).last()?;
@@ -1547,7 +1604,10 @@ impl MountLease {
             ino: was.ino,
             created: entry.created,
             modified: was.modified,
-            changed: was.changed.filter(|_| entry.settled && !was.drifts),
+            changed: was.changed.filter(|t| {
+                let says_something = *t != Timestamp::EPOCH && was.modified != Some(*t);
+                says_something && entry.settled && !was.drifts
+            }),
         })
     }
 
@@ -1575,6 +1635,39 @@ impl MountLease {
             .collect()
     }
 
+    /// For an archive on disk that is read in place: its file, kept open;
+    /// `None` where files have no numbers (remote drives), and for a copy.
+    ///
+    /// # Errors
+    /// Those of the open, and `NotFound` if the file is another by now.
+    pub(super) async fn hold_open(&self) -> Result<Option<Box<dyn crate::AsyncReadSeek>>> {
+        let (fs, path, was) = {
+            let st = self.inner.lock();
+            let Some((id, entry)) = self.levels(&st).next() else {
+                return Ok(None);
+            };
+            if entry.spill.is_some() || entry.fingerprint.ino.is_none() {
+                return Ok(None);
+            }
+            let path = id.parent().expect("a nested mount has a container");
+            (entry.parent.fs().clone(), path.clone(), entry.fingerprint)
+        };
+        match fs.open_regular_with_metadata(&path).await? {
+            Some((file, now)) if was.matches(&now) => Ok(Some(file)),
+            _ => Err(Box::new(
+                VfsError::new(ErrorKind::NotFound, "the archive was changed").with_path(path),
+            )),
+        }
+    }
+
+    /// The outermost archive on the way to this mount, itself included,
+    /// whose file did not hold still while it was opened.
+    pub(super) fn unsettled(&self) -> Option<(MountId, u64)> {
+        let st = self.inner.lock();
+        let moved = self.levels(&st).filter(|(_, e)| !e.settled).last();
+        moved.map(|(id, e)| (id.clone(), e.serial))
+    }
+
     pub(super) fn is_of(&self, table: &MountTable) -> bool {
         Arc::ptr_eq(&self.inner, &table.inner)
     }
@@ -1585,7 +1678,8 @@ impl MountLease {
 
     /// Whether the file on disk that reads through this lease go to is the
     /// one that was opened, whether or not the mount was retired. One
-    /// `stat`, none if a copy of it is read. What is inside it cannot
+    /// [`FileSystem::stat_fresh`], none if a copy of it is read, which was
+    /// compared when it was made ([`MountTable::spill_copy`]). What is inside it cannot
     /// change: this lease holds the mounts around its own.
     ///
     /// # Errors
@@ -1603,7 +1697,7 @@ impl MountLease {
             (entry.parent.fs().clone(), path.clone(), entry.fingerprint)
         };
         let _busy = self.inner.busy.begin(&self.id, Work::Check);
-        Ok(was.matches(&fs.stat(&path, true).await?))
+        Ok(was.matches(&fs.stat_fresh(&path).await?))
     }
 
     /// The label this lease was taken with.

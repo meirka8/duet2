@@ -140,10 +140,14 @@ impl<F: ArchiveFormat> FileSystem for ArchiveFs<F> {
     }
 
     fn content_traits(&self, p: &VPath) -> duet_vfs::ContentTraits {
-        let encrypted = self
-            .index
-            .lookup(p.inner(), true)
-            .ok()
+        let path = p.inner();
+        let target = match self.index.lookup(path, true) {
+            Ok(id) => Some(id),
+            // A link that leads nowhere has nothing to read.
+            Err(_) if self.index.lookup(path, false).is_ok() => None,
+            Err(_) => return duet_vfs::ContentTraits::UNKNOWN,
+        };
+        let encrypted = target
             .and_then(|id| self.index.file(id))
             .is_some_and(|member| self.format.is_encrypted(member.data));
         duet_vfs::ContentTraits {

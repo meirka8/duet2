@@ -230,6 +230,12 @@ impl FileSystem for Vfs {
         self.on(&lease).stat(p, follow).await
     }
 
+    async fn stat_fresh(&self, p: &VPath) -> Result<Metadata> {
+        let (p, lease) = self.lease(p).await?;
+        let p = &p;
+        self.on(&lease).stat_fresh(p).await
+    }
+
     async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;

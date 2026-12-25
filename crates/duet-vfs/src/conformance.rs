@@ -482,12 +482,17 @@ pub async fn an_open_file_says_which_it_is(b: &dyn ReadOnlyBackend) {
     let there = m.fs.stat(&p, true).await.unwrap();
     let which = |m: &duet_types::Metadata| (m.kind, m.size, m.modified, m.dev, m.ino);
     assert_eq!(which(&meta), which(&there));
+    let fresh = m.fs.stat_fresh(&p).await.unwrap();
+    assert_eq!(which(&fresh), which(&there));
+    assert_eq!(fresh.changed, there.changed);
     let mut v = Vec::new();
     r.read_to_end(&mut v).await.unwrap();
     assert_eq!(v, b"four");
     let d = m.fs.open_regular_with_metadata(&m.path("d")).await;
     assert!(d.unwrap().is_none());
     let err = expect_err(m.fs.open_regular_with_metadata(&m.path("nope")).await);
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+    let err = expect_err(m.fs.stat_fresh(&m.path("nope")).await);
     assert_eq!(err.kind(), ErrorKind::NotFound);
 }
 
@@ -511,6 +516,11 @@ pub async fn traits_and_read_order_hold_still(b: &dyn ReadOnlyBackend) {
     let folder = m.fs.content_traits(&m.path("d"));
     assert_eq!(folder.foreign_metadata, m.root.mount().is_nested());
     assert!(!folder.encrypted, "there is nothing to read");
+    if m.root.mount().is_nested() {
+        // Nobody is told that a file nobody knows is harmless.
+        let missing = m.fs.content_traits(&m.path("nope"));
+        assert_eq!(missing, crate::ContentTraits::UNKNOWN);
+    }
     assert_eq!(places(), before);
     let distinct: std::collections::BTreeSet<_> = before.iter().flatten().collect();
     assert!(distinct.is_empty() || distinct.len() == 3, "{before:?}");
