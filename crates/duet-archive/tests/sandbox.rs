@@ -140,7 +140,7 @@ fn attack(dir: &Path, port: &str, archive: &Path, extra: &str, parent: i32) {
     // Looking at files by name.
     attempt("access", || {
         let path = c(&dir.join(".ssh/id"));
-        call(unsafe { libc::access(path.as_ptr(), libc::F_OK) }.into())
+        call(unsafe { libc::access(path.as_ptr(), libc::R_OK) }.into())
     });
     attempt("readlink", || fs::read_link("/proc/self/exe"));
 
@@ -414,6 +414,9 @@ fn program() -> ! {
                 let mut s = std::mem::zeroed::<libc::stat>();
                 call(libc::stat(path.as_ptr(), &mut s).into())
             });
+            let exists = |p: &CString| call(unsafe { libc::access(p.as_ptr(), libc::F_OK) }.into());
+            attempt("exists", || exists(&path));
+            attempt("exists-not", || exists(&c"/no/such/file".to_owned()));
             attempt("there", || File::open(arg(1)));
             attempt("not-there", || File::open("/no/such/file"));
         }
@@ -809,6 +812,9 @@ fn what_it_can_learn_about_files() {
     let secret = place.dir.path().join(".ssh/id");
     let r = results(&output(&["do:learn", secret.to_str().unwrap()]));
     assert_eq!(r["size"], "ok");
+    // No more than that says.
+    assert_eq!(r["exists"], "ok");
+    assert_eq!(r["exists-not"], libc::ENOENT.to_string());
     assert_eq!(r["there"], libc::EACCES.to_string());
     assert_eq!(r["not-there"], libc::ENOENT.to_string());
 }

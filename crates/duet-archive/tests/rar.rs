@@ -58,12 +58,13 @@ fn sample5() -> Vec<u8> {
     ])
 }
 
-/// Files only.
+/// Files only, and none of them empty: bsdtar with libarchive 3.8.5 (Ubuntu
+/// 26.04) prints zeros without end for an empty file in RAR 5, though not
+/// every time.
 fn plain5() -> Vec<u8> {
     rar5(&[
         Block5::file("a.txt", TEXT),
         Block5::file("big", &big()),
-        Block5::file("empty", b""),
         Block5::file("last", b"end"),
     ])
 }
@@ -72,7 +73,6 @@ fn plain4() -> Vec<u8> {
     rar4(&[
         Block4::file("a.txt", TEXT),
         Block4::file("big", &big()),
-        Block4::file("empty", b""),
         Block4::file("last", b"end"),
     ])
 }
@@ -495,6 +495,9 @@ fn seven_zip_agrees() {
         let print = [
             text("x"),
             text("-so"),
+            // Messages apart from the data: it is not shown its directory
+            // of codecs, where there is one, and says so.
+            text("-bso2"),
             text("-p-"),
             text("--"),
             Arg::Archive,
@@ -900,19 +903,40 @@ fn an_unlinked_archive_is_readable() {
     differences.none();
 }
 
+/// This program, confined, called before `main` as in `sandbox.rs`: prints
+/// without end, or complains and fails.
+#[used]
+#[unsafe(link_section = ".init_array")]
+static PROGRAM: extern "C" fn() = {
+    extern "C" fn before_main() {
+        match std::env::args().nth(1).as_deref() {
+            Some("do:flood") => while std::io::stdout().write_all(b"y\n").is_ok() {},
+            Some("do:complain") => {
+                eprintln!("no such thing");
+                std::process::exit(3);
+            }
+            _ => return,
+        }
+        std::process::exit(0);
+    }
+    before_main
+};
+
 /// The comparisons themselves must not hang or fill the memory, whatever a
 /// program does; and what it did has to be told.
 #[test]
 fn an_endless_answer_ends() {
-    let endless = "/usr/bin/yes";
-    let Ok(tool) = Tool::find(&[endless]) else {
-        return eprintln!("{endless} is not a program of its own here");
-    };
-    let a = ask_tool(&tool, &[text("y")], &tempfile::tempfile().unwrap());
+    let tool = Tool::at(&std::env::current_exe().unwrap()).unwrap();
+    let file = tempfile::tempfile().unwrap();
+    let a = ask_tool(&tool, &[text("do:flood")], &file);
     assert_eq!((a.end, a.out.len() as u64), (RunError::TooMuch, PLENTY));
     let mut d = Differences::default();
     d.printed(&a, b"y\ny\nn");
     assert!(d.0[0].contains("different from byte 4 on"), "{}", d.0[0]);
-    let a = ask_tool(&tool, &[text("--no-such")], &tempfile::tempfile().unwrap());
-    assert!(!a.ok() && !a.said.is_empty(), "{:?}", a.end);
+
+    let a = ask_tool(&tool, &[text("do:complain")], &file);
+    let mut d = Differences::default();
+    d.printed(&a, b"");
+    assert!(!a.ok() && d.0[0].contains("exit status: 3"), "{}", d.0[0]);
+    assert!(d.0[0].contains("stderr: no such thing"), "{}", d.0[0]);
 }

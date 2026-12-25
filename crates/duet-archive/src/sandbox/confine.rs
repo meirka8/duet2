@@ -256,7 +256,8 @@ fn check(result: libc::c_long) -> io::Result<()> {
 /// from it would outlive Duet, and threads cost memory no limit here counts.
 /// Of the calls that look at files by name only `stat` in the forms C
 /// libraries use: `unrar` and `7z` do not open an archive without. Landlock
-/// has no say in it, so size and times of any file are to be had.
+/// has no say in it, so size and times of any file are to be had. (And
+/// `access`, in [`calls`], which says less.)
 const FREE: &[libc::c_long] = &[
     libc::SYS_brk,
     libc::SYS_mmap,
@@ -362,6 +363,18 @@ fn calls() -> Result<BpfProgram, seccompiler::BackendError> {
         libc::SYS_open,
         vec![SeccompRule::new(vec![only_flags(1)?])?],
     );
+    // Whether a file is there, and only that (`F_OK`): `unrar` up to 7.2
+    // asks so for the archive, and looks for another name when the call
+    // fails. `stat`, which is in the list, answers the same question and
+    // more, for any path, so this tells a program nothing new. Not what
+    // the user may do with a file: `stat` leaves that to be worked out.
+    #[cfg(target_arch = "x86_64")]
+    let (exists, mode) = (libc::SYS_access, 1);
+    #[cfg(not(target_arch = "x86_64"))]
+    let (exists, mode) = (libc::SYS_faccessat, 2);
+    let f_ok = libc::F_OK as u64;
+    let f_ok = SeccompCondition::new(mode, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, f_ok)?;
+    rules.insert(exists, vec![SeccompRule::new(vec![f_ok])?]);
     // Its own limits, to look at: not another process's, nor new ones.
     rules.insert(
         libc::SYS_prlimit64,
