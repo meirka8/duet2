@@ -298,6 +298,10 @@ impl FileSystem for VerifyingFs {
         self.inner.entry_identity(p).await
     }
 
+    async fn numbers_are_lent(&self, p: &VPath) -> bool {
+        self.inner.numbers_are_lent(p).await
+    }
+
     async fn file_identity(&self, p: &VPath) -> Result<Option<duet_vfs::FileIdentity>> {
         self.inner.file_identity(p).await
     }

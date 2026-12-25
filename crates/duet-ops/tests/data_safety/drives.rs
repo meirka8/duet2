@@ -150,6 +150,8 @@ pub struct DriveFs {
     faults: Arc<Faults>,
     /// Sources cannot be removed.
     sources_stuck: bool,
+    /// Scratch files on the drive cannot either.
+    partials_stuck: bool,
     /// Removed elsewhere after the drive had failed.
     gone_too_late: Mutex<Vec<String>>,
     /// What the flush that failed was of, unless a held descriptor's.
@@ -174,6 +176,7 @@ impl DriveFs {
                 asked: AtomicU64::new(0),
             }),
             sources_stuck: false,
+            partials_stuck: false,
             gone_too_late: Mutex::default(),
             failed_at: Mutex::default(),
         }
@@ -326,6 +329,12 @@ impl FileSystem for DriveFs {
             if !self.drive.journal && !is_mark && self.faults.failed.load(Ordering::SeqCst) {
                 self.gone_too_late.lock().unwrap().push(p.to_string());
             }
+        } else if self.partials_stuck
+            && p.to_string().contains(".duet-partial-")
+            && !p.to_string().contains("-duet-one-folder")
+        {
+            let e = std::io::Error::from_raw_os_error(libc::EIO);
+            return Err(Box::new(VfsError::from_io(e).with_path(p.clone())));
         }
         LocalFs.remove(p, kind).await
     }
@@ -869,6 +878,20 @@ pub fn in_a_process_of_its_own(name: &str, told: &str) {
     assert!(ran.status.success(), "{}{}", said[0], said[1]);
 }
 
+/// The same, killed at `failpoint`.
+pub fn killed_in_a_process_of_its_own(name: &str, told: &str, failpoint: &str) {
+    use std::os::unix::process::ExitStatusExt as _;
+    let exe = std::env::current_exe().unwrap();
+    let ran = std::process::Command::new(exe)
+        .args(["--exact", name, "--nocapture"])
+        .env("DUET_DRIVES_ALONE", told)
+        .env(crate::harness::FAILPOINT_ENV, failpoint)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stderr);
+    assert_eq!(ran.status.signal(), Some(9), "{failpoint}: {said}");
+}
+
 pub fn told() -> Option<String> {
     std::env::var("DUET_DRIVES_ALONE").ok()
 }
@@ -952,6 +975,7 @@ fn a_failure_on_an_unknown_drive_counts_for_every_drive_without_a_journal() {
     journal
         .append(&JournalRecord::DriveFailed { mount })
         .unwrap();
+    drop(journal);
     old.world.scan(JOB).expect("its journal is kept");
 
     let other = Drive {
@@ -1460,6 +1484,54 @@ fn a_drive_that_breaks_and_then_says_it_is_full_does_not_make_the_job_wait() {
     };
     let ran = moved.try_on(drive, JOB, To::Symlink, false);
     failed_as_a_broken_drive(To::Symlink, &ran);
+}
+
+/// Such a drive may not let go of what was staged on it: nothing waits, and what
+/// the job gives up on there it names.
+#[test]
+fn a_copy_that_a_broken_drive_keeps_is_named_by_the_job_that_does_not_wait() {
+    let mut named = 0;
+    for failing in 1..=12 {
+        let moved = Moved::new();
+        let broken = Drive {
+            mounted: 660_000 + failing,
+            failing: Some(1),
+            fails: Fails::CreateDir,
+            ..Drive::new()
+        };
+        let state = &moved.world.state;
+        let fs = Arc::new(DriveFs::new(broken));
+        run_job(fs, state, 710, JobKind::Move, moved.plan(broken), 1);
+        let full = Drive {
+            failing: Some(failing),
+            fails: Fails::Flush,
+            errno: libc::ENOSPC,
+            full: Some(Full {
+                to: To::Nothing,
+                ..PLENTY
+            }),
+            ..broken
+        };
+        let plan = moved.plan(full);
+        let mut fs = DriveFs::new(full);
+        fs.partials_stuck = true;
+        let (report, waited) = wait_or_fail(Arc::new(fs), state, JOB, plan, JobKind::Move, false);
+        let what = format!("flush {failing}: {report:?}");
+        assert!(waited.is_empty(), "{what}");
+        for partial in moved.world.capture().partials() {
+            let partial = partial.file_name().unwrap().to_string_lossy();
+            let partial = partial.replace(' ', "%20");
+            let says = |e: &&duet_ops::StepFailure| e.message.contains(&partial);
+            let says = &report.errors.iter().find(says).expect(&what).message;
+            // (One that had its real name already is looked at by the user.)
+            if !says.contains("What was under that name is now called") {
+                assert!(says.contains("still there"), "{what}");
+                assert!(says.contains("Unmount it"), "{what}");
+                named += 1;
+            }
+        }
+    }
+    assert!(named > 0);
 }
 
 /// A drive that did nothing but run out of space, if only when it was flushed,

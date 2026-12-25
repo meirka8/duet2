@@ -47,6 +47,7 @@ crates/duet-ops/src/executor/one_folder.rs | relative | 2 | names below a folder
 crates/duet-ops/src/executor/one_folder.rs | moved_folders_around | 1 | names, joined to another VPath and compared
 crates/duet-ops/src/plan.rs | is_within | 2 | compared; the mounts are compared too
 crates/duet-ops/src/recovery.rs | roots_are_there | 1 | shown in the message
+crates/duet-ops/src/recovery.rs | why_untouchable | 1 | compared: the deepest root above a path (is_within compares the mounts)
 crates/duet-platform/src/clipboard.rs | path_from_file_uri | 1 | a file: URI another program put on the clipboard, no VPath
 crates/duet-search/src/archives.rs | archive | 1 | only its length
 crates/duet-search/src/walk.rs | bytes | 1 | only its length

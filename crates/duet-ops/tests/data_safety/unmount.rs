@@ -91,7 +91,14 @@ pub struct DeviceFs {
     /// exactly the moment the job next looks, with no timing involved.
     before_next_probe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     unmount_at_next_probe: std::sync::atomic::AtomicBool,
+    pub at_call: Option<AtCall>,
+    /// There is a view confined to folders (which this one is not really).
+    pub confines: bool,
 }
+
+/// Run at the start of every call that writes or flushes, with its name and path.
+/// The error the call then fails with, without having done anything.
+type AtCall = Arc<dyn Fn(&str, &Path) -> Option<i32> + Send + Sync>;
 
 impl DeviceFs {
     pub fn new(device: Device) -> DeviceFs {
@@ -109,6 +116,8 @@ impl DeviceFs {
             staging: Mutex::new(Vec::new()),
             before_next_probe: Mutex::new(None),
             unmount_at_next_probe: std::sync::atomic::AtomicBool::new(false),
+            at_call: None,
+            confines: false,
         }
     }
 
@@ -161,15 +170,27 @@ impl DeviceFs {
         }
     }
 
-    fn record(&self, op: &'static str, p: &VPath) {
+    fn record(&self, op: &'static str, p: &VPath) -> VfsResult<()> {
         let path = PathBuf::from(p.inner().as_str());
+        self.called(op, &path)?;
         if !self.is_unmounted() {
-            return;
+            return Ok(());
         }
         if is_partial(&path) {
             self.staging.lock().unwrap().push(Effect { op, path });
         } else {
             self.effects.lock().unwrap().push(Effect { op, path });
+        }
+        Ok(())
+    }
+
+    fn called(&self, op: &str, path: &Path) -> VfsResult<()> {
+        match self.at_call.as_ref().and_then(|at_call| at_call(op, path)) {
+            None => Ok(()),
+            Some(errno) => {
+                let error = std::io::Error::from_raw_os_error(errno);
+                Err(Box::new(duet_types::VfsError::from_io(error)))
+            }
         }
     }
 
@@ -181,6 +202,13 @@ impl DeviceFs {
 
 #[async_trait]
 impl FileSystem for DeviceFs {
+    fn confined(&self, _: &[duet_vfs::ConfineRoot]) -> Option<Arc<dyn FileSystem>> {
+        self.confines.then(|| {
+            let at_call = self.at_call.clone();
+            let fs = DeviceFs::new(Device::Mounted);
+            Arc::new(DeviceFs { at_call, ..fs }) as _
+        })
+    }
     fn scheme(&self) -> &'static str {
         LocalFs.scheme()
     }
@@ -212,19 +240,19 @@ impl FileSystem for DeviceFs {
         LocalFs.open_read(p).await
     }
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> VfsResult<Box<dyn AsyncWriteCommit>> {
-        self.record("open_write", p);
+        self.record("open_write", p)?;
         LocalFs.open_write(p, o).await
     }
     async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> VfsResult<()> {
-        self.record("create_dir", p);
+        self.record("create_dir", p)?;
         LocalFs.create_dir(p, mode).await
     }
     async fn remove(&self, p: &VPath, kind: RemoveKind) -> VfsResult<()> {
-        self.record("remove", p);
+        self.record("remove", p)?;
         LocalFs.remove(p, kind).await
     }
     async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> VfsResult<()> {
-        self.record("rename", to);
+        self.record("rename", to)?;
         LocalFs.rename(from, to, flags).await?;
         let publish = from
             .inner()
@@ -239,15 +267,15 @@ impl FileSystem for DeviceFs {
         Ok(())
     }
     async fn link(&self, source: &VPath, dest: &VPath) -> VfsResult<()> {
-        self.record("link", dest);
+        self.record("link", dest)?;
         LocalFs.link(source, dest).await
     }
     async fn symlink(&self, target: &str, link_path: &VPath) -> VfsResult<()> {
-        self.record("symlink", link_path);
+        self.record("symlink", link_path)?;
         LocalFs.symlink(target, link_path).await
     }
     async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> VfsResult<()> {
-        self.record("set_meta", p);
+        self.record("set_meta", p)?;
         LocalFs.set_meta(p, m).await
     }
     fn watch(&self, p: &VPath) -> VfsResult<BoxStream<'_, ChangeEvent>> {
@@ -259,13 +287,15 @@ impl FileSystem for DeviceFs {
         to: &VPath,
         on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
     ) -> VfsResult<CopyOutcome> {
-        self.record("server_side_copy", to);
+        self.record("server_side_copy", to)?;
         LocalFs.server_side_copy(from, to, on_progress).await
     }
     async fn sync(&self, p: &VPath) -> VfsResult<()> {
+        self.called("sync", Path::new(p.inner().as_str()))?;
         LocalFs.sync(p).await
     }
     async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
+        self.called("sync_fs", Path::new(p.inner().as_str()))?;
         LocalFs.sync_fs(p).await
     }
     async fn sync_handle(&self, p: &VPath) -> VfsResult<Option<Box<dyn SyncHandle>>> {
@@ -954,4 +984,101 @@ fn an_overwrite_answered_after_the_destination_was_unmounted_replaces_nothing() 
         world.capture().get(&dest.join("a.bin")),
         Some(Node::File { len: 500, .. })
     ));
+}
+
+/// The same with real mounts, and at the worst moments: the drive is taken away
+/// (`umount -l`) after a call that writes was asked for and before it is made,
+/// for every such call of a move. What the call then meets is the folder below,
+/// or another drive in the same place, or an error.
+#[test]
+fn a_drive_that_vanishes_under_a_call_of_a_move_loses_nothing() {
+    crate::enospc::in_namespace("a_drive_that_vanishes_under_a_call_of_a_move_loses_nothing");
+}
+
+/// (In a namespace of its own.)
+pub fn vanishes(small: &Path) {
+    let base = small.parent().unwrap();
+    let run = |args: &[&dyn AsRef<std::ffi::OsStr>]| {
+        let mut command = std::process::Command::new(args[0]);
+        let ran = command.args(&args[1..]).output().unwrap();
+        let said = String::from_utf8_lossy(&ran.stderr).into_owned();
+        assert!(ran.status.success(), "{command:?}: {said}");
+    };
+    let names = ["d/a", "d/b", "d/sub/c", "e"];
+    let content = |name: &str| pattern(name.len() as u64, 3000);
+    let mut round = 0;
+    for replaced in [false, true] {
+        for errno in [None, Some(5)] {
+            for at in 1.. {
+                let context = format!("replaced {replaced}, {errno:?}, call {at}");
+                round += 1;
+                let here = base.join(round.to_string());
+                let [store, other, mnt, src, state] =
+                    ["store", "other", "mnt", "src", "state"].map(|name| here.join(name));
+                for dir in [&store, &other, &mnt, &state] {
+                    std::fs::create_dir_all(dir).unwrap();
+                }
+                for name in names {
+                    write_file(&src.join(name), &content(name));
+                }
+                for drive in [&store, &other] {
+                    run(&[
+                        &"mount", &"-t", &"tmpfs", &"-o", &"size=4m", &"tmpfs", drive,
+                    ]);
+                }
+                run(&[&"mount", &"--bind", &store, &mnt]);
+
+                let mut fs = DeviceFs::new(Device::Mounted);
+                let sources = [vp(&src.join("d")), vp(&src.join("e"))];
+                let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+                let into = vp(&mnt);
+                let plan = plan_move(&fs, &sources, &into, options, &cancel);
+                let plan = block_on(plan).unwrap();
+                let calls = Arc::new(AtomicU64::new(0));
+                let counted = Arc::clone(&calls);
+                let (on, new) = (mnt.clone(), other.clone());
+                fs.at_call = Some(Arc::new(move |_, path| {
+                    if !path.starts_with(&on) || counted.fetch_add(1, Ordering::SeqCst) + 1 != at {
+                        return None;
+                    }
+                    run(&[&"umount", &"-l", &on]);
+                    if replaced {
+                        run(&[&"mount", &"--bind", &new, &on]);
+                    }
+                    errno
+                }));
+                let report = run_job(Arc::new(fs), &state, JOB, JobKind::Move, plan, 2);
+                let vanished = calls.load(Ordering::SeqCst) >= at;
+
+                for name in names {
+                    let is_at = |dir: &Path| {
+                        std::fs::read(dir.join(name)).is_ok_and(|found| found == content(name))
+                    };
+                    assert!(
+                        is_at(&src) || is_at(&store),
+                        "{context}: {name}, below {}, on the other drive {}: {report:?}",
+                        is_at(&mnt),
+                        is_at(&other)
+                    );
+                }
+                for record in crate::model::read_journal(&state, JOB) {
+                    if let duet_ops::JournalRecord::DriveFailed { mount } = record {
+                        assert!(mount.dev.is_some(), "{context}: any drive");
+                    }
+                }
+                if !vanished || replaced {
+                    run(&[&"umount", &"-l", &mnt]);
+                }
+                for drive in [&store, &other] {
+                    run(&[&"umount", &"-l", drive]);
+                }
+                std::fs::remove_dir_all(&here).unwrap();
+                if !vanished {
+                    assert!(report.errors.is_empty(), "{context}: {report:?}");
+                    assert!(at > 10, "{context}: {at}");
+                    break;
+                }
+            }
+        }
+    }
 }
