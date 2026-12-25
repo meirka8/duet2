@@ -191,10 +191,9 @@ impl FileSystem for Vfs {
                 roots
                     .iter()
                     .filter_map(|r| {
-                        canonical_path(&r.path).ok().map(|path| crate::ConfineRoot {
-                            path,
-                            identity: r.identity,
-                        })
+                        canonical_path(&r.path)
+                            .ok()
+                            .map(|path| crate::ConfineRoot { path, ..r.clone() })
                     })
                     .collect(),
             ),
@@ -467,6 +466,13 @@ impl FileSystem for Vfs {
         self.on(&lease).entry_identity(p).await
     }
 
+    async fn numbers_are_lent(&self, p: &VPath) -> bool {
+        let Ok((p, lease)) = self.lease(p).await else {
+            return false;
+        };
+        lease.fs().numbers_are_lent(&p).await
+    }
+
     async fn file_identity(&self, p: &VPath) -> Result<Option<crate::FileIdentity>> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
@@ -490,6 +496,39 @@ impl FileSystem for Vfs {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// What the guard is told of a root goes through the router whole: a
+    /// flag it leaves out would call a drive that is lost for good "away".
+    #[tokio::test]
+    async fn a_confined_view_is_told_everything_about_its_roots() {
+        use std::error::Error;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = duet_types::UnixPathBuf::new(dir.path().to_str().unwrap()).unwrap();
+        let path = VPath::local(path);
+        let fs = crate::LocalFs;
+        let meta = fs.stat(&path, true).await.unwrap();
+        let root = crate::ConfineRoot {
+            path: path.clone(),
+            identity: Some(crate::EntryIdentity {
+                dev: meta.dev,
+                ino: meta.ino,
+                ..Default::default()
+            }),
+            numbers_lent: true,
+        };
+        let table = MountTable::new(Default::default());
+        table.register_root(duet_types::MountId::local(), Arc::new(fs));
+        let router = Vfs::new(table);
+        let guard = router.confined(&[root]).unwrap();
+        let e = guard
+            .entry_identity(&path.join("x").unwrap())
+            .await
+            .unwrap_err();
+        let why = e.source().unwrap_or_else(|| panic!("{e:?}"));
+        assert!(why.is::<crate::local::NeverKnownAgain>(), "{e}");
+    }
+
     /// Each method forwards to the backend serving the path, or answers
     /// for the whole router on purpose, as `caps` does.
     #[test]

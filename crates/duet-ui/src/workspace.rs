@@ -17566,6 +17566,52 @@ mod tests {
         );
     }
 
+    /// Enter and `D` on a job somebody has: it stays in the list, and the dialog
+    /// takes keys again.
+    #[gpui::test]
+    fn a_job_that_is_being_worked_on_stays_in_the_recovery_dialog(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("new");
+        let job_id = JobId(204);
+        with_configured_workspace_and_recovery_seed(
+            cx,
+            {
+                let new = new.clone();
+                move |state_dir| {
+                    let plan = duet_ops::Plan::new(
+                        vec![duet_ops::Step::CreateDir {
+                            dest: crate::file_table::local_vpath(&new).unwrap(),
+                            mode: None,
+                        }],
+                        duet_ops::PlanOptions::default(),
+                    );
+                    write_dangling_journal(state_dir, job_id, JobKind::CreateDir, &plan, 0, None);
+                }
+            },
+            move |workspace, vcx, _data_dir| {
+                let state = recovery_dialog_state(&workspace, vcx);
+                let state_dir = duet_config::paths::duet_state_dir().unwrap();
+                let held = Journal::open(job_id, &state_dir).unwrap();
+                for discards in [false, true] {
+                    if discards {
+                        vcx.dispatch_action(RecoveryDialogDiscard);
+                    } else {
+                        vcx.dispatch_action(RecoveryDialogResume);
+                    }
+                    wait_until(vcx, |vcx| state.read_with(vcx, |state, _| !state.busy()));
+                    state.read_with(vcx, |state, _| assert_eq!(state.reports().len(), 1));
+                    workspace.read_with(vcx, |ws, _| assert!(ws.recovery_dialog.is_some()));
+                }
+                assert!(!new.exists());
+                drop(held);
+                vcx.dispatch_action(RecoveryDialogResume);
+                wait_until(vcx, |vcx| {
+                    new.is_dir() && workspace.read_with(vcx, |ws, _| ws.recovery_dialog.is_none())
+                });
+            },
+        );
+    }
+
     /// Enter on a job whose destination folder is away (its drive is not
     /// mounted, say): the job stays, in the dialog and in its journal, and can
     /// be resumed once the folder is back. (What
@@ -17591,6 +17637,7 @@ mod tests {
                         path: crate::file_table::local_vpath(&away).unwrap(),
                         identity: None,
                         born: None,
+                        mount: None,
                         role: duet_ops::AnchorRole::Destination,
                     }];
                     write_dangling_journal(state_dir, job_id, JobKind::CreateDir, &plan, 0, None);

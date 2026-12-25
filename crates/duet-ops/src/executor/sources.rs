@@ -601,7 +601,7 @@ async fn same_content(
     Ok(
         match verify_step(ctx, step_index, source, copy, blake3).await? {
             StepAttempt::Done(StepOutcome::Succeeded) => Compared::Same,
-            StepAttempt::Done(_) => Compared::Different,
+            StepAttempt::Done(_) | StepAttempt::Refused(_) => Compared::Different,
             StepAttempt::Interrupted => Compared::Interrupted,
         },
     )
