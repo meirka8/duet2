@@ -2115,6 +2115,14 @@ second half; writing 7z is B13.
   there the two differ. Measured in name order on one block: 200 files of
   8 types unpack it 4.5 times, 800 files of 20 types 26.7 times. Copying
   out of archives (T-6.1.10, Phase 6 plan B10) has to sort by it.
+- **A hostile archive can waste time and memory** (safety audit,
+  2026-12-25; nothing is lost and nothing wrong is shown). A small archive
+  whose header passes through dozens of filters kept one processor core busy
+  for 39 s, and leaving the archive does not stop that. With a password
+  entered, many encryption layers cost about half a second each. The memory
+  limits count per open archive: four hostile ones together took 4 GB. To
+  come: a cap on filters per block, cancel while a header is read, and one
+  limit for the whole program.
 - **How soon a wrong password shows.** 7z has no quick check. A new
   password is tried on the file that takes the least unpacking, up to
   16 MiB, before the first file is read. If there is none, the verdict
