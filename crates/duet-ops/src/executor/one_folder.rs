@@ -60,7 +60,7 @@ use std::time::Duration;
 use duet_platform::mounts::mountinfo::{MountEntry, read_mountinfo};
 use duet_types::{ErrorKind, Result, Timestamp, UnixPathBuf, VPath};
 use duet_vfs::local::local_path;
-use duet_vfs::{FileSystem, ListOpts, Mode, RemoveKind};
+use duet_vfs::{FileSystem, ListFields, ListOpts, Mode, RemoveKind};
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 
@@ -212,6 +212,7 @@ async fn search(ctx: &ExecutorContext, is_move: bool) -> Option<String> {
             is_move,
             name: name.into(),
             may_miss: Arc::default(),
+            keeps_times: Arc::default(),
         },
         doubtful: Mutex::default(),
     };
@@ -296,6 +297,26 @@ impl Doubt {
         None
     }
 
+    /// [`Doubt::about`] for the step that makes `there` without reading what
+    /// it stands for (a symlink, a hard link): the source is what is removed
+    /// after it.
+    pub(super) async fn about_link(
+        &self,
+        plan: &Plan,
+        made_by: u32,
+        there: &VPath,
+    ) -> Option<String> {
+        let source = plan.steps.iter().find_map(|step| match step {
+            Step::Remove {
+                target,
+                depends_on: Some(gate),
+                ..
+            } if producer_of(plan, *gate) == made_by => Some(target),
+            _ => None,
+        })?;
+        self.about(source, there).await
+    }
+
     async fn is_elsewhere(&self, from: VPath, to: VPath) -> bool {
         let folders = (from, to);
         let known = self.elsewhere.lock().unwrap().get(&folders).copied();
@@ -360,6 +381,8 @@ struct Look {
     name: Arc<str>,
     /// [`FileSystem::may_miss_new_names`] by device.
     may_miss: Arc<Mutex<HashMap<u64, bool>>>,
+    /// [`Look::has_time`] by folder and by mount point.
+    keeps_times: Arc<Mutex<HashMap<PathBuf, bool>>>,
 }
 
 impl Ask<'_> {
@@ -498,11 +521,7 @@ impl Ask<'_> {
                             None => default,
                         }
                     }
-                    // (Whatever takes the place of these does not go by
-                    // [`Doubt`].)
-                    Some(Step::Link { .. } | Step::Symlink { .. }) if self.asks => {
-                        State::MayBeReplaced
-                    }
+                    Some(Step::Link { .. } | Step::Symlink { .. }) if self.asks => State::Kept,
                     Some(Step::Link { .. }) => default,
                     // An older symlink is not replaced.
                     Some(Step::Symlink { .. }) if default != State::MayBeReplaced => State::Kept,
@@ -577,6 +596,8 @@ enum Compared {
 /// How far apart a drive and a server can have the time of one file: many
 /// protocols count in seconds, FAT in two.
 const ROUNDED: i128 = 2_000_000_000;
+
+const A_DAY: i128 = 24 * 60 * 60 * 1_000_000_000;
 
 fn nanos(time: Timestamp) -> i128 {
     i128::from(time.secs) * 1_000_000_000 + i128::from(time.nanos)
@@ -711,6 +732,13 @@ async fn is_elsewhere<'a>(
         let found = tokio::time::timeout(ANSWERS, size(at.to_path_buf())).await;
         found.map(|size| size.map(|size| size.abs_diff(cloud) > 1 << 20))
     };
+    // Of a folder bound to another place (not a btrfs subvolume, which has the
+    // size of its disk) the ones above it are not seen, and one can have a
+    // quota.
+    let is_bound = |m: &MountEntry| m.root != Path::new("/") && m.fs_type != "btrfs";
+    if mount_of(mounts, here).is_none_or(is_bound) {
+        return false;
+    }
     // The remote is the folder here or one that it is in.
     let of_mount = |at: &Path| {
         let root = mount_of(mounts, here).map(|m| &m.mount_point);
@@ -721,11 +749,12 @@ async fn is_elsewhere<'a>(
             return false;
         }
     }
-    // By device. A disk that cannot be looked at (a container's) is not the
+    // A disk that cannot be looked at (a container's) is not the
     // one: the file that is here can be.
-    let mut disks: HashSet<(u32, u32)> = HashSet::new();
+    let mut disks = HashSet::new();
     for mount in mounts.iter().filter(|m| is_local(m)) {
-        let disk = (mount.dev_major, mount.dev_minor);
+        // (A folder of it that is bound to another place can have a quota.)
+        let disk = (mount.dev_major, mount.dev_minor, &mount.root);
         if disks.contains(&disk) {
             continue;
         }
@@ -852,25 +881,69 @@ impl Look {
         }
     }
 
-    /// Whether `time` is one of the file `path` itself: rclone's
-    /// `--no-modtime` shows a file with the time of its folder.
+    /// Whether `time` is one of the file `path` itself, not the one its folder
+    /// has at the moment, which every write there changes: rclone's
+    /// `--no-modtime` shows that. Some remotes give the present time.
     async fn has_time(&self, path: &VPath, time: Option<Timestamp>) -> bool {
-        let Some(time) = time.filter(|time| time.secs > 0) else {
+        if !time.is_some_and(|time| time.secs > 0) {
             return false;
-        };
+        }
         let Some(folder) = path.parent() else {
             return true;
         };
-        if self.cloud(&folder).await.is_none() {
+        let Some(at) = real_path(&folder).await else {
+            return true;
+        };
+        let mount = match self.mounts.as_deref() {
+            Some(mounts) if place_on_rclone(mounts, &at).is_none() => return true,
+            Some(mounts) => mount_of(mounts, &at).map(|m| m.mount_point.clone()),
+            None => None,
+        };
+        // What one folder shows goes for its mount; that it does not, only
+        // for the folder.
+        let known = |at: &PathBuf| self.keeps_times.lock().unwrap().get(at).copied();
+        if mount.as_ref().and_then(known) == Some(true) {
             return true;
         }
-        // (A panel's folder can be a symlink.)
-        let of = async |path: &VPath, follow| self.fs.stat(path, follow).await.ok()?.modified;
-        // The job may be writing into the folder.
-        let before = of(&folder, true).await;
-        let (now, after) = (of(path, false).await, of(&folder, true).await);
-        let is_folders = |time| Some(time) >= before && Some(time) <= after;
-        !(is_folders(time) || now.is_some_and(is_folders))
+        if let Some(keeps) = known(&at) {
+            return keeps;
+        }
+        let keeps = self.has_files_of_two_times(&folder).await;
+        let mut keeps_times = self.keeps_times.lock().unwrap();
+        keeps_times.insert(at, keeps);
+        if let Some(mount) = mount.filter(|_| keeps) {
+            keeps_times.insert(mount, true);
+        }
+        keeps
+    }
+
+    /// Two files in `folder` that were changed at different times, both more
+    /// than a day ago. If it is the folder's time that they show, or the
+    /// present one, that cannot be: until something is written there it is
+    /// one, and then it is new. No clock has to be right for this, only not
+    /// wrong by a day, and it does not matter when the job, or one before it,
+    /// began to write.
+    async fn has_files_of_two_times(&self, folder: &VPath) -> bool {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let Ok(now) = now.map(|now| now.as_nanos() as i128) else {
+            return false;
+        };
+        let with_times = ListOpts {
+            fields: ListFields::MODIFIED,
+            ..ListOpts::default()
+        };
+        let mut first = None;
+        let mut chunks = self.fs.read_dir(folder, with_times);
+        while let Some(Ok(chunk)) = chunks.next().await {
+            let files = chunk.iter().filter(|entry| entry.metadata.kind.is_file());
+            let times = files.filter_map(|entry| entry.metadata.modified.map(nanos));
+            for time in times.filter(|time| *time > 0 && now - time > A_DAY) {
+                if time != *first.get_or_insert(time) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// The same for two folders without files: one folder has the same names
@@ -1261,6 +1334,19 @@ mod tests {
                 let sides = sides.map(|side| if side == "/disk/d" { quota } else { side });
                 assert!(!ask("", sides, Some(REMOTE), None).await.0, "{quota}");
             }
+            // So can one be that is not seen above a folder bound to /at.
+            // (A subvolume has the size of its disk.)
+            for (fs, root, elsewhere) in [
+                ("ext4", "/quota/x", false),
+                ("xfs", "/x", false),
+                ("btrfs", "/@home", true),
+                ("ext4", "/", true),
+            ] {
+                let at = format!("4 1 0:4 {root} /at rw - {fs} /dev/y rw\n");
+                let sides = sides.map(|side| if side == "/disk/d" { "/at/d" } else { side });
+                let found = ask(&at, sides, Some(REMOTE), Some(500 << 30)).await;
+                assert_eq!(found.0, elsewhere, "{fs} {root}");
+            }
             // Nothing is asked for that cannot help.
             let zfs = "4 1 0:4 / /pool rw - zfs pool rw\n";
             assert_eq!(ask(zfs, sides, Some(REMOTE), None).await, (false, 0));
@@ -1312,6 +1398,52 @@ mod tests {
 
     /// What decides without a mark, on two folders and every state a file can
     /// have in them.
+    /// Without a mount table every folder can be on rclone.
+    #[tokio::test]
+    async fn a_time_counts_only_where_files_have_their_own() {
+        const DAY: i64 = 24 * 60 * 60;
+        for (ages, own) in [
+            (&[400 * DAY, 300 * DAY][..], true),
+            (&[0, 400 * DAY, 300 * DAY], true),
+            // The folder's, before or after something was written.
+            (&[400 * DAY, 400 * DAY], false),
+            (&[400 * DAY, 0], false),
+            (&[400 * DAY, 60, 0], false),
+            // By a clock that is in another time zone.
+            (&[400 * DAY, DAY / 2, 0], false),
+            (&[400 * DAY], false),
+            (&[400 * DAY, -300 * DAY], false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let now = std::time::SystemTime::now();
+            for (n, age) in ages.iter().enumerate() {
+                let file = std::fs::File::create(dir.path().join(format!("f{n}"))).unwrap();
+                let past = Duration::from_secs(age.unsigned_abs());
+                let time = if *age < 0 { now + past } else { now - past };
+                file.set_modified(time).unwrap();
+            }
+            // Nor does that of another kind of entry say anything.
+            std::fs::create_dir(dir.path().join("folder")).unwrap();
+            let look = Look {
+                mounts: None,
+                fs: Arc::new(LocalFs),
+                guard: Arc::new(DeviceGuard::new(&[])),
+                go_on: Arc::new(|| Box::pin(async { true })),
+                is_move: true,
+                name: "".into(),
+                may_miss: Arc::default(),
+                keeps_times: Arc::default(),
+            };
+            let file = at(dir.path().join("f0").to_str().unwrap());
+            let time = LocalFs.stat(&file, false).await.unwrap().modified;
+            // (Asked again it is remembered.)
+            for _ in 0..2 {
+                assert_eq!(look.has_time(&file, time).await, own, "{ages:?}");
+            }
+            assert!(!look.has_time(&file, None).await);
+        }
+    }
+
     #[tokio::test]
     async fn what_the_job_removes_tells_one_folder_from_two() {
         use State::{Copied, Folder, Kept, MayBeReplaced, ReplacedIfOlder};
@@ -1332,6 +1464,7 @@ mod tests {
             is_move: true,
             name: "".into(),
             may_miss: Arc::default(),
+            keeps_times: Arc::default(),
         };
         let file = |name: &str, text: &str| file_at(name, text, 700);
         let folder = |name: &str| {
@@ -1427,6 +1560,7 @@ mod tests {
             is_move: true,
             name: "".into(),
             may_miss: Arc::default(),
+            keeps_times: Arc::default(),
         };
         assert_eq!(look.cloud(&folder).await, None);
         look.mounts = None;
@@ -1485,6 +1619,7 @@ mod tests {
                     is_move: true,
                     name: "".into(),
                     may_miss: Arc::default(),
+                    keeps_times: Arc::default(),
                 },
             };
             let reason = ask.looks_like_one(vec![a.clone()], &b).await;

@@ -58,6 +58,9 @@ pub struct TwoMounts {
     no_mkdir: Option<PathBuf>,
     /// The mount, `a` or `b`, that knows no fractions of a second.
     whole_seconds: Option<&'static str>,
+    /// What mount `b` was asked about already, if it shows every entry as it
+    /// was before (longer) the first time.
+    shown_old: Option<Mutex<HashSet<PathBuf>>>,
     /// Calls about marks.
     marks: Mutex<Vec<String>>,
     /// Called at each, before it does anything, with how many there were.
@@ -97,6 +100,7 @@ impl TwoMounts {
             remembered: Mutex::default(),
             no_mkdir: None,
             whole_seconds: None,
+            shown_old: None,
             marks: Mutex::default(),
             at_mark: None,
         }
@@ -202,6 +206,13 @@ impl FileSystem for TwoMounts {
     async fn stat(&self, p: &VPath, follow: bool) -> VfsResult<Metadata> {
         let mut meta = LocalFs.stat(&self.look_up(p)?, follow).await?;
         self.number(p, &mut meta);
+        let path = Path::new(p.inner().as_str());
+        if let Some(shown) = &self.shown_old
+            && path.starts_with(self.root.join("b"))
+            && shown.lock().unwrap().insert(path.to_path_buf())
+        {
+            meta.size += 1;
+        }
         Ok(meta)
     }
     async fn may_miss_new_names(&self, _: &VPath) -> bool {
@@ -656,6 +667,62 @@ fn a_file_that_was_not_compared_is_not_replaced_by_itself() {
     assert!(report.skipped.len() >= 40, "{report:?}");
 }
 
+/// Links go other ways than files. The driver shows all that is compared
+/// before the job as it was before.
+#[test]
+fn a_link_is_not_replaced_by_itself() {
+    for item in ["symlink", "hard link"] {
+        let (world, _) = one_storage(Driver::Asks);
+        let a = world.root.join("a");
+        std::fs::remove_dir_all(a.join("d")).unwrap();
+        std::fs::create_dir(a.join("d")).unwrap();
+        for n in 0..12 {
+            let link = a.join(format!("d/{n:02}"));
+            match item {
+                "symlink" => std::os::unix::fs::symlink("../f", link).unwrap(),
+                _ if n == 0 => write_file(&link, b"linked"),
+                _ => std::fs::hard_link(a.join("d/00"), link).unwrap(),
+            }
+        }
+        let mut fs = TwoMounts::new(&world.root, true, Driver::Asks);
+        fs.no_mkdir = Some(world.root.join("b"));
+        fs.shown_old = Some(Mutex::default());
+        let options = options(ConflictPolicy::Overwrite, false);
+        let to = world.root.join("b");
+        let plan = plan(&fs, JobKind::Move, &[a.join("d")], &to, options);
+        let shown = fs.shown_old.as_ref().unwrap();
+        shown.lock().unwrap().clear();
+        let before = tree(&a);
+        // The first name gets out of the way, so that there is something to
+        // link the others to.
+        let resolver =
+            (item == "hard link").then(|| Arc::new(FirstRenamed(Mutex::new(true))) as Arc<_>);
+        let control = ExecutionControl::new();
+        let (report, _) = run_with(Arc::new(fs), &world, plan, control, resolver);
+        let now = tree(&a);
+        let gone = before.keys().filter(|path| !now.contains_key(*path));
+        let renamed = usize::from(item == "hard link");
+        assert_eq!(gone.count(), renamed, "{item}: {report:?}");
+        assert_eq!(now.len(), before.len(), "{report:?}");
+        let refused = report.errors.iter();
+        let refused = refused.filter(|e| e.message.contains("it was not replaced"));
+        assert_eq!(refused.count(), 12 - renamed, "{item}: {report:?}");
+    }
+}
+
+/// Until it was asked once.
+struct FirstRenamed(Mutex<bool>);
+
+impl ConflictResolver for FirstRenamed {
+    fn resolve(&self, _: &ConflictPrompt) -> ConflictResolution {
+        let is_first = std::mem::take(&mut *self.0.lock().unwrap());
+        ConflictResolution::once(match is_first {
+            true => ConflictPolicy::AutoRename,
+            false => ConflictPolicy::Overwrite,
+        })
+    }
+}
+
 /// Answers every conflict alike.
 struct Always(ConflictPolicy, bool, Mutex<usize>);
 
@@ -1053,7 +1120,15 @@ fn on_the_given_mounts() {
     let at = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let store = at("DUET_TEST_STORE").expect("DUET_TEST_STORE");
     let Some((from, to)) = at("DUET_TEST_FROM").zip(at("DUET_TEST_TO")) else {
-        return fill(&store);
+        fill(&store);
+        // More than are compared before a job.
+        let many = std::env::var("DUET_TEST_MANY").map_or(0, |n| n.parse().unwrap());
+        for n in 0..many {
+            let file = store.join(format!("d/m{n:02}"));
+            write_file(&file, format!("one of many: {n:02}").as_bytes());
+            set_mtime(&file, 1_000_000_000 + 86_400 * n);
+        }
+        return;
     };
     let two = std::env::var("DUET_TEST_TWO").unwrap_or_default();
     let only_d = std::env::var("DUET_TEST_ITEMS").is_ok_and(|items| items == "d");
@@ -1063,12 +1138,33 @@ fn on_the_given_mounts() {
     let before = tree(&store);
     let world = World::new();
     let fs = Arc::new(LocalFs);
+    let policy = std::env::var("DUET_TEST_POLICY").unwrap_or_default();
+    let (if_older, asks) = (policy == "older", policy == "ask");
     let ids = std::cell::Cell::new(0);
     let run = |kind, plan| {
         ids.set(ids.get() + 1);
-        run_job(fs.clone(), &world.state, ids.get(), kind, plan, 4)
+        let resolver = asks.then(|| {
+            Arc::new(Always(ConflictPolicy::Overwrite, false, Mutex::default())) as Arc<_>
+        });
+        let id = JobId(ids.get());
+        let journal = Journal::open(id, &world.state).unwrap();
+        block_on(async {
+            let (events, _kept) = tokio::sync::mpsc::unbounded_channel();
+            let control = ExecutionControl::new();
+            execute(
+                fs.clone(),
+                id,
+                kind,
+                plan,
+                journal,
+                4,
+                events,
+                control,
+                resolver,
+            )
+            .await
+        })
     };
-    let if_older = std::env::var("DUET_TEST_POLICY").is_ok_and(|policy| policy == "older");
     let planned = |kind, items: &[&str]| {
         let sources: Vec<PathBuf> = items.iter().map(|n| from.join(n)).collect();
         let options = options(
@@ -1112,7 +1208,13 @@ fn on_the_given_mounts() {
             let report = run(JobKind::Move, plan);
             let context = format!("{items:?}, only removals: {killed}");
             assert_eq!(tree(&store), before, "{context}: {report:?}");
-            if !if_older {
+            // (If it asks, file by file.)
+            let refused = report.errors.iter();
+            let one_by_one = refused.filter(|e| e.message.contains("it was not replaced"));
+            if asks && !killed {
+                assert!(one_by_one.count() > 0, "{context}: {report:?}");
+                assert_eq!(report.files_completed, 0, "{context}: {report:?}");
+            } else if !if_older {
                 assert_refused(&report, &context);
             }
         }

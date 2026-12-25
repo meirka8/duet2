@@ -4363,16 +4363,29 @@ async fn apply_link_conflict_resolution(
     }
 }
 
+/// What [`replace_another`] asks, for a link of either kind.
+async fn not_its_own_source(ctx: &ExecutorContext, step_index: u32, dest: &VPath) -> Result<()> {
+    if let Some(doubt) = ctx.doubt.get()
+        && let Some(reason) = doubt.about_link(&ctx.plan, step_index, dest).await
+    {
+        return Err(Box::new(VfsError::new(ErrorKind::Conflict, reason)));
+    }
+    Ok(())
+}
+
 /// Forces `dest` to be replaced with a hardlink to `source` -- there is no
 /// atomic "link-over-destination" primitive (unlike `rename`'s
 /// `RENAME_EXCHANGE`/plain-replace semantics), so this necessarily removes
 /// `dest` first, non-atomically, before linking.
+///
+/// Not if that can be the link's source itself ([`not_its_own_source`]).
 async fn replace_link(
     ctx: &ExecutorContext,
     step_index: u32,
     source: &VPath,
     dest: &VPath,
 ) -> Result<StepAttempt> {
+    not_its_own_source(ctx, step_index, dest).await?;
     replacing(ctx, dest, |occupied| async move {
         if occupied {
             ctx.fs.remove(dest, RemoveKind::File).await?;
@@ -4557,6 +4570,7 @@ async fn replace_symlink(
     target: &str,
     link_path: &VPath,
 ) -> Result<StepAttempt> {
+    not_its_own_source(ctx, step_index, link_path).await?;
     replacing(ctx, link_path, |occupied| async move {
         if occupied {
             ctx.fs.remove(link_path, RemoveKind::File).await?;
@@ -10539,6 +10553,28 @@ mod tests {
         }
     }
 
+    /// A folder where copies can share flushes at all, for the tests about
+    /// that. The usual place for temporary files is not one everywhere: a
+    /// virtual machine's can be a ramfs, and there each copy is flushed on
+    /// its own, as it should be. `None`, said aloud: the test is skipped.
+    async fn dir_with_syncfs() -> Option<TempDir> {
+        for dir in [TempDir::new(), TempDir::new_in("/dev/shm")] {
+            if let Ok(dir) = dir
+                && let Ok(duet_vfs::SyncFsOutcome::Synced { .. }) =
+                    LocalFs.sync_fs(&vpath_for(dir.path())).await
+            {
+                return Some(dir);
+            }
+        }
+        eprintln!(
+            "skipping {}: no syncfs that Duet relies on, neither in {} nor in /dev/shm (a \
+             ramfs, or Linux before 5.8)",
+            std::thread::current().name().unwrap_or("a test"),
+            std::env::temp_dir().display()
+        );
+        None
+    }
+
     fn small_files(dir: &Path, n: usize) -> Vec<PathBuf> {
         (0..n)
             .map(|i| {
@@ -10578,7 +10614,9 @@ mod tests {
         const FILES: usize = 600;
         let src = TempDir::new().unwrap();
         let sources = small_files(src.path(), FILES);
-        let dst = TempDir::new().unwrap();
+        let Some(dst) = dir_with_syncfs().await else {
+            return;
+        };
         let state = TempDir::new().unwrap();
         let copied_into = dst.path().join(src.path().file_name().unwrap());
         let fs = FlushFs::new(&copied_into);
@@ -10641,7 +10679,9 @@ mod tests {
         const FILES: usize = 40;
         let src = TempDir::new().unwrap();
         small_files(src.path(), FILES);
-        let dst = TempDir::new().unwrap();
+        let Some(dst) = dir_with_syncfs().await else {
+            return;
+        };
         let state = TempDir::new().unwrap();
         let copied_into = dst.path().join(src.path().file_name().unwrap());
         std::fs::create_dir(&copied_into).unwrap();
@@ -11520,11 +11560,10 @@ mod tests {
     /// nothing: the job ends).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancel_during_the_entry_sync_returns_the_counters() {
-        let (src, dst, state) = (
-            TempDir::new().unwrap(),
-            TempDir::new().unwrap(),
-            TempDir::new().unwrap(),
-        );
+        let (src, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let Some(dst) = dir_with_syncfs().await else {
+            return;
+        };
         let step = large_copy_step(src.path(), dst.path());
         let mut fs = FlushFs::new(dst.path());
         // The content's flush passes; the entry's does not return.
@@ -11990,7 +12029,9 @@ mod tests {
         const FILES: usize = 20;
         let src = TempDir::new().unwrap();
         let sources = small_files(src.path(), FILES);
-        let dst = TempDir::new().unwrap();
+        let Some(dst) = dir_with_syncfs().await else {
+            return;
+        };
         let state = TempDir::new().unwrap();
         let copied_into = dst.path().join(src.path().file_name().unwrap());
         let mut fs = FlushFs::new(&copied_into);

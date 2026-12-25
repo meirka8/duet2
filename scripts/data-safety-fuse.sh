@@ -165,6 +165,32 @@ rclone_mounts() {
 	local folder to a cloud with the same files|-|cloud:@other|alike
 	END
 
+    # Files that show their folder's time, which every write of the job
+    # changes; more of them than are compared before it, and it asks.
+    at=$dir/rclone/many
+    DUET_TEST_MANY=70 filled "$at"
+    rm -r "$at/store/d/empty" # (Would stop the job.)
+    rclone_up "$at" one "cloud:$at/store"
+    rclone_up "$at" two ":local:$at/store" --no-modtime --vfs-write-back 0
+    for sides in "one two" "store two" "two one"; do
+        read -r from to <<<"$sides"
+        name="rclone, 70 files without times, $from to $to, asks"
+        DUET_TEST_POLICY=ask twice "$name" "$at/store" "$at/$from" "$at/$to" || bad+=("$name")
+    done
+    nothing_in_the_cloud "rclone, 70 files without times" "$at" || bad+=("many (marks)")
+    down
+
+    # Two accounts with files of the same names and sizes, but other times.
+    at=$dir/rclone/times
+    DUET_TEST_MANY=20 filled "$at"
+    cp -a "$at/store/d" "$at/other"
+    find "$at/other/d" -type f -exec touch -r {} -d '-90 days' {} \;
+    rclone_up "$at" one "cloud:$at/store"
+    rclone_up "$at" two "cloud:$at/other"
+    name="rclone, two folders that differ by times"
+    twice "$name" "$at/store" "$at/one" "$at/two" two || bad+=("$name")
+    down
+
     # One bucket (no empty folders) under two names. The server is rclone's
     # own, on this machine only.
     at=$dir/rclone/bucket

@@ -941,7 +941,9 @@ its last step; the sources stayed. Now:
     of these files is there already, the same**, though they can be two
     accounts. The message names one; rename it, or choose "Skip" or
     "Overwrite if older", and move again. (Not between a local disk and a
-    remote whose size is not that of any disk of this machine.) The same for a
+    remote whose size is not that of any disk of this machine; but there too if
+    the local folder is one bound to another place, `mount --bind`, as a quota
+    above it cannot be seen.) The same for a
     folder without any files if the destination has it too, and nothing else
     tells the two apart; there only another name helps. A resumed
     move with nothing left but removals is refused there too, as the copies
@@ -953,8 +955,11 @@ its last step; the sources stayed. Now:
     in it, or a mount with `--vfs-disk-space-total-size`, whose size says
     nothing, or a disk that was made bigger after the remote was mounted: the
     mount can go on giving the old size. FTP servers that give times in minutes
-    or in another time zone, and remotes that keep no times and give the present
-    one, are not recognised; `--no-modtime` is, and then the size alone counts.
+    or in another time zone are not recognised. Where files have no times of
+    their own (`--no-modtime`, or a remote that gives the present time) the size
+    alone counts. Duet takes a mount to have times once a folder of it has two
+    files that were changed at different times, more than a day ago. In a folder
+    with one file, or only new ones, files of the same size count as the same.
     Do not move between two mounts of one storage.
   - Two rclone mounts with the same remote name and path from two different
     configuration files, or with the same `--devname` with a colon in it, count
