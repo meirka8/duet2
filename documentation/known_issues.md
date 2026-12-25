@@ -592,8 +592,22 @@ source: the only copy.
 **Now:** the planner compares each top-level source's `(dev, ino)` with
 its destination's and refuses the whole plan with "… are the same file;
 nothing can be copied or moved onto itself" (the dialog stays open), as
-Total Commander does. What this changes and what is left:
+Total Commander does. On a drive that does not number its files (inode number
+0, some FUSE drivers) the folders decide, with every symlink resolved. Where
+they cannot be told apart either (two paths that differ only in case, or on
+different mounts of one drive), the plan is refused with "it cannot be told
+whether … is the same file", also when it is another file. What this changes
+and what is left:
 
+- **On a drive without file numbers one folder can pass for two.** Paths on one
+  mount that differ in more than case count as two folders. That is wrong where
+  the driver itself shows a folder under two names: DOS short names
+  (`PROGRA~1`), or a driver that follows links itself. The file is then not
+  recognised as the same one. No driver that does both is known.
+- **Before Linux 5.8 the kernel does not say which mount a path is on.** There
+  every copy or move within a drive without file numbers is refused if its
+  destination has an entry of that name already, whatever is chosen for
+  conflicts. Remove or rename that entry first.
 - **Duplicating a file in its own directory is refused.** F5 with both
   panels on one directory used to reach the conflict prompt, where
   Auto-rename made a copy named `a (2).txt`; it is now an error. TC
@@ -852,14 +866,15 @@ its last step; the sources stayed. Now:
   lost.
 - **Folders, and files on a drive without hard links** (or a file that may
   not be linked), are looked up and then renamed plainly. So are files where
-  the driver gives every *name* its own inode number, as sshfs does: there
-  Duet could not tell a second link from another file. It finds that out with
-  two empty scratch files and takes its link back. A folder still cannot
+  the driver's inode numbers do not say which file is which (sshfs gives
+  every *name* its own, others one for all): there Duet could not tell a second
+  link from another file. It finds that out beforehand with three empty scratch
+  files, once per mount. A folder still cannot
   replace anything but an empty folder. For a **file** there is a gap between
   the look and the rename, one system call to the next (tens of microseconds
   on a local driver, about one round trip on a network one): a file that
   another program creates there under the same name in that gap is replaced.
-  The same gap is there before a link is taken back. No safer way exists on
+  No safer way exists on
   such a drive, so Duet does not refuse.
 - **Overwriting** goes the way it always did without `RENAME_EXCHANGE`: one
   atomic rename over the old file, one at a time per folder.
@@ -867,6 +882,12 @@ its last step; the sources stayed. Now:
   changed: the kernel checks that before the driver refuses the flag. After
   another error (I/O, a drive pulled out) the step fails and says which two
   names the file has now. Nothing is lost.
+- **A file without a number** (0) on a drive that numbers others is renamed
+  plainly as well. Two files without one are never taken for the same.
+- **If a driver's numbers stop telling files apart** after Duet looked at the
+  scratch files, or a file has no number any more, the first file moved there
+  keeps both names, and the step fails saying so. Delete the old name by hand.
+  The files after it are renamed plainly.
 - **Killed right after the link**, a file being moved has both names, whole
   under each. Two hard links that were there before the job look exactly the
   same, so neither a resumed job nor "discard" removes one: the resumed job
@@ -881,13 +902,41 @@ its last step; the sources stayed. Now:
   `ignore_case`): the driver treats both spellings as one file and may do
   nothing. The job then reports the item as skipped and asks to rename it to a
   different name first.
+- **A driver that gives every file the same inode number** (none is known; a
+  small one was made to test it): a job refuses to overwrite there after its
+  first file, saying that it "was already written by this job", because it
+  knows its own files by number. Nothing is lost. The number 0 counts as none.
+- **A power cut, or a drive pulled out without unmounting it, soon after a
+  move within the drive** can cost the moved files on ntfs-3g: it keeps no
+  journal, and the removal of the old name can reach the disk before the new
+  one. Any program's rename has that weakness there (`mv` as well), and the job
+  reports a move done before it is on the disk. A flush between the two would
+  prevent it, at some 25 ms a file on an SSD (2000 files: 49 s instead of
+  0.3 s), so Duet does without. Unmount the drive before you unplug it. A move
+  from another drive is flushed before anything is removed.
+- **DATA LOSS, not fixed yet: a file moved onto itself through a second mount
+  of the same storage is deleted** (safety audit, 2026-12-25; older than the
+  renames above). Example: one server folder mounted twice with sshfs, a file
+  moved from one mount to the same folder in the other, and "Overwrite"
+  chosen. The two mounts have different device numbers, so Duet takes the
+  file for another one, replaces it with its own copy and removes the
+  "source", which is that copy. The same happens on overlayfs from the upper
+  layer into the merged folder. Copies, "Overwrite if older" and "Rename
+  automatically" lose nothing. Until it is fixed: do not move between two
+  mounts of the same storage.
+- **Search on a drive whose driver follows links itself** can go round in a
+  tree with two links that point upwards, practically without end. Cancel
+  works. No such driver is known.
 - **Before Linux 6.8** Duet does not remember what it found out about a
-  drive's links (there is no mount number that is never reused). On sshfs that
-  means a link, two scratch files and their removal for every moved file.
+  drive's links (there is no mount number that is never reused), and makes the
+  scratch files for every file moved within such a drive: about 0.2 ms on
+  ntfs-3g, several round trips on sshfs.
 
 Tested on a real NTFS image with ntfs-3g (`data_safety::privileged`) and with
 the refusals simulated, once with links, once without, and once with an inode
-number per name; and on a small libfuse driver of that last kind. sshfs itself,
+number per name, one for all files, or a new one at every look; and on a small
+libfuse driver of each of these kinds (`scripts/data-safety-fuse.sh`; not run
+in CI). sshfs itself,
 NFS and SMB have not been tried.
 
 ## FR-CFG-07 / T-5.3.1, T-5.3.2: the trash of a drive
@@ -928,8 +977,8 @@ yours.
 
 **A move into the trash that fails** (a file you may not move, a name taken
 meanwhile) removes the `.trashinfo` written for it. One can stay behind if the
-drive goes away at that moment, or if Duet is killed and the job then
-discarded; it describes a file that is not in the trash, and is harmless.
+drive goes away at that moment, if Duet is killed and the job then discarded
+or resumed, or if another job wrote it; it describes a file that is not in the trash, and is harmless.
 
 ## FR-OPS-07 / T-10.2.1: scratch files survive when their own cleanup fails
 
@@ -1007,10 +1056,56 @@ interrupted job had begun or finished
 - **A hard link or symlink can still replace a file**, when the job
   overwrites and somebody puts the file there between the resume's check
   and the moment the link is made. Copies and renames cannot.
-- **What changes after the comparison is not noticed**: a source edited,
-  or a copy deleted, between the resume and the removal of that source --
-  or before a *second* resume, whose removals no longer say which copy they
-  stood on.
+- **A copy deleted or damaged between its comparison and the removal of its
+  source is not noticed.** (A source edited then is, and stays.)
+- **A move first resumed by a version before 2026-12-25 and killed again**
+  does not say any more where its files were copied to. They are not removed;
+  the report says so, and they are moved again.
+
+## FR-OPS-01/05: files saved while they are copied or moved
+
+**Found during:** the review of the renames without flags, 2026-12-25. A
+move to another drive removes a source only if it still looks as it did when
+it was copied, or still has the copy's content.
+
+- **A file saved after its copy stays** and is listed as skipped; the
+  destination has the older content. The user moves it again.
+- **A hard link that is another file by then is copied itself**, so the names
+  are no longer links of each other at the destination.
+- **A moment remains.** A save between the last look and the removal right
+  after it is lost: no call does both.
+- **Changes that do not show are not noticed.** On ext2/3/4, btrfs, XFS, F2FS
+  and tmpfs a look compares size, modification time, change time and file
+  number, and a save escapes it only within the same clock tick (some
+  milliseconds) as the look. On all others -- FAT, exFAT, NTFS, ZFS, overlayfs,
+  NFS, SMB, squashfs, ISO 9660, every FUSE driver -- numbers and change times
+  are not relied on: a save that keeps the size and puts the time back is not
+  noticed. A file changed less than 2 s before its copy (FAT counts in steps
+  of 2 s) is compared by content there. So is every file where there are no
+  modification times at all; there a save of the same size while its file is
+  being compared is not noticed.
+- **Two saves within 2 s on a FAT drive**: a file saved, moved at once and
+  saved again with the same length while Duet compares it has the same time
+  both times, and the second save is lost (safety audit, 1 of 12 with a
+  150 MB file). exFAT and ext4 were not affected.
+- **A program that keeps a file mapped into memory** (databases, some editors
+  and virtual machines) can go on writing to it without the time changing,
+  until the system has written the pages out, which can take half a minute.
+  Such a write after the copy is not noticed. Close the program first.
+  A program that holds a file open goes on writing into the removed one, as
+  with `mv`: torrent downloads and databases in use should not be moved. To
+  come: a write lease on the source, which the kernel refuses while a file
+  is open for writing or mapped.
+- **Another hard link of the same file**: once the job has removed one name,
+  the change time says nothing about the others, only size, time and number.
+- **Hard links are read again on those other drives**: each is compared with the copy
+  before it is linked, which costs as much as copying it.
+- **The first resume of a move compares before the job starts**: every copied
+  file whose source is still there, without showing progress and without
+  Cancel. A move of 50 GB reads up to 100 GB then. A later resume compares
+  while the job runs.
+- **A plain copy does not say that a file changed after it was copied**, as
+  before.
 
 ## FR-OPS-07: what the device guard does not catch
 
@@ -2119,6 +2214,14 @@ second half; writing 7z is B13.
   there the two differ. Measured in name order on one block: 200 files of
   8 types unpack it 4.5 times, 800 files of 20 types 26.7 times. Copying
   out of archives (T-6.1.10, Phase 6 plan B10) has to sort by it.
+- **A hostile archive can waste time and memory** (safety audit,
+  2026-12-25; nothing is lost and nothing wrong is shown). A small archive
+  whose header passes through dozens of filters kept one processor core busy
+  for 39 s, and leaving the archive does not stop that. With a password
+  entered, many encryption layers cost about half a second each. The memory
+  limits count per open archive: four hostile ones together took 4 GB. To
+  come: a cap on filters per block, cancel while a header is read, and one
+  limit for the whole program.
 - **How soon a wrong password shows.** 7z has no quick check. A new
   password is tried on the file that takes the least unpacking, up to
   16 MiB, before the first file is read. If there is none, the verdict

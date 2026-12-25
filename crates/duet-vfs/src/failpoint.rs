@@ -55,10 +55,10 @@ pub struct Refused {
     /// `linkat` made in place of a flagged rename (`ENOSYS`): below
     /// [`NO_FLAGS_NO_LINKS`].
     pub links: bool,
-    /// Nothing, but every name has an inode number of its own as far as
-    /// such a rename can tell, as libfuse does it unless the driver opts
-    /// out (sshfs): below [`NO_FLAGS_OWN_NUMBERS`].
-    pub numbers: bool,
+    /// Nothing, but inode numbers look like this to such a rename: below
+    /// [`NO_FLAGS_OWN_NUMBERS`], [`NO_FLAGS_ONE_NUMBER`] or
+    /// [`NO_FLAGS_CHANGING_NUMBERS`].
+    pub numbers: Numbers,
 }
 
 /// See [`Refused::flags`].
@@ -69,9 +69,32 @@ pub const NO_RENAME_FLAGS: &str = "duet-no-rename-flags";
 #[cfg(any(test, feature = "failpoints"))]
 pub const NO_FLAGS_NO_LINKS: &str = "duet-no-flags-no-links";
 
+/// The inode numbers a driver gives.
+#[cfg(any(test, feature = "failpoints"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Numbers {
+    #[default]
+    PerFile,
+    /// Every name its own, as libfuse does it unless the driver opts out
+    /// (sshfs).
+    PerName,
+    /// All files the same.
+    One,
+    /// Another at every look.
+    Changing,
+}
+
 /// See [`Refused::numbers`].
 #[cfg(any(test, feature = "failpoints"))]
 pub const NO_FLAGS_OWN_NUMBERS: &str = "duet-no-flags-own-numbers";
+
+/// See [`Refused::numbers`].
+#[cfg(any(test, feature = "failpoints"))]
+pub const NO_FLAGS_ONE_NUMBER: &str = "duet-no-flags-one-number";
+
+/// See [`Refused::numbers`].
+#[cfg(any(test, feature = "failpoints"))]
+pub const NO_FLAGS_CHANGING_NUMBERS: &str = "duet-no-flags-changing-numbers";
 
 /// What is refused at `p`: decided by its folders' names, so tests that
 /// share a process do not meet.
@@ -83,9 +106,17 @@ pub fn refused_calls(p: &duet_types::VPath) -> Refused {
             .is_some_and(|p| p.iter().any(|name| name == folder))
     };
     let links = below(NO_FLAGS_NO_LINKS);
-    let numbers = below(NO_FLAGS_OWN_NUMBERS);
+    let numbers = if below(NO_FLAGS_OWN_NUMBERS) {
+        Numbers::PerName
+    } else if below(NO_FLAGS_ONE_NUMBER) {
+        Numbers::One
+    } else if below(NO_FLAGS_CHANGING_NUMBERS) {
+        Numbers::Changing
+    } else {
+        Numbers::PerFile
+    };
     Refused {
-        flags: links || numbers || below(NO_RENAME_FLAGS),
+        flags: links || numbers != Numbers::PerFile || below(NO_RENAME_FLAGS),
         links,
         numbers,
     }
