@@ -140,8 +140,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use duet_ops::{
-    AnchorRole, ConflictResolver, Discarded, Interrupted, JobId, JobKind, NotTaken, Plan,
-    QueueManager, RecoveryReport, ResumeError, Step,
+    AnchorRole, ConflictResolver, Discarded, DriveCheck, Interrupted, JobId, JobKind, NotTaken,
+    Plan, QueueManager, RecoveryReport, ResumeError, Step,
 };
 use duet_types::VPath;
 use duet_vfs::{FileSystem, LocalFs};
@@ -360,7 +360,7 @@ impl RecoveryDialogState {
             let resume = match interrupted.prepare_resume(&*fs).await {
                 Ok(resume) => resume,
                 Err(e) => {
-                    let refused = not_resumed(interrupted.report(), &e);
+                    let refused = not_resumed(interrupted.report(), &e, DriveCheck::of);
                     // Given back first: "Discard" can be what comes next.
                     drop(interrupted);
                     let _ = tx.send(Err(refused));
@@ -445,7 +445,7 @@ impl RecoveryDialogState {
             };
             let resolved = interrupted
                 .resolve("discarded at startup recovery")
-                .map(|()| left_behind(&discarded))
+                .map(|()| left_behind(&discarded, DriveCheck::of))
                 .map_err(|e| not_resolved(&e));
             let _ = tx.send(resolved);
         });
@@ -770,8 +770,13 @@ fn render_inspect_detail(report: &RecoveryReport, tokens: &TokenPalette) -> impl
 }
 
 /// What the user is told about files a discard did not remove, and how
-/// loudly: that something may be left on a drive stays until it is read.
-fn left_behind(discarded: &Discarded) -> Option<(NoticeLevel, String)> {
+/// loudly: that something may be left on a drive stays until it is read. Not to
+/// delete it: on a drive that was cut off, that can destroy a finished file
+/// ([`DriveCheck`]; `check` finds that of a path).
+fn left_behind(
+    discarded: &Discarded,
+    check: impl Fn(&VPath) -> DriveCheck,
+) -> Option<(NoticeLevel, String)> {
     // One by its path; of several the first, and every folder they are in.
     let named = |files: &[VPath]| {
         let first = path_str(files.first()?);
@@ -785,18 +790,22 @@ fn left_behind(discarded: &Discarded) -> Option<(NoticeLevel, String)> {
         let folders = Vec::from_iter(folders).join(", ");
         Some(format!("{first} and {} more in {folders}", files.len() - 1))
     };
+    let first = discarded.left.first();
+    let how = first.map_or(DriveCheck::UNKNOWN, &check).short();
     let left = named(&discarded.left).map(|files| {
         if discarded.left.len() == 1 {
             format!(
                 "The interrupted job left {files}. It can be what another program saved while a \
-                 file was being renamed, so it wasn't removed. Look at it, then rename or \
-                 delete it."
+                 file was being renamed, so it wasn't removed. If its drive was unplugged or \
+                 lost power, check that for errors first: {how}. Then look at the file, and \
+                 rename or delete it."
             )
         } else {
             format!(
                 "The interrupted job left {files}. They can be what another program saved while \
-                 files were being renamed, so they weren't removed. Look at them, then rename \
-                 or delete them."
+                 files were being renamed, so they weren't removed. If their drive was unplugged \
+                 or lost power, check that for errors first: {how}. Then look at the files, and \
+                 rename or delete them."
             )
         }
     });
@@ -804,14 +813,12 @@ fn left_behind(discarded: &Discarded) -> Option<(NoticeLevel, String)> {
         if discarded.partials.len() == 1 {
             format!(
                 "An unfinished file may be left: {files}. Duet didn't remove it because its \
-                 folder is missing or can't be recognised. If you find the file on the same \
-                 drive, you can delete it."
+                 folder is missing or can't be recognised."
             )
         } else {
             format!(
                 "Unfinished files may be left: {files}. Duet didn't remove them because their \
-                 folder is missing or can't be recognised. If you find them on the \
-                 same drive, you can delete them."
+                 folder is missing or can't be recognised."
             )
         }
     });
@@ -823,14 +830,23 @@ fn left_behind(discarded: &Discarded) -> Option<(NoticeLevel, String)> {
              may be left there."
         )
     });
-    let not_cleared = partials.is_some() || unseen.is_some();
+    let first = discarded.partials.first().or(discarded.unseen.first());
+    let before = first.map(|at| {
+        format!(
+            "Don't delete such a file or copy anything to its drive until you have checked the \
+             drive for errors: if it was unplugged or lost power, that can destroy other files. \
+             To check it, {}. Keep your originals until then.",
+            check(at).short()
+        )
+    });
+    let not_cleared = before.is_some();
     let level = if not_cleared {
         NoticeLevel::Error
     } else {
-        NoticeLevel::Warning
+        NoticeLevel::WarningThatStays
     };
     let done = not_cleared.then(|| "Job discarded.".to_string());
-    let told: Vec<String> = [done, partials, unseen, left]
+    let told: Vec<String> = [done, partials, unseen, before, left]
         .into_iter()
         .flatten()
         .collect();
@@ -905,41 +921,61 @@ fn overwrote(plan: &Plan) -> bool {
 fn how_to_finish(report: &RecoveryReport) -> &'static str {
     match (report.kind, overwrote(&report.plan)) {
         (JobKind::Copy, true) => {
-            "Your originals are untouched. To finish: press D to discard this job, plug the \
+            "Your originals are untouched. To finish, after the check: press D to discard this job, plug the \
              drive in if it isn't, then press F5 again and choose “Overwrite”."
         }
         (JobKind::Copy, false) => {
-            "Your originals are untouched. To finish: press D to discard this job, plug the \
+            "Your originals are untouched. To finish, after the check: press D to discard this job, plug the \
              drive in if it isn't, then press F5 again. Files that were already there before \
              would be replaced by “Overwrite”: skip those, and overwrite only what this job left \
              unfinished."
         }
         (JobKind::Move, true) => {
-            "Files not yet moved are still in the source folder. To finish: press D to discard \
+            "Files not yet moved are still in the source folder. To finish, after the check: press D to discard \
              this job, plug the drive in if it isn't, then select what is still to be moved, \
              press F6 and choose “Overwrite”."
         }
         (JobKind::Move, false) => {
-            "Files not yet moved are still in the source folder. To finish: press D to discard \
+            "Files not yet moved are still in the source folder. To finish, after the check: press D to discard \
              this job, plug the drive in if it isn't, then select what is still to be moved and \
              press F6. Files that were already there before would be replaced by “Overwrite”: \
              skip those, and overwrite only what this job left unfinished."
         }
-        _ => "Press D to discard this job, check the folder, then start the operation again.",
+        _ => {
+            "After the check, press D to discard this job, look at the folder, then start the \
+             operation again."
+        }
     }
 }
 
 /// What the user is told when a resume of the job of `job` was refused and
-/// nothing was run.
-fn not_resumed(job: &RecoveryReport, error: &ResumeError) -> String {
+/// nothing was run. `check`: how to check the drive a path is on. Each of these
+/// can come after a cut, and what they say to do next writes to the drive.
+fn not_resumed(
+    job: &RecoveryReport,
+    error: &ResumeError,
+    check: impl Fn(&VPath) -> DriveCheck,
+) -> String {
+    let how = |at: Option<&VPath>| at.map_or(DriveCheck::UNKNOWN, &check).whole();
+    let check_of = |at| {
+        format!(
+            "If the drive was unplugged or lost power, check it for errors before that: {}.",
+            how(at)
+        )
+    };
     match error {
         ResumeError::NeverAgain { role, error } => {
             let at = error.path().map(path_str).unwrap_or_default();
             format!(
                 "Can't resume: {} ({at}) was on a FAT or exFAT drive, and Duet can't recognise \
                  such a drive again once it has been unmounted or unplugged, or the computer \
-                 restarted. Nothing was changed. {}",
+                 restarted. Nothing was changed.\n\nCheck the drive first, \
+                 before you copy anything to it or delete anything from it: if it was unplugged or \
+                 lost power during the job, that can destroy other files there, even ones that \
+                 look fine. To check it, {}. Keep your originals until you have looked at the \
+                 copies this job made.\n\n{}",
                 folder_in(*role).to_lowercase(),
+                how(error.path()),
                 how_to_finish(job),
             )
         }
@@ -947,17 +983,20 @@ fn not_resumed(job: &RecoveryReport, error: &ResumeError) -> String {
             let folder = folder_in(*role);
             format!(
                 "{folder} isn't there or isn't the same one ({error}). Is the drive connected? \
-                 Nothing was changed; you can resume later."
+                 Nothing was changed; you can resume later. {}",
+                check_of(error.path())
             )
         }
         ResumeError::Partial(error) => format!(
             "The job wasn't resumed: a partial file it left couldn't be removed ({error}). You \
-             can try again later."
+             can try again later. {}",
+            check_of(error.path())
         ),
         ResumeError::Unseen { folder, error } => format!(
             "The job wasn't resumed: Duet couldn't look into {} for files that an unfinished \
-             rename may have left there ({error}). You can try again later.",
-            path_str(folder)
+             rename may have left there ({error}). You can try again later. {}",
+            path_str(folder),
+            check_of(Some(folder))
         ),
     }
 }
@@ -978,6 +1017,10 @@ mod tests {
 
     fn vpath(p: &str) -> VPath {
         VPath::new(MountId::local(), UnixPathBuf::new(p).unwrap())
+    }
+
+    fn away(_: &VPath) -> DriveCheck {
+        DriveCheck::UNKNOWN
     }
 
     /// What another Duet has done leaves the list; what it is busy with stays.
@@ -1017,11 +1060,14 @@ mod tests {
                 role,
                 error: Box::new(error),
             };
-            let text = not_resumed(&report(JobKind::Copy, vec![], vec![]), &error);
+            let text = not_resumed(&report(JobKind::Copy, vec![], vec![]), &error, away);
             assert!(text.starts_with(folder), "{text}");
             assert!(text.contains("/mnt/stick"), "{text}");
             assert!(
-                text.ends_with("Nothing was changed; you can resume later."),
+                text.contains(
+                    "Nothing was changed; you can resume later. If the drive was unplugged or \
+                     lost power, check it for errors before that: unmount the drive, then run"
+                ),
                 "{text}"
             );
         }
@@ -1038,15 +1084,21 @@ mod tests {
             let error = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, "refused: why")
                 .with_path(vpath("/mnt/stick/dst"));
             let error = Box::new(error);
-            not_resumed(&job(kind), &ResumeError::NeverAgain { role, error })
+            not_resumed(&job(kind), &ResumeError::NeverAgain { role, error }, away)
         };
         let copy = told(AnchorRole::Destination, JobKind::Copy);
         assert_eq!(
             copy,
             "Can't resume: the destination folder (/mnt/stick/dst) was on a FAT or exFAT drive, \
              and Duet can't recognise such a drive again once it has been unmounted or \
-             unplugged, or the computer restarted. Nothing was changed. Your originals are \
-             untouched. To finish: press D to discard this job, plug the drive in if it isn't, \
+             unplugged, or the computer restarted. Nothing was changed.\n\nCheck the drive \
+             first, before you copy anything to it or delete anything from it: if it was \
+             unplugged or lost power during the job, that can destroy other files there, even \
+             ones that look fine. To check it, unmount the drive, then run “sudo fsck.vfat -a -w \
+             /dev/…” for FAT, “sudo fsck.exfat -y /dev/…” for exFAT, or chkdsk in Windows for \
+             NTFS (“lsblk -f” shows the kind and the device). Keep your originals until you have \
+             looked at the copies this job made.\n\nYour originals are untouched. To finish, \
+             after the check: press D to discard this job, plug the drive in if it isn't, \
              then press F5 again and choose “Overwrite”."
         );
         let moved = told(AnchorRole::Source, JobKind::Move);
@@ -1060,6 +1112,9 @@ mod tests {
         let delete = told(AnchorRole::Source, JobKind::Delete { permanent: true });
         assert!(!delete.contains("F5") && !delete.contains("F6"), "{delete}");
         for text in [copy, moved, delete] {
+            // Before anything it says to do.
+            let check = text.find("Check the drive first").unwrap();
+            assert!(check < text.find("ress D").unwrap(), "{text}");
             assert!(
                 text.contains("press D") || text.contains("Press D"),
                 "{text}"
@@ -1107,14 +1162,17 @@ mod tests {
             partials: vec![partial()],
             ..Discarded::default()
         };
-        let one = left_behind(&discarded).unwrap();
+        let one = left_behind(&discarded, away).unwrap();
         assert_eq!(
             one,
             (
                 NoticeLevel::Error,
                 "Job discarded. An unfinished file may be left: /mnt/stick/.duet-partial-1-a. \
-                 Duet didn't remove it because its folder is missing or can't be recognised. If \
-                 you find the file on the same drive, you can delete it."
+                 Duet didn't remove it because its folder is missing or can't be recognised. \
+                 Don't delete such a file or copy anything to its drive until you have checked \
+                 the drive for errors: if it was unplugged or lost power, that can destroy other \
+                 files. To check it, unmount the drive and run fsck, or chkdsk in Windows. Keep \
+                 your originals until then."
                     .to_string()
             )
         );
@@ -1122,36 +1180,38 @@ mod tests {
         discarded
             .partials
             .push(vpath("/mnt/other/.duet-partial-1-b"));
-        let (level, text) = left_behind(&discarded).unwrap();
+        let (level, text) = left_behind(&discarded, away).unwrap();
         assert_eq!(level, NoticeLevel::Error);
         assert!(
             text.contains("-1-a and 1 more in /mnt/other, /mnt/stick."),
             "{text}"
         );
         assert_eq!(text.matches("discarded").count(), 1, "{text}");
+        assert_eq!(text.matches("Don't delete such").count(), 1, "{text}");
         assert!(
             text.contains("Duet couldn't look into /mnt/stick, /mnt/other."),
             "{text}"
         );
         discarded.partials.clear();
-        let (level, text) = left_behind(&discarded).unwrap();
+        let (level, text) = left_behind(&discarded, away).unwrap();
         assert_eq!(level, NoticeLevel::Error);
         assert!(text.starts_with("Job discarded. Duet couldn't"), "{text}");
+        assert!(text.contains("Don't delete such"), "{text}");
         discarded.unseen.clear();
         discarded.left = vec![vpath("/a/x"), vpath("/a/y")];
-        let (level, text) = left_behind(&discarded).unwrap();
-        assert_eq!(level, NoticeLevel::Warning);
+        let (level, text) = left_behind(&discarded, away).unwrap();
+        assert_eq!(level, NoticeLevel::WarningThatStays);
         assert!(
-            text.ends_with("Look at them, then rename or delete them."),
+            text.ends_with("chkdsk in Windows. Then look at the files, and rename or delete them."),
             "{text}"
         );
         discarded.left.pop();
-        let (_, text) = left_behind(&discarded).unwrap();
+        let (_, text) = left_behind(&discarded, away).unwrap();
         assert!(
-            text.ends_with("Look at it, then rename or delete it."),
+            text.ends_with("chkdsk in Windows. Then look at the file, and rename or delete it."),
             "{text}"
         );
-        assert!(left_behind(&Discarded::default()).is_none());
+        assert!(left_behind(&Discarded::default(), away).is_none());
     }
 
     fn create_dir(path: &str) -> Step {

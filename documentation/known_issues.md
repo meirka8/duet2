@@ -120,9 +120,9 @@ drive that is not certain to have a journal, because Duet cannot tell:
   copies and keeps all sources, and so does every one of a job started by an
   earlier version, or before Linux 6.8. After a cut the drive's list of used
   blocks can be out of date, and new files are then written over finished
-  ones. Check the drive (`fsck`, `chkdsk`), then start the move again: a new
-  move is not held up. (It does not know of the cut, so without the check it
-  can meet the same damage.)
+  ones. Check the drive, then start the move again: a new move is not held up
+  and does not know of the cut. See "a drive that was cut off has to be
+  checked before it is used again".
 
 An `ext4` whose journal is on another drive, and any drive in a sandbox that
 hides `/proc/fs/jbd2`, count as without one. On a drive with a journal only
@@ -141,7 +141,8 @@ And when a FAT or exFAT drive is pulled out during a copy or move, a file
 that had just got its final name can be unreadable when the drive comes
 back. The job reports that file as failed and its source is still there.
 Duet removes such a file when the drive still answers; on one that is gone
-it cannot, and the report says a damaged file may be left.
+it cannot, and the report says a damaged file may be left. Check the drive
+before you delete that file.
 
 A *rename* on a FAT drive, or a move within one, is not flushed at all:
 pulled out within about half a minute, the file can have its old name, or
@@ -171,6 +172,50 @@ others.
 job where `FileSystem::entry_is_only_a_name` is false. For FUSE and network
 drives: say in the report when a drive could not be asked.
 
+## FR-OPS-07: a drive that was cut off has to be checked before it is used again
+
+**Found during:** the power-cut test for "keep the old file", 2026-12-26 (Linux
+6.18, FAT32, exFAT and `ntfs3` in a virtual machine, cut after every write).
+
+**Behavior:** FAT, exFAT, NTFS and other drives without a journal can be left
+inconsistent when they lose power or are pulled out while Duet (or any program)
+writes to them:
+
+- on FAT32 a finished copy and the unfinished file it was made from
+  (`.duet-partial-…`) can be two names for the same data. Deleting the unfinished
+  one frees the data of the finished one, and the next file is written over it;
+- on FAT32 and exFAT data in use can count as free. A new copy or move is then
+  partly written over other files, or is damaged when one of those is deleted.
+
+Files were lost for good when a move was cut off, the job discarded, the move
+started again and the unfinished files deleted: the second move had reported
+success and removed its sources. On exFAT, and on a nearly full FAT32 drive, the
+second move alone was enough in some runs. None was lost when the drive was
+checked first.
+
+**What to do,** before anything is copied to such a drive or deleted from it: keep
+the originals, unmount the drive, and check it (`lsblk -f` shows its kind and its
+device).
+
+| Drive | Check |
+|---|---|
+| FAT, FAT32 | `sudo fsck.vfat -a -w /dev/…` |
+| exFAT | `sudo fsck.exfat -y /dev/…` |
+| NTFS | in Windows: `chkdsk X: /f` |
+
+Then compare the files the job had copied or replaced with their originals. After
+the check unfinished files can be deleted.
+
+Duet's texts say so since 2026-12-26; before, the notice after a discard advised
+deleting the unfinished files. **But Duet does not hold up a new job** on such a
+drive, and on NTFS and `ext2` a resume still copies to the drive and removes the
+unfinished files by itself, without a check (it keeps the sources of a move). A
+network drive has to be checked on the computer it is connected to.
+
+**To close this out:** remember the cut, also after a discard, and ask before the
+next job writes to that drive; touch nothing there in a resume or discard before
+it was checked.
+
 ## T-5.1.10: a drive that says it is full, but isn't, can still be waited for
 
 **Found during:** the safety audit, 2026-12-24 (a move to `ntfs3` still
@@ -180,7 +225,7 @@ ext4 without a journal, after failed writes).
 **Behavior:** a drive in trouble can answer a write with "no space left"
 (`ENOSPC`) while it has plenty. If Duet knows of a failed write there, and the
 drive shows enough free bytes, the step fails and the report says to unmount
-the drive and mount it again. The job still pauses as for a full drive if
+the drive, check it and mount it again. The job still pauses as for a full drive if
 
 - Duet doesn't know of a failure: the "no space" is the first sign, or the
   drive keeps a journal, which Duet does not list as failed. The notice says
@@ -1006,7 +1051,8 @@ keeps its source. What is left:
     what it left unfinished is to be overwritten; "Overwrite" for all would
     replace files it had left alone. An interrupted
     job can be discarded; a partial file it left is then
-    not removed, but named. This goes for jobs in the drive's top folder too.
+    not removed, but named. Check the drive before you delete that file or copy
+    anew. This goes for jobs in the drive's top folder too.
     Duet does not look at a drive's own id (volume ID) yet, which could tell.
   - A job in the journal of an older Duet has no mount recorded and is
     refused on such a drive, for good. (The same is said of one that was on
@@ -1410,7 +1456,9 @@ file is still there after that the job's report names it. But when the
 device is gone, not merely slow, nobody can say whether it is there, and it
 stays on that device. So does one that an earlier attempt of a step left, if
 the step then succeeds and it still cannot be removed. It is marked (`.duet-partial-*`), never under a real
-name, and holds a copy of its source or the beginning of one; nothing is lost. But the
+name, and holds a copy of its source or the beginning of one; nothing is lost.
+(If the device was cut off, check it before you delete such a file: see "a drive
+that was cut off has to be checked before it is used again".) But the
 job has finished (with an error), so its journal no longer lists the
 file as an orphan and no later recovery pass offers to discard it.
 
@@ -1489,8 +1537,8 @@ interrupted job had begun or finished
 - **A damaged copy is reported, not repaired.** A FAT memory stick pulled
   out during a move can leave an empty or damaged file under a final name.
   It cannot be told from a file the user put there, so both it and the
-  source are kept; the user deletes the damaged one and moves the file
-  again.
+  source are kept. Check the drive for errors first, then delete the damaged
+  one and move the file again.
 - **After a reboot some jobs cannot be resumed.** If the drive got another
   device number, its folder is recognised by inode number and time of
   birth. A journal from before 2026-12-24 and a filesystem that keeps no

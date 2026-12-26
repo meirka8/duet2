@@ -135,3 +135,67 @@ fn no_text_names_our_papers() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+/// Texts that say to delete a file without a word about a check, and may: their
+/// drive has a journal, or answered just before and two names of one file, or two
+/// files of the job, were seen there. None is about what a cut can leave.
+const NOT_AFTER_A_CUT: [&str; 6] = [
+    "Delete that copy and",
+    "carry this one over again, or delete one",
+    "a second hard link; delete one of the two",
+    "look before you delete either name",
+    "another program saved it again; compare",
+    // Another deletion, by Duet.
+    "not deleted (delete it again to be asked",
+];
+
+/// Whether `text` advises to delete a file.
+fn advises_to_delete(text: &str) -> bool {
+    let text = text.to_lowercase();
+    let advice = [
+        "delete it",
+        "delete them",
+        "delete one",
+        "delete the one",
+        "delete either",
+        "delete that",
+        "can be deleted",
+    ];
+    advice.iter().any(|advice| text.contains(advice))
+}
+
+/// On a drive that lost its power or was pulled out, deleting what a job left
+/// can destroy a finished file, and so can a new copy
+/// (`duet_ops::DriveCheck`): what a job or its recovery says has to name the
+/// check too.
+#[test]
+fn no_text_of_a_job_says_to_delete_leftovers_without_a_check() {
+    for bad in [
+        "you can delete them.",
+        "look at it, then rename or delete it",
+    ] {
+        assert!(advises_to_delete(bad), "{bad}");
+    }
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files = vec![crates.join("duet-ui/src/recovery_dialog.rs")];
+    rust_files(&crates.join("duet-ops/src"), &mut files);
+    let (mut bad, mut excepted) = (Vec::new(), 0);
+    for file in files {
+        let source = std::fs::read_to_string(&file).unwrap();
+        for (line, text) in literals(&source) {
+            // (As it is shown: without the breaks of its lines in the source.)
+            let lines = text.split("\\\n").map(str::trim_start);
+            let text = lines.collect::<String>();
+            if !advises_to_delete(&text) || text.to_lowercase().contains("check") {
+                continue;
+            }
+            if NOT_AFTER_A_CUT.iter().any(|known| text.contains(known)) {
+                excepted += 1;
+            } else {
+                bad.push(format!("{}:{line}: {text}", file.display()));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    assert_eq!(excepted, NOT_AFTER_A_CUT.len());
+}

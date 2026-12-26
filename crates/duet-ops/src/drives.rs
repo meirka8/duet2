@@ -53,9 +53,12 @@ use duet_vfs::{DeviceIdentity, FileIdentity, FileSystem, LocalFs};
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 
+pub use check::DriveCheck;
+
 use crate::anchor::AnchorRole;
 use crate::plan::Plan;
 
+mod check;
 mod learned;
 mod place;
 mod watched;
@@ -537,13 +540,17 @@ pub(crate) async fn why_kept(
         if failed.as_ref().is_some_and(|mount| mount.dev.is_none()) {
             return Some(format!(
                 "a write failed, and it could not be told on which drive, so it can have been the \
-                 one {at} is on. Restart the computer, then move again"
+                 one {at} is on. Before you copy or delete anything there, restart the computer and \
+                 check the drive for errors: {}. Then move again",
+                DriveCheck::of(at).whole()
             ));
         }
         if failed.is_some() {
             return Some(format!(
                 "a write to the drive {at} is on failed, and Duet can't tell whether more is \
-                 missing there. Unmount it and mount it again (unplug a USB drive), then move again"
+                 missing there. Before you copy or delete anything there, check it for errors: {}. \
+                 Then mount it again (unplug a USB drive first) and move again",
+                DriveCheck::of(at).whole()
             ));
         }
         if let Some(began_on) = began_on
@@ -552,7 +559,9 @@ pub(crate) async fn why_kept(
             return Some(format!(
                 "the drive {at} is on was mounted again since the operation began, or that cannot \
                  be told. It keeps no journal, so a copy finished before can be damaged without a \
-                 sign of it. Check the drive for errors, then move again"
+                 sign of it. Before you copy or delete anything there, check it for errors: {}. \
+                 Then move again",
+                DriveCheck::of(at).whole()
             ));
         }
     }

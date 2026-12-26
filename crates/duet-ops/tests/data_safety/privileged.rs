@@ -2816,7 +2816,10 @@ fn a_new_move_leaves_its_source(state: &Path, src: &Path, to: &Path) -> bool {
     let fs = std::sync::Arc::new(LocalFs);
     let report = run_job(fs, state, 990, JobKind::Move, plan.unwrap(), 2);
     assert!(src.join("f").exists(), "{report:?}");
-    let told = |skip: &duet_ops::SkipEntry| skip.reason.contains("Unmount it and mount it again");
+    let told = |skip: &duet_ops::SkipEntry| {
+        skip.reason
+            .contains("delete anything there, check it for errors")
+    };
     let copied = to.join(src.file_name().unwrap()).join("f").exists();
     assert!(!copied || report.skipped.iter().any(told), "{report:?}");
     copied

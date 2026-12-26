@@ -3309,10 +3309,17 @@ async fn run_step_with_retry(
                         // freed helps.
                         let mut free = String::new();
                         duet_types::write_byte_count(&mut free, room.bytes);
+                        // (That of the error, as above: it can be another one.)
+                        let at = e.path().cloned().or_else(|| step_primary_path(step));
+                        let check = at
+                            .as_ref()
+                            .map_or(drives::DriveCheck::UNKNOWN, drives::DriveCheck::of);
                         let mut message = format!(
                             "{e}. But the drive shows {free} free, and a write to it failed \
-                             before: it can no longer tell what is free. Unmount it and mount it \
-                             again (unplug a USB drive), then try again"
+                             before: it can no longer tell what is free. Before you copy or \
+                             delete anything there, check it for errors: {}. Then mount it again \
+                             (unplug a USB drive first) and try again",
+                            check.whole()
                         );
                         message.push_str(&say_staged().await);
                         StepOutcome::Failed(StepFailure {
@@ -3446,7 +3453,11 @@ async fn say_if_still_staged(ctx: &ExecutorContext, step: &Step, name: &str) -> 
     };
     match ctx.fs.remove(&path, RemoveKind::File).await {
         Err(e) if e.kind() != ErrorKind::NotFound && ctx.fs.stat(&path, false).await.is_ok() => {
-            format!(". An unfinished copy is still there and can be deleted: {path} ({e})")
+            format!(
+                ". An unfinished copy is still there: {path} ({e}). Check its drive for errors \
+                 before you delete it: {}",
+                drives::DriveCheck::of(&path).whole()
+            )
         }
         _ => String::new(),
     }
@@ -6120,7 +6131,7 @@ async fn withdraw(
     let unconfirmed = || {
         format!(
             "{at} was written but could not be confirmed to be on disk; a damaged file may be \
-             left under that name: {e}"
+             left under that name (check the drive for errors before you delete it): {e}"
         )
     };
     let Some(written) = written else {
@@ -6166,7 +6177,9 @@ async fn withdraw(
         Some(Err(why)) => format!(
             "{at} was written but could not be confirmed to be on disk: {e}. What was under that \
              name is now called {partial} ({why}). It is a copy that may be damaged, or a file \
-             another program put there: look at it, then rename or delete it."
+             another program put there. Check the drive for errors first: {}. Then look at the \
+             file, and rename or delete it.",
+            drives::DriveCheck::of(partial).whole()
         ),
         None => unconfirmed(),
     }

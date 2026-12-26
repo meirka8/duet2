@@ -802,7 +802,12 @@ there:
   6a assume a journalling filesystem: on `ext2` (the same `statfs` magic
   as ext3/4, so not told apart) a rename durable by `syncfs` is durable,
   but a power cut between two flushes can leave the filesystem needing
-  `fsck`, which no file manager can prevent.
+  `fsck`, which no file manager can prevent. The same on FAT, exFAT and NTFS:
+  there a published copy and its partial can share their data after a cut, and
+  blocks in use can count as free, so that removing the partial, or a new copy,
+  destroys a finished file. No text of the program advises either before the
+  drive was checked (`drives::DriveCheck`), and a job of today does not wait for
+  that (`documentation/known_issues.md`, "a drive that was cut off").
 
   Links, and folders no file was copied into, have no flush of their own
   in this. A copy or move that ran to its end flushes them before
