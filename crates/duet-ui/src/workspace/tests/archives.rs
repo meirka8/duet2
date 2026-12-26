@@ -204,7 +204,12 @@ impl Decoy {
                 todo.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
                 Vec::new()
             } else {
-                std::fs::read(&path).unwrap()
+                match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    // Renamed into place just now: a file Duet writes.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => panic!("{path:?}: {e}"),
+                }
             };
             out.insert(path, (meta.is_dir(), meta.permissions().mode(), bytes));
         }
@@ -1193,16 +1198,11 @@ fn f3_and_ctrl_q_show_files_inside_an_archive(cx: &mut TestAppContext) {
     });
 }
 
-/// No password can be typed yet: the viewer says so and asks nothing. And
+/// What no password helps with says why, and none is asked for. And
 /// an archive replaced under an open viewer is said in plain words.
 #[gpui::test]
 fn the_viewer_says_why_a_file_in_an_archive_cannot_be_read(cx: &mut TestAppContext) {
     with_workspace(cx, |workspace, vcx| {
-        let locked = [
-            include_bytes!("../../../../duet-archive/tests/fixtures/zip/aes.zip").to_vec(),
-            include_bytes!("../../../../duet-archive/tests/fixtures/zip/zipcrypto.zip").to_vec(),
-        ];
-        let [aes, zipcrypto] = locked;
         let plain = zip(&[("one.txt", b"first"), ("two.txt", b"second")]);
         // PKWARE strong encryption: bits 0 and 6 of the flags, in the local
         // header and in the directory.
@@ -1211,25 +1211,8 @@ fn the_viewer_says_why_a_file_in_an_archive_cannot_be_read(cx: &mut TestAppConte
         for flags in [6, entry + 8] {
             strong[flags] |= 0x41;
         }
-        let (_dir, dir) = folder(&[
-            ("aes.zip", aes),
-            ("zipcrypto.zip", zipcrypto),
-            ("plain.zip", plain),
-            ("strong.zip", strong),
-        ]);
+        let (_dir, dir) = folder(&[("plain.zip", plain), ("strong.zip", strong)]);
         let table = left_at(&workspace, vcx, &dir);
-        for archive in ["aes.zip", "zipcrypto.zip"] {
-            press_on(vcx, &table, archive, "enter");
-            wait_at(vcx, &table, &dir.join(archive));
-            press_on(vcx, &table, "hello.txt", "f3");
-            wait_until(vcx, |vcx| view_status(&workspace, vcx).is_some());
-            let status = view_status(&workspace, vcx).unwrap();
-            assert!(status.contains("password-protected"), "{status}");
-            assert!(viewed(&workspace, vcx).is_empty());
-            vcx.dispatch_action(crate::viewer::ViewerClose);
-            vcx.simulate_keystrokes("backspace");
-            wait_at(vcx, &table, &dir);
-        }
         // A password would not help with this one, and it is not said to.
         press_on(vcx, &table, "strong.zip", "enter");
         wait_at(vcx, &table, &dir.join("strong.zip"));
@@ -1238,6 +1221,7 @@ fn the_viewer_says_why_a_file_in_an_archive_cannot_be_read(cx: &mut TestAppConte
         let status = view_status(&workspace, vcx).unwrap();
         assert!(status.contains("strong encryption"), "{status}");
         assert!(!status.contains("password-protected"), "{status}");
+        assert!(workspace.read_with(vcx, |ws, _| ws.password_dialog.is_none()));
         vcx.dispatch_action(crate::viewer::ViewerClose);
         vcx.simulate_keystrokes("backspace");
         wait_at(vcx, &table, &dir);
@@ -2047,4 +2031,5 @@ fn an_archive_in_a_tar_gz_opens_through_the_cache_folder(cx: &mut TestAppContext
     });
 }
 
+mod password;
 mod search;

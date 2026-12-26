@@ -11,9 +11,16 @@
 //! ([`keys_go_to_the_layer`]). Of the workspace's own bindings two are for
 //! both contexts, Tab and Shift+Tab.
 //!
+//! Two more keys go nowhere: those that go on after a password dialog went by
+//! itself ([`Workspace::drop_stray_keys`]), and those that a job's question
+//! or the list of interrupted jobs came in between of (`takes_no_key` of
+//! either dialog).
+//!
 //! Every dialog is named once, in the list below: what asks whether one is
 //! open goes through it, and so does the drawing. A test compares it with
 //! [`Workspace`]'s fields and opens every one.
+
+use std::time::Duration;
 
 use gpui::{
     Context, FocusHandle, InteractiveElement, IntoElement, KeyContext, ParentElement as _,
@@ -66,6 +73,7 @@ layers! {
     CopyMove: Dialog = copy_move_dialog;
     Delete: Dialog = delete_dialog;
     Mkdir: Dialog = mkdir_dialog;
+    Password: Dialog = password_dialog;
     Mask: Dialog = mask_dialog;
     Rename: Dialog = rename_dialog;
     Link: Dialog = link_dialog;
@@ -89,6 +97,9 @@ pub(super) const OPEN: &str = "Workspace";
 pub(super) const COVERED: &str = "CoveredWorkspace";
 /// The context of a binding for both.
 pub(super) const ANY: &str = "Workspace || CoveredWorkspace";
+
+/// A pause this long, and the user is not typing on any more.
+const TYPED_ON: Duration = Duration::from_millis(700);
 
 /// More fields than any window has.
 const FIELDS: usize = 1000;
@@ -116,9 +127,6 @@ impl Layer {
 /// No key goes to what is behind an open layer: the focus is not in it (it
 /// went with something that closed, say, or a command took it), so the key is
 /// for nobody and the focus goes back.
-///
-/// Nor does one go anywhere that the list of interrupted jobs came in between
-/// of (`RecoveryDialogState::takes_no_key`).
 pub(super) fn keys_go_to_the_layer(window: &Window, cx: &mut Context<Workspace>) -> Subscription {
     let (workspace, ours) = (cx.weak_entity(), window.window_handle());
     cx.intercept_keystrokes(move |_, window, cx| {
@@ -128,18 +136,29 @@ pub(super) fn keys_go_to_the_layer(window: &Window, cx: &mut Context<Workspace>)
         let Some(workspace) = workspace.upgrade() else {
             return;
         };
+        if workspace.update(cx, Workspace::is_stray_key) {
+            cx.stop_propagation();
+            return;
+        }
         let workspace = workspace.read(cx);
         let Some(layer) = workspace.layer_in_use(window) else {
             return;
         };
-        let list = workspace.recovery_dialog.as_ref();
-        let too_early =
-            layer == Layer::Recovery && list.is_some_and(|l| l.read(cx).takes_no_key(cx));
-        if too_early && layer.has_the_keyboard(window) {
-            cx.stop_propagation();
-            return;
-        }
         if layer.has_the_keyboard(window) {
+            let too_early = match layer {
+                Layer::Conflict => {
+                    let question = workspace.conflict_dialog.as_ref();
+                    question.is_some_and(|q| q.read(cx).takes_no_key(cx))
+                }
+                Layer::Recovery => {
+                    let list = workspace.recovery_dialog.as_ref();
+                    list.is_some_and(|list| list.read(cx).takes_no_key(cx))
+                }
+                _ => false,
+            };
+            if too_early {
+                cx.stop_propagation();
+            }
             return;
         }
         if let Some(back) = workspace.focus_in(layer).cloned() {
@@ -192,6 +211,31 @@ impl Workspace {
     pub(super) fn is_covered_by_more_than(&self, layer: Layer) -> bool {
         let mut all = Layer::ALL.iter();
         all.any(|other| *other != layer && other.is_open(self))
+    }
+
+    /// A field the user typed something secret into is gone, and nobody told
+    /// him. What he types on goes nowhere, up to the first pause.
+    pub(super) fn drop_stray_keys(&mut self, cx: &mut Context<Self>) {
+        self.stray_keys_until = Some(cx.background_executor().now() + TYPED_ON);
+    }
+
+    fn is_stray_key(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = cx.background_executor().now();
+        let stray = self.stray_keys_until.is_some_and(|until| now < until);
+        self.stray_keys_until = stray.then(|| now + TYPED_ON);
+        stray
+    }
+
+    /// Whether what was typed last was for `layer`: the keyboard was in no
+    /// other one when the window was last drawn.
+    pub(super) fn has_drawn_the_keyboard_in(&self, layer: Layer) -> bool {
+        self.layer_focus.as_ref().is_none_or(|last| last.0 == layer)
+    }
+
+    /// Whether the keyboard is in another open layer than `layer`.
+    pub(super) fn another_has_the_keyboard(&self, layer: Layer, window: &Window) -> bool {
+        let mut others = Layer::ALL.iter().filter(|other| **other != layer);
+        others.any(|other| other.is_open(self) && other.has_the_keyboard(window))
     }
 
     /// The layer that has the keyboard, or else the one on top.

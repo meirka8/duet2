@@ -243,6 +243,19 @@ fn a_narrow_footer_still_counts_the_hidden_marks(cx: &mut TestAppContext) {
                 "{width}: {drawn}"
             );
         }
+        // Of a long text the latest letters, with the marks as they were.
+        vcx.simulate_resize(gpui::size(px(1024.), px(480.)));
+        for _ in 0..3 {
+            vcx.simulate_keystrokes("a b c d e f g h i j k l m n o p q r s t");
+        }
+        settle(vcx);
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        let drawn = DRAWN_FOOTER.with_borrow(|drawn| drawn[&table.entity_id()].to_string());
+        assert!(
+            drawn.starts_with("1 selected, 1 hidden \u{b7} filter: \u{2026}"),
+            "{drawn}"
+        );
+        assert!(drawn.ends_with("t (0 matches)"), "{drawn}");
         // Only when there are any.
         vcx.simulate_keystrokes("escape");
         vcx.dispatch_action(crate::file_table::DeselectAll);

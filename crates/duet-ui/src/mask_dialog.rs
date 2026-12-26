@@ -505,7 +505,11 @@ impl Render for MaskDialogState {
                             .text_color(tokens.color.cursor_fg)
                     })
                     .when(!current, |this| {
-                        this.hover(|style| style.bg(tokens.color.tab_active_bg))
+                        this.hover(|style| {
+                            style
+                                .bg(tokens.color.tab_active_bg)
+                                .text_color(tokens.color.panel_fg_active)
+                        })
                     })
                     .child(SharedString::from(mask.clone()))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -530,7 +534,11 @@ impl Render for MaskDialogState {
                     .px_1()
                     .rounded_sm()
                     .cursor_pointer()
-                    .hover(|style| style.bg(tokens.color.tab_active_bg))
+                    .hover(|style| {
+                        style
+                            .bg(tokens.color.tab_active_bg)
+                            .text_color(tokens.color.panel_fg_active)
+                    })
                     .when(self.include_dirs, |this| {
                         this.text_color(tokens.color.accent)
                     })

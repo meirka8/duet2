@@ -254,10 +254,14 @@ pub fn replaced() -> Vec<u8> {
     pattern(77, 1234)
 }
 
-/// `link` or `symlink` with "overwrite", where a file is in its place, below
+/// The same where that is a symlink: what it leads to.
+pub const REPLACED_TARGET: &str = "somewhere else";
+
+/// `link` or `symlink` with "overwrite", where a file, or a symlink
+/// (`over_symlink`), is in its place, below
 /// `into` (a folder of `dst`). Hard links are to a file in the same folder: it
 /// may be a drive of its own.
-pub fn replacing(world: &World, symbolic: bool, into: &str) -> Scenario {
+pub fn replacing(world: &World, symbolic: bool, over_symlink: bool, into: &str) -> Scenario {
     let mut scenario = match symbolic {
         true => symlink(world),
         false => link(world),
@@ -265,6 +269,10 @@ pub fn replacing(world: &World, symbolic: bool, into: &str) -> Scenario {
     let dest = world.root.join("dst").join(into).join("a.link");
     write_file(&dest, &replaced());
     set_mtime(&dest, T0 - 1000);
+    if over_symlink {
+        std::fs::remove_file(&dest).unwrap();
+        std::os::unix::fs::symlink(REPLACED_TARGET, &dest).unwrap();
+    }
     let linked = dest.with_file_name("a.bin");
     write_file(&linked, &pattern(4, 9000));
     let step = &mut scenario.plan.steps[0];

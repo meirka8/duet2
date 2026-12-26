@@ -29,9 +29,26 @@ mod ring_buffer;
 pub use crash::{crash_dir, install_panic_hook};
 pub use ring_buffer::{RING_BUFFER_CAPACITY, RingBuffer, RingBufferLayer};
 
+use tracing::Metadata;
+use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
+
+/// The libraries that log what is typed or shown below `info`: the one that
+/// lays out text, the one that talks to an X11 input method, and the one that
+/// logs whole Wayland messages, keys and committed text among them.
+const LOG_TEXT: [&str; 3] = ["cosmic_text", "zed_xim", "wayland_backend"];
+
+/// Whatever `DUET_LOG` asks for: [`LOG_TEXT`] would log a password as well,
+/// and it would be on stderr and in the crash file.
+fn says_no_text(metadata: &Metadata<'_>) -> bool {
+    *metadata.level() <= LevelFilter::INFO
+        || !LOG_TEXT
+            .iter()
+            .any(|name| metadata.target().starts_with(name))
+}
 
 /// Installs the global `tracing` subscriber and returns the [`RingBuffer`]
 /// it feeds, ready to be handed to [`install_panic_hook`].
@@ -45,7 +62,8 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 ///
 /// The filter is read from the `DUET_LOG` environment variable (design.md
 /// §12: "per-crate filters; `--log-level` and `DUET_LOG`"), falling back
-/// to `info` if unset or invalid. `--log-level` CLI plumbing is left for
+/// to `info` if unset or invalid. [`LOG_TEXT`] is capped at `info` whatever
+/// it says ([`says_no_text`]). `--log-level` CLI plumbing is left for
 /// whichever task wires up `duet`'s argument parser (none exists yet --
 /// `main.rs` is still a Phase 2 skeleton); a future flag can set
 /// `DUET_LOG` in the process environment before calling this function, or
@@ -67,9 +85,66 @@ pub fn init_tracing() -> RingBuffer {
 
     tracing_subscriber::registry()
         .with(env_filter)
+        .with(filter_fn(says_no_text))
         .with(fmt_layer)
         .with(ring_layer)
         .init();
 
     ring
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text of every line drawn and of every input method stays out of the
+    /// log, however much of it is asked for.
+    #[test]
+    fn no_directive_makes_a_library_log_text() {
+        for directives in [
+            "trace",
+            "cosmic_text=trace",
+            "info,cosmic_text::shape=trace",
+            "zed_xim::client=trace,wayland_backend=debug,cosmic_text=info",
+        ] {
+            let ring = RingBuffer::new(RING_BUFFER_CAPACITY);
+            let subscriber = tracing_subscriber::registry()
+                .with(EnvFilter::new(directives))
+                .with(filter_fn(says_no_text))
+                .with(RingBufferLayer::new(ring.clone()));
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::trace!(target: "cosmic_text::shape", "Line LTR: 'hunter2'");
+                tracing::debug!(target: "cosmic_text", "hunter2");
+                tracing::trace!(target: "zed_xim::client", "<-: Commit hunter2");
+                tracing::trace!(target: "zed_xim::x11rb", "->: hunter2");
+                tracing::debug!(target: "wayland_backend::rs::client_impl", "hunter2");
+                tracing::warn!(target: "cosmic_text::font", "no fonts");
+                tracing::info!(target: "duet", "started");
+            });
+            let kept = format!("{:?}", ring.snapshot());
+            assert!(!kept.contains("hunter2"), "{directives}: {kept}");
+            assert!(kept.contains("no fonts"), "{directives}: {kept}");
+        }
+    }
+
+    /// The same through the `log` crate, as those libraries do it: `init`
+    /// and `set_default` alike send its records on to the subscriber.
+    #[test]
+    fn nor_through_the_log_crate() {
+        let ring = RingBuffer::new(RING_BUFFER_CAPACITY);
+        let _subscriber = tracing_subscriber::registry()
+            .with(EnvFilter::new("trace"))
+            .with(filter_fn(says_no_text))
+            .with(RingBufferLayer::new(ring.clone()))
+            .set_default();
+        log::trace!(target: "zed_xim::client", "<-: Commit hunter2");
+        log::trace!(target: "cosmic_text::shape", "Line LTR: 'hunter2'");
+        log::debug!(target: "wayland_backend::rs::client_impl", "hunter2");
+        log::warn!(target: "zed_xim::client", "no server");
+        log::trace!(target: "calloop", "it is on");
+        let kept = format!("{:?}", ring.snapshot());
+        assert!(!kept.contains("hunter2"), "{kept}");
+        assert!(kept.contains("no server"), "{kept}");
+        assert!(kept.contains("it is on"), "{kept}");
+    }
 }

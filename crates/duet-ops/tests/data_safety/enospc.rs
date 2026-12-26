@@ -575,6 +575,9 @@ pub fn run_case(case: &str, small: &Path) {
         "what_could_not_be_restored_to_its_folder_is_not_trashed" => {
             crate::linked_folder::does_not_trash_from_a_folder_without_a_name(small)
         }
+        "a_drive_mounted_read_only_on_purpose_has_not_failed" => {
+            crate::drives::read_only_on_purpose(small)
+        }
         "a_folder_is_not_carried_into_itself_through_another_mount" => {
             crate::destinations::into_itself_through_another_mount(small)
         }
