@@ -7333,7 +7333,7 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &file_table::QuickSearchCancel, window, cx| {
                     if !this.give_up_pastes(window, cx) {
-                        window.clear_notifications(cx);
+                        window.clear_drawn_notifications(cx);
                     }
                 }),
             )

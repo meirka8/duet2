@@ -148,6 +148,10 @@ pub(crate) mod before {
         Back,
         /// The folder is about to be synced.
         Sync,
+        /// Other Duets may save again.
+        Unlocked,
+        /// The kept files were listed, and are about to be again.
+        KeptAgain,
     }
 
     type Hook = Box<dyn FnMut()>;
@@ -161,6 +165,8 @@ pub(crate) mod before {
         pub(super) static NO_FILES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// No access list can be set.
         pub(super) static NO_ACCESS_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// No file can be given a group.
+        pub(super) static NO_GROUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// What came out can't be put back.
         pub(crate) static NO_WAY_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -270,8 +276,8 @@ enum Exchanged {
 }
 
 /// The file `new` takes the place of `name`, which had the text `old` and was
-/// `was` when it was looked at. If that is something else by the moment they
-/// change places, it stays or comes back.
+/// `was` and `list` when it was looked at. If that is something else by the
+/// moment they change places, it stays or comes back.
 ///
 /// Once they have, a file of somebody else may be at `new`: only what is known
 /// to be Duet's or to be done with is removed there.
@@ -282,7 +288,7 @@ fn exchange(
     dir: &rustix::fd::OwnedFd,
     new: &std::ffi::OsStr,
     name: &std::ffi::OsStr,
-    (old, was): (&str, &Stat),
+    (old, was, list): (&str, &Stat, &Access),
     contents: &str,
 ) -> std::io::Result<Exchanged> {
     use rustix::io::Errno;
@@ -313,7 +319,8 @@ fn exchange(
     let came_out = pin(dir, new);
     let same = came_out
         .as_ref()
-        .is_ok_and(|(_, now)| same_access(now, was));
+        .is_ok_and(|(_, now)| same_access(now, was))
+        && access_of(dir, new) == *list;
     if same && has_text(dir, new, old).unwrap_or(false) {
         remove();
         return Ok(Exchanged::Yes);
@@ -347,7 +354,11 @@ fn exchange(
         Ok(()) => {}
         // It was taken away meanwhile: there is nothing to keep.
         Err(Errno::NOENT) => return Ok(Exchanged::No),
-        Err(_) => return Ok(Exchanged::YesAndKept),
+        // (What is in place can be a newer one of theirs.)
+        Err(_) if has_text(dir, name, contents).unwrap_or(false) => {
+            return Ok(Exchanged::YesAndKept);
+        }
+        Err(_) => return Ok(Exchanged::NoAndKept),
     }
     #[cfg(test)]
     before::run(before::Point::Back);
@@ -368,6 +379,11 @@ fn exchange(
         Err(Errno::NOENT) => return Ok(Exchanged::No),
         Err(_) => return Ok(Exchanged::NoAndKept),
     }
+    // Written into Duet's file: whoever did saw nothing of the one that came out
+    // first, which had been put there by somebody else.
+    if (now.st_dev, now.st_ino) == (ours.st_dev, ours.st_ino) {
+        return Ok(Exchanged::NoAndKept);
+    }
     // The older one of theirs is done with. Not if a third one came.
     match (&came_out, pin(dir, new)) {
         (Ok((_, theirs)), Ok((_, now))) if is_untouched(&now, theirs) => remove(),
@@ -385,10 +401,25 @@ fn is_missing(err: &std::io::Error) -> bool {
 const KEPT: &str = ".kept-";
 
 /// The files beside `path`, or beside what it leads to, that a save left as they
-/// may be of somebody else ([`exchange`]), in the order of their names.
+/// may be of somebody else ([`exchange`]), in the order of their names. If there
+/// are any this takes a moment: they are looked for twice, as another Duet that is
+/// saving has one for that long.
 pub fn kept_files(path: &Path) -> Vec<PathBuf> {
-    use std::os::unix::ffi::OsStrExt as _;
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
     crate::guard::assert_not_ui_thread(path);
+    let mut kept = kept_now(path);
+    if !kept.is_empty() {
+        std::thread::sleep(PAUSE);
+        #[cfg(test)]
+        before::run(before::Point::KeptAgain);
+        let again = kept_now(path);
+        kept.retain(|file| again.contains(file));
+    }
+    kept
+}
+
+fn kept_now(path: &Path) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
     let links = links_from(path);
     let target = links.last().map_or(path, PathBuf::as_path);
     let (Some(folder), Some(name)) = (target.parent(), target.file_name()) else {
@@ -398,7 +429,7 @@ pub fn kept_files(path: &Path) -> Vec<PathBuf> {
     let Ok(dir) = rustix::fs::open(folder, flags, Mode::empty()) else {
         return Vec::new();
     };
-    // Another Duet that is saving has one for a moment.
+    // (Of another Duet that is saving, for as long as that takes at most.)
     lock(&dir);
     let mut prefix = name.to_os_string();
     prefix.push(KEPT);
@@ -434,12 +465,28 @@ fn unlock(dir: &rustix::fd::OwnedFd) {
 /// Where a file's access list is.
 const ACCESS_LIST: &str = "system.posix_acl_access";
 
+/// A file's access list, if it has one; `None` if that can't be told.
+type Access = Option<Option<Vec<u8>>>;
+
 /// The access list of the file at `path`, if it has one.
 fn access_list(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    list_by(|list| rustix::fs::getxattr(path, ACCESS_LIST, list))
+}
+
+/// That of the file `name` in `dir`, itself and no link.
+fn access_of(dir: &rustix::fd::OwnedFd, name: &std::ffi::OsStr) -> Access {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = rustix::fs::openat(dir, name, flags, Mode::empty()).ok()?;
+    list_by(|list| rustix::fs::fgetxattr(&file, ACCESS_LIST, list)).ok()
+}
+
+fn list_by(
+    read: impl FnOnce(&mut [u8]) -> rustix::io::Result<usize>,
+) -> std::io::Result<Option<Vec<u8>>> {
     use rustix::io::Errno;
     // (The most the kernel takes for an attribute.)
     let mut list = vec![0; 64 * 1024];
-    match rustix::fs::getxattr(path, ACCESS_LIST, &mut list) {
+    match read(&mut list) {
         Ok(len) => {
             list.truncate(len);
             Ok(Some(list))
@@ -451,13 +498,16 @@ fn access_list(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 
 /// `file` can be read and written by whom the file at `original`, which is
 /// `was`, can be, or by fewer: its owner, group, mode and access list, as far as
-/// this process may give it those.
-fn give_access(file: &std::fs::File, original: &Path, was: &Stat) -> std::io::Result<()> {
+/// this process may give it those. The list `original` has.
+fn give_access(file: &std::fs::File, original: &Path, was: &Stat) -> std::io::Result<Access> {
     use rustix::io::Errno;
     give_owner(file, was)?;
     let same_group = rustix::fs::fstat(file)?.st_gid == was.st_gid;
+    #[cfg(test)]
+    let same_group = same_group && !before::NO_GROUP.get();
+    let list = access_list(original);
     let same_list = same_group
-        && match access_list(original) {
+        && match &list {
             // Its own can come from the folder's default list.
             Ok(None) => matches!(
                 rustix::fs::fremovexattr(file, ACCESS_LIST),
@@ -465,7 +515,7 @@ fn give_access(file: &std::fs::File, original: &Path, was: &Stat) -> std::io::Re
             ),
             Ok(Some(list)) => {
                 let flags = rustix::fs::XattrFlags::empty();
-                let set = || rustix::fs::fsetxattr(file, ACCESS_LIST, &list, flags);
+                let set = || rustix::fs::fsetxattr(file, ACCESS_LIST, list, flags);
                 #[cfg(test)]
                 let set = || match before::NO_ACCESS_LIST.get() {
                     true => Err(Errno::OPNOTSUPP),
@@ -477,15 +527,16 @@ fn give_access(file: &std::fs::File, original: &Path, was: &Stat) -> std::io::Re
         };
     let mode = match same_list {
         true => was.st_mode & 0o777,
+        // Whom it shuts out would be one of the others without it.
+        false if !matches!(list, Ok(None)) => was.st_mode & 0o700,
         false => without_group(was.st_mode),
     };
     rustix::fs::fchmod(file, Mode::from_raw_mode(mode))?;
-    Ok(())
+    Ok(list.ok())
 }
 
-/// The mode of a file that is not for the group `mode` was made for (with an
-/// access list its bits are no group's at all, but the most the list allows):
-/// whom that kept out is not let in as one of the others.
+/// The mode of a file without an access list that is not for the group `mode`
+/// was made for: whom that kept out is not let in as one of the others.
 fn without_group(mode: u32) -> u32 {
     (mode & 0o700) | (mode & (mode >> 3) & 0o007)
 }
@@ -609,9 +660,10 @@ fn write(path: &Path, contents: &str, private: bool, expected: Expect<'_>) -> Re
     let result = (|| -> std::io::Result<Exchanged> {
         let mut file = std::fs::File::from(tmp_fd);
         file.write_all(contents.as_bytes())?;
+        let mut list = None;
         match &existing {
             Some(was) if private => give_owner(&file, was)?,
-            Some(was) => give_access(&file, &target, was)?,
+            Some(was) => list = give_access(&file, &target, was)?,
             None if private => {}
             None => rustix::fs::fchmod(&file, usual_mode())?,
         }
@@ -647,12 +699,15 @@ fn write(path: &Path, contents: &str, private: bool, expected: Expect<'_>) -> Re
                 let (Some(was), Some(now)) = (&existing, &now) else {
                     return Ok(Exchanged::No);
                 };
-                if !same_access(was, now) || !has_text(&dir_fd, file_name, text)? {
+                if !same_access(was, now)
+                    || !has_text(&dir_fd, file_name, text)?
+                    || access_of(&dir_fd, file_name) != list
+                {
                     return Ok(Exchanged::No);
                 }
                 #[cfg(test)]
                 before::run(before::Point::Rename);
-                let expected = (text, was);
+                let expected = (text, was, &list);
                 is_ours_still = false;
                 return exchange(&dir_fd, &tmp_name, file_name, expected, contents);
             }
@@ -673,7 +728,14 @@ fn write(path: &Path, contents: &str, private: bool, expected: Expect<'_>) -> Re
         rename(RenameFlags::empty())?;
         Ok(Exchanged::Yes)
     })();
+    // Before another Duet has its turn: it would take this for a file to be kept.
+    // (Gone already, unless nothing was exchanged.)
+    if result.is_err() || (is_ours_still && matches!(result, Ok(Exchanged::No))) {
+        let _ = rustix::fs::unlinkat(&dir_fd, &tmp_name, rustix::fs::AtFlags::empty());
+    }
     unlock(&dir_fd);
+    #[cfg(test)]
+    before::run(before::Point::Unlocked);
     let kept = |is_saved| ConfigError::Kept {
         path: path.to_path_buf(),
         kept: parent.join(&tmp_name),
@@ -682,18 +744,9 @@ fn write(path: &Path, contents: &str, private: bool, expected: Expect<'_>) -> Re
     let is_kept = match result {
         Ok(Exchanged::Yes) => false,
         Ok(Exchanged::YesAndKept) => true,
-        Ok(Exchanged::No) => {
-            // (Gone already, unless nothing was exchanged.)
-            if is_ours_still {
-                let _ = rustix::fs::unlinkat(&dir_fd, &tmp_name, rustix::fs::AtFlags::empty());
-            }
-            return Ok(Written::Not);
-        }
+        Ok(Exchanged::No) => return Ok(Written::Not),
         Ok(Exchanged::NoAndKept) => return Err(kept(false)),
-        Err(err) => {
-            let _ = rustix::fs::unlinkat(&dir_fd, &tmp_name, rustix::fs::AtFlags::empty());
-            return Err(write_err(err));
-        }
+        Err(err) => return Err(write_err(err)),
     };
     // Make the directory-entry update itself durable.
     let synced = sync_folder(&dir_fd);
@@ -846,7 +899,7 @@ pub fn write_backup(backup_path: &Path, contents: &str, original: &Path) -> Resu
     let done = file
         .write_all(contents.as_bytes())
         .and_then(|()| give_access(&file, original, &was))
-        .and_then(|()| file.sync_all())
+        .and_then(|_| file.sync_all())
         .and_then(|()| close_written(file));
     match done {
         Ok(()) => Ok(at),
@@ -881,14 +934,20 @@ pub fn backup_path(path: &Path, from_version: u32, unix_ts: u64) -> PathBuf {
     path.with_file_name(format!("{file_name}.v{from_version}.bak-{unix_ts}"))
 }
 
+/// `<file_name>.tmp-<pid>-<nanos>-<number>`: two threads can ask at the same
+/// nanosecond. [`remove_stale_temp_files`], also of an older Duet (whose names
+/// have no number), goes by what is before the time.
 fn tmp_file_name(file_name: &std::ffi::OsStr) -> std::ffi::OsString {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NUMBER: AtomicU64 = AtomicU64::new(0);
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let mut name = file_name.to_os_string();
-    name.push(format!(".tmp-{pid}-{nanos}"));
+    name.push(format!(".tmp-{pid}-{nanos}-{number}"));
     name
 }
 
@@ -1101,15 +1160,33 @@ pub(crate) mod tests {
     fn stale_temp_files_of_dead_processes_are_removed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.toml");
-        let dead = dir.path().join("settings.toml.tmp-4194304999-1");
-        std::fs::write(&dead, "x").unwrap();
-        let live = dir
-            .path()
-            .join(format!("settings.toml.tmp-{}-1", std::process::id()));
-        std::fs::write(&live, "x").unwrap();
-        atomic_write(&path, "new\n").unwrap();
-        assert!(!dead.exists());
-        assert!(live.exists());
+        // One of today, and one of a version without the number.
+        let today = tmp_file_name("settings.toml".as_ref());
+        let today = today.into_string().unwrap();
+        let older = today.rsplit_once('-').unwrap().0.to_string();
+        let pid = std::process::id().to_string();
+        for live in [today, older] {
+            assert!(live.contains(&pid));
+            let dead = dir.path().join(live.replacen(&pid, "4194304999", 1));
+            let live = dir.path().join(live);
+            std::fs::write(&dead, "x").unwrap();
+            std::fs::write(&live, "x").unwrap();
+            atomic_write(&path, "new\n").unwrap();
+            assert!(!dead.exists());
+            assert!(live.exists());
+        }
+    }
+
+    #[test]
+    fn no_two_temp_files_have_one_name() {
+        const EACH: usize = 20_000;
+        let names = || -> Vec<_> { (0..EACH).map(|_| tmp_file_name("x".as_ref())).collect() };
+        let all: std::collections::HashSet<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4).map(|_| scope.spawn(names)).collect();
+            let threads = threads.into_iter();
+            threads.flat_map(|thread| thread.join().unwrap()).collect()
+        });
+        assert_eq!(all.len(), 4 * EACH);
     }
 
     /// As a package manager makes them: the user's link leads to one of root's,
@@ -1209,7 +1286,7 @@ pub(crate) mod tests {
         before::set(before::Point::SwapBack, put("newer\n"));
         let (tmp, name) = ("tmp".as_ref(), "settings.toml".as_ref());
         let was = pin(&dir_fd, name).unwrap().1;
-        let old_file = ("old\n", &was);
+        let old_file = ("old\n", &was, &Some(None));
         let swapped = || exchange(&dir_fd, tmp, name, old_file, "new\n").unwrap();
         assert_eq!(swapped(), Exchanged::No);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer\n");
@@ -1275,7 +1352,7 @@ pub(crate) mod tests {
         let was = pin(&dir_fd, name).unwrap().1;
         let at = path.clone();
         before::set(point, move || meanwhile(&at));
-        let how = exchange(&dir_fd, tmp, name, ("old\n", &was), "new\n").unwrap();
+        let how = exchange(&dir_fd, tmp, name, ("old\n", &was, &Some(None)), "new\n").unwrap();
         before::clear();
         let text = std::fs::read_to_string(&path).unwrap();
         (how, text, beside(dir.path()))
@@ -1289,9 +1366,70 @@ pub(crate) mod tests {
             let (how, text, beside) = while_it_goes_back(before::Point::SwapBack, move |at| {
                 std::fs::write(at, edit).unwrap();
             });
-            assert_eq!((how, text.as_str()), (Exchanged::No, edit));
-            assert_eq!(beside, Vec::<String>::new());
+            assert_eq!((how, text.as_str()), (Exchanged::NoAndKept, edit));
+            assert_eq!(beside, ["tmp"]);
         }
+
+        // Neither edit is lost, and the user is told of the one that is not in
+        // place.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "old\n").unwrap();
+        let (own, at) = (dir.path().join("theirs"), path.clone());
+        before::set(before::Point::Rename, move || {
+            std::fs::write(&own, "one\n").unwrap();
+            std::fs::rename(&own, &at).unwrap();
+            let at = at.clone();
+            before::and_then(before::Point::SwapBack, move || {
+                std::fs::write(&at, "two\n").unwrap();
+            });
+        });
+        let failed = atomic_write_over(&path, "new\n", Expect::Text("old\n"));
+        before::clear();
+        let Err(ConfigError::Kept { kept, is_saved, .. }) = failed else {
+            panic!("{failed:?}");
+        };
+        assert!(!is_saved);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "one\n");
+    }
+
+    /// What can't be put back is told as not saved if a newer one of theirs is
+    /// where Duet's was.
+    #[test]
+    fn it_is_not_called_saved_if_something_else_is_in_place() {
+        for (newer, expected) in [
+            (None, Exchanged::YesAndKept),
+            (Some("newer\n"), Exchanged::NoAndKept),
+        ] {
+            before::NO_WAY_BACK.set(true);
+            let (how, text, beside) = while_it_goes_back(before::Point::SwapBack, move |at| {
+                if let Some(newer) = newer {
+                    std::fs::write(at.with_file_name("own"), newer).unwrap();
+                    std::fs::rename(at.with_file_name("own"), at).unwrap();
+                }
+            });
+            before::NO_WAY_BACK.set(false);
+            assert_eq!((how, text.as_str()), (expected, newer.unwrap_or("new\n")));
+            assert_eq!(beside, ["tmp"]);
+        }
+    }
+
+    /// Another Duet has a file under such a name while it saves, and none once it
+    /// lets go of the folder, if it saved or not.
+    #[test]
+    fn a_file_that_is_there_for_a_moment_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        for name in ["settings.toml.kept-1", "settings.toml.kept-2"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let moment = dir.path().join("settings.toml.kept-1");
+        before::set(before::Point::KeptAgain, move || {
+            std::fs::remove_file(&moment).unwrap();
+        });
+        assert_eq!(kept_files(&path), [dir.path().join("settings.toml.kept-2")]);
+        before::clear();
     }
 
     /// Duet's file is removed, and a new one is made in the moment before the
@@ -1365,10 +1503,12 @@ pub(crate) mod tests {
         };
         let other = open(dir.path());
         take(&other).unwrap();
+        let mine = open(dir.path());
         let start = std::time::Instant::now();
-        assert!(written(&path, "new\n", Expect::Text("old\n")));
+        lock(&mine);
         // (Of 500 ms.)
         assert!(start.elapsed().as_millis() < 350, "{:?}", start.elapsed());
+        assert!(written(&path, "new\n", Expect::Text("old\n")));
         drop(other);
         let is_free = std::rc::Rc::new(std::cell::Cell::new(false));
         let (says, at) = (is_free.clone(), dir.path().to_path_buf());
@@ -1380,26 +1520,120 @@ pub(crate) mod tests {
         assert!(is_free.get());
     }
 
+    /// An access list: the owner rw, one other user, the group, the most that
+    /// these two get, and the rest (linux/posix_acl_xattr.h).
+    fn list_of(user: u16, group: u16, most: u16, others: u16) -> Vec<u8> {
+        let mut list = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (0x01u16, 6u16, u32::MAX),
+            (0x02, user, 12345),
+            (0x04, group, u32::MAX),
+            (0x10, most, u32::MAX),
+            (0x20, others, u32::MAX),
+        ] {
+            list.extend(tag.to_le_bytes());
+            list.extend(perm.to_le_bytes());
+            list.extend(id.to_le_bytes());
+        }
+        list
+    }
+
+    /// Everybody may read the file but one user or the group. Where its list, or
+    /// its group, can't be given to the new one, nobody else may.
+    #[test]
+    fn whom_an_access_list_shuts_out_is_not_let_in_without_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for list in [list_of(0, 4, 4, 4), list_of(4, 0, 4, 4)] {
+            for what in [&before::NO_ACCESS_LIST, &before::NO_GROUP] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("settings.toml");
+                std::fs::write(&path, "0\n").unwrap();
+                let flags = rustix::fs::XattrFlags::empty();
+                if rustix::fs::setxattr(&path, ACCESS_LIST, &list, flags).is_err() {
+                    eprintln!("skipped: no access lists on this filesystem");
+                    return;
+                }
+                assert_eq!(mode(&path), 0o644);
+                what.set(true);
+                let backup = write_backup(&dir.path().join("backup"), "x", &path).unwrap();
+                let is_written = written(&path, "1\n", Expect::Text("0\n"));
+                what.set(false);
+                assert!(is_written);
+                for path in [&path, &backup] {
+                    assert_eq!(mode(path), 0o600);
+                }
+            }
+        }
+        // Without a list the others stay what they are.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "0\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        before::NO_GROUP.set(true);
+        let is_written = written(&path, "1\n", Expect::Text("0\n"));
+        before::NO_GROUP.set(false);
+        assert!(is_written);
+        assert_eq!(mode(&path), 0o604);
+    }
+
+    /// A list the file got while it was being saved, with the mode it had.
+    #[test]
+    fn an_access_list_given_meanwhile_is_not_undone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let flags = rustix::fs::XattrFlags::empty();
+        for point in [before::Point::Look, before::Point::Rename] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.toml");
+            std::fs::write(&path, "old\n").unwrap();
+            // What it has already is no reason to wait.
+            let (first, then) = (list_of(4, 4, 4, 4), list_of(0, 4, 4, 4));
+            if rustix::fs::setxattr(&path, ACCESS_LIST, &first, flags).is_err() {
+                eprintln!("skipped: no access lists on this filesystem");
+                return;
+            }
+            assert!(written(&path, "older\n", Expect::Text("old\n")));
+            for list in [then, first] {
+                let (at, given) = (path.clone(), list.clone());
+                before::set(point, move || {
+                    rustix::fs::setxattr(&at, ACCESS_LIST, &given, flags).unwrap();
+                });
+                assert!(!written(&path, "new\n", Expect::Text("older\n")));
+                assert_eq!(access_list(&path).unwrap().as_ref(), Some(&list));
+                assert_eq!(beside(dir.path()), Vec::<String>::new());
+                // Known by now.
+                assert!(written(&path, "new\n", Expect::Text("older\n")));
+                assert_eq!(access_list(&path).unwrap().as_ref(), Some(&list));
+                before::clear();
+                assert!(written(&path, "older\n", Expect::Text("new\n")));
+            }
+        }
+
+        // Where files can't be exchanged there is only the look before.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "old\n").unwrap();
+        let (at, list) = (path.clone(), list_of(0, 4, 4, 4));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let given = list.clone();
+        before::set(before::Point::Look, move || {
+            rustix::fs::setxattr(&at, ACCESS_LIST, &given, flags).unwrap();
+        });
+        before::NO_EXCHANGE.set(true);
+        let is_written = written(&path, "new\n", Expect::Text("old\n"));
+        before::NO_EXCHANGE.set(false);
+        before::clear();
+        assert!(!is_written);
+        assert_eq!(access_list(&path).unwrap(), Some(list));
+    }
+
     /// The group bits of a file with an access list are the most that list
     /// allows. Without the list they would let the group in.
     #[test]
     fn a_file_with_an_access_list_is_not_opened_to_its_group() {
         use std::os::unix::fs::PermissionsExt as _;
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        // Version 2; the owner rw, one other user r, the group nothing, the
-        // most r, the rest nothing (linux/posix_acl_xattr.h).
-        let mut list = 2u32.to_le_bytes().to_vec();
-        for (tag, perm, id) in [
-            (0x01u16, 6u16, u32::MAX),
-            (0x02, 4, 12345),
-            (0x04, 0, u32::MAX),
-            (0x10, 4, u32::MAX),
-            (0x20, 0, u32::MAX),
-        ] {
-            list.extend(tag.to_le_bytes());
-            list.extend(perm.to_le_bytes());
-            list.extend(id.to_le_bytes());
-        }
+        let list = list_of(4, 0, 4, 0);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.toml");
         std::fs::write(&path, "0\n").unwrap();
@@ -1497,6 +1731,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// The next Duet that has the folder finds no file of a save that was not made.
+    #[test]
+    fn an_own_file_is_gone_before_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "theirs\n").unwrap();
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY;
+        let other = rustix::fs::open(dir.path(), flags, Mode::empty()).unwrap();
+        let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let (saw, at) = (seen.clone(), dir.path().to_path_buf());
+        before::set(before::Point::Unlocked, move || {
+            let how = rustix::fs::FlockOperation::NonBlockingLockExclusive;
+            let is_free = rustix::fs::flock(&other, how).is_ok();
+            saw.set(Some((is_free, beside(&at).len())));
+        });
+        assert!(!written(&path, "new\n", Expect::Text("old\n")));
+        before::clear();
+        assert_eq!(seen.get(), Some((true, 0)));
+    }
+
     /// The unfinished file is for nobody else, whatever it will be.
     #[test]
     fn a_new_file_is_private_until_it_is_whole() {
@@ -1549,7 +1803,7 @@ pub(crate) mod tests {
             let kept = rename_to_keep(&dir_fd, tmp, name).unwrap().unwrap();
             std::fs::write(&own, "theirs\n").unwrap();
             std::fs::rename(&own, &at).unwrap();
-            exchange(&dir_fd, &kept, name, ("old\n", &was), "new\n")
+            exchange(&dir_fd, &kept, name, ("old\n", &was, &Some(None)), "new\n")
         });
         assert!(killed.join().is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
