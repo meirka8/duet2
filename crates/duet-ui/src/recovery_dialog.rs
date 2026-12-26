@@ -556,7 +556,7 @@ impl RecoveryDialogState {
                             this.retire(job_id, window, cx);
                             if let Some(job) = listed {
                                 let _ = workspace.update(cx, |workspace, cx| {
-                                    workspace.open_job_report_dialog(job, window, cx);
+                                    workspace.show_what_is_left(job, window, cx);
                                 });
                             }
                             if let Some((level, notice)) = notice {
@@ -586,8 +586,7 @@ impl RecoveryDialogState {
                 // Closed with the list on its way.
                 if let (Err(_), Some(left)) = (shown, left) {
                     let _ = workspace.update(cx, |workspace, cx| {
-                        let notice = crate::workspace::what_is_left(left);
-                        workspace.push_pending_notice(NoticeLevel::WarningThatStays, notice, cx);
+                        workspace.push_what_is_left(left, cx);
                     });
                 }
                 if let Some(later) = later
@@ -654,7 +653,7 @@ impl Settled {
     }
 }
 
-fn items_left(job: &Job) -> usize {
+pub(crate) fn items_left(job: &Job) -> usize {
     match &job.state {
         JobState::Terminal { report, .. } => report.skipped.len(),
         _ => 0,
