@@ -221,10 +221,10 @@ one. Duet flushes such a drive one window at a time, and believes no flush if a
 write of its own failed there meanwhile. It can't know of one that only another
 program was told of, or of one that a flush it had stopped waiting for is told of
 later.
-This goes for the content of copies: a link or an empty folder made on
-such a drive at that moment can still count as made. If a link replaced an old
-file just then, that file can be gone without the report naming it. (A move looks for a failed
-drive again before it removes a source.)
+This goes for the content of copies, and for a link or folder that replaced
+something. A link or an empty folder made on such a drive at that moment, where
+nothing was, can still count as made. (A move looks for a failed drive again
+before it removes a source.)
 
 **To close this out:** keep the old file under a private name until the new one
 is confirmed. That needs a journal record, room for both, and recovery that puts
@@ -869,6 +869,34 @@ gives up that guarantee against a symlink swapped in during the delete.
 leave in place (and their parent directories), enforced inside the
 fd-relative walk; then have the planner walk selected directories with
 `faccessat` relative to the same fds and report what it finds.
+## T-5.1.8: a folder with a drive mounted in it cannot be deleted
+
+Until 2026-12-26 a permanent delete of such a folder emptied the drive (defect
+86 in `docs/crash-safety.md`). Now Duet deletes nothing and names the drive,
+also where a folder or file is mounted in another (a bind mount), for the trash,
+when the trash is emptied, and for F6 to another drive. Unmount it first. What
+follows from that:
+
+- **Nothing of the selection is deleted**, also not the items without a drive in
+  them. Only the first drive found is named.
+- **A mounted drive itself cannot be deleted or moved to another drive.** F6 on
+  it used to move everything on it. Copy it, or go into it and move what is there.
+- **F6 on the same drive still takes the folder**, and the drive stays mounted in
+  it, at the new place. Nothing on it is touched, but the next mount goes to the
+  old place.
+- **A drive mounted while the folder is being deleted** is left alone, but what
+  was deleted before is gone. The report says so.
+- **A drive mounted between the plan of a move and the move, over a folder with
+  files of the same names:** those files are moved in place of the ones below.
+  They are at the destination, and nothing else on the drive goes.
+- **A folder that is mounted in two places**: a drive inside it is seen only at
+  the place where it was mounted. Deleted by the other one, the folder loses
+  what is beside the drive, and then reports "Device or resource busy". The
+  drive stays whole.
+- **A mount Duet cannot see** (in another mount namespace, as a container has) is
+  not found. Nothing on it is deleted either: what goes is what was there below
+  it.
+
 ## FR-OPS-04: the default conflict policy applies to F5/F6 only
 
 **Found during:** the G3 fold-in (2026-12-17) that made the F5/F6
@@ -977,8 +1005,21 @@ and what is left:
     before: `/run/media/me/stick/new`, typed when the stick is out, is made on
     the system's drive if that can be written to. There is no warning, although
     a panel, the hotlist or the drive list may know that a drive was there.
-  - If a network or cloud folder was mounted again since the panel listed it, it
-    counts as another one. Reload the panel (Ctrl+R) and open the dialog again.
+  - If a drive was taken out and its folder is on the computer's own disk now,
+    Enter in the dialog does nothing until the drive is back; Esc and a new F5 or
+    F6 is about what the panel shows then. That is so too in the rare case that
+    the folder was meant to be there: the panel listed the drive, it was unmounted
+    on purpose, or `/home` was mounted again under another number.
+  - A drive that was mounted again since the panel listed it (a network or cloud
+    folder, an encrypted drive unlocked again, a stick plugged in again) counts as
+    another one, since only its number tells them apart. The dialog says so, and
+    the next Enter goes into the folder that is there then. After a paste, paste
+    again.
+  - Files that were cut in another program are not compared before the paste:
+    what has their names by then is moved. Only what was cut in Duet is known.
+  - FAT and exFAT keep a folder's time of birth in steps of 10 ms, and nothing
+    else tells two folders there: one that took the place of another within that
+    time counts as the same.
   - The top folder of a FAT32 stick has no number of its own and no time of
     birth. If a stick is taken out and another one put in at the same path and
     under the same device number after the panel listed the first, but before the
@@ -3481,6 +3522,27 @@ When the shown folder is deleted, the panel moves to the nearest folder that
 exists, with the cursor on `..`. If that folder has an entry with the deleted
 folder's name (for example a file replaced it), the cursor goes onto that
 entry, so a file key pressed at that moment acts on it.
+
+## A `.trashinfo` without a file after a crash and a mounted drive
+
+Duet was killed between writing the `.trashinfo` of a folder and moving that folder to the
+trash, and a drive was mounted in the folder before the job is gone on with: the folder stays,
+with an error that says so, and its `.trashinfo` stays in `Trash/info`. No file is lost; other
+trash programs can clear it away, and a later delete of the folder takes another
+name. (Without the crash the `.trashinfo` is removed again.) The resumed job
+doesn't know that it was the first one's own, and one it can't vouch for is kept, since
+another job could rely on it. To fix it, `prepare_resume` would have to hand over
+which ones the first job wrote.
+
+## A job stopped by a mistake in Duet is offered again even if it was run again
+
+If the code of a step panics, the job ends with an error that names the file, and
+the next start offers to go on with it (`docs/crash-safety.md`, "A step that
+panics"). "Re-run failed" works at once, but doesn't close the first job's record,
+so the job is offered at the next start all the same. Going on with it then changes
+no file that is there already; a move reports the sources that are gone. Discard it
+instead. To fix it, a re-run would have to take the first job over, as a resume does
+(`QueueManager::enqueue_resumed`).
 
 ## Names with a line break in them
 

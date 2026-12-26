@@ -377,15 +377,20 @@ impl DeviceGuard {
         }
     }
 
-    /// Why the job was stopped, once it has been.
-    pub(crate) fn halted(&self) -> Option<String> {
-        self.halted.lock().unwrap().clone()
+    /// (Also after a panic: this is what stops the job then.)
+    fn reason(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.halted.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Stops the job for another reason, before its first step
-    /// (`crate::executor::one_folder`).
+    /// Why the job was stopped, once it has been.
+    pub(crate) fn halted(&self) -> Option<String> {
+        self.reason().clone()
+    }
+
+    /// Stops the job for another reason: before its first step
+    /// (`crate::executor::one_folder`), or because one panicked.
     pub(crate) fn stop(&self, reason: String) {
-        self.halted.lock().unwrap().get_or_insert(reason);
+        self.reason().get_or_insert(reason);
         self.stopped.store(true, Ordering::Relaxed);
     }
 
@@ -578,7 +583,7 @@ impl DeviceGuard {
         };
         let reason = format!("{what}; the job was stopped and no further step was started");
         let (reason, first) = {
-            let mut halted = self.halted.lock().unwrap();
+            let mut halted = self.reason();
             let first = halted.is_none();
             let reason = halted.get_or_insert(reason).clone();
             self.stopped.store(true, Ordering::Relaxed);

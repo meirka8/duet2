@@ -1474,6 +1474,9 @@ pub struct Workspace {
     /// F8 opened no dialog and said why. The Enter for that dialog may be on
     /// its way: until then it is not for the file under the cursor.
     enter_held_until: Option<Instant>,
+    /// A paste was refused as another folder is there: until then one more is of
+    /// the same key press, and the user has not read it yet.
+    paste_refused_until: Option<Instant>,
     /// How many were prepared: tells one [`PreparingDialog`] from the next.
     dialogs_prepared: u64,
     /// Saved by `open_delete_dialog`, restored and cleared by
@@ -2333,6 +2336,7 @@ impl Workspace {
                 .observe_window_activation(window, Self::take_pasted_cuts_off_the_clipboard),
             files_going: Vec::new(),
             enter_held_until: None,
+            paste_refused_until: None,
             dialogs_prepared: 0,
             delete_dialog_previous_focus: None,
             mkdir_dialog: None,
@@ -3284,7 +3288,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.file_key_refused(window, cx) {
+        // Ctrl+V held down is one Ctrl+V.
+        let now = cx.background_executor().now();
+        if duet_widgets::compat::key_is_held(cx)
+            || self.paste_refused_until.is_some_and(|until| now < until)
+            || self.file_key_refused(window, cx)
+        {
             return;
         }
         let Some(dest_dir) = self.require_local(side, LocalAction::Paste, window, cx) else {
@@ -3328,7 +3337,12 @@ impl Workspace {
     }
 
     /// Which folder `side` shows as `dir`, by its listing.
-    fn shown_folder(&self, side: PanelSide, dir: &Path, cx: &App) -> Option<ShownFolder> {
+    pub(crate) fn shown_folder(
+        &self,
+        side: PanelSide,
+        dir: &Path,
+        cx: &App,
+    ) -> Option<ShownFolder> {
         self.table_on(side, cx).read(cx).shown_folder(dir)
     }
 
@@ -6495,11 +6509,11 @@ impl Workspace {
         };
         let lookup = self
             .tokio_handle
-            .spawn_blocking(move || crate::space_pause::filesystem_label(&path));
+            .spawn_blocking(move || crate::space_pause::full_drive(&path));
         cx.spawn(async move |this, cx| {
-            let label = lookup.await.ok();
+            let drive = lookup.await.ok();
             let _ = this.update(cx, |this, cx| {
-                this.space_pause.resolved(generation, label, shows_free);
+                this.space_pause.resolved(generation, drive, shows_free);
                 cx.notify();
             });
         })
@@ -9136,7 +9150,7 @@ fn summarize_job_finished(
             let first = report
                 .errors
                 .first()
-                .map(|e| crate::plain_errors::in_plain_words(&e.message, e.path.as_ref()))
+                .map(crate::plain_errors::why_it_failed)
                 .unwrap_or_else(|| "unknown error".to_string());
             let suffix = if report.errors.len() > 1 {
                 format!(" ({} errors total)", report.errors.len())
@@ -14820,7 +14834,7 @@ mod tests {
             );
 
             // The notice names the filesystem holding the destination.
-            let expected = crate::space_pause::filesystem_label(&dst_a);
+            let expected = crate::space_pause::full_drive(&dst_a).name;
             wait_until(vcx, |vcx| {
                 workspace.read_with(vcx, |ws, _| {
                     ws.space_pause.is_paused() && ws.space_pause.notice_text().contains(&expected)
@@ -19641,6 +19655,47 @@ mod tests {
                 wait_until(vcx, |vcx| {
                     state.read_with(vcx, |s, _| s.entries().len() == 1)
                 });
+            },
+        );
+    }
+
+    /// There is no job for such an item, whose report would say why it stays.
+    #[gpui::test]
+    fn an_item_that_no_job_can_delete_is_told_of_and_stays(cx: &mut TestAppContext) {
+        use std::os::unix::ffi::OsStrExt as _;
+        with_configured_workspace(
+            cx,
+            Some(&delete_settings("trash", "always", true)),
+            |workspace, vcx, data_dir| {
+                let dir = tempfile::tempdir().unwrap();
+                seed_trashed_file(&workspace, vcx, dir.path(), "a.txt");
+                let content = data_dir.join(std::ffi::OsStr::from_bytes(b"odd\xff"));
+                std::fs::write(&content, "odd").unwrap();
+                vcx.dispatch_action(OpenTrashDialog);
+                let state = trash_dialog_state(&workspace, vcx);
+                // (A name that is no text stands for a mounted drive.)
+                state.update(vcx, |s, cx| {
+                    let mut entries = s.entries().to_vec();
+                    assert_eq!(entries.len(), 1);
+                    let mut odd = entries[0].clone();
+                    odd.content_path = content.clone();
+                    entries.push(odd);
+                    s.finish_loading(entries, Vec::new(), cx);
+                });
+                workspace.update(vcx, |ws, _| ws.told.clear());
+                vcx.dispatch_action(TrashDialogEmpty);
+                vcx.dispatch_action(TrashDialogEmpty);
+                let mut told = Vec::new();
+                wait_until(vcx, |vcx| {
+                    told.extend(workspace.update(vcx, |ws, _| std::mem::take(&mut ws.told)));
+                    state.read_with(vcx, |s, _| s.entries().len() == 1 && !s.busy())
+                });
+                vcx.run_until_parked();
+                told.extend(workspace.update(vcx, |ws, _| std::mem::take(&mut ws.told)));
+                let why = told.iter().find(|why| why.contains("is not valid UTF-8"));
+                let why = why.unwrap_or_else(|| panic!("{told:?}"));
+                assert!(why.starts_with("Couldn't delete the item"), "{why}");
+                assert!(content.exists());
             },
         );
     }

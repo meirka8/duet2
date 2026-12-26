@@ -161,6 +161,7 @@ fn the_unfinished_jobs(cx: &mut TestAppContext) {
             }));
             cx.notify();
         });
+        questions_take_keys(vcx);
         walk(
             vcx,
             "recovery-dialog-card",

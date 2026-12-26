@@ -420,6 +420,34 @@ impl FileSystem for Vfs {
         }
     }
 
+    async fn mount_inside(&self, folders: &[VPath]) -> Result<Option<(usize, String)>> {
+        // Each mount is asked once: every question costs it a look at all mounts.
+        let mut asked: Vec<(MountLease, Vec<usize>, Vec<VPath>)> = Vec::new();
+        for (index, folder) in folders.iter().enumerate() {
+            let Ok(p) = canonical_path(folder) else {
+                continue;
+            };
+            let on = asked
+                .iter_mut()
+                .find(|(_, _, of)| of[0].mount() == p.mount());
+            if let Some((_, indices, of)) = on {
+                indices.push(index);
+                of.push(p);
+            } else if let Ok((p, lease)) = self.lease(folder).await {
+                asked.push((lease, vec![index], vec![p]));
+            }
+        }
+        let mut first: Option<(usize, String)> = None;
+        for (lease, indices, of) in &asked {
+            if let Some((at, mount)) = self.on(lease).mount_inside(of).await?
+                && first.as_ref().is_none_or(|(index, _)| indices[at] < *index)
+            {
+                first = Some((indices[at], mount));
+            }
+        }
+        Ok(first)
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;
@@ -527,6 +555,36 @@ mod tests {
             .unwrap_err();
         let why = e.source().unwrap_or_else(|| panic!("{e:?}"));
         assert!(why.is::<crate::local::NeverKnownAgain>(), "{e}");
+    }
+
+    /// Two mounts are asked, and what the second one finds is where it is among
+    /// all folders, not among its own.
+    #[tokio::test]
+    async fn the_first_folder_with_a_mount_is_counted_among_all_of_them() {
+        use duet_types::{MountId, Scheme, UnixPathBuf};
+        let at = |path: &str| UnixPathBuf::new(path).unwrap();
+        let elsewhere = MountId::Root {
+            scheme: Scheme::new("other").unwrap(),
+            authority: None,
+        };
+        let archived = MountId::Nested {
+            scheme: Scheme::new("zip").unwrap(),
+            parent: Arc::new(VPath::local(at("/not there.zip"))),
+        };
+        let table = MountTable::new(Default::default());
+        table.register_root(MountId::local(), Arc::new(crate::LocalFs));
+        table.register_root(elsewhere.clone(), Arc::new(crate::LocalFs));
+        let router = Vfs::new(table);
+        let dir = tempfile::TempDir::new().unwrap();
+        let empty = VPath::local(at(dir.path().to_str().unwrap()));
+        let mounted = VPath::local(at("/proc"));
+        for first in [elsewhere, archived] {
+            let folders = [VPath::new(first, at("/x")), empty.clone(), mounted.clone()];
+            let found = router.mount_inside(&folders).await.unwrap();
+            assert_eq!(found, Some((2, String::new())));
+            let found = router.mount_inside(&folders[..2]).await.unwrap();
+            assert_eq!(found, None);
+        }
     }
 
     /// Each method forwards to the backend serving the path, or answers

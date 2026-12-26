@@ -281,6 +281,13 @@ pub mod cases {
             "a job waiting for space must not hold space in scratch files: {:?}",
             paused.partials()
         );
+        // The user is told to unmount a damaged one while the job waits.
+        let open = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+        let open: Vec<_> = open
+            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .filter(|at| at.starts_with(small))
+            .collect();
+        assert!(open.is_empty(), "it could not be unmounted: {open:?}");
         let copied = plan
             .steps
             .iter()
@@ -592,6 +599,26 @@ pub fn run_case(case: &str, small: &Path) {
         }
         "a_drive_that_vanishes_under_a_call_of_a_move_loses_nothing" => {
             crate::unmount::vanishes(small)
+        }
+        "a_folder_with_a_drive_in_it_is_neither_deleted_nor_emptied" => {
+            crate::mounted_inside::a_drive(small)
+        }
+        "a_folder_beside_a_mounted_drive_is_deleted_as_before" => {
+            crate::mounted_inside::beside(small)
+        }
+        "a_folder_of_an_overlay_is_deleted_as_before" => crate::mounted_inside::an_overlay(small),
+        "a_drive_mounted_after_the_plan_was_made_is_not_emptied" => {
+            crate::mounted_inside::meanwhile(small)
+        }
+        "a_drive_mounted_while_a_move_is_planned_is_not_in_the_plan" => {
+            crate::mounted_inside::while_a_move_is_planned(small)
+        }
+        "a_drive_mounted_before_a_folder_goes_to_the_trash_stays_where_it_is" => {
+            crate::mounted_inside::before_the_trash(small)
+        }
+        "without_a_list_of_mounts_nothing_is_removed" => crate::mounted_inside::no_list(small),
+        "a_drive_mounted_after_a_move_was_planned_loses_nothing" => {
+            crate::mounted_inside::before_a_move(small)
         }
         other => panic!("unknown case {other:?}"),
     }

@@ -35,6 +35,7 @@ mod readdir;
 mod rw;
 mod settle;
 mod statx;
+mod submount;
 mod traverse;
 mod umask;
 mod writers;
@@ -47,6 +48,6 @@ pub use norepl::{SCRATCH as LINK_NUMBERS_SCRATCH, set_aside_for};
 #[cfg(test)]
 pub(crate) use pathutil::partial_sibling_name;
 pub use pathutil::{local_path, same_folder};
-pub use probe::{FsKind, FsProps, births_change, changes_may_bypass_inotify};
+pub use probe::{FsKind, FsProps, births_change, changes_may_bypass_inotify, is_damaged};
 pub use statx::{device_is_mounted, mount_exists};
 pub use umask::umask;
