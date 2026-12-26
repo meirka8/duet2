@@ -314,6 +314,10 @@ impl FileSystem for VerifyingFs {
         self.inner.numbers_are_lent(p).await
     }
 
+    async fn is_in_memory(&self, p: &VPath) -> bool {
+        self.inner.is_in_memory(p).await
+    }
+
     async fn file_identity(&self, p: &VPath) -> Result<Option<duet_vfs::FileIdentity>> {
         self.inner.file_identity(p).await
     }

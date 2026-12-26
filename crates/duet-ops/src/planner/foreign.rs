@@ -175,6 +175,16 @@ pub(crate) fn left_out(source: &VPath, why: &str) -> Step {
     }
 }
 
+/// The same of one whose copy an interrupted job seems to have made.
+pub(crate) fn unchecked(source: &VPath, why: &str) -> Step {
+    Step::Skip {
+        path: source.clone(),
+        reason: format!(
+            "{PASSWORD_PROTECTED}: {why}; the copy is there, but it could not be checked"
+        ),
+    }
+}
+
 /// What is known of the passwords of the archives.
 #[derive(Default)]
 pub(crate) struct Passwords(HashMap<MountId, Password>);

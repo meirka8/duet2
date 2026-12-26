@@ -298,6 +298,41 @@ fn an_interrupted_step_inside_an_archive_can_be_resumed_and_touches_nothing() {
     assert!(refusals > 0 && refusals < count, "{refusals} of {count}");
 }
 
+/// The archive is there and the one that was planned, but nothing can read it:
+/// not "another archive", and nothing is touched.
+#[test]
+fn a_resume_that_cannot_read_the_archive_says_so_and_touches_nothing() {
+    let d = Decoys::new();
+    let archive = vp(&d.at("mine/other"));
+    let step = Step::CopyFile {
+        source: VPath::new(
+            MountId::Nested {
+                scheme: Scheme::new("zip").unwrap(),
+                parent: Arc::new(archive.clone()),
+            },
+            UnixPathBuf::new(d.at("decoy/file").to_str().unwrap()).unwrap(),
+        ),
+        dest: vp(&d.at("mine/new")),
+        size: 5,
+        conflict: None,
+    };
+    d.interrupted(&step);
+    let before = d.snapshot();
+    let mut report = d.world.scan(JOB).expect("the job was interrupted");
+    let stamp = block_on(duet_vfs::mount::container_stamp(&LocalFs, &archive)).unwrap();
+    report.plan.containers = vec![stamp];
+    match block_on(prepare_resume(&LocalFs, &report, &d.world.state)) {
+        Err(ResumeError::Unopened { archive: which, .. }) => assert_eq!(which, archive),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(d.snapshot(), before);
+    // Another one now.
+    std::fs::write(d.at("mine/other"), "longer than it was before").unwrap();
+    let refused = block_on(prepare_resume(&LocalFs, &report, &d.world.state));
+    let another = matches!(refused, Err(ResumeError::Archive { gone: false, .. }));
+    assert!(another, "{refused:?}");
+}
+
 /// What the discard skips is only what the local backend cannot have
 /// written: a local scratch file is still removed, and one that cannot be
 /// still keeps the journal.
@@ -417,6 +452,7 @@ fn resuming_a_move_keeps_the_source_whose_copy_into_an_archive_is_refused() {
         if failed {
             records.push(JournalRecord::Completion {
                 step_index: 0,
+                not_tried: false,
                 outcome: StepOutcome::Failed(StepFailure {
                     step_index: 0,
                     path: None,

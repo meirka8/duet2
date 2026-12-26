@@ -683,6 +683,7 @@ impl CopyMoveDialogState {
                 fs,
                 state_dir,
                 resolver: conflict_resolver,
+                goes_on_with: None,
             })
         };
         let work = checked::<NotPrepared, _>(self.shown.clone(), work, handover.token().clone());
@@ -915,7 +916,7 @@ pub(crate) fn complete_against_model(
 pub(crate) fn describe_planner_error(err: &PlannerError) -> String {
     match err {
         PlannerError::Cancelled => "cancelled".to_string(),
-        PlannerError::Vfs(e) => crate::plain_errors::in_plain_words(&e.to_string(), None),
+        PlannerError::Vfs(e) => crate::plain_errors::why_not_begun(e),
         PlannerError::NoFileName(path) => format!("{path} has no file name"),
         PlannerError::Trash { target, message } => format!("{target}: {message}"),
         PlannerError::SameFile { source, dest } => format!(

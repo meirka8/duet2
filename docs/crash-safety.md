@@ -149,10 +149,51 @@ Deletes are journaled **before** execution regardless of `RemoveMode` (design.md
 | 1 | Before `Intent` fsync'd | No record | `target` (and, for `Recursive`, its entire subtree) is completely untouched. Since nothing durable was promised, the undo stack has nothing to act on, correctly — the delete hasn't happened. | `remove_sigkill_before_intent_leaves_no_trace` |
 | 2 | After `Intent` fsync'd, before removal begins | `Intent`, no `Completion` | `target` still fully present. The undo stack *can* already see the `Intent` and knows "a delete of this path was about to happen," which is exactly the FR-OPS-14 guarantee — undo data exists from the moment intent is durable, not from the moment the delete finishes. | `remove_sigkill_after_intent_before_removal_target_untouched_undo_data_present` |
 | 3a | Mid-removal, `mode: File` or `EmptyDir` (kernel-atomic `unlinkat`/`rmdir`) | `Intent`, no `Completion` | `target` is either fully present or fully gone — never a dangling directory entry. | `remove_sigkill_mid_removal_file_or_emptydir_target_absent_or_fully_present` |
-| 3b | Mid-removal, `mode: Recursive` (genuinely non-atomic: a sequence of individual `unlinkat`/`rmdir` calls walking the subtree) | `Intent`, no `Completion` | Some descendants are gone, others remain — this is the one legitimate "partially applied" state anywhere in this document. The invariant is **not** atomicity (impossible for a multi-entry recursive delete without a whole-subtree transaction the filesystem doesn't offer) but *boundedness and resumability*: every entry that is gone was genuinely supposed to go (no over-deletion outside the intended subtree — see also the symlink-escape test in T-3.1.3/T-5.1.8), and the remaining entries are exactly the "remaining work" a resumed delete re-walks and finishes; no entry is silently skipped and left behind permanently. | `remove_sigkill_mid_recursive_removal_partial_is_bounded_and_resumable_no_escape` |
-| 3c | Mid-removal, `mode: Recursive`, and a drive is mounted in what is left before the resume | `Intent`, no `Completion` | Nothing on the drive goes. The resumed step looks for mounts before it removes anything and fails with `CrossMount`; what is left stays until the drive is unmounted and the folder deleted again. | `mounted_inside::a_drive_mounted_after_the_plan_was_made_is_not_emptied` |
+| 3b | Mid-removal, `mode: Recursive` (genuinely non-atomic: a sequence of individual `unlinkat`/`rmdir` calls walking the subtree) | `Intent`, no `Completion` | Some descendants are gone, others remain — this is the one legitimate "partially applied" state anywhere in this document. The invariant is **not** atomicity (impossible for a multi-entry recursive delete without a whole-subtree transaction the filesystem doesn't offer) but *boundedness and resumability*: every entry that is gone was genuinely supposed to go (no over-deletion outside the intended subtree — see also the symlink-escape test in T-3.1.3/T-5.1.8), and what remains is never silently left behind. In a permanent delete or an emptying of the trash the resumed job removes nothing: it names the folder as perhaps partly deleted, and the user looks and chooses again (below). | `remove_sigkill_mid_recursive_removal_partial_is_bounded_and_resumable_no_escape` |
+| 3c | Mid-removal, `mode: Recursive`, and a drive is mounted in what is left before the resume | `Intent`, no `Completion` | Nothing on the drive goes. The resumed job removes nothing (below), and deleting the folder again is refused while the drive is mounted. | `mounted_inside::a_drive_mounted_after_the_plan_was_made_is_not_emptied` |
 | 4 | After removal completes, before `Completion` fsync'd | `Intent`, no `Completion`, `target` already fully gone | Recovery `stat()`s `target` (`ENOENT`), infers success, and does not attempt to remove an already-absent path (which would otherwise surface as a spurious error). | `remove_sigkill_after_removal_before_completion_record_recovery_infers_success` |
 | 5 | After `Completion` fsync'd | `Intent` + `Completion { Succeeded }` | Fully durable. | `remove_sigkill_after_completion_record_step_is_stable` |
+
+**An interrupted permanent delete, or emptying of the trash, deletes nothing more.**
+Added 2026-12-26. Its journal has paths, chosen before the interruption. What is
+there by then can be new, and nothing on disk says for certain that it isn't: folders
+are moved in whole with their old times, snapshots keep numbers and births, clocks
+are wrong. So `recovery/deletes.rs` turns each removal that isn't on record as done
+into a `Step::Skip` with a reason, and the job that goes on only names them. The same
+for journals of an older Duet, for a job that was cancelled as well, and for “Re-run
+failed” after a panic. Before that, its folders are looked at as for any other job
+(`roots_are_there`): with a drive away, or another one in its place, the resume is
+refused and the journal stays, so that nobody loses the list of what is left. A
+folder that is missing is either: a desktop removes the one it mounted a stick on, and
+the user may have deleted it. So each root records what its mount is mounted at, and
+when that folder was made (`RootMount::top`, in `JobStarted`; missing in older
+journals, where a folder below `/run/media`, `/media` or `/mnt` stands for it). If
+nothing is mounted there now, or another drive, the job waits (`recovery/unplugged.rs`),
+also if only one of its folders is on that drive. It can always be discarded.
+Equal numbers prove nothing here: the next stick gets the device number of the one
+before, and the first folders on any drive have the same inode numbers. So the time of
+birth of the drive's top folder is compared also where the guard accepts the folder. If
+only one of the two drives keeps such times, they are two. If neither does, a missing
+folder is the user's doing only while the recorded mount is still there, and a move to
+the trash takes nothing from the drive but then. What is made anew at every start is not waited for, since nobody
+can plug it in: what was only in memory (`RootMount::in_memory`: tmpfs, ramfs), and,
+outside those three folders (links followed), a filesystem made after the job began and since a restart
+(an encrypted or compressed `/tmp`, a live system). There a delete for good names what it
+had left, and a move to the trash skips it: what has the names now is something else. The
+job that goes on after such a move does not have those folders among its roots. The job
+that names has no folders of its own to wait for (`Plan::roots` is empty). A move is not
+meant: its sources are compared with their copies.
+
+| What the resume finds | What it does | Verifying test |
+|---|---|---|
+| The item is not there, and its folder is the recorded one | Counts as done. | `remove_sigkill_after_removal_before_completion_record_recovery_infers_success` |
+| Something is there | It stays, whatever it is, and is named. With an `Intent` and no `Completion`, a folder is said to be perhaps partly deleted. | `left_deletes::data_safety_an_interrupted_delete_takes_nothing_new`, `left_deletes::data_safety_a_re_run_of_a_delete_takes_nothing_new_cancelled_or_not` |
+| All its folders are other ones by now, or one of the trash or its drive is missing | Refused (`Away`, or `NeverAgain` for FAT and exFAT); the journal stays. | `left_deletes::an_interrupted_delete_waits_for_its_drive`, `drive_trash::restore_and_purge_wait_for_a_drive_that_is_away`, `privileged::fat_a_job_planned_on_one_stick_touches_nothing_on_another` |
+| One of its folders is missing, or another one, and the drive that was on is not mounted | Refused (`Away`); the journal stays. The same for a move to the trash. | `left_deletes::an_interrupted_delete_waits_for_a_stick_that_is_unplugged` |
+| The drive was in memory, or is formatted at every start | The job goes on without it: named, or skipped as gone. | `left_deletes::an_interrupted_delete_does_not_wait_for_a_drive_made_anew` |
+| The folder is missing with its drive there, or one of several is another one, or it can't be looked at | Named: “Duet can't tell whether this is still there”. Never taken for done. | `left_deletes::an_interrupted_delete_says_what_it_cannot_tell` |
+| A `.trashinfo` without its content | It stays and is named: a program that moves something into the trash writes this first. One whose content stays is not named as well. | `left_deletes::data_safety_an_interrupted_emptying_of_the_trash_takes_nothing_new` |
+| The job that only names is itself interrupted, or run again | Offered again with the same list; “Re-run failed” has nothing to do. | `left_deletes::data_safety_what_an_interrupted_delete_left_is_never_run_again` |
 
 ## `Verify`
 
@@ -379,6 +420,69 @@ The same for a resume or discard that was given up on (`Interrupted` dropped).
 Not covered: a Duet from before the lock, which neither takes nor asks for it,
 and a filesystem without locks (`documentation/known_issues.md`).
 
+## A step that panics (not a step kind)
+
+A panic is a mistake in the code of a step, of a backend, or of whoever answers a
+conflict, and ends neither the process nor, by itself, the job. `run_step` catches
+it (`crates/duet-ops/src/executor/panicked.rs`). The step fails, by name, and the
+job stops as for a drive that is gone: copies being made stop and take their scratch files away,
+and the rest is reported as not attempted. Nothing gated on the step runs, so no
+source goes whose copy did not succeed. Turns, slots, the place in a window or a
+group are given back as the step is taken down.
+
+What the step left on disk is not known, as after a crash, and is treated as after
+one: its `Intent` stays without a `Completion`, its scratch file where it is, and no
+`JobFinished` is written. The lock of the journal is given back. So each row above
+for a kill at the same point holds for a panic there, and the next start offers the
+job. (If the user cancelled the job meanwhile, `JobFinished` is written, and only
+steps without a `Completion` are offered.) A step that the stop kept from doing
+anything has a `Completion { Failed }` with `not_tried`, and counts as never
+reached: a resume does it as planned, also over an older file.
+
+| Interruption point | Journal state | On-disk state / invariant satisfied | Verifying test |
+|---|---|---|---|
+| In a step, before, in or after its effect | `Intent` without `Completion`, no `JobFinished`; steps that were not begun have none or a `Completion { Failed }` | As after a kill there. A resume finishes the job, and nothing is copied that is there already. | `panics::data_safety_a_copy_that_panics_ends_its_job_and_can_be_gone_on_with`, `panics::data_safety_a_copy_that_panics_while_it_replaces_a_file_loses_neither`, `panics::data_safety_whatever_step_of_a_move_panics_no_source_goes_without_its_copy`, `panics::data_safety_other_steps_that_panic_leave_what_a_crash_there_leaves`, `panics::data_safety_a_question_nobody_can_answer_ends_the_job_and_the_next_one_runs` |
+| In the flush of a window | The same for every copy that waited for it | Each of them gets an error for an answer, and so does whoever waits for a later flush of the job: the one that panicked can have been told of a failed write, and the kernel tells that once. Copies are under their scratch or their final name; none counts as on disk. | `panics::data_safety_a_flush_that_panics_ends_the_job`, `durability::tests::nothing_is_flushed_after_a_flush_that_panicked` |
+| In a flush, after the drive answered that a write had failed | `DriveFailed`, as after a flush that fails | The panic takes the answer with it, and the kernel gives it once. So every flush that panics counts as a failed one (`drives/watched.rs`): on a drive that isn't certain of its writes no source goes any more, in this job, its re-run or another. | `drives::a_flush_that_panics_counts_as_one_that_failed`, `drives::a_window_that_panics_puts_the_drive_on_record` |
+| In a write to a file, at its end, or in a copy the backend makes | `DriveFailed`, as after a write that fails | As in the row above. The panic goes on only once the drive is on record. | `drives::a_write_that_panics_counts_as_one_that_failed` |
+| In the flush of the whole drive, on its own thread | Nothing special: the job goes on | It counts as not done, which is logged, and the files are flushed one by one. On a drive that isn't certain of its writes it counts as failed (the row above). | `drives::a_panic_in_the_flush_of_the_whole_drive_costs_nothing` |
+| Beside a cancel | `JobFinished`, or none | No source goes without its copy. What is offered is what “Re-run failed” takes. | `drives::a_cancel_beside_a_panic_loses_nothing` |
+| Between two steps, or while the job begins or ends | No `JobFinished` | What the finished steps did; the report has what was done so far. | `panics::data_safety_a_panic_that_is_no_steps_ends_the_job_too` |
+| On the thread that writes the journal | Ends there | Every later step that needs a record fails before it does anything. | `panics::data_safety_a_journal_that_panics_ends_the_job` |
+
+**“Re-run failed” of such a job** (`rerun::run_again`) goes on with the old one, as the
+next start would: it takes its journal (`JobReport::left_open`, the journal's own
+number), prepares the resume from it and not from the report, and closes it once
+the new job is on record. If the old one stayed open, it would be offered again
+after its work was done. A delete deletes nothing more then ("Remove"): it only names
+what is left. The report alone would not do either: after a panic between two steps it
+knows of no item that is left. Of a job that was also cancelled
+(`JobReport::was_cancelled`; the journal may not have taken it) only what is in
+the report is run again, under the rules of a resume: a step that turns out done is
+not done again, and nothing is made over something new. The journal is closed all the
+same. If the new job never began, a second try still knows which steps those were
+(`Plan::tries_again`, not in a journal). Where the journal
+can't be taken, nothing is run again. The same goes for a job whose journal could
+not take its last record.
+
+| Interruption point | Journal state | On-disk state / invariant satisfied | Verifying test |
+|---|---|---|---|
+| After a cancel, whether that is on record or not | `JobFinished`, or none | Only what the report names is done, and what follows from it. | `panics::data_safety_what_the_user_cancelled_is_not_done_by_a_re_run`, `panics::data_safety_a_re_run_of_a_cancelled_job_takes_nothing_new`, `panics::data_safety_a_re_run_of_a_cancelled_job_names_what_it_could_not_clear_away` |
+| Before the new job is on record | The old one is open and offered | Only scratch files of the old job can be gone, as in a resume. | as for a resume |
+| After it | The new one names the old (`goes_on_with`), closed or not: only the new one is offered | What the new job's steps did. | `panics::data_safety_what_is_made_after_a_re_run_is_not_deleted_by_the_first_job`, `panics::data_safety_a_panic_that_is_no_steps_ends_the_job_too`, `panics::data_safety_a_re_run_does_not_miss_a_source_that_was_removed`, `panics::data_safety_edits_after_a_re_run_of_an_overwriting_move_stay` |
+| No journal could be made: the job never began | None | Nothing was touched, and it isn't run again in part. | `panics::data_safety_a_job_that_never_began_is_not_run_again_in_part` |
+
+## Private files (not a step kind)
+
+A copy gets its mode, group and access list from its `SetMeta`, which runs after the
+last copy of the job. Until then, and for good if the job is killed and discarded, it
+must not be open to somebody who could not read the source: it is made with what both
+the group and everybody else will have, and nothing for a source with an access list
+(`Plan::private_until_the_end`, `Mode::until_it_is_set`). So is what the kernel copies,
+by the mode of the source
+(`private_files::data_safety_a_private_file_is_private_from_the_first_byte`,
+`private_files::data_safety_a_private_file_copied_in_place_of_a_link_is_private_too`).
+
 ## A source in an archive (not a step kind)
 
 A copy out of an archive is an ordinary `CopyFile` by the buffered path: every row
@@ -403,6 +507,22 @@ the source:
   after four tries without enough memory.
 - **A read that does not come is given up** on a cancel or pause within 20 ms, and
   what was staged for it removed (`run_copy::a_member_that_does_not_come_is_given_up`).
+  That holds for every format if the archive's drive hangs in the middle of a system
+  call: members are opened, read, looked after and closed on threads that can be left
+  behind (`duet_vfs::mount::errand`, at most 32 of them), and nothing they hold keeps
+  the archive or the program open
+  (`stuck_drive::data_safety_a_job_is_cancelled_while_the_archives_drive_hangs`,
+  `stuck_drive::data_safety_a_job_is_paused_while_the_archives_drive_hangs`,
+  `stuck_drive::a_program_can_end_while_the_archives_drive_hangs`). Not covered: a
+  drive that hangs while the job is planned or the archive opened for it, and a
+  destination that hangs.
+- **An archive that changes at any moment of a job** gives whole files of the old one
+  or none: it is changed at every single call a job makes to its drive
+  (`stuck_drive::data_safety_an_archive_changed_at_any_moment_gives_no_mixture`).
+- **What the cache folder does not keep is not taken for the archive's.** Unpacked
+  data and nested archives that are kept there are compared with checksums in memory
+  when they are read (`tar::data_safety_what_the_cache_lost_later_is_read_from_the_archive`,
+  `tar::data_safety_what_the_cache_lost_of_a_nested_archive_is_an_error`).
 - **A resume reads the archive the job was planned for, or nothing.** The plan has
   its size, times and number (`Plan::containers`). A resume that has something left to
   read compares them before it touches anything, on the version it holds open
@@ -416,7 +536,13 @@ the source:
   `pinned::a_new_number_is_no_new_archive_where_numbers_are_lent`).
 - **A password is never in the journal.** A resume that does not know it leaves those
   files out and counts them, as a new copy does
-  (`resume_copy::a_resume_without_the_password_leaves_its_files_out`).
+  (`resume_copy::a_resume_without_the_password_leaves_its_files_out`). One that has its
+  name already, of which the journal does not say so, cannot be compared: if it has the
+  planned size and was written since the job began it gets its time and mode, and the
+  report says that it is there but was not checked
+  (`resume_copy::a_copy_that_cannot_be_checked_gets_its_mode_and_time`).
+- **A resume that is killed can be resumed**
+  (`resume_copy::data_safety_a_killed_resume_is_finished_by_another`).
 
 ## Table coverage summary
 
@@ -669,6 +795,12 @@ was first run, and each is now pinned by the test named:
 | 83 | A symlink out of an archive was made although it led out of the copy: the planner followed the links on its way as the archive has them, but another entry had that name in other case, or the destination had a folder there. (Found by the audit of the planner; nothing calls that yet.) | A hostile archive could have a program write to, or read, a file beside the copy through a link that looks like part of it. No link is followed any more: one is made only if its text alone keeps it within what is copied. (A link the *user* has at the destination is not looked at: one of the archive's can lead to its name, and so on to wherever that leads. Nothing is written through either.) | `duet-archive` `plan_copy::data_safety_what_a_link_goes_through_is_not_relied_on`, `plan_copy::data_safety_no_link_that_is_made_leads_out`, `plan_copy::data_safety_a_folder_of_the_archive_does_not_go_through_a_link` |
 | 84 | A drive that takes what is written and says only when that same open file is closed that it could not keep it (sshfs, NFS, other FUSE drivers) was not heard: the copy's descriptor was dropped, and every flush went through another one, which said that all is well. | **Data loss**: a copy, also one over a file, was reported as done and was wrong, with every durability setting; a move to such a drive removed its source. Now every written file is closed by `duet_vfs::local::close_written`, before it is published, and an error there is one of a flush: the staged file is removed, nothing is published, no source removed, the drive counts as failed. So are the files Duet keeps in its cache folder while an archive is open and reads back: they are asked about before they are read (`ScratchFile::kept`, `SpillArea::spill`), since a `tar` has no checksums. `EINTR` too: the descriptor is gone then and the answer is not known. (Not covered: a mount that has a write cache of its own and uploads later, `known_issues.md`.) | `late_errors::data_safety_what_fails_only_at_the_close_is_not_published` with the answer simulated, `late_errors::on_the_given_drive` on a libfuse driver (`scripts/data-safety-fuse.sh late late-close late-range`), `duet-vfs` `local::close::tests::what_was_not_kept_is_not_published`, `drives::watched::tests::a_copy_the_drive_did_not_keep_is_a_lost_write`, `duet-vfs` `mount::spill::tests::data_safety_a_copy_the_drive_did_not_keep_is_not_served`, `mount::scratch::tests::data_safety_what_the_drive_did_not_keep_is_not_read_back`, `duet-archive` `tar::data_safety_what_the_cache_did_not_keep_is_read_from_the_archive`, `run_copy::data_safety_a_copy_the_drive_did_not_keep_is_not_published` |
 | 86 | A permanent delete of a folder went on into whatever was mounted inside it. So did deleting such a folder from the trash, and a move to another drive took everything off the mounted one. | **Data loss, no crash needed:** the mounted drive was empty, and then the folder could not be removed ("Device or resource busy"). The same for a bind mount, whose device number does not differ. Now the planner refuses the whole selection and names the drive (`PlannerError::MountedInside`); the walk looks once more before its first removal, and compares the mount id of every folder it opened with its first one's, so that a drive mounted meanwhile, or before a resume, is not touched (`CrossMount`, for that item). If the kernel cannot be asked what is mounted, nothing is removed at all: a move to another drive has no second check. A folder on its way to the trash is looked at again just before its rename, also after a resume: the rename would take the drive along. | `mounted_inside::*`, `privileged::loop_a_drive_mounted_inside_a_folder_is_not_emptied_with_it`, `privileged::dm_flakey_btrfs_subvolumes_are_deleted_as_before` |
+| 87 | A step that panicked took the task of its job with it: `execute` never said `Finished`. | No loss: the other copies went on on their own, nothing gated on them ran. But the queue said "running" until Duet was closed, its slot was taken for good, and the job could be neither cancelled nor gone on with. Found with a conflict resolver that panics. See "A step that panics". | `panics::data_safety_a_question_nobody_can_answer_ends_the_job_and_the_next_one_runs` |
+| 88 | A permanent delete had only paths: resumed, or run again after a panic (also one the user had cancelled), it took whatever had the names by then. The same for emptying the trash. | **Data loss when something new was saved under an old name:** after a crash the next start offered the job, and folders made since went. Now an interrupted one deletes nothing more ("Remove"). | `left_deletes::*` |
+| 89 | A resume read from the message of a `Completion` (“not attempted: …”) that nothing had been done for the step. An older Duet wrote that of steps it had tried, too. | **Data loss when such a journal was gone on with:** an edit of the copy was overwritten. Now only `Completion::not_tried` says so; a journal without it counts the step as tried. | `panics::data_safety_a_step_not_attempted_counts_as_never_reached` |
+| 90 | A panic in a write to a drive, or in a copy the backend makes, did not count as a write that failed, as one in a flush does. | **Data loss on a drive without a journal that fails just then:** the re-run of the move removed the sources. Now the drive is on record before the panic goes on. | `drives::a_write_that_panics_counts_as_one_that_failed` |
+| 91 | A record sent to the journal's thread while that panicked stayed in the channel, with the sender of its answer. | The job waited for ever and took no cancel; nothing was lost, and the next start offered it. Now the end of the thread is an answer as well. The question to the user in a conflict had the same gap when its window closed. | `executor::tests::a_message_the_journal_never_reads_is_not_waited_for`, `conflict_dialog::tests::resolve_does_not_wait_for_a_question_nobody_will_read` |
+| 92 | The check just before a step let it go on in a stopped job whose plan has no device anchors. | A step that had passed the check at its start could still act after another one had panicked. | `anchor::tests::a_stopped_job_without_anchors_takes_no_step` |
 
 ### What recovery does with a row's journal state
 

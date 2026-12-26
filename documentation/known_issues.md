@@ -77,6 +77,12 @@ although something can be missing, if
 After a failed write the safe way is to unplug the drive, or to restart the
 computer.
 
+**Copies of files that not everybody may read** are for your eyes only until the
+job ends, or for good if Duet is killed and the job not resumed: the mode, group and
+access list are set after the last file. (Of a file with an access list that keeps
+out some of those everybody else is let in with, the copy can be read by them until
+then, if the kernel makes the copy.)
+
 **A mount that uploads later.** With a write cache of its own (`rclone mount
 --vfs-cache-mode writes` or `full`) a mount says that a file was written, flushed
 and closed before any of it was sent. If the upload then fails, or the computer is
@@ -1610,14 +1616,46 @@ compares that.)
   treated the same way. Duet made such files itself: until 2026-12-25 every
   session numbered its jobs from 0, and wrote a second job into the journal
   of an earlier session's that had the same number.
-- **A resumed delete does not compare the files with those chosen.** The
-  dialog does, right before the job is queued, but the job's `Remove` steps
-  have only paths. A file that another program put under the same name after
-  the interruption is deleted when the job is resumed; the list of interrupted
-  jobs shows the paths (Space) but does not say that something is new. To
-  close this, `duet-ops` has to record in the plan which file each path was
-  (the dialog hands that over already, `delete_dialog::Checked`) and compare
-  before the removal, also in a job that waited in the queue.
+- **An interrupted permanent delete is not finished by Duet.** Since 2026-12-26 it
+  deletes nothing more, whether it is resumed or run again, nor does an interrupted
+  emptying of the trash: what has the old names by then can be new. “Resume” deletes
+  nothing; the job's report then lists what is left, and the user has to select it and
+  delete it again. That list is gone once Duet closes. If one of the drives it deleted
+  from is not connected, "Resume" is refused until it is; a FAT or exFAT stick is never
+  recognised again, so such a job can only be discarded, or lists that part as unknown.
+  A drive that keeps no times of birth (NTFS through ntfs-3g, ext4 made with small
+  inodes) can't be told from another one in its place that has the same folders. Nor can
+  a card written from the same image. So a move to the trash that was interrupted on such
+  a drive can only be resumed as long as the drive was not unmounted since, nor the
+  computer restarted. After that, discard the job and choose the files again.
+  A disk that is mounted outside `/run/media`, `/media` and `/mnt` is given up if, after a
+  restart, another one is at its place that was formatted since: that is what an
+  encrypted `/tmp` looks like. Nothing on the other one is touched.
+  A folder that is named may be half empty. After an
+  emptying of the trash the `.trashinfo` of an item that had just been removed can be
+  left there, and is named too.
+- **An interrupted delete from an older version of Duet goes by names.** Its record does
+  not say what its folders were mounted at. It waits for a missing folder below
+  `/run/media`, `/media` or `/mnt`, but its list is shown, and the job closed, if another
+  drive is mounted at that place, if the drive was mounted elsewhere (`/data`, through a
+  link or a bind mount) or at `/mnt` itself, or was mounted inside another drive.
+  An interrupted move to the trash is refused on every drive that can be taken out (below
+  those three folders, on USB, or removable as the kernel says), also with the right one
+  there, unless its folder was made at the very time the record has. The record is kept
+  until you discard it.
+  Discarding and choosing the files again is always right.
+- **A copy or move that is resumed can take another drive for its own.** If Duet was
+  interrupted, and another stick is plugged in at the same place, it usually has the
+  device number of the first, and a folder in the same position the same inode number.
+  Duet then goes on there: the rest of the files is written to that stick, or read from
+  it. A move compares each file with its copy before it removes it. Before resuming, make
+  sure that the right drive is connected. (Not on FAT and exFAT, where a drive that was
+  unplugged is always refused; an interrupted delete looks at when the drive was
+  formatted as well.)
+- **A delete that waits does not compare the files with those chosen.** The dialog
+  does, right before the job is queued, but the job's `Remove` steps have only paths.
+  A file that another program puts under the same name while the job waits in the
+  queue is deleted, and so is what is added to a chosen folder.
 - **A crash between the start of a resumed job and closing the old
   journal** (a moment) left both listed as interrupted at the next start,
   and resuming both was not safe with "overwrite": a file changed between the
@@ -2839,12 +2877,31 @@ that does not do yet is the next section.
   opens none of the first 16 files it is tried on, the rest of that archive counts
   as not to be opened with it.
 - **A copy resumed after a restart does not know the password any more.** The files
-  that need it are left out and counted, also one that was copied but not finished
-  when Duet ended: it is there, without its time and mode.
+  that need it are left out and counted. One that was copied, but not finished
+  when Duet ended, gets its time and mode, and the report says that it is there but
+  could not be checked.
 - **A copy is only resumed out of the same archive.** If it was changed, replaced,
-  moved or deleted since, the resume is refused; the job can be discarded. A
-  replacement of the same size with the old times back is noticed only by its
-  files' names, sizes and times.
+  moved or deleted since, the resume is refused; the job can be discarded. An
+  archive that was rewritten with the same size and got its old times back is
+  taken for the old one if the files still to be read have the same names, sizes
+  and times: one copy can then hold files of two versions.
+- **If the drive with an archive stops answering, a copy can still be cancelled,**
+  paused or left at once, but the read it waited for goes on in the background
+  until the drive answers or is taken away. After 32 of those, copies out of
+  archives fail with "timed out" until one ends. Quitting Duet waits up to 10
+  seconds for them. Opening the archive when a job starts or is resumed, and a
+  destination drive that stops answering, are not covered.
+- **On a drive that cannot exchange two files** (FAT, exFAT, NTFS, some network
+  drives), an archive that another program moves onto the very file Duet is
+  replacing with a copy, in that same moment, is lost: 11 of 4,206 times in a test
+  that tries to. The archive is looked for just before the file is replaced, and
+  there the two cannot be one step.
+- **An archive inside another one can fail to open, or to be read, if the drive
+  with the cache folder** (`~/.cache/duet`) **does not keep the copy that is made
+  of it there.** There is no second way, as there is for files of a compressed tar
+  or a 7z, which are unpacked again. What is read there is compared with checksums,
+  so that nothing else is taken for the archive's content. Not compared by Duet is
+  a RAR archive's own copy there: the checksums in it have to do.
 - **If files in a read-only folder could not be copied,** "re-run failed" ends
   with "permission denied" for them: the folder is read-only by then. Make it
   writable first.
@@ -3569,6 +3626,32 @@ When the shown folder is deleted, the panel moves to the nearest folder that
 exists, with the cursor on `..`. If that folder has an entry with the deleted
 folder's name (for example a file replaced it), the cursor goes onto that
 entry, so a file key pressed at that moment acts on it.
+
+## A `.trashinfo` without a file after a crash and a mounted drive
+
+Duet was killed between writing the `.trashinfo` of a folder and moving that folder to the
+trash, and a drive was mounted in the folder before the job is gone on with: the folder stays,
+with an error that says so, and its `.trashinfo` stays in `Trash/info`. No file is lost; other
+trash programs can clear it away, and a later delete of the folder takes another
+name. (Without the crash the `.trashinfo` is removed again.) The resumed job
+doesn't know that it was the first one's own, and one it can't vouch for is kept, since
+another job could rely on it. To fix it, `prepare_resume` would have to hand over
+which ones the first job wrote.
+
+## Going on with a job that a mistake in Duet stopped leaves changed files alone
+
+If the code of a step panics, the job ends with an error that names the file.
+"Re-run failed" goes on with it, and so does the next start, if it wasn't run again
+(`docs/crash-safety.md`, "A step that panics"). As after a crash, a file that the job
+had begun with and that is there now is left alone, also if the job was to overwrite:
+it can't be told whether it is still the old one. It had begun with all that were
+being copied and with those that waited for the drive, so it can be many, in a small
+job all of them. The new job's report names each of
+them; copy or move those again.
+
+If you had also cancelled the job, "Re-run failed" does only what its report names.
+But where the cancel itself couldn't be put on record (the drive with Duet's own
+files was full, say), the next start doesn't know of it and offers all that was left.
 
 ## Names with a line break in them
 

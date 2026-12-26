@@ -72,7 +72,7 @@ impl Groups {
     /// A place in the group of `drive` for something with `bytes` of content;
     /// `None` if it has to wait for the next one.
     pub(crate) fn enter(self: &Arc<Self>, drive: Option<u64>, bytes: u64) -> Option<Member> {
-        let mut open = self.open.lock().unwrap();
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         let group = open.entry(drive).or_default();
         let fits = group.members == 0 || group.bytes.saturating_add(bytes) <= MAX_BYTES;
         if group.closed || !fits {
@@ -125,7 +125,8 @@ impl Groups {
             // there. (Never more than `MAX` in all, with or without this.)
             let begins = move || {
                 if let Some(groups) = groups.upgrade() {
-                    for group in groups.open.lock().unwrap().values_mut() {
+                    let mut open = groups.open.lock().unwrap_or_else(|e| e.into_inner());
+                    for group in open.values_mut() {
                         group.closed = true;
                     }
                 }

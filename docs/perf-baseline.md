@@ -416,4 +416,20 @@ reading itself takes 0.05 ms). Letting several files in and only reading in turn
 0.5 s of it at best, for a second kind of waiting, and was dropped. Without an order a
 solid block would be unpacked again and again.
 
-Not measured: an SSD, large members, and `7z` with this bench.
+**Reading the plain formats on threads that can be left behind** (so that a job can be
+cancelled while the archive's drive hangs; 2026-12-26, tmpfs, busy machine, medians,
+seconds). About 45 µs a file, against 40 to 80 ms a file on the hard disk above:
+
+| | before | after |
+|---|---|---|
+| 10,000 files, `tar` | 2.9 | 3.3 |
+| 10,000 files, stored `zip` | 3.0 | 3.6 |
+| 10,000 files, `tar.gz` | no difference | |
+| 2 files of 400 MB, `tar` | 0.52 | 0.62 |
+| 2 files of 400 MB, stored / deflated `zip` | 0.55 / 0.62 | 0.67 / 0.78 |
+
+**Checksums of what the cache folder holds** (every 64 KiB, in memory): 40 files of
+10 MB that do not compress, `tar.zst`, tmpfs, `none`, median of 7: 0.38 s before, 0.47 s
+after. That is the worst case: all of it is written to the cache folder and read back.
+
+Not measured: an SSD, and `7z` with this bench.

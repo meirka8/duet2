@@ -653,6 +653,10 @@ pub trait FileSystem: Send + Sync {
     /// interrupt by the time an atomic syscall has already completed) —
     /// see `LocalFs`'s `FICLONE` rung for exactly that case.
     ///
+    /// The mode of `to` is not that of `from`: the caller sets it. Until then
+    /// nobody can read `to` who could not read `from`
+    /// ([`Mode::until_it_is_set`]).
+    ///
     /// # Errors
     /// Only for genuine failures, never for "can't accelerate":
     /// - `NotFound` — `from` does not exist.
@@ -937,6 +941,13 @@ pub trait FileSystem: Send + Sync {
     /// ([`duet_types::Numbers::Lent`]). The provided implementation answers
     /// `false`: not known to.
     async fn numbers_are_lent(&self, _p: &VPath) -> bool {
+        false
+    }
+
+    /// Whether what is on the filesystem `p` is on (symlinks followed) is only kept in
+    /// memory, as on tmpfs: unmounted, or after a restart, it is gone for good. The
+    /// provided implementation answers `false`: not known to.
+    async fn is_in_memory(&self, _p: &VPath) -> bool {
         false
     }
 

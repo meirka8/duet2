@@ -51,6 +51,13 @@ const TMPFS_MAGIC: i64 = 0x0102_1994;
 const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
 const F2FS_SUPER_MAGIC: i64 = 0xF2F5_2010u32 as i64;
 
+const RAMFS_MAGIC: i64 = 0x8584_58f6;
+
+/// See [`crate::FileSystem::is_in_memory`].
+pub(super) fn is_in_memory(magic: i64) -> bool {
+    matches!(magic, TMPFS_MAGIC | RAMFS_MAGIC)
+}
+
 pub(super) fn magic_to_kind(magic: i64) -> FsKind {
     match magic {
         EXT_SUPER_MAGIC => FsKind::Ext,
@@ -411,7 +418,9 @@ fn accelerated_copy_with(
         dst.dirfd(),
         dst.name(),
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o644),
+        // Nobody may read the copy of a private file, now or if the caller never
+        // gets to set its mode.
+        Mode::from_raw_mode(crate::Mode::new(src_stat.st_mode).until_it_is_set().bits()),
     )
     .map_err(|e| rustix_err("openat(dst)", to, e))?;
 
