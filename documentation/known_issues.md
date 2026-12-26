@@ -77,6 +77,17 @@ although something can be missing, if
 After a failed write the safe way is to unplug the drive, or to restart the
 computer.
 
+**A mount that uploads later.** With a write cache of its own (`rclone mount
+--vfs-cache-mode writes` or `full`) a mount says that a file was written, flushed
+and closed before any of it was sent. If the upload then fails, or the computer is
+switched off before it, Duet cannot know: a copy is reported as done, and a move
+has removed its source. rclone tries again and says so in its log only. Before
+deleting originals, look in that log or at the remote itself, or use a mount
+without that cache. A driver that says it only to a flush of the same open file,
+and neither when that is closed nor to a later flush of the file, is not heard
+either; none is known. What a driver says when the file is closed (sshfs, NFS) is
+heard: that file is not published and no source removed.
+
 **Filesystems that cannot answer.** On FUSE (so NTFS through `ntfs-3g`)
 and network filesystems a read past the page cache is answered by the
 driver or the server from a cache of its own. Everything is flushed there
@@ -1442,7 +1453,8 @@ its last step; the sources stayed. Now:
 Tested on a real NTFS image with ntfs-3g (`data_safety::privileged`) and with
 the refusals simulated, once with links, once without, and once with an inode
 number per name, one for all files, or a new one at every look; and on a small
-libfuse driver of each of these kinds (`scripts/data-safety-fuse.sh`; not run
+libfuse driver of each of these kinds, and one that reports a failed write only
+when the file is closed (`scripts/data-safety-fuse.sh`; not run
 in CI). sshfs itself,
 NFS and SMB have not been tried.
 
