@@ -1671,6 +1671,12 @@ compares that.)
   one in its place, so it has to be exactly as it was, also at once and in “Re-run
   failed”, and also to be moved: a log that is being written stays, and so does a folder
   in which something was made or removed since. Select it again.
+  FAT and exFAT keep no time of the last change, so there a write that keeps a file's size
+  and time is not noticed.
+- **A folder stays if something chosen in it stays.** If a file and the folder it is in
+  were both selected, and the file was replaced since, both are left alone and named. Not
+  if the file was selected through a link: then the folder can be deleted before Duet
+  looks at the file.
 - **A write between two names of one file can be missed.** If a job deletes several names
   of a file, and another program writes to that file in between, keeping its size and
   setting its time back (`touch -r`, `rsync --inplace -t`), the other names go too.

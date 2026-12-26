@@ -24,6 +24,8 @@ const AT_ONCE: Duration = Duration::from_secs(10);
 /// ([`is_for_the_user`]).
 const ANOTHER: &str = "Another one is there now than the one you chose, so it was left alone.";
 const CHANGED: &str = "It was changed since you chose it, so it was left alone.";
+/// Of a folder with one of those in it.
+const HOLDS_ONE: &str = "Something in it was left alone, so the folder stays too.";
 const DELETE_AGAIN: &str = "Select it and delete it again if you don't need it.";
 const MOVE_AGAIN: &str = "Select it and move it again if you still want to.";
 const RESTORE_AGAIN: &str = "Select it in the trash and restore it again if you still want to.";
@@ -35,7 +37,7 @@ pub(crate) const NOTE_OF_ANOTHER: &str =
 /// Whether a step was skipped with a reason that leaves it to the user to choose
 /// the item again.
 pub(crate) fn is_for_the_user(reason: &str) -> bool {
-    [ANOTHER, CHANGED, NOTE_OF_ANOTHER]
+    [ANOTHER, CHANGED, HOLDS_ONE, NOTE_OF_ANOTHER]
         .iter()
         .any(|why| reason.starts_with(why))
 }
@@ -89,11 +91,39 @@ pub(crate) struct Compare {
     /// Not only the same file: nobody wrote to it. (Of a folder, what is in it goes
     /// along.)
     pub(crate) content: bool,
-    /// What the job did itself gave a file its change time (it removed another name of
-    /// it), or a folder its write time (it took something out of that).
+    /// The job gave a file its change time itself: it removed another name of it.
     pub(crate) by_the_job: bool,
+    /// Of a folder the job took something out of: its write time before the first and
+    /// after the last of that.
+    pub(crate) taken_from: Option<TakenFrom>,
+    pub(crate) drive: Numbers,
+}
+
+/// What the numbers and change times on a drive are good for.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct Numbers {
     /// [`numbers_are_kept`].
     pub(crate) kept: bool,
+    /// `FileSystem::numbers_are_lent`: FAT and exFAT, which keep no change time either.
+    /// What they show for one is another once the file was out of the cache.
+    pub(crate) lent: bool,
+}
+
+impl Numbers {
+    /// Those on the drive the entry at `path` is on.
+    pub(crate) async fn at(fs: &dyn FileSystem, path: &VPath) -> Numbers {
+        Numbers {
+            kept: numbers_are_kept(fs, path).await,
+            lent: fs.numbers_are_lent(path).await,
+        }
+    }
+}
+
+/// See [`Compare::taken_from`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TakenFrom {
+    pub(crate) before: Option<Timestamp>,
+    pub(crate) after: Option<Timestamp>,
 }
 
 /// What the user does to have it after all.
@@ -117,7 +147,18 @@ impl Differs {
             Differs::Another => ANOTHER,
             Differs::Changed => CHANGED,
         };
-        let then = match again {
+        again.after(why)
+    }
+}
+
+impl Again {
+    /// Why a folder stays in which something was left alone.
+    pub(crate) fn holds_one(self) -> String {
+        self.after(HOLDS_ONE)
+    }
+
+    fn after(self, why: &str) -> String {
+        let then = match self {
             Again::Delete => DELETE_AGAIN,
             Again::Move => MOVE_AGAIN,
             Again::Restore => RESTORE_AGAIN,
@@ -201,7 +242,7 @@ pub(crate) async fn differs(
 ) -> Option<Differs> {
     let now = Item::of(meta);
     let differ = |a: Option<Timestamp>, b: Option<Timestamp>| a.zip(b).is_some_and(|(a, b)| a != b);
-    let kept = compare.kept;
+    let kept = compare.drive.kept;
     if now.kind != item.kind || kept && item.number.is_some() && now.number != item.number {
         return Some(Differs::Another);
     }
@@ -220,15 +261,20 @@ pub(crate) async fn differs(
             false
         }
     };
-    let was_written = differ(item.modified, now.modified);
     if now.kind.is_dir() {
-        let was_changed = !is_certain && !compare.by_the_job && was_written;
-        return was_changed.then_some(Differs::Changed);
+        let was_written = match compare.taken_from {
+            Some(TakenFrom { before, after }) => {
+                differ(item.modified, before) || differ(after, now.modified)
+            }
+            None => differ(item.modified, now.modified),
+        };
+        return (!is_certain && was_written).then_some(Differs::Changed);
     }
+    let was_written = differ(item.modified, now.modified);
     if is_certain && !compare.content {
         return None;
     }
-    let is_told = kept || !is_certain;
+    let is_told = kept || !is_certain && !compare.drive.lent;
     let was_changed = is_told && !compare.by_the_job && differ(item.changed, now.changed);
     (was_changed || was_written || item.size != now.size).then_some(Differs::Changed)
 }
@@ -240,7 +286,8 @@ pub(crate) async fn is_untouched(fs: &dyn FileSystem, item: &Item, path: &VPath)
     let compare = Compare {
         content: true,
         by_the_job: false,
-        kept: numbers_are_kept(fs, path).await,
+        taken_from: None,
+        drive: Numbers::at(fs, path).await,
     };
     Ok(differs(item, path, &meta, compare).await.is_none())
 }

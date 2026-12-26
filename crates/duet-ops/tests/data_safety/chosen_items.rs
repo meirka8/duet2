@@ -15,7 +15,7 @@ use duet_platform::trash::entry_now;
 use duet_vfs::LocalFs;
 
 use crate::harness::{Backend, Child, ChildEnd, World, block_on, vp, write_file};
-use crate::left_deletes::{ANOTHER, CHANGED, delete, run, run_on, skipped, waited};
+use crate::left_deletes::{ANOTHER, CHANGED, delete, replace, run, run_on, skipped, waited};
 use crate::model::{Tree, real};
 use crate::scenarios::Scenario;
 use crate::source_changed::{MeanwhileFs, Numbers};
@@ -311,6 +311,136 @@ fn without_births_a_delete_is_not_stopped_by_itself() {
     let report = run_on(Arc::new(fs), &world, PERMANENT, &plan);
     assert_eq!(skipped(&report), []);
     assert!(!folder.exists() && names.iter().all(|at| !at.exists()));
+}
+
+/// Found by the audit: a file in a chosen folder was chosen as well, and replaced. It
+/// was said to be left alone, and then deleted with the folder.
+#[test]
+fn data_safety_what_is_left_alone_is_not_taken_with_its_folder() {
+    const HOLDS_ONE: &str = "Something in it was left alone, so the folder stays too";
+    for through_a_link in [false, true] {
+        let what = format!("link {through_a_link}");
+        let world = World::new();
+        let outer = world.root.join("outer");
+        let folder = outer.join("folder");
+        let beside = outer.join("beside");
+        let other = world.root.join("other");
+        write_file(&folder.join("f"), b"old");
+        write_file(&folder.join("kept"), b"old");
+        write_file(&beside.join("f"), b"old");
+        write_file(&other.join("f"), b"old");
+        // (So deep that the file comes before the folder.)
+        let links = world.root.join("a/b/c");
+        std::fs::create_dir_all(&links).unwrap();
+        let link = links.join("link");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        let file = match through_a_link {
+            true => link.join("f"),
+            false => folder.join("f"),
+        };
+        let targets = [&outer, &folder, &beside, &file, &other].map(PathBuf::clone);
+        let plan = delete(&targets);
+        replace(&file);
+        let report = run(&world, PERMANENT, &plan);
+        let mut named = skipped(&report);
+        named.sort();
+        let mut expected = vec![
+            (file.clone(), ANOTHER),
+            (folder.clone(), HOLDS_ONE),
+            (outer.clone(), HOLDS_ONE),
+        ];
+        expected.sort();
+        assert_eq!(named, expected, "{what}");
+        assert!(file.exists() && folder.join("kept").exists(), "{what}");
+        // What was chosen beside it goes.
+        assert!(!other.exists() && !beside.exists(), "{what}");
+        assert!(plan_from_report(&plan, &report).steps.is_empty(), "{what}");
+    }
+}
+
+/// What the job took out of a folder excuses only that: not what another program does
+/// to it before, between or after.
+#[test]
+fn data_safety_without_births_a_folder_is_compared_after_the_job_took_from_it() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Meanwhile {
+        Nothing,
+        AddedBefore,
+        AddedBetween,
+        ReplacedAfter,
+    }
+    use Meanwhile::*;
+    for meanwhile in [Nothing, AddedBefore, AddedBetween, ReplacedAfter] {
+        let world = World::new();
+        let folder = world.root.join("folder");
+        let [one, two] = ["one", "two"].map(|name| folder.join(name));
+        let between = world.root.join("elsewhere/between");
+        let after = world.root.join("after");
+        for at in [&one, &two, &between, &after, &folder.join("more")] {
+            write_file(at, b"old");
+        }
+        // (What is deeper goes first, then the others, each in this order.)
+        let targets = [&after, &folder, &one, &between, &two].map(|at| vp(at));
+        let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+        let mode = duet_ops::DeleteMode::Permanent;
+        let mut fs = birthless();
+        let new = folder.join("new");
+        for (moment, acts) in [
+            ("removing between", meanwhile == AddedBetween),
+            ("removing after", meanwhile == ReplacedAfter),
+        ] {
+            let (folder, new) = (folder.clone(), new.clone());
+            fs = fs.then(moment, move || {
+                a_moment();
+                if acts && meanwhile == ReplacedAfter {
+                    std::fs::remove_dir_all(&folder).unwrap();
+                }
+                if acts {
+                    write_file(&new, b"new");
+                }
+                a_moment();
+            });
+        }
+        let plan = block_on(plan_delete(&fs, &targets, mode, options, &cancel)).unwrap();
+        a_moment();
+        if meanwhile == AddedBefore {
+            write_file(&new, b"new");
+            a_moment();
+        }
+        let report = run_on(Arc::new(fs), &world, PERMANENT, &plan);
+        let expected = [(folder.clone(), CHANGED)];
+        let expected = match meanwhile {
+            Nothing => &[],
+            _ => &expected[..],
+        };
+        assert_eq!(skipped(&report), expected, "{meanwhile:?}");
+        assert_eq!(new.exists(), meanwhile != Nothing, "{meanwhile:?}");
+        for gone in [&one, &two, &between, &after] {
+            assert!(!gone.exists(), "{meanwhile:?}: {gone:?}");
+        }
+    }
+}
+
+/// Found by the audit: exFAT shows a change time only as long as the file is in the
+/// cache. Another one is no change.
+#[test]
+fn a_change_time_that_is_only_made_up_says_nothing() {
+    for seconds in [0, 60] {
+        let world = World::new();
+        let files = ["kept", "written to"].map(|name| world.root.join(name));
+        files.iter().for_each(|at| write_file(at, b"old"));
+        let mut fs = birthless();
+        fs.lent = true;
+        let targets = files.clone().map(|at| vp(&at));
+        let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+        let mode = duet_ops::DeleteMode::Permanent;
+        let plan = block_on(plan_delete(&fs, &targets, mode, options, &cancel)).unwrap();
+        let plan = waited(&plan, seconds);
+        write_file(&files[1], b"longer than before");
+        let report = run_on(Arc::new(fs), &world, PERMANENT, &plan);
+        assert_eq!(skipped(&report), [(files[1].clone(), CHANGED)]);
+        assert!(!files[0].exists());
+    }
 }
 
 /// It is the wait for its turn that counts, not how long the job itself takes.

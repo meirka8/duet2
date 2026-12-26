@@ -4251,10 +4251,13 @@ async fn dispatch_step(
             if ctx.kind == (JobKind::Delete { permanent: false }) {
                 refuse_mounted_since(&*ctx.fs, source).await?;
             }
-            if let Some(kept) = sources::not_the_chosen(ctx, step_index, source).await? {
-                return Ok(kept);
-            }
-            rename_step(ctx, step_index, *conflict, source, dest).await
+            let taking = match sources::not_the_chosen(ctx, step_index, source).await? {
+                sources::Chosen::Not(kept) => return Ok(kept),
+                sources::Chosen::Is(taking) => taking,
+            };
+            let attempt = rename_step(ctx, step_index, *conflict, source, dest).await?;
+            sources::has_taken(ctx, taking, &attempt).await;
+            Ok(attempt)
         }
         Step::SetMeta {
             target,
@@ -4290,11 +4293,14 @@ async fn dispatch_step(
                     sources::Removal::Now(hold) => _hold = hold,
                 }
             }
-            if let Some(kept) = sources::not_the_chosen(ctx, step_index, target).await? {
-                return Ok(kept);
-            }
+            let taking = match sources::not_the_chosen(ctx, step_index, target).await? {
+                sources::Chosen::Not(kept) => return Ok(kept),
+                sources::Chosen::Is(taking) => taking,
+            };
             // (Until the end of it.)
-            remove_step(&*ctx.fs, target, *mode).await
+            let attempt = remove_step(&*ctx.fs, target, *mode).await?;
+            sources::has_taken(ctx, taking, &attempt).await;
+            Ok(attempt)
         }
         Step::Link {
             source,

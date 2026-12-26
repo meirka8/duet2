@@ -51,6 +51,8 @@ pub struct MeanwhileFs {
     timeless: bool,
     /// It keeps no times of birth.
     pub no_births: bool,
+    /// Its numbers and change times are only made up while a file is in the cache.
+    pub lent: bool,
     /// It cannot tell whether a file is open for writing.
     no_holds: bool,
     looks: AtomicU64,
@@ -106,6 +108,7 @@ impl MeanwhileFs {
             numbers,
             timeless: false,
             no_births: false,
+            lent: false,
             no_holds: false,
             looks: AtomicU64::new(1 << 40),
             meanwhile: Mutex::default(),
@@ -116,7 +119,7 @@ impl MeanwhileFs {
     }
 
     /// After what was asked for before.
-    fn then(self, moment: &str, action: impl FnOnce() + Send + 'static) -> MeanwhileFs {
+    pub fn then(self, moment: &str, action: impl FnOnce() + Send + 'static) -> MeanwhileFs {
         let next = (moment.to_string(), Box::new(action) as Action);
         self.meanwhile.lock().unwrap().push_back(next);
         self
@@ -149,6 +152,13 @@ impl MeanwhileFs {
         }
         if self.no_births {
             meta.created = None;
+        }
+        if self.lent {
+            let look = self.looks.fetch_add(1, Ordering::SeqCst) as i64;
+            meta.changed = Some(duet_types::Timestamp {
+                secs: look,
+                nanos: 0,
+            });
         }
         match self.numbers {
             Numbers::Kept => {}
@@ -192,6 +202,9 @@ impl FileSystem for MeanwhileFs {
         let mut meta = LocalFs.stat(p, follow).await?;
         self.renumber(&mut meta);
         Ok(meta)
+    }
+    async fn numbers_are_lent(&self, _: &VPath) -> bool {
+        self.lent
     }
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         self.numbers == Numbers::Kept && LocalFs.exchange_replace_supported(p).await

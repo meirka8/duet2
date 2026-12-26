@@ -452,7 +452,7 @@ fn an_interrupted_delete_says_what_it_cannot_tell() {
 }
 
 /// Saved again, as an editor does it.
-fn replace(at: &Path) {
+pub fn replace(at: &Path) {
     let beside = at.with_extension("beside");
     match at.is_dir() {
         true => {

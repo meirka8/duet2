@@ -1289,7 +1289,7 @@ async fn read_part(fs: &dyn FileSystem, path: &VPath, from: u64, len: u64) -> Re
 }
 
 /// Where `folder` is, without symlinks.
-async fn real_path(folder: &VPath) -> Option<PathBuf> {
+pub(super) async fn real_path(folder: &VPath) -> Option<PathBuf> {
     let path = local_path(folder).ok()?;
     let real = {
         let path = path.clone();
