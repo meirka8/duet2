@@ -1639,10 +1639,21 @@ compares that.)
   `/run/media`, `/media` or `/mnt`, but its list is shown, and the job closed, if another
   drive is mounted at that place, if the drive was mounted elsewhere (`/data`, through a
   link or a bind mount) or at `/mnt` itself, or was mounted inside another drive.
-  An interrupted move to the trash is refused on every drive that can be taken out (below
-  those three folders, on USB, or removable as the kernel says), also with the right one
-  there, unless its folder was made at the very time the record has. The record is kept
-  until you discard it.
+  An interrupted move to the trash could take a file from another drive, so it is only
+  continued as follows:
+  - Records from 24 December 2026 on have the time the file's folder was made. If the
+    folder that is there now was made at that time, the job goes on; if at another, it is
+    refused.
+  - If one of the two times is missing (an earlier record, or a drive that keeps no such
+    times), it is refused on a drive that can be taken out, also if it is the right one:
+    below those three folders, on USB, a card in a reader, one that the kernel calls
+    removable, and an image or encrypted drive on one of these.
+  - **Not covered:** without those times, a drive that is mounted elsewhere and that the
+    kernel does not call removable goes by its numbers, and another one can have the same:
+    SATA or NVMe disks changed while the computer runs, network folders, and some FUSE
+    drives. Discard such a job if another disk is there now.
+
+  A job that is refused stays in the list until you discard it.
   Discarding and choosing the files again is always right.
 - **A copy or move that is resumed can take another drive for its own.** If Duet was
   interrupted, and another stick is plugged in at the same place, it usually has the

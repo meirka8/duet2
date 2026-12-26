@@ -160,14 +160,25 @@ fn standing(table: &[MountEntry], on: &MountEntry, home: Option<&Path>) -> (bool
 }
 
 /// Whether the drive `at` is on can be taken out, as far as the kernel says. (A disk
-/// in a USB case does not call itself removable.)
+/// in a USB case does not call itself removable, nor does a card in a built-in reader.
+/// Of a disk in a bay for changing them, SATA or NVMe, it says nothing.)
 pub(super) fn is_removable(at: &Path) -> bool {
+    is_removable_at(at, 0)
+}
+
+fn is_removable_at(at: &Path, depth: u32) -> bool {
     let on = open(at).ok().and_then(|there| entry_of(&there));
     let Some(on) = on else {
         return false;
     };
     let sys = Path::new("/sys/dev/block");
-    let of = |major, minor| is_removable_in(sys.join(format!("{major}:{minor}")), 0);
+    let of = |major, minor| {
+        is_removable_in(
+            sys.join(format!("{major}:{minor}")),
+            depth,
+            &is_removable_at,
+        )
+    };
     // A btrfs has no device in that table but the one it was mounted from.
     let source = std::fs::metadata(&on.source).map(|meta| {
         use std::os::unix::fs::MetadataExt;
@@ -178,8 +189,12 @@ pub(super) fn is_removable(at: &Path) -> bool {
 }
 
 /// `device`: its folder in `/sys`, or a link to that. A partition is in its disk's; an
-/// encrypted one names what it is made of.
-fn is_removable_in(device: PathBuf, depth: u32) -> bool {
+/// encrypted one names what it is made of, and an image the file it is; `holds` says
+/// whether that one's drive can be taken out.
+fn is_removable_in(device: PathBuf, depth: u32, holds: &dyn Fn(&Path, u32) -> bool) -> bool {
+    if depth > 8 {
+        return false;
+    }
     let Ok(device) = device.canonicalize() else {
         return false;
     };
@@ -192,16 +207,28 @@ fn is_removable_in(device: PathBuf, depth: u32) -> bool {
         let number = part.strip_prefix("usb");
         number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     });
-    if is_on_usb || device.ancestors().take(2).any(says_so) {
+    // The part of a disk, and the disk.
+    let both = || device.ancestors().take(2);
+    // One that is soldered in calls itself "MMC", a card "SD".
+    let in_a_reader = device
+        .components()
+        .any(|part| part.as_os_str() == "mmc_host");
+    let is_card = |folder: &Path| {
+        let kind = std::fs::read_to_string(folder.join("device/type"));
+        kind.is_ok_and(|kind| kind.trim() != "MMC")
+    };
+    if is_on_usb || both().any(says_so) || in_a_reader && both().any(is_card) {
         return true;
     }
+    if let Some(image) = both().find_map(|at| std::fs::read(at.join("loop/backing_file")).ok()) {
+        use std::os::unix::ffi::OsStrExt;
+        let image = Path::new(std::ffi::OsStr::from_bytes(image.trim_ascii_end()));
+        // (One that can't be found any more says nothing.)
+        return !image.exists() || holds(image, depth + 1);
+    }
     let parts = std::fs::read_dir(device.join("slaves"));
-    depth < 8
-        && parts
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|part| is_removable_in(part.path(), depth + 1))
+    let mut parts = parts.into_iter().flatten().flatten();
+    parts.any(|part| is_removable_in(part.path(), depth + 1, holds))
 }
 
 /// Filesystems of other computers. (Not told by the lack of a block device: ZFS and
@@ -304,7 +331,41 @@ mod tests {
         for (from, to) in [(&on_disk, &inside), (&on_card, &card)] {
             std::os::unix::fs::symlink(to.join("part1"), from.join("slaves/part1")).unwrap();
         }
+        // In a built-in reader, and soldered in.
+        let [sd, emmc] = [("mmc0", "SD\n"), ("mmc1", "MMC\n")].map(|(host, kind)| {
+            let at = device(&format!("pci0/mmc_host/{host}/{host}:1/block/blk"), "0\n");
+            std::fs::create_dir(at.join("device")).unwrap();
+            std::fs::write(at.join("device/type"), kind).unwrap();
+            at
+        });
+        let on_sd = device("virtual/dm-2", "0\n");
+        std::os::unix::fs::symlink(sd.join("part1"), on_sd.join("slaves/part1")).unwrap();
+        // Images: on the card, on the disk, and one whose file is gone.
+        let images = ["card.img", "disk.img", "gone.img"].map(|name| {
+            let at = device(&format!("virtual/{name}"), "0\n");
+            let file = sys.path().join(name);
+            if name != "gone.img" {
+                std::fs::write(&file, b"").unwrap();
+            }
+            std::fs::create_dir(at.join("loop")).unwrap();
+            std::fs::write(
+                at.join("loop/backing_file"),
+                format!("{}\n", file.display()),
+            )
+            .unwrap();
+            at
+        });
+        let holds = |file: &Path, _: u32| file.ends_with("card.img");
         for (at, expected) in [
+            (&sd, true),
+            (&sd.join("part1"), true),
+            (&emmc, false),
+            (&emmc.join("part1"), false),
+            (&on_sd, true),
+            (&images[0], true),
+            (&images[0].join("part1"), true),
+            (&images[1], false),
+            (&images[2], true),
             (&inside, false),
             (&inside.join("part1"), false),
             (&card, true),
@@ -314,7 +375,7 @@ mod tests {
             (&on_card, true),
             (&sys.path().join("none"), false),
         ] {
-            assert_eq!(is_removable_in(at.clone(), 0), expected, "{at:?}");
+            assert_eq!(is_removable_in(at.clone(), 0, &holds), expected, "{at:?}");
         }
     }
 

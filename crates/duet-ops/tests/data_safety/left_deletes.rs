@@ -550,6 +550,24 @@ pub fn unplugged(_: &Path) {
         plug();
     }
     assert!(prepare(&older(TO_TRASH, &elsewhere, false)).is_ok());
+    // Nor at a place where nobody expects one, if its folder was made at another time.
+    let place = world.root.join("place");
+    bind(&drive, &place);
+    let mut report = older(TO_TRASH, &place.join("photos/b"), true);
+    assert!(prepare(&report).is_ok());
+    unmount(&place);
+    bind(&other, &place);
+    for root in &mut report.plan.roots {
+        let now = real(&root.path).metadata().unwrap();
+        root.identity = Some((now.dev(), now.ino()));
+    }
+    let before = crate::model::Tree::capture(std::slice::from_ref(&other));
+    let resumed = prepare(&report);
+    let is_unknown = matches!(resumed, Err(duet_ops::ResumeError::UnknownDrive { .. }));
+    assert!(is_unknown, "{resumed:?}");
+    let after = crate::model::Tree::capture(std::slice::from_ref(&other));
+    assert_eq!(after, before);
+    unmount(&place);
 
     // Only one of the two keeps times of birth.
     let mut blind = crate::harness::BufferedOnly::default();

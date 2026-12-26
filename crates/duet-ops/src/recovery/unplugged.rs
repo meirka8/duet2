@@ -134,11 +134,13 @@ fn takes_files_from(report: &RecoveryReport, root: &JobRoot) -> bool {
 }
 
 /// For a job of an older Duet: whether `root`, which has the numbers of its folder, can
-/// be on another drive in the place of the job's. Not if it was made at the same time.
+/// be on another drive in the place of the job's. Not if it was made at the same time;
+/// certainly, wherever that is, if it was made at another.
 async fn can_be_anothers(fs: &dyn FileSystem, root: &JobRoot) -> bool {
     let now = fs.stat(&root.path, true).await.ok();
     let now = now.as_ref().and_then(birth_of);
-    if root.born.is_some() && root.born == now {
+    let same_birth = root.born.zip(now).map(|(then, now)| then == now);
+    if same_birth == Some(true) {
         return false;
     }
     let system = UnixPathBuf::new("/").ok().map(VPath::local);
@@ -151,7 +153,9 @@ async fn can_be_anothers(fs: &dyn FileSystem, root: &JobRoot) -> bool {
     {
         return false;
     }
-    is_where_sticks_are(&root.path).await || crate::drives::is_removable(&root.path).await
+    same_birth == Some(false)
+        || is_where_sticks_are(&root.path).await
+        || crate::drives::is_removable(&root.path).await
 }
 
 /// Whether `top` is one of [`FOR_DRIVES`] or in it, links followed: `/mnt` can be one
