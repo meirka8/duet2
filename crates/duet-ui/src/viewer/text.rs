@@ -676,8 +676,16 @@ impl<'a, S: ByteSource> Walker<'a, S> {
             return self.retreat(top, delta.unsigned_abs() as usize);
         }
         let moved = self.advance(top, delta as usize)?;
-        let floor = self.end_top(count)?;
-        Ok(moved.min(floor))
+        self.held_back(moved, count)
+    }
+
+    /// `top`, or [`Self::end_top`] if that is before it. The end is only looked at
+    /// if it is near: to get there a packed file has to be unpacked whole.
+    pub(crate) fn held_back(&mut self, top: Position, count: usize) -> std::io::Result<Position> {
+        if self.page(top, count)?.rows.len() >= count {
+            return Ok(top);
+        }
+        Ok(top.min(self.end_top(count)?))
     }
 
     /// The position whose row contains `offset`, piece included.
@@ -961,6 +969,42 @@ mod tests {
         // "日" is 3 bytes.
         assert_eq!(wrap_pieces("日日日", 2), vec![0..6, 6..9]);
         assert_eq!(wrap_pieces("abc", 0), vec![0..1, 1..2, 2..3]);
+    }
+
+    /// A page far from the end of the file is made without looking at the end,
+    /// which can take long in an archive; near it, the last page is full.
+    #[test]
+    fn the_end_is_only_read_near_the_end() {
+        struct Watched(Vec<u8>, u64);
+        impl ByteSource for Watched {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read(&mut self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+                self.1 = self.1.max(offset + len as u64);
+                self.0.read(offset, len)
+            }
+        }
+        const LINE: u64 = 8;
+        let mut src = Watched(b"a line.\n".repeat(10_000), 0);
+        let p = pager(UTF_8, 0, 4096);
+        let at = |line: u64| Position {
+            row_start: line * LINE,
+            piece: 0,
+        };
+        let mut w = Walker::new(p, &mut src, None, None);
+        assert_eq!(w.held_back(at(100), 40).unwrap(), at(100));
+        assert_eq!(w.scroll(at(100), 3, 40).unwrap(), at(103));
+        assert!(src.1 < 2 * 4096 + 150 * LINE, "{}", src.1);
+        let mut w = Walker::new(p, &mut src, None, None);
+        for (top, held) in [
+            (9_959, 9_959),
+            (9_960, 9_960),
+            (9_961, 9_960),
+            (9_999, 9_960),
+        ] {
+            assert_eq!(w.held_back(at(top), 40).unwrap(), at(held), "{top}");
+        }
     }
 
     #[test]

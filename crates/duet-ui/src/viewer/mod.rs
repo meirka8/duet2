@@ -51,7 +51,7 @@ use gpui::{
     Pixels, RenderImage, Size, Subscription, Task, WeakEntity, Window, actions, px,
 };
 
-use crate::archives::{PasswordNeed, ToUnlock, Why};
+use crate::archives::{Archives, PasswordNeed, ToUnlock, Why};
 use crate::file_table::QuickSearchCancel;
 use crate::location::{PanelLocation, escape_for_display};
 use crate::password_dialog::Question;
@@ -269,13 +269,15 @@ pub(crate) struct ViewerState {
     status: Option<String>,
     /// Why what is shown may be noise.
     unproven: Option<worker::Unproven>,
+    /// Why its lines aren't counted.
+    unread: Option<String>,
     /// The password without which the file cannot be shown.
     locked: Option<PasswordNeed>,
     /// While it is asked for. Dropped, the question goes.
     asking: Option<(tokio::sync::watch::Sender<()>, Task<()>)>,
-    /// Ctrl+PgDn/PgUp led here: giving up the password leaves the viewer
-    /// open.
-    stepped: bool,
+    /// Giving up the password leaves the viewer open: Ctrl+PgDn/PgUp led here,
+    /// or the file was shown before its password turned out wrong.
+    stays: bool,
     window: AnyWindowHandle,
 
     viewport: Size<Pixels>,
@@ -289,6 +291,10 @@ pub(crate) struct ViewerState {
     fold_case: bool,
     highlight: Option<Range<u64>>,
     search_progress: Option<f32>,
+    /// The notice and the keys in the status line, as last drawn.
+    #[cfg(test)]
+    drawn_status: (String, String),
+    fitted: render::Fitted,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -387,9 +393,10 @@ impl ViewerState {
             index_progress: None,
             status: None,
             unproven: None,
+            unread: None,
             locked: None,
             asking: None,
-            stepped: false,
+            stays: false,
             window: window.window_handle(),
             viewport: Size::default(),
             rows_visible: 40,
@@ -401,6 +408,9 @@ impl ViewerState {
             fold_case: true,
             highlight: None,
             search_progress: None,
+            #[cfg(test)]
+            drawn_status: Default::default(),
+            fitted: Default::default(),
             _subscriptions,
         }
     }
@@ -471,6 +481,7 @@ impl ViewerState {
         self.replies = None;
         self.locked = None;
         self.unproven = None;
+        self.unread = None;
         self.asking = None;
         self.files.clear();
         self.file_ix = 0;
@@ -566,13 +577,15 @@ impl ViewerState {
         self.index_progress = None;
         self.status = None;
         self.unproven = None;
+        self.unread = None;
         self.locked = None;
         self.asking = None;
         self.highlight = None;
         self.search_progress = None;
 
+        let archives = cx.try_global::<Archives>().cloned();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Reply>();
-        let handle = worker::spawn(file, tx, !self.embedded);
+        let handle = worker::spawn(file, archives, tx, !self.embedded);
         self.worker = Some(handle);
         // Replacing the task also drops what the previous file's worker has
         // sent and nobody has seen yet.
@@ -590,7 +603,7 @@ impl ViewerState {
         cx.notify();
     }
 
-    fn on_reply(&mut self, reply: Reply, cx: &mut Context<Self>) {
+    pub(crate) fn on_reply(&mut self, reply: Reply, cx: &mut Context<Self>) {
         // What was on its way when the password turned out wrong is noise.
         if self.locked.is_some() {
             return;
@@ -673,24 +686,33 @@ impl ViewerState {
                 self.search_progress = None;
                 self.status = Some(message);
             }
-            Reply::Unproven(why) => self.unproven = why,
+            Reply::Unproven(why) => {
+                self.unproven = why;
+                if why != Some(worker::Unproven::Checking) {
+                    // Whoever counted the lines is through as well.
+                    self.index_progress = None;
+                }
+            }
+            Reply::Unread(why) => {
+                self.index_progress = None;
+                self.unread = Some(why);
+            }
             Reply::Locked(need) => {
-                self.unproven = None;
+                (self.unproven, self.unread) = (None, None);
+                self.stays |= self.detected.is_some();
                 let text = match (need.why, self.embedded) {
                     (Why::Missing | Why::Wrong, false) => {
                         "This file is password-protected. Enter asks for the password."
                     }
                     (Why::Missing | Why::Wrong, true) => {
-                        "This file is password-protected. F3 in the panel asks for the password."
+                        // (The pane is narrow.)
+                        "Password-protected. F3 asks for it."
                     }
                     (Why::WrongOrDamaged, false) => {
                         "The password is wrong, or the file is damaged. Enter asks for the \
                          password."
                     }
-                    (Why::WrongOrDamaged, true) => {
-                        "The password is wrong, or the file is damaged. F3 in the panel asks for \
-                         the password."
-                    }
+                    (Why::WrongOrDamaged, true) => "Wrong password or damaged. F3 asks again.",
                 };
                 self.status = Some(text.to_string());
                 self.locked = Some(need);
@@ -710,7 +732,7 @@ impl ViewerState {
     }
 
     /// Asks for the password of the file shown, and shows it then. Given up,
-    /// the viewer closes, unless other files were seen in it before.
+    /// the viewer closes, unless this or another file was seen in it before.
     pub(crate) fn ask_password(&mut self, cx: &mut Context<Self>) {
         let (Some(need), Some(ViewFile::Archived { at, lease, .. }), None) =
             (&self.locked, self.file(), &self.asking)
@@ -742,7 +764,7 @@ impl ViewerState {
                     this.asking = None;
                     match fits {
                         Some(true) => this.open_current(cx),
-                        Some(false) if !this.stepped && !this.embedded => this.close(window, cx),
+                        Some(false) if !this.stays && !this.embedded => this.close(window, cx),
                         _ => {}
                     }
                 })
@@ -756,6 +778,16 @@ impl ViewerState {
         if self.locked.is_some() && self.asking.is_none() {
             self.open_current(cx);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drawn_status(&self) -> (String, String) {
+        self.drawn_status.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_counting(&self) -> bool {
+        self.index_progress.is_some()
     }
 
     #[cfg(test)]
@@ -1057,7 +1089,7 @@ impl ViewerState {
             return;
         }
         self.file_ix = next;
-        self.stepped = true;
+        self.stays = true;
         self.close_bar(window, cx);
         self.open_current(cx);
         let name = self.files[next].clone();

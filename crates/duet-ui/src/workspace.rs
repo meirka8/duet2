@@ -7359,7 +7359,9 @@ impl Render for Workspace {
             .child(
                 gpui::div()
                     .flex_1()
-                    // Lower than the panels like to be, when stacked.
+                    // The panels, and the quick view with more rows than a
+                    // window made lower has room for, give way to the lines
+                    // below.
                     .min_h(px(0.))
                     .p_2()
                     .relative()
@@ -9861,6 +9863,38 @@ mod tests {
                         table.read_with(vcx, |table, cx| panel_footer_text_as(form, table, cx));
                     assert_eq!(text.contains("free"), shown, "{text}");
                 }
+            }
+        });
+    }
+
+    /// A window made lower keeps its bottom lines beside the quick view, too,
+    /// which still has the rows of the higher one.
+    #[gpui::test]
+    fn a_lower_window_keeps_its_bottom_lines_beside_the_quick_view(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), "a line\n".repeat(500)).unwrap();
+            vcx.simulate_resize(gpui::size(px(1024.), px(900.)));
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let table = left_active_table(&workspace, vcx);
+            table.update(vcx, |t, cx| t.select_file_by_name("a.txt", cx));
+            vcx.simulate_keystrokes("ctrl-q");
+            wait_until_live(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, cx| {
+                    let quick = ws.quick_view.as_ref();
+                    quick.is_some_and(|quick| !quick.viewer.read(cx).visible_rows().is_empty())
+                })
+            });
+            for height in [900., 420.] {
+                vcx.simulate_resize(gpui::size(px(640.), px(height)));
+                let bottom = |vcx: &mut VisualTestContext, what: &'static str| {
+                    vcx.debug_bounds(what).expect("drawn").bottom()
+                };
+                let keys = bottom(vcx, "function-key-F1");
+                assert!(keys <= px(height) && keys > px(height - 8.), "{keys:?}");
+                let footer = bottom(vcx, "panel-footer-left");
+                let line = vcx.debug_bounds("cmdline-field").expect("drawn");
+                assert!(footer <= line.top(), "{height}: {footer:?} {line:?}");
             }
         });
     }

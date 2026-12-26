@@ -22,7 +22,7 @@
 //! archive is, and a search has none ([`Archives::for_search`]).
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use duet_archive::zip::WrongPasswordOrDamaged;
@@ -74,12 +74,34 @@ pub(crate) struct Archives {
     vfs: Vfs,
     formats: Arc<Formats>,
     passwords: PasswordCache,
+    confirmed: Confirmed,
     /// What the settings allow, for a search too.
     config: MountTableConfig,
     limits: ArchiveLimits,
 }
 
 impl gpui::Global for Archives {}
+
+/// The files whose password is known to fit, for as long as their archive
+/// stays open.
+#[derive(Clone, Default)]
+struct Confirmed(Arc<Mutex<Vec<ConfirmedFile>>>);
+
+struct ConfirmedFile {
+    /// Which opening of the archive: it reads one version of its file. (Not
+    /// kept open by this.)
+    mount: Weak<dyn FileSystem>,
+    at: VPath,
+    serial: u64,
+}
+
+impl Confirmed {
+    const MOST: usize = 1000;
+
+    fn lock(&self) -> MutexGuard<'_, Vec<ConfirmedFile>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 /// Where to go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -552,9 +574,40 @@ impl Archives {
             vfs: Vfs::new(table),
             formats: Arc::new(formats),
             passwords,
+            confirmed: Confirmed::default(),
             config,
             limits,
         }
+    }
+
+    /// Which password there is for `mount`: another one has another number.
+    pub(crate) async fn password_serial(&self, mount: &MountId) -> Option<u64> {
+        Some(self.passwords.secret(mount, 0).await?.serial())
+    }
+
+    /// The file `at` was read to its end with the password `serial`, which
+    /// fits.
+    pub(crate) fn confirm(&self, lease: &MountLease, at: &VPath, serial: u64) {
+        let mut files = self.confirmed.lock();
+        files.retain(|file| file.mount.strong_count() > 0);
+        if files.len() >= Confirmed::MOST {
+            files.remove(0);
+        }
+        files.push(ConfirmedFile {
+            mount: Arc::downgrade(lease.fs()),
+            at: at.clone(),
+            serial,
+        });
+    }
+
+    /// Whether [`Self::confirm`] was told so, of the archive as it is open
+    /// now.
+    pub(crate) fn is_confirmed(&self, lease: &MountLease, at: &VPath, serial: u64) -> bool {
+        let mount = Arc::downgrade(lease.fs());
+        self.confirmed
+            .lock()
+            .iter()
+            .any(|file| file.serial == serial && file.at == *at && file.mount.ptr_eq(&mount))
     }
 
     /// What one search goes into archives with, under the panels' limits but
@@ -1316,6 +1369,40 @@ mod tests {
             assert_eq!(started.elapsed() >= limit, waits, "{typed}");
         }
         drop(open);
+    }
+
+    /// What is known of a password is known of that password, that file, and the
+    /// archive as it is open now.
+    #[test]
+    fn a_confirmed_password_is_one_for_one_file_of_one_opening() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (_dir, file, archives) = fixture(&runtime);
+        let open = || {
+            let to = Destination::Container(file.clone());
+            opened(runtime.block_on(archives.open(to, &OpenTicket::default())))
+        };
+        let first = open();
+        let (at, other) = (first.at.join("a").unwrap(), first.at.join("b").unwrap());
+        assert!(!archives.is_confirmed(&first.lease, &at, 1));
+        archives.confirm(&first.lease, &at, 1);
+        assert!(archives.is_confirmed(&first.lease, &at, 1));
+        assert!(!archives.is_confirmed(&first.lease, &at, 2));
+        assert!(!archives.is_confirmed(&first.lease, &other, 1));
+        // Another tab in it.
+        let same = open();
+        assert!(archives.is_confirmed(&same.lease, &at, 1));
+        drop((first, same));
+        let limit = Duration::from_secs(10);
+        runtime.block_on(archives.wait_closed(&[_dir.path().to_path_buf()], limit));
+        let again = open();
+        assert!(!archives.is_confirmed(&again.lease, &at, 1));
+        // The one that is gone is forgotten, and there is a limit.
+        for serial in 0..2 * Confirmed::MOST as u64 {
+            archives.confirm(&again.lease, &at, serial);
+        }
+        assert_eq!(archives.confirmed.lock().len(), Confirmed::MOST);
+        assert!(!archives.is_confirmed(&again.lease, &at, 0));
+        assert!(archives.is_confirmed(&again.lease, &at, 2 * Confirmed::MOST as u64 - 1));
     }
 
     /// Quitting waits a moment for a viewer still closing its archive, and
