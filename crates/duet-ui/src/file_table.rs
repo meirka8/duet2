@@ -1351,7 +1351,7 @@ impl FileTableDelegate {
                 m.model_row = row;
             }
             if session.filter_match_count.is_some() {
-                session.filter_match_count = Some(new_len);
+                session.filter_match_count = Some(self.model.found_by_filter());
             }
         }
         (start, track_row)
@@ -1638,12 +1638,13 @@ impl FileTableDelegate {
     /// visible for the entire time the filtered view sits there, not just
     /// the moment a keystroke lands.
     pub(crate) fn quick_search_indicator_text(&self) -> Option<String> {
-        self.quick_search_text(0)
+        self.quick_search_text(0, true)
     }
 
     /// [`Self::quick_search_indicator_text`] without the first `left_out`
-    /// characters typed; `None` if that leaves nothing of them.
-    fn quick_search_text(&self, left_out: usize) -> Option<String> {
+    /// characters typed; `None` if that leaves nothing of them. `hint`: how to
+    /// leave the filter.
+    fn quick_search_text(&self, left_out: usize, hint: bool) -> Option<String> {
         let session = self.quick_search.as_ref()?;
         let mut query = Cow::Borrowed(session.query.as_str());
         if left_out > 0 {
@@ -1658,7 +1659,11 @@ impl FileTableDelegate {
             QuickSearchMode::Filter => {
                 let count = session.filter_match_count.unwrap_or(0);
                 let noun = if count == 1 { "match" } else { "matches" };
-                format!("filter: {query} ({count} {noun}) (Esc to exit)")
+                let text = format!("filter: {query} ({count} {noun})");
+                match hint {
+                    true => format!("{text} (Esc to exit)"),
+                    false => text,
+                }
             }
         })
     }
@@ -1810,7 +1815,7 @@ impl FileTableDelegate {
             }
             _ => None,
         };
-        let count = (mode == QuickSearchMode::Filter).then(|| self.count_matches(&query));
+        let count = (mode == QuickSearchMode::Filter).then(|| self.model.found_by_filter());
         if let Some(session) = self.quick_search.as_mut() {
             session.jump_match = found;
             session.filter_match_count = count;
@@ -1869,7 +1874,7 @@ impl FileTableDelegate {
         } else if put_by_filter && let Some(session) = self.quick_search.as_mut() {
             session.before = Some(before);
         }
-        let count = self.count_matches(query);
+        let count = self.model.found_by_filter();
         if let Some(session) = self.quick_search.as_mut() {
             session.filter_match_count = Some(count);
         }
@@ -1883,12 +1888,6 @@ impl FileTableDelegate {
         name.is_some_and(|name| {
             query.is_empty() || quick_filter_highlight_range(name, query).is_some()
         })
-    }
-
-    fn count_matches(&self, query: &str) -> usize {
-        (0..self.model.order().len())
-            .filter(|&row| self.row_matches(row, query))
-            .count()
     }
 
     /// The row-preparation half of [`Self::context_menu`] (`TableDelegate`
@@ -2164,12 +2163,11 @@ impl FileTableDelegate {
             .is_some_and(|&ix| self.model.entries().flags(EntryId::new(ix)).name_lossy())
     }
 
-    /// What "Open"/"Open With" act on: [`Self::file_targets`] without the
-    /// directories -- a launch opens files.
-    pub(crate) fn open_targets_info(&self) -> Vec<targets::TargetFile> {
-        let mut files = self.file_targets().files;
-        files.retain(|file| file.kind != EntryKind::Directory);
-        files
+    /// How many files the row menu's "Open" is about.
+    fn open_target_count(&self) -> usize {
+        let files = self.file_targets().files;
+        let no_folder = |file: &&TargetFile| file.kind != EntryKind::Directory;
+        files.iter().filter(no_folder).count()
     }
 
     /// See the `cut_names` field.
@@ -3538,7 +3536,7 @@ impl FileTableDelegate {
         // so the workspace reads the targets from the panel the menu was
         // opened on (the ones counted in the labels below).
         let listing = MenuListing::of(self, cx);
-        let target_count = self.open_targets_info().len();
+        let target_count = self.open_target_count();
         let menu = if target_count > 0 {
             let (open, open_with) = if target_count > 1 {
                 (
@@ -4950,7 +4948,22 @@ impl FileTable {
         let weak_this = cx.entity().downgrade();
         window
             .on_focus_out(&focus_handle, cx, move |_event, _window, cx| {
-                let _ = weak_this.update(cx, |this, cx| this.exit_quick_search(cx));
+                let searched = weak_this.update(cx, |this, cx| {
+                    let search = this.state.read(cx).delegate().quick_search_mode();
+                    this.exit_quick_search(cx);
+                    search.is_some()
+                });
+                // This runs while the frame is being finished, when a `notify`
+                // draws no other one: the list would stay as filtered as it was.
+                if searched.unwrap_or(false) {
+                    let weak_this = weak_this.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak_this.update(cx, |this, cx| {
+                            this.state.update(cx, |_, cx| cx.notify());
+                            cx.notify();
+                        });
+                    });
+                }
             })
             .detach();
 
@@ -5537,6 +5550,7 @@ impl FileTable {
             dev,
             ino,
             created: snap.dir_created.map(Into::into),
+            mount: snap.dir_mount,
         })
     }
 
@@ -5664,7 +5678,8 @@ impl FileTable {
 
     /// What this panel's commands act on now, and how that was chosen.
     pub(crate) fn file_targets(&self, cx: &App) -> FileTargets {
-        self.state.read(cx).delegate().file_targets()
+        let targets = self.state.read(cx).delegate().file_targets();
+        targets.with_marks_to_come(self.marks_to_come())
     }
 
     /// See `FileTableDelegate::cursor_why`.
@@ -5705,11 +5720,7 @@ impl FileTable {
                 .cursor_name_is_lossy()
                 .then(|| delegate.cursor_entry_name())?
         } else {
-            let mut lossy = delegate
-                .file_targets()
-                .files
-                .into_iter()
-                .filter(|f| f.lossy);
+            let mut lossy = self.file_targets(cx).files.into_iter().filter(|f| f.lossy);
             lossy.next().map(|file| file.name)
         };
         Some(refused_name(&lossy?))
@@ -5767,14 +5778,22 @@ impl FileTable {
     }
 
     /// What is typed in the quick search as `fits` allows: its end, where
-    /// there is no room for all.
+    /// there is no room for all. After `marks`, if there is something to say of
+    /// them, which stays as it is; the hint is left out then.
     pub(crate) fn quick_search_text_that(
         &self,
+        marks: Option<&str>,
         fits: impl Fn(&SharedString) -> bool,
         cx: &App,
     ) -> Option<(SharedString, bool)> {
         let delegate = self.state.read(cx).delegate();
-        let mut forms = (0..).map_while(|n| delegate.quick_search_text(n).map(SharedString::from));
+        let mut forms = (0..).map_while(|n| {
+            let typed = delegate.quick_search_text(n, marks.is_none())?;
+            Some(SharedString::from(match marks {
+                Some(marks) => format!("{marks} \u{b7} {typed}"),
+                None => typed,
+            }))
+        });
         let mut last = forms.next()?;
         while !fits(&last) {
             let Some(next) = forms.next() else {
@@ -7808,19 +7827,16 @@ impl FileTable {
         (kind != EntryKind::Directory).then(|| self.current_dir().join(name))
     }
 
-    /// What "Open"/"Open With" act on -- see
-    /// `FileTableDelegate::open_targets_info`: the selection when there
-    /// is one, else the cursor file; never directories, and nothing
-    /// inside an archive.
+    /// What "Open"/"Open With" act on: [`Self::file_targets`] without
+    /// the directories, as a launch opens files; nothing inside an archive.
     pub(crate) fn open_targets(&self, cx: &App) -> Vec<OpenTarget> {
         let Some(dir) = self.local_dir() else {
             return Vec::new();
         };
-        self.state
-            .read(cx)
-            .delegate()
-            .open_targets_info()
+        self.file_targets(cx)
+            .files
             .into_iter()
+            .filter(|file| file.kind != EntryKind::Directory)
             .map(|file| OpenTarget {
                 path: dir.join(file.name),
                 executable: file.mode.is_some_and(|m| m & 0o111 != 0),
@@ -7842,10 +7858,7 @@ impl FileTable {
     /// The same entries for copying their names or paths as text, which
     /// works inside an archive too.
     pub(crate) fn clipboard_locations(&self, cx: &App) -> Vec<PanelLocation> {
-        self.state
-            .read(cx)
-            .delegate()
-            .file_targets()
+        self.file_targets(cx)
             .files
             .into_iter()
             .filter_map(|file| self.location.join(&file.name))
@@ -7884,8 +7897,31 @@ impl FileTable {
         if self.tell_still_reading(window, cx) || self.tell_lossy_names(false, window, cx) {
             return;
         }
+        if self.tell_marks_left_out(window, cx) {
+            return;
+        }
         let targets = self.open_targets(cx);
         self.open_files(targets, window, cx);
+    }
+
+    /// For a command without a dialog: says which marked files it leaves
+    /// out. Whether that is all of them, and there is nothing to do.
+    pub(crate) fn tell_marks_left_out(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let targets = self.file_targets(cx);
+        let nothing = targets.why_nothing();
+        let message = match nothing {
+            Some(why) => why.to_string(),
+            None => targets.left_out().join(" "),
+        };
+        if !message.is_empty() {
+            self.record_notice(&message);
+            window.push_notification(toast::info(message).id::<MarksLeftOutNotice>(), cx);
+        }
+        nothing.is_some()
     }
 
     /// Resolves and launches `targets` on the Tokio runtime
@@ -7948,7 +7984,7 @@ impl FileTable {
     /// just left ("the detail that makes navigation feel right" per this
     /// task's own AC). A no-op already at the root (`Path::parent()`
     /// returns `None`).
-    fn navigate_to_parent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn navigate_to_parent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // T-6.1.13: `..` in a branch view is Ctrl+B: back to the folder's
         // own listing, the history untouched, the cursor on the folder.
         if self.is_branch_view() {
@@ -7983,7 +8019,7 @@ impl FileTable {
     /// tab's locked directory instead (`lock_root`), as TC's "\" does
     /// there (TC history.txt, 02.12.16, fixed a case where "click on
     /// "\" didn't go to locked dir").
-    fn navigate_to_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn navigate_to_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(base) = &self.lock_root
             && self.fed.is_none()
             && self.location == *base
@@ -8008,7 +8044,7 @@ impl FileTable {
     /// unreachable, the call T-4.2.3's `select_same_name` made) because
     /// this task's own AC names "home" as one of the four required
     /// navigation capabilities, unlike that one.
-    fn navigate_to_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn navigate_to_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(home) = std::env::var_os("HOME") {
             self.navigate_to(
                 PathBuf::from(home).into(),
@@ -8022,7 +8058,7 @@ impl FileTable {
 
     /// Alt+Left (`nav.history_back`): moves to the previous directory in
     /// this panel's own history, if any.
-    fn navigate_history_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn navigate_history_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prev) = self.history_back.last().cloned() else {
             return;
         };
@@ -8032,7 +8068,7 @@ impl FileTable {
 
     /// Alt+Right (`nav.history_forward`): the redo half of
     /// [`Self::navigate_history_back`].
-    fn navigate_history_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn navigate_history_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(next) = self.history_forward.last().cloned() else {
             return;
         };
@@ -8739,6 +8775,8 @@ struct ListingSnap {
     /// When the directory was made, where the filesystem says: one made
     /// again can get the inode number of the one deleted (ext4 does that).
     dir_created: Option<SystemTime>,
+    /// The mount the directory is on, see [`duet_ops::ShownFolder::mount`].
+    dir_mount: Option<u64>,
 }
 
 impl ListingSnap {
@@ -8758,6 +8796,9 @@ struct LiveRefreshNotice;
 
 /// The same for errors.
 struct LiveErrorNotice;
+
+/// Marks what [`FileTable::tell_marks_left_out`] shows.
+struct MarksLeftOutNotice;
 
 /// Marks what [`FileTable::tell_still_reading`] shows.
 struct StillReadingNotice;
@@ -8800,6 +8841,12 @@ fn dir_stamp(dir: &Path) -> (Option<DirMtime>, Option<DirId>, Option<SystemTime>
     }
 }
 
+/// The mount `dir` is on, if it is the directory `id` still.
+async fn dir_mount(dir: &Path, id: Option<DirId>) -> Option<u64> {
+    let on = LocalFs.device_of(&local_vpath(dir).ok()?).await.ok()?;
+    on.mount_id.filter(|_| on.dev == id.map(|(dev, _)| dev))
+}
+
 /// Lists `dir` on the core runtime and fingerprints it there, noting
 /// when the read began and the directory's modification time then.
 fn spawn_listing(
@@ -8814,6 +8861,7 @@ fn spawn_listing(
         }
         let seq = crate::live_refresh::next_seq();
         let (dir_mtime, dir_id, dir_created) = dir_stamp(&dir);
+        let dir_mount = dir_mount(&dir, dir_id).await;
         let result = list_directory(dir).await.map(|entries| {
             let snap = ListingSnap {
                 fingerprint: ListingFingerprint::of(&entries),
@@ -8821,6 +8869,7 @@ fn spawn_listing(
                 dir_mtime,
                 dir_id,
                 dir_created,
+                dir_mount,
             };
             (entries, snap)
         });
@@ -9487,6 +9536,7 @@ mod tests {
             dir_mtime: None,
             dir_id,
             dir_created,
+            dir_mount: None,
         };
         let shown = snap(Some((1, 7)), at(100));
         assert!(!shown.replaced_by(&shown));

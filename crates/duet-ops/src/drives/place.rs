@@ -101,9 +101,12 @@ pub(super) struct ReadOnly {
 
 /// Below these, and at them, is the system. (Atomic systems have `/mnt` in
 /// `/var`.)
-const SYSTEM: [&str; 9] = [
-    "/home", "/usr", "/var", "/boot", "/efi", "/opt", "/srv", "/nix", "/etc",
+const SYSTEM: [&str; 10] = [
+    "/home", "/root", "/usr", "/var", "/boot", "/efi", "/opt", "/srv", "/nix", "/etc",
 ];
+/// What is at these is the system's too; what is mounted below them need not be
+/// (`/run/media`).
+const SYSTEM_ITSELF: [&str; 2] = ["/run", "/tmp"];
 const NOT_SYSTEM: [&str; 2] = ["/var/mnt", "/var/media"];
 
 /// Of the drive `at` is on: whether the system runs from it or the user's own
@@ -141,9 +144,39 @@ fn standing(table: &[MountEntry], on: &MountEntry, home: Option<&Path>) -> (bool
     let places: Vec<_> = table.iter().filter(|entry| is_it(entry)).collect();
     let system = holds(Path::new("/"))
         || home.is_some_and(holds)
-        || SYSTEM.iter().any(|part| holds(Path::new(part)))
+        || SYSTEM
+            .iter()
+            .chain(&SYSTEM_ITSELF)
+            .any(|part| holds(Path::new(part)))
         || places.iter().any(|entry| is_system(&entry.mount_point));
     (system, places.len() > 1)
+}
+
+/// Filesystems of other computers. (Not told by the lack of a block device: ZFS and
+/// btrfs have none either.)
+const REMOTE: [&str; 17] = [
+    "9p",
+    "afs",
+    "ceph",
+    "cifs",
+    "coda",
+    "davfs",
+    "fuse.curlftpfs",
+    "fuse.davfs2",
+    "fuse.glusterfs",
+    "fuse.gvfsd-fuse",
+    "fuse.rclone",
+    "fuse.s3fs",
+    "fuse.sshfs",
+    "nfs",
+    "nfs4",
+    "smb3",
+    "smbfs",
+];
+
+pub(super) fn is_remote(at: &Path) -> bool {
+    let on = open(at).ok().and_then(|there| entry_of(&there));
+    on.is_some_and(|on| REMOTE.contains(&on.fs_type.as_str()))
 }
 
 pub(super) fn read_only(at: &VPath) -> Option<ReadOnly> {
@@ -288,7 +321,12 @@ mod tests {
             28 20 0:40 / /mnt/btrfs rw - btrfs /dev/sde1 rw\n\
             29 20 8:65 / /var/mnt/usb rw - vfat /dev/sdf1 rw\n\
             30 20 0:31 /@log /mnt/log rw - btrfs /dev/mapper/root rw\n\
-            31 20 8:81 / /home/other/x rw - ext4 /dev/sdg1 rw\n";
+            31 20 8:81 / /home/other/x rw - ext4 /dev/sdg1 rw\n\
+            32 20 0:50 / /run rw - tmpfs run rw\n\
+            33 32 8:97 / /run/media/me/usb rw - vfat /dev/sdh1 rw\n\
+            34 20 0:51 / /tmp rw - tmpfs tmp rw\n\
+            35 34 0:52 / /tmp/x rw - tmpfs x rw\n\
+            36 20 8:113 / /root rw - ext4 /dev/sdi1 rw\n";
         let table = mountinfo::parse_mountinfo(table);
         let of = |at: &str, home: Option<&str>| {
             let on = mounted_at(&table, Path::new(at)).expect(at);
@@ -307,6 +345,11 @@ mod tests {
             ("/mnt/btrfs", (false, false)),
             ("/var/mnt/usb", (false, false)),
             ("/home/other/x", (true, false)),
+            ("/run", (true, false)),
+            ("/run/media/me/usb", (false, false)),
+            ("/tmp", (true, false)),
+            ("/tmp/x", (false, false)),
+            ("/root", (true, false)),
         ] {
             assert_eq!(of(at, Some("/data/me")), expected, "{at}");
         }

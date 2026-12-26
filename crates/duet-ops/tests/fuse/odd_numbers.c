@@ -12,6 +12,13 @@
 // changing  another at every look
 // later     as "file", until Duet has looked at its scratch files; then as
 //           "changing"
+//
+// What is written to a file with "lost-<errno>" in its name fails, and the
+// driver says so only later, to whoever has that same file open (as sshfs does):
+//
+// late        when it is closed or flushed
+// late-close  only when it is closed: a flush says that all is well
+// late-range  as "late-close", also for what the driver was asked to copy itself
 #define FUSE_USE_VERSION 31
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -28,6 +35,8 @@
 
 static const char *mode;
 static int root;
+// By open file: the error to tell its owner about.
+static atomic_int lost[1024];
 static atomic_ullong looks = 1ull << 40;
 static atomic_bool scratch_seen;
 
@@ -64,8 +73,39 @@ static int o_readdir(const char *p, void *buf, fuse_fill_dir_t fill, off_t off,
     closedir(dir);
     return 0;
 }
+static int is_late(void) { return !strncmp(mode, "late-", 5) || is("late"); }
+
+// Whether a write to `p` fails, which its owner is told later.
+static int loses(const char *p, struct fuse_file_info *fi) {
+    const char *why = strstr(p, "lost-");
+    if (!is_late() || !why) return 0;
+    if (fi->fh >= sizeof lost / sizeof *lost) return 0;
+    atomic_store(&lost[fi->fh], !strncmp(why + 5, "ENOSPC", 6)   ? ENOSPC
+                                : !strncmp(why + 5, "EDQUOT", 6) ? EDQUOT
+                                : !strncmp(why + 5, "EINTR", 5)  ? EINTR
+                                                                 : EIO);
+    return 1;
+}
+static int o_flush(const char *p, struct fuse_file_info *fi) { // At each close.
+    (void)p;
+    return fi->fh < sizeof lost / sizeof *lost ? -atomic_load(&lost[fi->fh]) : 0;
+}
+static ssize_t o_copy_range(const char *from, struct fuse_file_info *in, off_t in_at,
+                            const char *to, struct fuse_file_info *out, off_t out_at, size_t n,
+                            int flags) {
+    (void)from, (void)flags;
+    if (loses(to, out)) {
+        struct stat st;
+        if (fstat(in->fh, &st) < 0) return -errno;
+        off_t left = st.st_size > in_at ? st.st_size - in_at : 0;
+        return left < (off_t)n ? left : (ssize_t)n;
+    }
+    ssize_t r = copy_file_range(in->fh, &in_at, out->fh, &out_at, n, 0);
+    return r < 0 ? -errno : r;
+}
 static int opened(int fd, struct fuse_file_info *fi) {
     if (fd < 0) return -errno;
+    if (fd < (int)(sizeof lost / sizeof *lost)) atomic_store(&lost[fd], 0);
     fi->fh = fd;
     return 0;
 }
@@ -86,12 +126,15 @@ static int o_read(const char *p, char *b, size_t n, off_t at, struct fuse_file_i
     return r < 0 ? -errno : (int)r;
 }
 static int o_write(const char *p, const char *b, size_t n, off_t at, struct fuse_file_info *fi) {
-    (void)p;
+    if (loses(p, fi)) return (int)n;
     ssize_t r = pwrite(fi->fh, b, n, at);
     return r < 0 ? -errno : (int)r;
 }
 static int o_fsync(const char *p, int data, struct fuse_file_info *fi) {
-    (void)p, (void)data;
+    (void)data;
+    // (Not EINTR, which Rust's `sync_all` asks again for ever.)
+    int r = is("late") ? o_flush(p, fi) : 0;
+    if (r && r != -EINTR) return r;
     return ret(fsync(fi->fh));
 }
 static int o_truncate(const char *p, off_t n, struct fuse_file_info *fi) {
@@ -143,13 +186,13 @@ static void *o_init(struct fuse_conn_info *conn, struct fuse_config *cfg) {
     return NULL;
 }
 
-static const struct fuse_operations ops = {
+static struct fuse_operations ops = {
     .init = o_init,         .getattr = o_getattr,   .readdir = o_readdir, .open = o_open,
     .create = o_create,     .release = o_release,   .read = o_read,       .write = o_write,
     .fsync = o_fsync,       .truncate = o_truncate, .mkdir = o_mkdir,     .rmdir = o_rmdir,
     .unlink = o_unlink,     .rename = o_rename,     .link = o_link,       .symlink = o_symlink,
     .readlink = o_readlink, .chmod = o_chmod,       .chown = o_chown,     .utimens = o_utimens,
-    .statfs = o_statfs,
+    .statfs = o_statfs,     .flush = o_flush,
 };
 
 int main(int argc, char **argv) {
@@ -158,6 +201,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     mode = argv[1];
+    if (is("late-range")) ops.copy_file_range = o_copy_range;
     umask(0);
     argv[2] = argv[0];
     return fuse_main(argc - 2, argv + 2, &ops, NULL);

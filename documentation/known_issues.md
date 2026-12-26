@@ -77,6 +77,17 @@ although something can be missing, if
 After a failed write the safe way is to unplug the drive, or to restart the
 computer.
 
+**A mount that uploads later.** With a write cache of its own (`rclone mount
+--vfs-cache-mode writes` or `full`) a mount says that a file was written, flushed
+and closed before any of it was sent. If the upload then fails, or the computer is
+switched off before it, Duet cannot know: a copy is reported as done, and a move
+has removed its source. rclone tries again and says so in its log only. Before
+deleting originals, look in that log or at the remote itself, or use a mount
+without that cache. A driver that says it only to a flush of the same open file,
+and neither when that is closed nor to a later flush of the file, is not heard
+either; none is known. What a driver says when the file is closed (sshfs, NFS) is
+heard: that file is not published and no source removed.
+
 **Filesystems that cannot answer.** On FUSE (so NTFS through `ntfs-3g`)
 and network filesystems a read past the page cache is answered by the
 driver or the server from a cache of its own. Everything is flushed there
@@ -841,6 +852,9 @@ focused). What it still does not ask about:
 - **One answer for all of them.** TC asks per file (Delete / All / Skip /
   Skip all); Duet asks once about all selected write-protected files
   (design.md Appendix A). To treat one differently, deselect it.
+- **A selected folder that a skipped file is in** (in search results or a
+  branch view) stays with it, whole: what else is in it goes only if it is
+  selected itself. The prompt, the dialog and the job's report say so.
 - **"Re-run failed and skipped" leaves a skipped write-protected file
   out** on purpose: skipping it was the user's answer. Its report line
   says to delete it again, which asks again.
@@ -987,14 +1001,16 @@ and what is left:
     before: `/run/media/me/stick/new`, typed when the stick is out, is made on
     the system's drive if that can be written to. There is no warning, although
     a panel, the hotlist or the drive list may know that a drive was there.
-  - If a drive was taken out and its folder is on another one now, Enter in the
-    dialog does nothing until the drive is back; Esc and a new F5 or F6 is about
-    what the panel shows then. The top folder of another FAT stick, mounted at the
-    same place and given the first one's device number, is not told apart from
-    it: it has the same number, and no time of birth.
-  - If a network or cloud folder was mounted again since the panel listed it, it
-    counts as another one. The dialog says so and has the panel read it again;
-    the next Enter goes there. After a paste, paste again.
+  - If a drive was taken out and its folder is on the computer's own disk now,
+    Enter in the dialog does nothing until the drive is back; Esc and a new F5 or
+    F6 is about what the panel shows then. That is so too in the rare case that
+    the folder was meant to be there: the panel listed the drive, it was unmounted
+    on purpose, or `/home` was mounted again under another number.
+  - A drive that was mounted again since the panel listed it (a network or cloud
+    folder, an encrypted drive unlocked again, a stick plugged in again) counts as
+    another one, since only its number tells them apart. The dialog says so, and
+    the next Enter goes into the folder that is there then. After a paste, paste
+    again.
   - Files that were cut in another program are not compared before the paste:
     what has their names by then is moved. Only what was cut in Duet is known.
   - FAT and exFAT keep a folder's time of birth in steps of 10 ms, and nothing
@@ -1477,7 +1493,8 @@ its last step; the sources stayed. Now:
 Tested on a real NTFS image with ntfs-3g (`data_safety::privileged`) and with
 the refusals simulated, once with links, once without, and once with an inode
 number per name, one for all files, or a new one at every look; and on a small
-libfuse driver of each of these kinds (`scripts/data-safety-fuse.sh`; not run
+libfuse driver of each of these kinds, and one that reports a failed write only
+when the file is closed (`scripts/data-safety-fuse.sh`; not run
 in CI). sshfs itself,
 NFS and SMB have not been tried.
 
@@ -1567,7 +1584,7 @@ step's `Completion`, and have the startup scan offer them alongside
 orphaned partials; or add a "clean up stale `.duet-partial-*` files
 here" command.
 
-## FR-OPS-07 / T-10.2.1: two narrower recovery limitations
+## FR-OPS-07 / T-10.2.1: narrower recovery limitations
 
 **Found during:** T-10.2.1. (A third, "a resumed symlink with a relative
 target is reported as a skip", was closed on 2026-12-02 with FR-OPS-01:
@@ -1583,6 +1600,14 @@ compares that.)
   treated the same way. Duet made such files itself: until 2026-12-25 every
   session numbered its jobs from 0, and wrote a second job into the journal
   of an earlier session's that had the same number.
+- **A resumed delete does not compare the files with those chosen.** The
+  dialog does, right before the job is queued, but the job's `Remove` steps
+  have only paths. A file that another program put under the same name after
+  the interruption is deleted when the job is resumed; the list of interrupted
+  jobs shows the paths (Space) but does not say that something is new. To
+  close this, `duet-ops` has to record in the plan which file each path was
+  (the dialog hands that over already, `delete_dialog::Checked`) and compare
+  before the removal, also in a job that waited in the queue.
 - **A crash between the start of a resumed job and closing the old
   journal** (a moment) left both listed as interrupted at the next start,
   and resuming both was not safe with "overwrite": a file changed between the
@@ -2224,8 +2249,11 @@ file. A delete or move started from the other panel counts as another
 program's in this one. The quick filter puts the cursor on the first name that
 matches, or on nothing; Esc brings it back. What that leaves:
 
-- **A job that is not started from one panel** (a paste, Shift+F6, "Re-run
-  failed and skipped") counts as the user's own in both.
+- **A job that no panel started counts as another program's in both**: a paste
+  of files that another program cut, and one that was taken up again after a
+  crash. A paste of files cut in Duet, and "Re-run failed and skipped", count
+  as the user's own in the panel the files were cut in, or the first job was
+  started from.
 - **A job that failed or was cancelled part of the way asks once more than
   needed.** Its files do not count as removed by the user, not even those it
   did remove, unless the panel saw them go while the job was still running.
@@ -2256,6 +2284,32 @@ matches, or on nothing; Esc brings it back. What that leaves:
 - **A folder returned to asks once more than needed** when the user's own
   job took the file away meanwhile, and after marks were left behind there:
   marks do not come back, so F8 would be about the file under the cursor.
+
+## FR-SEL-04 / FR-NAV-07: marked files that the quick filter hides
+
+While anything is marked, no command takes the file under the cursor instead.
+F5, F6, F8, Shift+F8, Ctrl+A, copy, cut, copying names and paths, Open and Open
+With act on the marked files in view. If the filter hides some, the footer says
+"2 selected, 1 hidden by the filter", the dialog says that the hidden ones stay
+as they are, and F8 asks even with `confirm_delete = "never"`. If it hides all
+of them nothing is done, and a notice says to press Esc. The same goes for a
+branch view that is read again, until it has come to the marked files again.
+What that leaves:
+
+- **Commands on one file act on the cursor's** whatever is marked or hidden:
+  Enter, F3, Shift+F6, the two link dialogs, and inserting a name into the
+  command line, as in Total Commander.
+- **A dialog ends the filter, also one that is cancelled.** With
+  `confirm_delete = "never"` and nothing marked, a delete ends it as well: F8
+  pressed again and again goes on with the files that the filter had hidden, as
+  soon as the listing shows them. (F8 held down deletes one file.)
+- **Folders are never hidden by the filter**, so a marked folder that doesn't
+  match is still acted on. It is in view.
+- **With `restore_selection_after_operation = false`** a finished job ends the
+  hidden marks with the others.
+- **Hidden files can't be switched off while Duet runs**, so nothing but the
+  filter hides a marked file today. A switch for them (Ctrl+H) has to go
+  through the listing's filter, where the same rule holds.
 
 ## T-5.2.6: what the delete question does and does not notice
 

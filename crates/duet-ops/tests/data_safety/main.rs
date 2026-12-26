@@ -67,6 +67,7 @@ mod faults;
 mod foreign;
 mod harness;
 mod journal_lock;
+mod late_errors;
 mod linked_folder;
 mod model;
 mod mounted_inside;

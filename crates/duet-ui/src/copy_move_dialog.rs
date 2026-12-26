@@ -134,8 +134,8 @@ use gpui::prelude::FluentBuilder as _;
 use crate::as_shown::AsShown;
 use crate::delete_dialog::{whole_name_line, why_line};
 use crate::dialog_job::{
-    DestinationNow, Handover, JobStart, NoPlan, NotPrepared, Planning, Plans, Prepared, checked,
-    hint_or_preparing, planning_cover, start_job,
+    DestinationNow, Enter, Handover, JobStart, NoPlan, NotPrepared, Planning, Plans, Prepared,
+    checked, hint_or_preparing, planning_cover, start_job,
 };
 use crate::file_table::local_vpath;
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, single_name};
@@ -323,19 +323,34 @@ pub(crate) struct CopyMoveDialogState {
     initial: String,
     /// The folder that is, and which one it was, as the other panel
     /// shows it. Only what is typed after it is made.
-    starts_in: Option<(VPath, Option<ShownFolder>)>,
-    /// The other one that is at its path, once the user was told of it: Enter
-    /// is about either then.
-    told: Option<ShownFolder>,
-    /// A folder that was typed and was there, until its drive was taken out: it
-    /// has to be back.
-    waits_for: Option<(VPath, ShownFolder)>,
+    starts_in: Option<VPath>,
+    /// Which folder is meant: at `starts_in`, and wherever the user was told that
+    /// it is another one or is gone.
+    meant: Vec<Meant>,
     /// The only source is a folder, as its panel shows it.
     one_folder: bool,
     /// Keeps `destination`'s `PressEnter` subscription alive for as long
     /// as this view exists -- dropped (and the subscription cancelled)
     /// when `Workspace` sets `copy_move_dialog` back to `None`.
     _subscriptions: Vec<Subscription>,
+}
+
+/// Which folder the one at a path has to be, as far as that is known. It has to be
+/// there in any case.
+#[derive(Debug, Clone)]
+struct Meant {
+    folder: VPath,
+    which: Option<ShownFolder>,
+    /// Or this one, which the user was told of.
+    or: Option<ShownFolder>,
+}
+
+impl Meant {
+    /// The one that decides on `path`: at it, or the nearest above it.
+    fn of<'a>(all: &'a [Meant], path: &VPath) -> Option<&'a Meant> {
+        let mut above = std::iter::successors(Some(path.clone()), VPath::parent);
+        above.find_map(|at| all.iter().find(|meant| meant.folder == at))
+    }
 }
 
 impl Plans for CopyMoveDialogState {
@@ -346,12 +361,22 @@ impl Plans for CopyMoveDialogState {
     /// (One that takes the place of `now` is refused again, whether the panel
     /// shows it by then or not: nobody was told of it.)
     fn destination_was_replaced(&mut self, now: DestinationNow, cx: &mut Context<Self>) {
-        match now {
-            DestinationNow::Told(now) => self.told = now.or(self.told),
-            DestinationNow::Awaited(it) => match &mut self.starts_in {
-                Some((shown, which)) if *shown == it.0 => *which = which.or(Some(it.1)),
-                _ => self.waits_for = Some(*it),
-            },
+        let DestinationNow { folder, was, enter } = now;
+        let known = self.meant.iter().position(|meant| meant.folder == folder);
+        let at = known.unwrap_or_else(|| {
+            self.meant.push(Meant {
+                folder,
+                which: None,
+                or: None,
+            });
+            self.meant.len() - 1
+        });
+        let meant = &mut self.meant[at];
+        meant.which = meant.which.or(was);
+        match enter {
+            Enter::Also(now) => meant.or = Some(now),
+            Enter::Only(now) => (meant.which, meant.or) = (Some(now), None),
+            Enter::TheOneBefore => {}
         }
         let _ = self
             .workspace
@@ -381,6 +406,7 @@ impl CopyMoveDialogState {
             focus_and_select(state, usize::MAX, window, cx)
         });
 
+        let starts_in = local_vpath(Path::new(&initial_destination)).ok();
         Self {
             kind,
             sources,
@@ -398,11 +424,15 @@ impl CopyMoveDialogState {
             shown: None,
             panel: None,
             why: Vec::new(),
-            starts_in: local_vpath(Path::new(&initial_destination))
-                .ok()
-                .map(|folder| (folder, None)),
-            told: None,
-            waits_for: None,
+            meant: starts_in
+                .iter()
+                .map(|folder| Meant {
+                    folder: folder.clone(),
+                    which: None,
+                    or: None,
+                })
+                .collect(),
+            starts_in,
             initial: initial_destination,
             one_folder: false,
             _subscriptions,
@@ -437,8 +467,10 @@ impl CopyMoveDialogState {
 
     /// Which folder the one the field started with is.
     pub(crate) fn set_shown_folder(&mut self, which: Option<ShownFolder>) {
-        if let Some((_, shown)) = &mut self.starts_in {
-            *shown = which;
+        for meant in &mut self.meant {
+            if Some(&meant.folder) == self.starts_in.as_ref() {
+                meant.which = which;
+            }
         }
     }
 
@@ -623,19 +655,17 @@ impl CopyMoveDialogState {
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
         let flat = self.flat.clone();
         let moved = self.sources.clone();
-        let (starts_in, told) = (self.starts_in.clone(), self.told);
-        let mut waits_for = self.waits_for.clone();
-        waits_for.take_if(|(folder, _)| !is_at_or_below(&dest_vpath, folder));
+        let starts_in = self.starts_in.clone();
+        let meant = Meant::of(&self.meant, &dest_vpath).cloned();
 
         let handover = Handover::new().of_panel(self.panel);
         let cancel = handover.token().clone();
         let work = async move {
             check_flat(flat.clone(), &sources).await?;
             let mut dest = Target::typed(&dest_vpath, &dest_text);
-            if let Some((folder, was)) = &waits_for {
-                dest = dest.starting_from(folder, Some(*was));
-            } else if let Some((folder, which)) = &starts_in {
-                dest = dest.starting_from(folder, *which).or_else(told);
+            if let Some(meant) = &meant {
+                dest = dest.starting_from(&meant.folder, meant.which);
+                dest = dest.or_else(meant.or);
             }
             let plan_result = match kind {
                 JobKind::Copy => plan_copy(fs.as_ref(), &sources, dest, options, &cancel).await,
@@ -644,10 +674,8 @@ impl CopyMoveDialogState {
                     "the copy/move dialog only ever plans JobKind::Copy/Move, got {other:?}"
                 ),
             };
-            let mut plan = plan_result.map_err(|err| {
-                let shown = starts_in.as_ref().map(|(folder, _)| folder);
-                NoPlan::of_typed(kind, &err, shown)
-            })?;
+            let mut plan =
+                plan_result.map_err(|err| NoPlan::of_typed(kind, &err, starts_in.as_ref()))?;
             crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref()).await;
             Ok::<_, NoPlan>(Prepared {
                 kind,
@@ -878,11 +906,6 @@ pub(crate) fn complete_against_model(
     Some(completed)
 }
 
-fn is_at_or_below(path: &VPath, folder: &VPath) -> bool {
-    let mut above = std::iter::successors(Some(path.clone()), VPath::parent);
-    above.any(|at| at == *folder)
-}
-
 /// Renders a [`PlannerError`] for a user-facing message -- `PlannerError`
 /// itself only derives `Debug` (there's no reason for `duet-ops` to carry
 /// a `Display` impl purely for these callers), so this is the one place
@@ -892,7 +915,7 @@ fn is_at_or_below(path: &VPath, folder: &VPath) -> bool {
 pub(crate) fn describe_planner_error(err: &PlannerError) -> String {
     match err {
         PlannerError::Cancelled => "cancelled".to_string(),
-        PlannerError::Vfs(e) => e.to_string(),
+        PlannerError::Vfs(e) => crate::plain_errors::in_plain_words(&e.to_string(), None),
         PlannerError::NoFileName(path) => format!("{path} has no file name"),
         PlannerError::Trash { target, message } => format!("{target}: {message}"),
         PlannerError::SameFile { source, dest } => format!(
@@ -930,14 +953,17 @@ pub(crate) fn describe_planner_error(err: &PlannerError) -> String {
         } => {
             let folder = crate::location::escape_for_display(folder.inner().as_str());
             if let Some(drive) = other_drive {
-                let on = match drive {
-                    OtherDrive::System => "this computer\u{2019}s own disk",
-                    OtherDrive::Another => "another drive",
+                let is = match drive {
+                    OtherDrive::System => {
+                        "this computer\u{2019}s own disk now: the drive that was there was removed \
+                         or changed"
+                    }
+                    OtherDrive::Another => {
+                        "another drive now: the drive that was there was removed or changed, or \
+                         mounted again"
+                    }
                 };
-                format!(
-                    "The folder \u{201c}{folder}\u{201d} is on {on} now: the drive that was there \
-                     was removed or changed"
-                )
+                format!("The folder \u{201c}{folder}\u{201d} is on {is}")
             } else if *replaced {
                 format!(
                     "The folder \u{201c}{folder}\u{201d} is not the one that was shown: it was \
@@ -1003,6 +1029,7 @@ mod tests {
             dev: 1,
             ino: 2,
             created: None,
+            mount: None,
         };
         let gone = |path| PlannerError::DestinationGone {
             folder: Box::new(at(path)),
@@ -1018,8 +1045,12 @@ mod tests {
                 message,
                 destination,
             } = why.into();
-            let told = is_shown.then_some(DestinationNow::Told(Some(now)));
-            assert_eq!(destination, told, "{path}");
+            let told = DestinationNow {
+                folder: at(path),
+                was: None,
+                enter: Enter::Also(now),
+            };
+            assert_eq!(destination.as_deref(), Some(&told), "{path}");
             assert_eq!(message.contains("shown"), is_shown, "{message}");
             assert_eq!(message.contains("the panel"), is_shown, "{message}");
             let end = match is_shown {
@@ -1033,19 +1064,32 @@ mod tests {
         }
     }
 
-    /// Whoever chose the folder: what is there now is where nobody would look for
-    /// the files.
+    /// Whoever chose the folder: on the computer's own disk nobody would look for
+    /// the files. Any other number of a drive can also be the same drive again.
     #[test]
-    fn enter_is_not_about_a_folder_on_another_drive() {
+    fn enter_is_not_about_a_folder_on_the_computers_own_disk() {
         let folder = VPath::local(duet_types::UnixPathBuf::new("/mnt/stick").unwrap());
         let [was, now] = [1, 2].map(|dev| ShownFolder {
             dev,
             ino: 2,
             created: None,
+            mount: None,
         });
-        for (drive, is) in [
-            (OtherDrive::System, "this computer\u{2019}s own disk"),
-            (OtherDrive::Another, "another drive"),
+        for (drive, enter, is) in [
+            (
+                OtherDrive::System,
+                Enter::TheOneBefore,
+                "this computer\u{2019}s own disk now: the drive that was there was removed or \
+                 changed. Nothing was moved. Connect the drive again and press Enter. To move \
+                 into what is there now, press Esc and start again.",
+            ),
+            (
+                OtherDrive::Another,
+                Enter::Only(now),
+                "another drive now: the drive that was there was removed or changed, or mounted \
+                 again. Nothing was moved. Press Enter to move into the folder that is there \
+                 now, Esc to cancel.",
+            ),
         ] {
             let gone = PlannerError::DestinationGone {
                 folder: Box::new(folder.clone()),
@@ -1056,18 +1100,34 @@ mod tests {
             };
             for shown in [None, Some(&folder)] {
                 let told: NotPrepared = NoPlan::of_typed(JobKind::Move, &gone, shown).into();
-                let awaited = DestinationNow::Awaited(Box::new((folder.clone(), was)));
-                assert_eq!(told.destination, Some(awaited));
-                assert_eq!(
-                    told.message,
-                    format!(
-                        "The folder \u{201c}/mnt/stick\u{201d} is on {is} now: the drive that was \
-                         there was removed or changed. Nothing was moved. Connect the drive again \
-                         and press Enter. To move into what is there now, press Esc and start \
-                         again."
-                    )
-                );
+                let destination = DestinationNow {
+                    folder: folder.clone(),
+                    was: Some(was),
+                    enter,
+                };
+                assert_eq!(told.destination.as_deref(), Some(&destination));
+                let expected = format!("The folder \u{201c}/mnt/stick\u{201d} is on {is}");
+                assert_eq!(told.message, expected);
             }
+        }
+    }
+
+    /// The nearest decides, in whichever order they were told of.
+    #[test]
+    fn a_folder_above_does_not_hide_which_one_is_meant() {
+        let at = |path| VPath::local(duet_types::UnixPathBuf::new(path).unwrap());
+        let meant = |path| Meant {
+            folder: at(path),
+            which: None,
+            or: None,
+        };
+        for all in [["/to/photos", "/to"], ["/to", "/to/photos"]] {
+            let all = all.map(meant);
+            let of = |path| Meant::of(&all, &at(path)).map(|meant| meant.folder.clone());
+            assert_eq!(of("/to/photos/new/x"), Some(at("/to/photos")));
+            assert_eq!(of("/to/photos"), Some(at("/to/photos")));
+            assert_eq!(of("/to/photos2"), Some(at("/to")));
+            assert_eq!(of("/other"), None);
         }
     }
 

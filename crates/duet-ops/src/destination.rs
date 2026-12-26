@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use duet_platform::mounts::mountinfo::{MountEntry, read_mountinfo};
 use duet_types::{ErrorKind, Metadata, Timestamp, UnixPathBuf, VPath, VfsError};
-use duet_vfs::FileSystem;
 use duet_vfs::local::local_path;
+use duet_vfs::{DeviceIdentity, FileSystem};
 
 use crate::anchor::AnchorRole;
 use crate::drives::Mend;
@@ -47,21 +47,50 @@ async fn births_change(folder: &VPath) -> bool {
     tokio::task::spawn_blocking(ask).await.unwrap_or(false)
 }
 
+async fn on(fs: &dyn FileSystem, folder: &VPath) -> DeviceIdentity {
+    fs.device_of(folder).await.unwrap_or_default()
+}
+
+/// Of what was looked at as `now` just before: its drive can be away since.
+fn mount_of(now: &Metadata, on: DeviceIdentity) -> Option<u64> {
+    on.mount_id.filter(|_| on.dev == now.dev)
+}
+
+/// See [`crate::drives::is_remote`].
+async fn is_remote(folder: &VPath) -> bool {
+    let Ok(folder) = local_path(folder) else {
+        return false;
+    };
+    let ask = move || crate::drives::is_remote(&folder);
+    tokio::task::spawn_blocking(ask).await.unwrap_or(false)
+}
+
 /// Which folder a listing was of, from the `stat` taken for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShownFolder {
     pub dev: u64,
     pub ino: u64,
     pub created: Option<Timestamp>,
+    /// The mount it was seen on ([`DeviceIdentity::mount_id`]), if that is known.
+    /// The same drive has another one once it is mounted again.
+    pub mount: Option<u64>,
 }
 
 impl ShownFolder {
-    fn of(now: &Metadata) -> Option<ShownFolder> {
+    fn of(now: &Metadata, mount: Option<u64>) -> Option<ShownFolder> {
         Some(ShownFolder {
             dev: now.dev?,
             ino: now.ino?,
             created: now.created,
+            mount,
         })
+    }
+
+    fn on(self) -> DeviceIdentity {
+        DeviceIdentity {
+            dev: Some(self.dev),
+            mount_id: self.mount,
+        }
     }
 
     /// Whether the folder `path`, which looks like `now`, can be this one.
@@ -80,22 +109,35 @@ impl ShownFolder {
     }
 }
 
-/// The drive the folder a job was to go to is on by now, if it is another one: a
-/// stick was taken out, and that is the empty folder it was mounted on.
+/// The drive the folder a job was to go to is on by now, if it has another number:
+/// a stick was taken out, and that is the empty folder it was mounted on. Or it is
+/// the same drive, mounted again: a network folder, or a stick plugged in again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OtherDrive {
-    /// One the system runs from, or the user's own files are on.
+    /// One the system runs from, or the user's own files are on; of this
+    /// computer.
     System,
     Another,
 }
 
 impl OtherDrive {
-    /// Of `folder`, which is `now`; not `meant`.
-    async fn of(folder: &VPath, now: Option<u64>, meant: &[Option<u64>]) -> Option<OtherDrive> {
-        if !meant.iter().any(Option::is_some) || !meant.iter().all(|dev| differ(*dev, now)) {
+    /// Of `folder`, which is on `now`, and not on one of `meant`.
+    async fn of(
+        folder: &VPath,
+        now: DeviceIdentity,
+        meant: &[DeviceIdentity],
+    ) -> Option<OtherDrive> {
+        // (Each subvolume of a btrfs has a number: another one in its place, a
+        // snapshot, say, is still on the same mount.)
+        let is_on = |meant: &DeviceIdentity| {
+            !differ(meant.dev, now.dev)
+                || (now.mount_id.is_some() && meant.mount_id == now.mount_id)
+        };
+        if meant.iter().any(is_on) {
             return None;
         }
-        Some(match Mend::of(folder).await.is_system {
+        let is_own = Mend::of(folder).await.is_system && !is_remote(folder).await;
+        Some(match is_own {
             true => OtherDrive::System,
             false => OtherDrive::Another,
         })
@@ -328,19 +370,24 @@ impl Destination {
                 } else {
                     fs.stat(folder, true).await.map_err(PlannerError::Vfs)?
                 };
+                let mount = mount_of(&now, on(fs, folder).await);
                 let is_told = match target.or {
                     Some(told) => told.is(fs, folder, &now).await,
                     None => false,
                 };
                 if !is_told && !which.is(fs, folder, &now).await {
-                    let mut meant = vec![Some(which.dev)];
-                    meant.extend(target.or.map(|told| Some(told.dev)));
+                    let mut meant = vec![which.on()];
+                    meant.extend(target.or.map(ShownFolder::on));
+                    let now_on = DeviceIdentity {
+                        dev: now.dev,
+                        mount_id: mount,
+                    };
                     return Err(PlannerError::DestinationGone {
                         folder: Box::new(folder.clone()),
                         replaced: true,
                         was: Some(Box::new(which)),
-                        now: ShownFolder::of(&now).map(Box::new),
-                        other_drive: OtherDrive::of(folder, now.dev, &meant).await,
+                        now: ShownFolder::of(&now, mount).map(Box::new),
+                        other_drive: OtherDrive::of(folder, now_on, &meant).await,
                     });
                 }
             }
@@ -350,20 +397,17 @@ impl Destination {
         }
         let numbers_tell = fs.exchange_replace_supported(&nearest.at).await;
         let born_changes = births_change(&nearest.at).await;
+        let on = on(fs, &nearest.at).await;
         let seen = Seen {
             dev: meta.dev,
             ino: meta.ino.filter(|_| numbers_tell || born_changes),
             born: birth_of(&meta),
             born_changes,
-            mount: fs
-                .device_of(&nearest.at)
-                .await
-                .ok()
-                .and_then(|on| on.mount_id),
+            mount: on.mount_id,
         };
         let mut found = Destination {
+            was: ShownFolder::of(&meta, mount_of(&meta, on)),
             seen,
-            was: ShownFolder::of(&meta),
             has_numbers: meta.dev.is_some() && meta.ino.is_some(),
             dir,
             name,
@@ -433,14 +477,20 @@ impl Destination {
             dev,
             ino,
             created: root.born,
+            // (Not looked at together with the numbers.)
+            mount: None,
         });
-        let dev = now.map(|now| now.dev);
+        let on = now.map(ShownFolder::on).unwrap_or_default();
+        let meant = DeviceIdentity {
+            dev: self.seen.dev,
+            mount_id: self.was.and_then(|was| was.mount),
+        };
         Err(PlannerError::DestinationGone {
             folder: Box::new(self.there.clone()),
             replaced: !is_away,
             was: self.was.map(Box::new),
             now: now.map(Box::new),
-            other_drive: OtherDrive::of(&self.there, dev, &[self.seen.dev]).await,
+            other_drive: OtherDrive::of(&self.there, on, &[meant]).await,
         })
     }
 

@@ -51,8 +51,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use duet_ops::{
-    CancelToken, ConflictResolver, JobId, JobKind, JobOutcome, JobState, Plan, PlannerError,
-    QueueManager, ShownFolder,
+    CancelToken, ConflictResolver, JobId, JobKind, JobOutcome, JobState, OtherDrive, Plan,
+    PlannerError, QueueManager, ShownFolder,
 };
 use duet_types::VPath;
 use duet_vfs::{FileSystem, LocalFs};
@@ -117,6 +117,8 @@ pub(crate) struct Handover {
     token: CancelToken,
     /// The panel whose files the job takes away.
     panel: Option<EntityId>,
+    /// The job it does again what is left of.
+    rerun_of: Option<JobId>,
     #[cfg(test)]
     gate: Option<Arc<planning_gate::Gate>>,
 }
@@ -131,6 +133,7 @@ impl Handover {
             state: Arc::new(AtomicU8::new(PLANNING)),
             token: CancelToken::new(),
             panel: None,
+            rerun_of: None,
             #[cfg(test)]
             gate: planning_gate::current(),
         }
@@ -142,10 +145,23 @@ impl Handover {
         self
     }
 
-    /// Puts the job into the queue with `enqueue`.
-    pub(crate) fn queue(&self, enqueue: impl FnOnce() -> JobId) -> JobId {
-        match self.panel {
-            Some(panel) => own_removals::started_from(panel, enqueue),
+    /// The job is about the files of the panel `job` was started from.
+    pub(crate) fn rerun_of(mut self, job: JobId) -> Self {
+        self.rerun_of = Some(job);
+        self
+    }
+
+    /// Puts the job into `queue` with `enqueue`.
+    pub(crate) fn queue(
+        &self,
+        queue: &Arc<QueueManager>,
+        enqueue: impl FnOnce() -> JobId,
+    ) -> JobId {
+        let panel = self
+            .panel
+            .or_else(|| self.rerun_of.and_then(own_removals::panel_of));
+        match panel {
+            Some(panel) => own_removals::started_from(panel, queue, enqueue),
             None => enqueue(),
         }
     }
@@ -439,14 +455,26 @@ pub(crate) trait Plans: Sized + 'static {
     fn destination_was_replaced(&mut self, _now: DestinationNow, _cx: &mut Context<Self>) {}
 }
 
-/// What Enter is about once the user was told that the folder is another.
+/// The user was told that `folder` is not the one it `was`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum DestinationNow {
-    /// Also about this one, if it is known which.
-    Told(Option<ShownFolder>),
-    /// Only about the folder that was at the path: what is there is on another
-    /// drive, where nobody would look for the files, or nothing is.
-    Awaited(Box<(VPath, ShownFolder)>),
+pub(crate) struct DestinationNow {
+    pub(crate) folder: VPath,
+    pub(crate) was: Option<ShownFolder>,
+    pub(crate) enter: Enter,
+}
+
+/// What Enter is about by then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Enter {
+    /// Also about this one.
+    Also(ShownFolder),
+    /// About this one: the one before was on another drive. If that is back, the
+    /// user is told again.
+    Only(ShownFolder),
+    /// Still about the one before: what is there is on this computer's own disk,
+    /// where nobody would look for the files, or nothing is, or it can't be told
+    /// which.
+    TheOneBefore,
 }
 
 /// Marks `dialog`'s job as being prepared; `handover` is what the worker asks
@@ -554,7 +582,7 @@ pub(crate) fn start_job<D: Plans, E: Into<NotPrepared> + Send + 'static>(
                     planning.fail(why, cx);
                     planning.pass_the_keyboard_on(window);
                     if let Some(now) = destination {
-                        this.destination_was_replaced(now, cx);
+                        this.destination_was_replaced(*now, cx);
                     }
                 }
             }
@@ -606,7 +634,7 @@ pub(crate) fn prepare_and_queue<E: Send + 'static>(
             // The work may have been in one system call since before it was
             // given up.
             Ok(_) if !handover.hand_over() => return,
-            Ok(job) => Ok(handover.queue(|| job.enqueue(&queue))),
+            Ok(job) => Ok(handover.queue(&queue, || job.enqueue(&queue))),
             Err(message) => Err(message),
         };
         let _ = tx.send(outcome);
@@ -623,8 +651,9 @@ pub(crate) enum NoPlan {
         why: String,
         kind: JobKind,
         gone: Gone,
-        /// The folder, and which one it was.
-        was: Option<(VPath, ShownFolder)>,
+        folder: Box<VPath>,
+        /// Which one it was.
+        was: Option<ShownFolder>,
     },
 }
 
@@ -635,9 +664,26 @@ pub(crate) enum Gone {
     /// Another folder than the one the panel shows: this one, if that is known.
     Replaced(Option<ShownFolder>),
     /// Another folder than when Duet began, of one that no panel shows.
-    ReplacedMeanwhile,
-    /// A folder on another drive, whoever chose it.
-    OnAnotherDrive,
+    ReplacedMeanwhile(Option<ShownFolder>),
+    /// One on this computer's own disk, whoever chose the folder: its drive was
+    /// taken out.
+    OnOwnDisk,
+    /// One on another drive, or on the same one mounted again.
+    OnAnotherDrive(Option<ShownFolder>),
+}
+
+impl Gone {
+    fn enter(self) -> Enter {
+        let (Gone::Replaced(now) | Gone::ReplacedMeanwhile(now) | Gone::OnAnotherDrive(now)) = self
+        else {
+            return Enter::TheOneBefore;
+        };
+        match (self, now) {
+            (_, None) => Enter::TheOneBefore,
+            (Gone::OnAnotherDrive(_), Some(now)) => Enter::Only(now),
+            (_, Some(now)) => Enter::Also(now),
+        }
+    }
 }
 
 impl NoPlan {
@@ -656,10 +702,14 @@ impl NoPlan {
                 kind,
                 gone: match (replaced, other_drive) {
                     (false, _) => Gone::Nothing,
-                    (true, Some(_)) => Gone::OnAnotherDrive,
+                    (true, Some(OtherDrive::System)) => Gone::OnOwnDisk,
+                    (true, Some(OtherDrive::Another)) => {
+                        Gone::OnAnotherDrive(now.as_deref().copied())
+                    }
                     (true, None) => Gone::Replaced(now.as_deref().copied()),
                 },
-                was: was.as_deref().map(|was| ((**folder).clone(), *was)),
+                folder: folder.clone(),
+                was: was.as_deref().copied(),
             },
             _ => Self::Because(why),
         }
@@ -673,17 +723,19 @@ impl NoPlan {
                 folder,
                 replaced: true,
                 other_drive: None,
-                ..
+                was,
+                now,
             } if shown != Some(&**folder) => {
-                let folder = crate::location::escape_for_display(folder.inner().as_str());
+                let name = crate::location::escape_for_display(folder.inner().as_str());
                 Self::DestinationGone {
                     why: format!(
-                        "The folder \u{201c}{folder}\u{201d} was replaced just now, or its drive \
+                        "The folder \u{201c}{name}\u{201d} was replaced just now, or its drive \
                          taken out or changed"
                     ),
                     kind,
-                    gone: Gone::ReplacedMeanwhile,
-                    was: None,
+                    gone: Gone::ReplacedMeanwhile(now.as_deref().copied()),
+                    folder: folder.clone(),
+                    was: was.as_deref().copied(),
                 }
             }
             _ => Self::of(kind, err),
@@ -701,7 +753,7 @@ impl From<String> for NoPlan {
 pub(crate) struct NotPrepared {
     pub(crate) message: String,
     /// The folder it was to go to is not there or was replaced.
-    pub(crate) destination: Option<DestinationNow>,
+    pub(crate) destination: Option<Box<DestinationNow>>,
 }
 
 impl NotPrepared {
@@ -727,6 +779,7 @@ impl From<NoPlan> for NotPrepared {
                 why,
                 kind,
                 gone,
+                folder,
                 was,
             } => {
                 let (done, act) = match kind {
@@ -739,24 +792,25 @@ impl From<NoPlan> for NotPrepared {
                     Gone::Replaced(_) => message.push_str(&format!(
                         " Press Enter to {act} into the one the panel shows now, Esc to cancel."
                     )),
-                    Gone::ReplacedMeanwhile => message.push_str(&format!(
+                    Gone::ReplacedMeanwhile(_) => message.push_str(&format!(
                         " Press Enter to {act} into the one that is there now, Esc to cancel."
                     )),
+                    Gone::OnAnotherDrive(_) => message.push_str(&format!(
+                        " Press Enter to {act} into the folder that is there now, Esc to cancel."
+                    )),
                     // (The same one can also have come back under another number.)
-                    Gone::OnAnotherDrive => message.push_str(&format!(
+                    Gone::OnOwnDisk => message.push_str(&format!(
                         " Connect the drive again and press Enter. To {act} into what is there \
                          now, press Esc and start again."
                     )),
                 }
                 Self {
                     message,
-                    destination: match gone {
-                        Gone::Replaced(now) => Some(DestinationNow::Told(now)),
-                        Gone::ReplacedMeanwhile => None,
-                        Gone::Nothing | Gone::OnAnotherDrive => {
-                            was.map(|it| DestinationNow::Awaited(Box::new(it)))
-                        }
-                    },
+                    destination: Some(Box::new(DestinationNow {
+                        folder: *folder,
+                        was,
+                        enter: gone.enter(),
+                    })),
                 }
             }
         }
