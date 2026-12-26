@@ -81,10 +81,11 @@
 //! mode of the job is the one the plan was made for, whatever the dialog's
 //! toggle says by then, and Ctrl+T does nothing once Enter was pressed.
 //!
-//! Every request carries a `CancelToken`. Esc, a click outside the dialog,
-//! or the dialog going away for any other reason cancels it, and a
-//! cancelled request enqueues nothing: planning, the check and the enqueue
-//! each look at the token first.
+//! Every request carries a [`Handover`]. Esc, a click outside the dialog, or
+//! the dialog going away for any other reason gives it up, and a request
+//! given up enqueues nothing: planning and the check look at its token, and
+//! right before the enqueue it is settled which came first. A job that was
+//! already handed over is stopped, and the user is told.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -96,7 +97,7 @@ use duet_ops::{
     plan_delete, skip_write_protected, write_protected_targets,
 };
 use duet_search::FileNumbers;
-use duet_types::{FileIdentity, FileKey, VPath};
+use duet_types::{EntryKind, FileIdentity, FileKey, VPath};
 use duet_vfs::{FileSystem, ListOpts, LocalFs};
 use duet_widgets::theme::TokenPalette;
 use futures_util::StreamExt as _;
@@ -109,10 +110,13 @@ use gpui::{
 use tokio::sync::watch;
 
 use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
-use crate::dialog_job::report_job_outcome;
+use crate::dialog_job::{
+    Handover, Planning, Plans, begin_planning, hint_or_preparing, outcome_of, tell_stopped_late,
+};
+use crate::file_table::TargetFile;
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, scope_lines, single_name};
 use crate::location::{escape_to_tell_apart, name_for_title, title_line};
-use crate::workspace::{NoticeLevel, Workspace};
+use crate::workspace::Workspace;
 
 // This dialog's own three actions. Enter/Escape are the same
 // confirm/cancel keys every dialog in this app already uses. `Ctrl+T` for
@@ -191,28 +195,25 @@ pub(crate) struct DeleteDialogState {
     /// line.
     non_empty_dir_names: Vec<String>,
     focus_handle: FocusHandle,
-    /// Guards against a double-Enter re-entering [`Self::confirm`] while a
-    /// previous `plan_delete` is still running off the UI thread -- same
-    /// reasoning as `CopyMoveDialogState::planning_in_progress`.
-    planning_in_progress: bool,
+    /// A request is running.
+    planning: Planning,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     queue: Arc<QueueManager>,
     /// `duet_config::paths::duet_state_dir()`'s result, captured at open
     /// time -- `None` under the same rare XDG-resolution failure
     /// `Workspace`'s other config paths already tolerate. [`Self::confirm`]
-    /// refuses to enqueue (with a toast, dialog left open) rather than
+    /// refuses to enqueue (and the dialog says why) rather than
     /// guessing a location for a job's crash-safety journal.
     state_dir: Option<PathBuf>,
     /// Set once planning found write-protected files: the dialog then
     /// asks about them instead of confirming the delete. See the module
     /// doc comment's "Write-protected files" section.
     write_protected: Option<WriteProtectedPrompt>,
-    /// The cancel token of the request running on the core runtime, if
-    /// any. Cancelled by [`Self::cancel`] and when the dialog is dropped.
-    in_flight: Option<CancelToken>,
     /// T-6.1.13: the flat listing the targets come from, if any.
     flat: Option<FlatSource>,
+    /// See [`crate::own_removals::started_from`].
+    panel: Option<gpui::EntityId>,
     /// See [`crate::file_table::FileTargets::why`].
     why: Vec<String>,
     /// What the user knows about the targets.
@@ -231,17 +232,6 @@ pub(crate) const LATE: Duration = Duration::from_millis(100);
 /// How long a late question takes no Enter, and the panel none after an F8
 /// that opened no dialog.
 pub(crate) const ENTER_HELD: Duration = Duration::from_millis(300);
-
-impl Drop for DeleteDialogState {
-    /// A dialog closed by any route (Esc, a click outside it, the
-    /// workspace replacing it) must not leave its request to enqueue a
-    /// delete the user can no longer see.
-    fn drop(&mut self) {
-        if let Some(token) = &self.in_flight {
-            token.cancel();
-        }
-    }
-}
 
 /// The planned delete, held while the user answers the write-protected
 /// prompt, and the files it is about.
@@ -315,6 +305,12 @@ pub(crate) enum WriteProtectedAnswer {
     Skip(Vec<VPath>),
 }
 
+impl Plans for DeleteDialogState {
+    fn planning(&mut self) -> &mut Planning {
+        &mut self.planning
+    }
+}
+
 impl DeleteDialogState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -347,14 +343,14 @@ impl DeleteDialogState {
             permanent_forced,
             non_empty_dir_names,
             focus_handle,
-            planning_in_progress: false,
+            planning: Planning::default(),
             workspace,
             tokio_handle,
             queue,
             state_dir,
             write_protected: None,
-            in_flight: None,
             flat: None,
+            panel: None,
             why: Vec::new(),
             known,
             replaced: Vec::new(),
@@ -368,6 +364,11 @@ impl DeleteDialogState {
     /// path, and lists where several come from.
     pub(crate) fn set_flat_source(&mut self, flat: Option<FlatSource>) {
         self.flat = flat;
+    }
+
+    /// The panel the files are in.
+    pub(crate) fn set_panel(&mut self, panel: Option<gpui::EntityId>) {
+        self.panel = panel;
     }
 
     /// What the panel showed of the targets. `full_unsaid`: a folder with
@@ -543,7 +544,13 @@ impl DeleteDialogState {
     /// A request (planning, enqueueing) is running.
     #[cfg(test)]
     pub(crate) fn is_busy(&self) -> bool {
-        self.in_flight.is_some()
+        self.planning.is_running()
+    }
+
+    /// What is known of the targets, for a request that cannot check them.
+    #[cfg(test)]
+    pub(crate) fn exchange_seen(&mut self, seen: Option<Seen>) -> Option<Seen> {
+        std::mem::replace(&mut self.known.seen, seen)
     }
 
     #[cfg(test)]
@@ -605,7 +612,7 @@ impl DeleteDialogState {
         cx: &mut Context<Self>,
     ) -> Option<CancelToken> {
         self.confirm(window, cx);
-        self.in_flight.clone()
+        self.planning.handover().map(|h| h.token().clone())
     }
 
     /// `Ctrl+T`: flips between trash and permanent. A deliberate no-op when
@@ -615,7 +622,7 @@ impl DeleteDialogState {
     /// state either) -- and once Enter was pressed: the request already
     /// running was planned for the mode shown when it started.
     fn toggle_trash_permanent(&mut self, cx: &mut Context<Self>) {
-        if self.permanent_forced || self.planning_in_progress || self.write_protected.is_some() {
+        if self.permanent_forced || self.planning.is_running() || self.write_protected.is_some() {
             return;
         }
         self.permanent = !self.permanent;
@@ -626,9 +633,7 @@ impl DeleteDialogState {
     /// dialog, mirroring `CopyMoveDialogState::cancel`. Nothing is
     /// enqueued after this (see the module doc comment).
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(token) = self.in_flight.take() {
-            token.cancel();
-        }
+        self.planning.end();
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_delete_dialog(window, cx);
@@ -641,10 +646,10 @@ impl DeleteDialogState {
     /// and bridges the result back with `cx.spawn`. On success the dialog
     /// closes immediately without waiting for the job itself (TC's own
     /// "dialog closes, operation proceeds in background" convention); on
-    /// failure it stays open with the error surfaced as a toast. With the
+    /// failure it stays open and says why. With the
     /// write-protected prompt showing, Enter takes its focused answer.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning_in_progress {
+        if !self.planning.takes_enter(cx) {
             return;
         }
         let too_soon = self
@@ -662,47 +667,42 @@ impl DeleteDialogState {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
-            let workspace = self.workspace.clone();
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.push_pending_notice(
-                    NoticeLevel::Error,
-                    crate::dialog_job::NO_STATE_DIR.to_string(),
-                    cx,
-                );
-            });
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            cx.notify();
             return;
         };
 
-        let cancel = CancelToken::new();
+        let handover = Handover::new().of_panel(self.panel);
         let rx = spawn_delete_job(
             &self.tokio_handle,
             self.request(self.permanent),
             self.queue.clone(),
             state_dir,
-            cancel.clone(),
+            handover.clone(),
         );
-        self.await_request(rx, cancel, cx);
+        self.await_request(rx, handover, window, cx);
     }
 
     /// Marks a request as running and bridges its outcome back: a new
     /// question re-opens the prompt, an enqueued job closes the dialog, a
-    /// failure is a toast with the dialog left open, and a cancelled
+    /// failure is said in the dialog, which stays open, and a cancelled
     /// request changes nothing (the dialog is already gone).
     fn await_request(
         &mut self,
         rx: tokio::sync::oneshot::Receiver<Result<DeleteStart, String>>,
-        cancel: CancelToken,
+        handover: Handover,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.planning_in_progress = true;
-        self.in_flight = Some(cancel);
+        // Its work looks at the token all the way.
+        drop(begin_planning(self, handover, cx));
         self.enter_ignored = false;
-        cx.notify();
+        let queue = self.queue.clone();
         let workspace = self.workspace.clone();
         let targets = self.targets.clone();
         // Weak, so that a closed dialog is dropped (and its request
         // cancelled) without waiting for this task.
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let outcome = match rx.await {
                 Ok(Ok(DeleteStart::WriteProtected {
                     plan,
@@ -710,22 +710,26 @@ impl DeleteDialogState {
                     permanent,
                 })) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.planning_in_progress = false;
-                        this.in_flight = None;
+                        this.planning.end();
                         this.ask_about_write_protected(*plan, paths, permanent, cx);
                     });
                     return;
                 }
                 Ok(Ok(DeleteStart::Replaced(paths))) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.planning_in_progress = false;
-                        this.in_flight = None;
+                        this.planning.end();
                         this.ask_about_replaced(paths, cx);
                     });
                     return;
                 }
                 Ok(Ok(DeleteStart::Cancelled)) => return,
                 Ok(Ok(DeleteStart::Enqueued(job))) => {
+                    // Esc came just as it got into the queue.
+                    let wanted = this.update(cx, |this, _| this.planning.is_running());
+                    if !wanted.unwrap_or(false) {
+                        tell_stopped_late(&queue, job, &workspace, cx);
+                        return;
+                    }
                     // Only now: until here nothing was done to them, and the
                     // user could still say no.
                     let _ = workspace.update(cx, |workspace, cx| {
@@ -736,14 +740,25 @@ impl DeleteDialogState {
                 Ok(Err(message)) => Ok(Err(message)),
                 Err(e) => Err(e),
             };
-            let _ = this.update(cx, |this, cx| {
-                this.planning_in_progress = false;
-                this.in_flight = None;
+            let outcome = outcome_of(outcome);
+            let done = outcome.is_ok();
+            let covered = this.update_in(cx, |this, window, cx| {
+                match outcome {
+                    Ok(_) => this.planning.end(),
+                    Err(why) => {
+                        this.planning.fail(why, cx);
+                        // Its plan is spent: Enter plans the delete again,
+                        // and asks again.
+                        this.write_protected = None;
+                    }
+                }
                 cx.notify();
+                !this.focus_handle.is_focused(window)
             });
-            if report_job_outcome(outcome, &workspace, cx) {
+            if done {
                 let _ = workspace.update(cx, |workspace, cx| {
                     workspace.close_delete_dialog_deferred(cx);
+                    workspace.focus_restore_waits = covered.unwrap_or(false);
                 });
             }
         })
@@ -752,6 +767,9 @@ impl DeleteDialogState {
 
     /// Moves the write-protected prompt's focus one answer along.
     fn move_write_protected_focus(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.planning.is_running() {
+            return;
+        }
         if let Some(prompt) = &mut self.write_protected {
             prompt.focused = prompt.focused.step(forward);
             cx.notify();
@@ -769,7 +787,7 @@ impl DeleteDialogState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.planning_in_progress {
+        if self.planning.is_running() {
             return;
         }
         if choice == WriteProtectedChoice::Cancel {
@@ -779,6 +797,8 @@ impl DeleteDialogState {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            cx.notify();
             return;
         };
         let Some(prompt) = &mut self.write_protected else {
@@ -794,7 +814,7 @@ impl DeleteDialogState {
         } else {
             WriteProtectedAnswer::DeleteToo(asked)
         };
-        let cancel = CancelToken::new();
+        let handover = Handover::new().of_panel(self.panel);
         let request = self.request(permanent);
         let rx = spawn_answer(
             &self.tokio_handle,
@@ -802,12 +822,15 @@ impl DeleteDialogState {
             request,
             plan,
             state_dir,
-            cancel.clone(),
+            handover.clone(),
             answer,
         );
-        self.await_request(rx, cancel, cx);
+        self.await_request(rx, handover, window, cx);
     }
 }
+
+/// In place of the hint while a request takes its time.
+const PREPARING: &str = "Preparing the delete\u{2026} (Esc cancels)";
 
 /// Hands a planned delete to the queue. Opens the job's journal: call it
 /// on the core runtime.
@@ -843,12 +866,12 @@ pub(crate) fn check_and_enqueue(
     permanent: bool,
     plan: Plan,
     state_dir: PathBuf,
-    cancel: &CancelToken,
+    handover: &Handover,
     answer: Option<WriteProtectedAnswer>,
     checked: &Checked,
 ) -> Result<DeleteStart, String> {
     let plan = if permanent {
-        let current = match write_protected_targets(&plan, cancel) {
+        let current = match write_protected_targets(&plan, handover.token()) {
             Ok(current) => current,
             Err(PlannerError::Cancelled) => return Ok(DeleteStart::Cancelled),
             Err(err) => return Err(describe_planner_error(&err)),
@@ -878,12 +901,11 @@ pub(crate) fn check_and_enqueue(
     } else {
         plan
     };
-    if cancel.is_cancelled() {
+    if !handover.hand_over() {
         return Ok(DeleteStart::Cancelled);
     }
-    Ok(DeleteStart::Enqueued(enqueue_delete(
-        queue, permanent, plan, state_dir, checked,
-    )))
+    let job = handover.queue(|| enqueue_delete(queue, permanent, plan, state_dir, checked));
+    Ok(DeleteStart::Enqueued(job))
 }
 
 /// Acts on an answer to the write-protected prompt on the core runtime:
@@ -894,12 +916,16 @@ fn spawn_answer(
     request: DeleteRequest,
     plan: Plan,
     state_dir: PathBuf,
-    cancel: CancelToken,
+    handover: Handover,
     answer: WriteProtectedAnswer,
 ) -> tokio::sync::oneshot::Receiver<Result<DeleteStart, String>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
+    #[cfg(test)]
+    let gate = handover.pass_gate();
     tokio_handle.spawn(async move {
-        let checked = match not_as_asked(&request, &cancel).await {
+        #[cfg(test)]
+        gate.await;
+        let checked = match not_as_asked(&request, handover.token()).await {
             Ok(checked) => checked,
             Err(answer) => {
                 let _ = tx.send(answer);
@@ -912,7 +938,7 @@ fn spawn_answer(
                 request.permanent,
                 plan,
                 state_dir,
-                &cancel,
+                &handover,
                 Some(answer),
                 &checked,
             ));
@@ -951,9 +977,9 @@ pub(crate) struct Known {
 /// What the user said may go when asked about it once more.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Accepted {
-    file: FileIdentity,
+    pub(crate) file: FileIdentity,
     /// Not for the first time.
-    again: bool,
+    pub(crate) again: bool,
 }
 
 /// What a panel showed of a target.
@@ -961,18 +987,26 @@ pub(crate) struct Accepted {
 pub(crate) struct Listed {
     /// Which file it was, if the listing says ([`FileIdentity::key`]).
     pub(crate) id: Option<FileKey>,
-    pub(crate) folder: bool,
+    pub(crate) kind: EntryKind,
 }
 
 impl Listed {
+    pub(crate) fn of(file: &TargetFile) -> Self {
+        Self {
+            id: file.id,
+            kind: file.kind,
+        }
+    }
+
     /// Whether that was `now`, as far as it can be told.
-    fn is(&self, now: &FileIdentity) -> bool {
-        self.id.is_none_or(|id| id.is_same_file(now.key())) && (self.folder || !now.kind.is_dir())
+    pub(crate) fn is(&self, now: &FileIdentity) -> bool {
+        self.id.is_none_or(|id| id.is_same_file(now.key()))
+            && (self.kind.is_dir() || !now.kind.is_dir())
     }
 }
 
 /// Which file `path` leads to. Blocking.
-fn identity_of(path: &VPath, numbers: &mut FileNumbers) -> Option<FileIdentity> {
+pub(crate) fn identity_of(path: &VPath, numbers: &mut FileNumbers) -> Option<FileIdentity> {
     let path = duet_vfs::local::local_path(path).ok()?;
     let meta = std::fs::symlink_metadata(&path).ok()?;
     numbers.metadata(&path, &meta).identity()
@@ -1047,7 +1081,7 @@ async fn check_targets(
             } && listed.is_none_or(|listed| listed.is(&now));
             let was_folder = listed.map_or_else(
                 || then.is_some_and(|then| then.kind.is_dir()),
-                |listed| listed.folder,
+                |listed| listed.kind.is_dir(),
             );
             Some((path, now, same, was_folder))
         };
@@ -1311,6 +1345,7 @@ impl Render for DeleteDialogState {
             }
             return div()
                 .id("delete-dialog")
+                .debug_selector(|| "delete-dialog".into())
                 .key_context("DeleteDialog")
                 .track_focus(&self.focus_handle)
                 .flex()
@@ -1326,7 +1361,7 @@ impl Render for DeleteDialogState {
                 )
                 .child(div().child(ask))
                 .child(choices)
-                .child(
+                .child(hint_or_preparing(
                     div()
                         .text_size(px(11.))
                         .text_color(tokens.color.statusbar_fg)
@@ -1334,7 +1369,10 @@ impl Render for DeleteDialogState {
                             "Skipped files stay where they are and are listed in the job's \
                              report. Tab or arrows to choose, Enter to confirm.",
                         ),
-                )
+                    &self.planning,
+                    PREPARING,
+                    tokens,
+                ))
                 .children(
                     self.enter_ignored
                         .then(|| hint_line(self.hint(), true, tokens)),
@@ -1376,6 +1414,7 @@ impl Render for DeleteDialogState {
 
         div()
             .id("delete-dialog")
+            .debug_selector(|| "delete-dialog".into())
             .key_context("DeleteDialog")
             .track_focus(&self.focus_handle)
             .flex()
@@ -1416,10 +1455,19 @@ impl Render for DeleteDialogState {
                     .text_color(tokens.color.error)
                     .child(warning)
             }))
-            .child(hint_line(self.hint(), self.enter_ignored, tokens))
+            .child(hint_or_preparing(
+                hint_line(self.hint(), self.enter_ignored, tokens),
+                &self.planning,
+                PREPARING,
+                tokens,
+            ))
             .on_action(cx.listener(|this, _: &ToggleTrashPermanent, _window, cx| {
                 this.toggle_trash_permanent(cx);
             }))
+            // Nothing to go to; not the panel's Tab either, which would take
+            // the keyboard away from the dialog.
+            .on_action(|_: &DeleteDialogFocusNext, _, _| {})
+            .on_action(|_: &DeleteDialogFocusPrev, _, _| {})
             .on_action(cx.listener(|this, _: &ConfirmDelete, window, cx| this.confirm(window, cx)))
             .on_action(cx.listener(|this, _: &CancelDelete, window, cx| this.cancel(window, cx)))
     }
@@ -1488,10 +1536,15 @@ pub(crate) fn spawn_delete_job(
     request: DeleteRequest,
     queue: Arc<QueueManager>,
     state_dir: PathBuf,
-    cancel: CancelToken,
+    handover: Handover,
 ) -> tokio::sync::oneshot::Receiver<Result<DeleteStart, String>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
+    #[cfg(test)]
+    let gate = handover.pass_gate();
     tokio_handle.spawn(async move {
+        #[cfg(test)]
+        gate.await;
+        let cancel = handover.token().clone();
         if let Err(answer) = not_as_asked(&request, &cancel).await {
             let _ = tx.send(answer);
             return;
@@ -1522,7 +1575,7 @@ pub(crate) fn spawn_delete_job(
                         };
                         tokio::task::spawn_blocking(move || {
                             check_and_enqueue(
-                                &queue, permanent, plan, state_dir, &cancel, None, &checked,
+                                &queue, permanent, plan, state_dir, &handover, None, &checked,
                             )
                         })
                         .await
@@ -1546,7 +1599,7 @@ pub(crate) fn spawn_delete_job(
 /// `duet_platform::trash` once per target to resolve (and create, as
 /// needed) each one's actual trash destination, since different targets in
 /// one job may live on different filesystems. Any failure here becomes the
-/// same user-facing "couldn't plan the operation" toast a planner error
+/// same "couldn't plan the operation" a planner error
 /// would.
 async fn resolve_delete_mode(permanent: bool) -> Result<DeleteMode, String> {
     if permanent {
@@ -1681,7 +1734,7 @@ mod tests {
         };
         let listed = Listed {
             id: Some(rclone(100, 5).key()),
-            folder: false,
+            kind: EntryKind::File,
         };
         assert!(listed.is(&rclone(100, 5)));
         assert!(!listed.is(&rclone(101, 5)));
@@ -1829,7 +1882,7 @@ mod tests {
             },
             queue.clone(),
             dir.path().join("state"),
-            CancelToken::new(),
+            Handover::new(),
         );
         assert_eq!(started.await.unwrap().err().as_deref(), Some(NOT_CHECKED));
         assert!(queue.snapshot().is_empty());
@@ -1847,7 +1900,7 @@ mod tests {
         let other = crate::file_table::local_vpath(dir.path()).unwrap();
         let listed = Listed {
             id: identity_of(&other, &mut FileNumbers::default()).map(|other| other.key()),
-            folder: false,
+            kind: EntryKind::File,
         };
         let request = DeleteRequest {
             targets: vec![path.clone()],
@@ -1874,15 +1927,15 @@ mod tests {
         let file = dir.path().join("a.txt");
         std::fs::write(&file, b"x").unwrap();
         let queue = test_queue();
-        let cancel = CancelToken::new();
-        cancel.cancel();
+        let handover = Handover::new();
+        handover.give_up();
         for permanent in [true, false] {
             let outcome = check_and_enqueue(
                 &queue,
                 permanent,
                 file_plan(&[&file]),
                 state.path().to_path_buf(),
-                &cancel,
+                &handover,
                 None,
                 &Vec::new(),
             );
@@ -1908,7 +1961,7 @@ mod tests {
             true,
             file_plan(&[&first, &second]),
             state.path().to_path_buf(),
-            &CancelToken::new(),
+            &Handover::new(),
             Some(WriteProtectedAnswer::DeleteToo(asked)),
             &Vec::new(),
         );
@@ -1935,7 +1988,7 @@ mod tests {
             true,
             file_plan(&[&was_ro, &now_ro]),
             state.path().to_path_buf(),
-            &CancelToken::new(),
+            &Handover::new(),
             Some(WriteProtectedAnswer::Skip(asked)),
             &Vec::new(),
         );

@@ -578,6 +578,18 @@ pub fn run_case(case: &str, small: &Path) {
         "a_drive_mounted_read_only_on_purpose_has_not_failed" => {
             crate::drives::read_only_on_purpose(small)
         }
+        "a_folder_is_not_carried_into_itself_through_another_mount" => {
+            crate::destinations::into_itself_through_another_mount(small)
+        }
+        "a_destination_on_a_drive_that_was_taken_out_is_not_made" => {
+            crate::destinations::on_a_drive_that_was_taken_out(small)
+        }
+        "a_drive_taken_out_while_the_job_is_planned_is_not_replaced" => {
+            crate::while_planned::a_drive_taken_out(small)
+        }
+        "a_folder_of_an_overlay_is_still_itself_once_it_is_written_to" => {
+            crate::while_planned::an_overlay(small)
+        }
         "a_drive_that_vanishes_under_a_call_of_a_move_loses_nothing" => {
             crate::unmount::vanishes(small)
         }

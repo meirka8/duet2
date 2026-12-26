@@ -142,6 +142,20 @@ impl PanelLocation {
         }
     }
 
+    /// Where this place, or its entry `cursor`, is in the (outermost)
+    /// archive, from the archive's name on: `a.zip/docs/x`. `None` for the
+    /// archive itself and outside of one.
+    pub(crate) fn inside_archive(&self, cursor: Option<&str>) -> Option<String> {
+        let archive = self.container_on_disk()?;
+        let folder = archive.parent()?.to_str()?.trim_end_matches('/');
+        let mut path = self.path_text();
+        if let Some(cursor) = cursor {
+            path = format!("{}/{cursor}", path.trim_end_matches('/'));
+        }
+        let inside = path.strip_prefix(folder)?.trim_start_matches('/');
+        inside.contains('/').then(|| inside.to_string())
+    }
+
     /// The folder on disk whose drive this place is on. Only to find the
     /// drive or to watch: an action on files must ask [`Self::local_dir`].
     pub(crate) fn folder_on_disk(&self) -> Option<PathBuf> {
@@ -172,6 +186,18 @@ impl PanelLocation {
     /// UTF-8: its text is not its path, and may be another folder's.
     pub(crate) fn is_lossy(&self) -> bool {
         self.local_dir().is_some_and(|dir| dir.to_str().is_none())
+    }
+
+    /// For a folder that [`Self::is_lossy`]: the last one on the way to it that
+    /// is not, and the entry there that leads on.
+    pub(crate) fn up_to_valid(&self) -> Option<(PanelLocation, String)> {
+        let dir = self.local_dir().filter(|_| self.is_lossy())?;
+        let broken = dir
+            .components()
+            .position(|part| part.as_os_str().to_str().is_none())?;
+        let above: PathBuf = dir.components().take(broken).collect();
+        let name = dir.components().nth(broken)?;
+        Some((above.into(), crate::entry_key::os_key(name.as_os_str())))
     }
 
     /// `path`, typed or changed by the user where [`Self::path_text`] was
@@ -227,9 +253,12 @@ impl PanelLocation {
 
     /// A short name to show, for a tab: the last component (the archive's
     /// own name at its root), or the whole location when there is none.
+    /// Escaped ([`escape_for_display`]), on disk too: it is drawn as one line.
     pub(crate) fn label(&self) -> String {
         let name = match self {
-            PanelLocation::Local(_) => self.file_name().map(Cow::into_owned),
+            PanelLocation::Local(_) => self
+                .file_name()
+                .map(|name| escape_for_display(&name).into_owned()),
             PanelLocation::Virtual(at) => at
                 .inner()
                 .file_name()
@@ -279,7 +308,7 @@ fn local_segments(dir: &Path) -> Vec<(String, PanelLocation)> {
     for component in dir.components() {
         let label = match component {
             Component::RootDir => "/".to_string(),
-            Component::Normal(name) => name.to_string_lossy().into_owned(),
+            Component::Normal(name) => escape_for_display(&name.to_string_lossy()).into_owned(),
             Component::CurDir | Component::ParentDir | Component::Prefix(_) => continue,
         };
         so_far.push(component);
@@ -305,10 +334,7 @@ fn virtual_segments(at: &VPath) -> Vec<(String, PanelLocation)> {
     }
     let mut segments = match here.mount().parent() {
         Some(container) => match local_path(container) {
-            Ok(archive) => local_segments(&archive)
-                .into_iter()
-                .map(|(label, target)| (escape_for_display(&label).into_owned(), target))
-                .collect(),
+            Ok(archive) => local_segments(&archive),
             Err(_) => virtual_segments(container),
         },
         None => vec![(
@@ -760,6 +786,11 @@ mod tests {
         assert_eq!(sub.local_dir(), Some(dir.join("sub").as_path()));
         assert_eq!(sub.parent(), Some(location.clone()));
         assert_eq!(location.segments().last().unwrap().1, location);
+        let above = (
+            PathBuf::from("/tmp").into(),
+            crate::entry_key::os_key(dir.file_name().unwrap()),
+        );
+        assert_eq!(location.up_to_valid(), Some(above));
         assert_eq!(location.session_place(None), (dir, None));
     }
 
@@ -972,7 +1003,7 @@ mod tests {
         );
         let local = PanelLocation::Local("/u".into());
         assert_eq!(
-            local.session_place(Some("x".into())),
+            local.clone().session_place(Some("x".into())),
             ("/u".into(), Some("x".into()))
         );
         assert_eq!(

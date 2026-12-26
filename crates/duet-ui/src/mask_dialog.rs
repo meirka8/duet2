@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex};
 
 use duet_config::MaskHistory;
 use duet_search::NameMask;
-use duet_widgets::input::{Escape, Input, InputEvent, InputState, Position};
+use duet_widgets::input::{Escape, Input, InputEvent, InputState, Position, focus_and_select};
 use duet_widgets::layout::ClickOutside as _;
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
@@ -296,7 +296,7 @@ impl MaskDialogState {
         });
         let _subscriptions = vec![cx.subscribe_in(&input, window, Self::on_input_event)];
         input.update(cx, |state, cx| {
-            state.set_cursor_position(Position::new(0, u32::MAX), window, cx);
+            focus_and_select(state, usize::MAX, window, cx);
         });
         let listing = target
             .read_with(cx, |table, _| table.state().clone())

@@ -901,6 +901,7 @@ fn the_write_protected_question_leaves_another_delete_dialog_as_it_is(cx: &mut T
                     permanent: false,
                     permanent_forced: false,
                     flat: None,
+                    panel: None,
                     full_unsaid: false,
                 },
                 vec![],
@@ -968,7 +969,7 @@ fn keys_pressed_while_a_folder_is_read_say_so(cx: &mut TestAppContext) {
     with_no_confirmation(cx, |workspace, vcx| {
         let (_root, sub, other) = same_names_everywhere();
         let table = left_active_table(&workspace, vcx);
-        for keys in ["enter", "insert", "space", "ctrl-add", "f8", "add enter"] {
+        for keys in ["enter", "insert", "space", "ctrl-add", "f8", "add"] {
             focus_left_panel_at(&workspace, vcx, &sub);
             let held = listing_gate::hold(&other);
             table.update_in(vcx, |t, window, cx| {
@@ -977,6 +978,10 @@ fn keys_pressed_while_a_folder_is_read_say_so(cx: &mut TestAppContext) {
             vcx.executor().advance_clock(Duration::from_secs(10));
             table.update(vcx, |t, _| t.forget_live_notice());
             vcx.simulate_keystrokes(keys);
+            if keys == "add" {
+                // Its dialog opens; the mask is for nothing.
+                press_enter(vcx);
+            }
             let said = |vcx: &mut VisualTestContext| {
                 table.read_with(vcx, |t, _| t.last_live_notice().map(str::to_string))
             };

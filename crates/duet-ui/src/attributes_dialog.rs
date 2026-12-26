@@ -98,7 +98,7 @@ use std::time::Instant;
 
 use duet_ops::{ConflictResolver, JobKind, QueueManager, plan_attributes};
 use duet_types::{MetaPatch, Timestamp, VPath};
-use duet_widgets::input::{Escape, Input, InputEvent, InputState};
+use duet_widgets::input::{Escape, Input, InputEvent, InputState, focus_and_select};
 use duet_widgets::theme::TokenPalette;
 use gpui::{
     App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
@@ -106,11 +106,15 @@ use gpui::{
     Window, actions, div, px,
 };
 
-use crate::delete_dialog::{ENTER_HELD, hint_line};
-use crate::dialog_job::{report_job_outcome, spawn_plan_and_enqueue};
+use crate::as_shown::AsShown;
+use crate::delete_dialog::{ENTER_HELD, hint_line, why_line};
+use crate::dialog_job::{
+    Handover, JobStart, NotPrepared, Planning, Plans, checked, hint_or_preparing, planning_cover,
+    prepare, start_job,
+};
 use crate::file_table::{civil_from_unix, unix_from_civil, write_date};
 use crate::flat_source::FlatSource;
-use crate::workspace::{NoticeLevel, Workspace};
+use crate::workspace::Workspace;
 
 // This dialog's one option. `Ctrl+R` is **this codebase's own reasonable
 // default, not a verified TC chord**: `docs/keymap-tc.csv` has no row for
@@ -199,10 +203,12 @@ pub(crate) struct AttributesDialogState {
     /// task's AC: "recursive apply runs through the operation queue, not
     /// synchronously").
     recursive: bool,
-    /// Guards against a double-Enter re-entering [`Self::confirm`] while a
-    /// previous `plan_attributes` is still running off the UI thread --
-    /// same reasoning as `CopyMoveDialogState::planning_in_progress`.
-    planning_in_progress: bool,
+    /// What the files were when the key was pressed.
+    as_shown: Option<AsShown>,
+    /// See [`crate::file_table::FileTargets::why`].
+    why: Vec<String>,
+    /// Whether the job is being prepared.
+    planning: Planning,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     queue: Arc<QueueManager>,
@@ -241,10 +247,31 @@ struct ShownFields {
     accessed: String,
 }
 
+impl Plans for AttributesDialogState {
+    fn planning(&mut self) -> &mut Planning {
+        &mut self.planning
+    }
+}
+
 impl AttributesDialogState {
     /// T-6.1.13: see the `flat` field.
     pub(crate) fn set_flat_source(&mut self, flat: Option<FlatSource>) {
         self.flat = flat;
+    }
+
+    /// Why the dialog is about a file the user did not choose, if it is.
+    pub(crate) fn set_why(&mut self, why: Vec<String>) {
+        self.why = why;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn why(&self) -> &[String] {
+        &self.why
+    }
+
+    /// What the panel showed of the files.
+    pub(crate) fn set_shown(&mut self, shown: AsShown) {
+        self.as_shown = Some(shown);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -316,13 +343,19 @@ impl AttributesDialogState {
             cx.subscribe_in(&accessed, window, Self::on_plain_field_event),
         ];
         // Focus goes on the octal field -- the one a user reaching for
-        // "chmod" is overwhelmingly likely to want. `InputState::focus`
+        // "chmod" is overwhelmingly likely to want. `focus_and_select`
         // rather than `dialog_job::focus_at_end`: unlike every pre-filled
         // field in the T-5.2.7 dialogs, a permission value is something
-        // the user *replaces* wholesale (`755`), not something they extend,
-        // and `Ctrl+A` (select-all, inside `InputState`'s own key context)
-        // is right there for doing so.
-        mode_octal.update(cx, |state, cx| state.focus(window, cx));
+        // the user *replaces* wholesale (`755`), not something they extend:
+        // it is selected. In the others the cursor is at the end.
+        for field in [&mode_symbolic, &modified, &accessed] {
+            field.update(cx, |state, cx| {
+                crate::dialog_job::focus_at_end(state, window, cx);
+            });
+        }
+        mode_octal.update(cx, |state, cx| {
+            focus_and_select(state, usize::MAX, window, cx);
+        });
 
         Self {
             targets,
@@ -333,7 +366,9 @@ impl AttributesDialogState {
             modified,
             accessed,
             recursive: false,
-            planning_in_progress: false,
+            as_shown: None,
+            why: Vec::new(),
+            planning: Planning::default(),
             workspace,
             tokio_handle,
             queue,
@@ -448,8 +483,11 @@ impl AttributesDialogState {
         cx: &mut Context<Self>,
     ) {
         match event {
-            InputEvent::PressEnter { .. } => self.confirm(cx),
-            InputEvent::Change => self.sync_symbolic_from_octal(window, cx),
+            InputEvent::PressEnter { .. } => self.confirm(window, cx),
+            InputEvent::Change => {
+                self.forget_failure(cx);
+                self.sync_symbolic_from_octal(window, cx);
+            }
             _ => {}
         }
     }
@@ -462,8 +500,11 @@ impl AttributesDialogState {
         cx: &mut Context<Self>,
     ) {
         match event {
-            InputEvent::PressEnter { .. } => self.confirm(cx),
-            InputEvent::Change => self.sync_octal_from_symbolic(window, cx),
+            InputEvent::PressEnter { .. } => self.confirm(window, cx),
+            InputEvent::Change => {
+                self.forget_failure(cx);
+                self.sync_octal_from_symbolic(window, cx);
+            }
             _ => {}
         }
     }
@@ -474,11 +515,19 @@ impl AttributesDialogState {
         &mut self,
         _emitter: &Entity<InputState>,
         event: &InputEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let InputEvent::PressEnter { .. } = event {
-            self.confirm(cx);
+        match event {
+            InputEvent::PressEnter { .. } => self.confirm(window, cx),
+            InputEvent::Change => self.forget_failure(cx),
+            _ => {}
+        }
+    }
+
+    fn forget_failure(&mut self, cx: &mut Context<Self>) {
+        if self.planning.forget_failure() {
+            cx.notify();
         }
     }
 
@@ -509,6 +558,9 @@ impl AttributesDialogState {
     }
 
     fn toggle_recursive(&mut self, cx: &mut Context<Self>) {
+        if self.planning.is_running() {
+            return;
+        }
         self.recursive = !self.recursive;
         cx.notify();
     }
@@ -516,6 +568,7 @@ impl AttributesDialogState {
     /// Escape: cancel without doing anything, exactly like
     /// `CopyMoveDialogState::cancel`.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.planning.end();
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_attributes_dialog(window, cx);
@@ -535,7 +588,7 @@ impl AttributesDialogState {
     /// to arbitrate a real disagreement.
     ///
     /// A field that is non-empty but doesn't parse is a *refusal*, with a
-    /// toast and the dialog left open, not a silent "treat it as blank":
+    /// refusal and the dialog left open, not a silent "treat it as blank":
     /// silently ignoring text a user deliberately typed would apply a patch
     /// they didn't ask for. (The live sync makes an unparseable field
     /// reachable only by typing into one and pressing Enter before fixing
@@ -549,8 +602,8 @@ impl AttributesDialogState {
     /// closes" precedent. `plan_attributes` would produce a valid zero-step
     /// plan for it anyway; there is simply no reason to journal a job whose
     /// every step would be a no-op.
-    fn confirm(&mut self, cx: &mut Context<Self>) {
-        if self.planning_in_progress {
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.planning.takes_enter(cx) {
             return;
         }
         let too_soon = self
@@ -602,8 +655,8 @@ impl AttributesDialogState {
         };
 
         let modified = match self.parse_timestamp_field(
-            &self.modified,
-            &self.shown.modified,
+            &self.modified.clone(),
+            &self.shown.modified.clone(),
             "Modified",
             cx,
         ) {
@@ -611,8 +664,8 @@ impl AttributesDialogState {
             Err(()) => return,
         };
         let accessed = match self.parse_timestamp_field(
-            &self.accessed,
-            &self.shown.accessed,
+            &self.accessed.clone(),
+            &self.shown.accessed.clone(),
             "Accessed",
             cx,
         ) {
@@ -646,14 +699,10 @@ impl AttributesDialogState {
             return;
         };
 
-        self.planning_in_progress = true;
-
         let targets = self.targets.clone();
         let recursive = self.recursive;
-        let rx = spawn_plan_and_enqueue(
-            &self.tokio_handle,
+        let work = prepare(
             JobKind::ChangeAttributes,
-            self.queue.clone(),
             state_dir,
             // A `SetMeta` step has no conflict concept today (the executor
             // never builds a `ConflictPrompt` for one), so this resolver
@@ -665,29 +714,26 @@ impl AttributesDialogState {
             self.flat.clone().map(|flat| (flat, targets.clone())),
             move |fs| async move { plan_attributes(fs.as_ref(), &targets, patch, recursive).await },
         );
-        let workspace = self.workspace.clone();
-        let this_entity = cx.entity();
-        cx.spawn(async move |_this, cx| {
-            let outcome = rx.await;
-            let _ = this_entity.update(cx, |this, cx| {
-                this.planning_in_progress = false;
-                cx.notify();
-            });
-            if report_job_outcome(outcome, &workspace, cx) {
-                let _ = workspace.update(cx, |workspace, cx| {
-                    workspace.close_attributes_dialog_deferred(cx);
-                });
-            }
-        })
-        .detach();
+        let handover = Handover::new();
+        let work = checked::<NotPrepared, _>(self.as_shown.clone(), work, handover.token().clone());
+        let start = JobStart {
+            tokio_handle: self.tokio_handle.clone(),
+            queue: self.queue.clone(),
+            workspace: self.workspace.clone(),
+            handover,
+        };
+        let started = |workspace: &mut Workspace, _, cx: &mut Context<Workspace>| {
+            workspace.close_attributes_dialog_deferred(cx)
+        };
+        start_job(self, start, work, started, window, cx);
     }
 
     /// `Ok(None)` for a blank field or one still as `shown` ("leave it
     /// alone"), `Ok(Some(t))` for a
-    /// parseable one, `Err(())` after toasting an unparseable one -- in
+    /// parseable one, `Err(())` after saying so for an unparseable one -- in
     /// which case the caller returns and the dialog stays open.
     fn parse_timestamp_field(
-        &self,
+        &mut self,
         field: &Entity<InputState>,
         shown: &str,
         label: &str,
@@ -712,15 +758,10 @@ impl AttributesDialogState {
         }
     }
 
-    /// Surfaces a validation failure as a toast, leaving the dialog open so
-    /// the user can fix what they typed. Goes through
-    /// `Workspace::push_pending_notice` for the same reason every sibling
-    /// dialog does -- see that method's own doc comment.
-    fn reject(&self, message: String, cx: &mut Context<Self>) {
-        let workspace = self.workspace.clone();
-        let _ = workspace.update(cx, |workspace, cx| {
-            workspace.push_pending_notice(NoticeLevel::Warning, message, cx);
-        });
+    /// What was typed is no good: the dialog says so and stays open.
+    fn reject(&mut self, message: String, cx: &mut Context<Self>) {
+        self.planning.refuse(message, cx);
+        cx.notify();
     }
 }
 
@@ -927,12 +968,14 @@ impl Render for AttributesDialogState {
 
         div()
             .id("attributes-dialog")
+            .relative()
             .key_context("AttributesDialog")
             .flex()
             .flex_col()
             .gap_2()
             .p_3()
             .child(div().font_weight(FontWeight::BOLD).child(title))
+            .children(self.why.iter().cloned().map(|why| why_line(why, tokens)))
             .child(field_row("Permissions (octal)", &self.mode_octal, tokens))
             .child(field_row("Symbolic", &self.mode_symbolic, tokens))
             .child(field_row("Modified", &self.modified, tokens))
@@ -944,7 +987,13 @@ impl Render for AttributesDialogState {
                     .text_color(tokens.color.statusbar_fg)
                     .child(recursive_hint),
             )
-            .child(hint_line(self.hint(), self.enter_ignored, tokens))
+            .child(hint_or_preparing(
+                hint_line(self.hint(), self.enter_ignored, tokens),
+                &self.planning,
+                "Preparing the new attributes\u{2026} (Esc cancels)",
+                tokens,
+            ))
+            .children(planning_cover(&self.planning))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleRecursiveApply, _window, cx| {
                 this.toggle_recursive(cx);

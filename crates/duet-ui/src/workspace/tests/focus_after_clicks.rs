@@ -297,10 +297,6 @@ fn a_click_outside_the_panels_leaves_the_keyboard_where_it_was(cx: &mut TestAppC
             ("the edge", gpui::point(px(3.), left.center().y)),
             ("the key bar", gpui::point(px(300.), window.height - px(8.))),
             (
-                "the status line",
-                gpui::point(px(60.), window.height - px(35.)),
-            ),
-            (
                 "the command line's $",
                 gpui::point(px(12.), right.bottom() + px(26.)),
             ),

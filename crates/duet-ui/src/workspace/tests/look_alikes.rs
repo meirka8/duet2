@@ -285,8 +285,8 @@ fn a_branch_view_keeps_the_cursor_and_the_marks_on_the_file(cx: &mut TestAppCont
     });
 }
 
-/// Ctrl+B again leaves the cursor on the file. (A folder with such a name, or
-/// one that looks like it, is not in a branch view.)
+/// Ctrl+B again leaves the cursor on the file. (A folder with such a name is
+/// not in a branch view.)
 #[gpui::test]
 fn leaving_a_branch_view_keeps_the_cursor_on_the_file(cx: &mut TestAppContext) {
     with_no_confirmation(cx, |workspace, vcx| {
@@ -315,5 +315,118 @@ fn the_session_remembers_which_of_them_the_cursor_was_on(cx: &mut TestAppContext
             let tab = left.read_with(vcx, |panel, cx| panel.snapshot(cx).tabs.remove(0));
             assert_eq!(tab.cursor_name, Some(key(broken)));
         });
+    });
+}
+
+/// Whatever shows a name in a narrow window shows it as it is listed, and
+/// not the key the row is found again by.
+#[gpui::test]
+fn no_key_is_shown_as_a_name(cx: &mut TestAppContext) {
+    const LONG: &str = "IMG_20251224_183012_ho\u{FFFD}lid.jpeg";
+    const RESULT: &str = "search-path-IMG_20251224_183012_ho\u{FFFD}lid.jpeg";
+    let broken = OsStr::from_bytes(b"IMG_20251224_183012_ho\xfflid.jpeg");
+    with_workspace(cx, |workspace, vcx| {
+        vcx.simulate_resize(gpui::size(px(640.), px(480.)));
+        let dir = tempfile::tempdir().unwrap();
+        for name in [broken, OsStr::new(LONG)] {
+            file(&dir.path().join(name));
+        }
+        let table = left_at(&workspace, vcx, dir.path());
+        for is_broken in [true, false] {
+            let key = crate::entry_key::entry_key(LONG, is_broken).into_owned();
+            table.update(vcx, |t, cx| t.select_file_by_name(&key, cx));
+            vcx.run_until_parked();
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            vcx.update(|window, cx| {
+                let table = table.read(cx);
+                assert_eq!(table.cursor_key(cx), Some(key.clone()));
+                // Its row has cut it, and the footer has all of it.
+                let whole = table.state().read(cx).delegate().cut_name_at_cursor();
+                assert_eq!(whole, Some(LONG.into()));
+                let long = panel_footer_text(table, cx);
+                let (text, _) = footer_text(long.clone(), table, px(2000.), window, cx);
+                assert!(text.starts_with(&format!("{LONG} \u{b7} ")), "{text:?}");
+                // Just the name, where there is room for no more.
+                let room = line_width(&LONG.into(), window);
+                let (text, _) = footer_text(long, table, room, window, cx);
+                assert_eq!(text, LONG);
+            });
+        }
+
+        let dialog = open_search_dialog_state(&workspace, vcx);
+        dialog.update_in(vcx, |dialog, window, cx| {
+            dialog.set_field(0, "IMG*", window, cx);
+            dialog.focus_name_field(window, cx);
+        });
+        vcx.simulate_keystrokes("enter");
+        wait_until(vcx, |vcx| {
+            dialog.read_with(vcx, |d, _| d.results().len() == 2)
+        });
+        vcx.run_until_parked();
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        assert!(vcx.debug_bounds(RESULT).is_some());
+    });
+}
+
+/// The header, whose segments are kept from frame to frame, follows from one
+/// folder to its look-alike.
+#[gpui::test]
+fn the_header_leads_to_the_folder_itself(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let dir = look_alikes(true, folder);
+        let table = left_at(&workspace, vcx, dir.path());
+        for name in [OsStr::from_bytes(BROKEN), OsStr::new(REAL)] {
+            let to = dir.path().join(name);
+            table.update_in(vcx, |t, window, cx| {
+                t.navigate_to_path(to.clone(), window, cx);
+            });
+            wait_until(vcx, |vcx| {
+                table.read_with(vcx, |t, _| t.local_dir() == Some(to.as_path()))
+            });
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            workspace.read_with(vcx, |ws, _| {
+                let crumbs = ws.crumbs.borrow()[0].clone().unwrap();
+                assert_eq!(crumbs.last(), (REAL, &PanelLocation::Local(to.clone())));
+            });
+        }
+    });
+}
+
+/// Two that look the same are one name to a reread, but never the valid one.
+#[gpui::test]
+fn a_mark_on_one_of_two_broken_names_never_goes_to_the_valid_one(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let names: [&[u8]; 3] = [b"a\xffb", b"a\xfeb", "a\u{FFFD}b".as_bytes()];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            for make in [file, folder] {
+                for row in 0..3 {
+                    let dir = tempfile::tempdir().unwrap();
+                    for ix in order {
+                        make(&dir.path().join(OsStr::from_bytes(names[ix])));
+                    }
+                    let table = left_at(&workspace, vcx, dir.path());
+                    vcx.simulate_keystrokes("home down");
+                    for _ in 0..row {
+                        vcx.simulate_keystrokes("down");
+                    }
+                    let chosen = table.read_with(vcx, |t, cx| t.cursor_key(cx)).unwrap();
+                    vcx.simulate_keystrokes("insert");
+                    std::fs::write(dir.path().join("new"), "").unwrap();
+                    vcx.simulate_keystrokes("f2");
+                    wait_until(vcx, |vcx| {
+                        table_names(vcx, &table).contains(&"new".to_string())
+                    });
+                    // Their keys: both broken ones have the same.
+                    assert_eq!(selected_names_of(vcx, &table), [chosen], "{order:?}");
+                }
+            }
+        }
     });
 }

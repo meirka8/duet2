@@ -33,7 +33,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use duet_platform::clipboard::{CutMarkerConvention, FileClipboard, parse_plain_paths};
+use duet_types::VPath;
 use gpui::{App, ClipboardItem, Global};
+
+use crate::delete_dialog::Listed;
 
 /// The cut-and-not-yet-pasted entries, per directory -- see the module
 /// doc comment.
@@ -43,6 +46,8 @@ pub(crate) struct CutMarks {
     /// with one comparison per frame.
     generation: u64,
     convention: CutMarkerConvention,
+    /// Which files they were, as far as the panel knew.
+    listed: Arc<HashMap<VPath, Listed>>,
 }
 
 impl Global for CutMarks {}
@@ -53,6 +58,7 @@ impl CutMarks {
             by_dir: HashMap::new(),
             generation: 0,
             convention,
+            listed: Arc::default(),
         });
     }
 
@@ -72,6 +78,17 @@ impl CutMarks {
     /// `0` until anything was cut; changes on every set/clear.
     pub(crate) fn generation(cx: &App) -> u64 {
         cx.try_global::<Self>().map_or(0, |m| m.generation)
+    }
+
+    /// Which files those are that were just cut ([`write_files`]).
+    pub(crate) fn set_listed(cx: &mut App, listed: HashMap<VPath, Listed>) {
+        Self::ensure(cx).listed = Arc::new(listed);
+    }
+
+    pub(crate) fn listed(cx: &App) -> Arc<HashMap<VPath, Listed>> {
+        cx.try_global::<Self>()
+            .map(|marks| marks.listed.clone())
+            .unwrap_or_default()
     }
 
     /// The cut entry names in `dir`, if any.
@@ -100,6 +117,7 @@ impl CutMarks {
     /// Replaces the marks with `paths` (when `cut`) or clears them.
     pub(crate) fn set(cx: &mut App, paths: &[PathBuf], cut: bool) {
         let marks = Self::ensure(cx);
+        marks.listed = Arc::default();
         let mut by_dir: HashMap<PathBuf, HashSet<String>> = HashMap::new();
         if cut {
             for path in paths {
@@ -120,6 +138,7 @@ impl CutMarks {
 
     pub(crate) fn clear(cx: &mut App) {
         let marks = Self::ensure(cx);
+        marks.listed = Arc::default();
         if !marks.by_dir.is_empty() {
             marks.by_dir.clear();
             marks.generation += 1;

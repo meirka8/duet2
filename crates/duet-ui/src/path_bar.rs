@@ -8,9 +8,9 @@
 //!   clickable segment per component -- `/`, `home`, `meirk`, ... -- each
 //!   navigating to that ancestor. Clicking anywhere else on the header, or
 //!   `Ctrl+L` (`nav.goto_path`, `docs/commands.md`), switches to editing.
-//!   Long paths keep their *tail* visible: leading segments are elided
-//!   behind a single `…` segment ([`elide_segments`]), since the deepest
-//!   directories are what the user is working in.
+//!   Long paths keep their *tail* visible: leading segments that do not fit
+//!   the panel are elided behind a single `…` segment ([`elide_segments`]),
+//!   since the deepest directories are what the user is working in.
 //! - **Editing**: a [`duet_widgets::input::Input`] pre-filled with the
 //!   path, cursor at the end. `Enter` navigates, `Esc` cancels, `Tab`
 //!   completes ([`PathBarState::try_complete`]); focus returns to whatever
@@ -74,6 +74,8 @@
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
+use duet_widgets::compat::cut_with_ellipsis;
+use duet_widgets::cut::{self, Keep};
 use duet_widgets::input::{
     Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline, SelectAll,
 };
@@ -146,29 +148,33 @@ pub(crate) fn breadcrumb_segments(location: impl Into<PanelLocation>) -> Vec<Seg
         .collect()
 }
 
-/// Keeps the *tail* of `segments` that fits a rough character budget
-/// (labels plus a separator each), dropping leading segments behind one
-/// `…` placeholder. The last segment always survives, however long: the
-/// header truncates it visually rather than hiding where the user is. The
-/// budget is in characters, not pixels, because the header's width isn't
-/// known at build time; it only needs to be roughly right, and the
-/// `truncate()` on the header handles the rest.
-pub(crate) fn elide_segments(segments: &[Segment], char_budget: usize) -> Vec<Segment> {
-    let Some(last) = segments.last() else {
-        return Vec::new();
+/// Keeps the *tail* of `segments` that fits `available`, dropping leading
+/// segments behind one `…` placeholder (`ellipsis` wide). `widths` are those
+/// of the segments as drawn, their separator included. The last segment
+/// always survives; the second value is the width there is for it when it
+/// does not fit either.
+pub(crate) fn elide_segments(
+    segments: &[Segment],
+    widths: &[f32],
+    ellipsis: f32,
+    available: f32,
+) -> (Vec<Segment>, Option<f32>) {
+    let Some(&last) = widths.last() else {
+        return (Vec::new(), None);
     };
-    let mut used = last.label.chars().count() + 3;
-    let mut keep_from = segments.len() - 1;
-    while keep_from > 0 {
-        let cost = segments[keep_from - 1].label.chars().count() + 3;
-        if used + cost > char_budget {
-            break;
-        }
-        used += cost;
-        keep_from -= 1;
+    if widths.iter().sum::<f32>() <= available {
+        return (segments.to_vec(), None);
     }
-    if keep_from == 0 {
-        return segments.to_vec();
+    if segments.len() == 1 {
+        return (segments.to_vec(), Some(available));
+    }
+    let available = available - ellipsis;
+    let mut used = last;
+    let mut keep_from = segments.len() - 1;
+    // Not the first: with that one all of them would be there.
+    while keep_from > 1 && used + widths[keep_from - 1] <= available {
+        keep_from -= 1;
+        used += widths[keep_from];
     }
     let mut out = Vec::with_capacity(segments.len() - keep_from + 1);
     out.push(Segment {
@@ -176,7 +182,7 @@ pub(crate) fn elide_segments(segments: &[Segment], char_budget: usize) -> Vec<Se
         target: segments[keep_from - 1].target.clone(),
     });
     out.extend_from_slice(&segments[keep_from..]);
-    out
+    (out, (last > available).then_some(available))
 }
 
 /// Turns what the user typed into the directory to navigate to: `~` /
@@ -712,36 +718,160 @@ impl Render for PathBarState {
     }
 }
 
-/// Rough number of characters a panel header can show before the leading
-/// segments get elided -- see [`elide_segments`].
-const BREADCRUMB_CHAR_BUDGET: usize = 72;
+/// The header's text size (`workspace::panel_chrome`).
+pub(crate) const HEADER_TEXT_SIZE: f32 = 11.;
+
+/// What is left and right of the text of a segment, the badge or the pencil
+/// (`px_1` on both sides), and between the segments and the badge (`ml_2`).
+const CRUMB_PADDING: f32 = 8.;
+const PENCIL: &str = "✎";
+const BADGE_GAP: f32 = 8.;
+
+/// Whether `/` is drawn after a segment that is not the last: not after the
+/// root, which is one.
+fn has_separator(segment: &Segment) -> bool {
+    segment.target != *Path::new("/")
+}
+
+/// A segment as it is drawn.
+struct Crumb {
+    label: SharedString,
+    target: PanelLocation,
+    separator: bool,
+}
+
+/// The segments of a header, cut to its width: made once for a location and
+/// a width, not on every frame.
+pub(crate) struct Crumbs {
+    location: PanelLocation,
+    badge: Option<SharedString>,
+    available: f32,
+    font: gpui::Font,
+    /// How many segments before the first of `shown` are left out.
+    elided: usize,
+    shown: Vec<Crumb>,
+}
+
+impl Crumbs {
+    /// The last segment as drawn, and where it leads.
+    #[cfg(test)]
+    pub(crate) fn last(&self) -> (&str, &PanelLocation) {
+        let last = self.shown.last().expect("there is always one");
+        (last.label.as_ref(), &last.target)
+    }
+
+    /// `kept`, if it is for the same, or else new ones, which are kept.
+    /// `available` is the header's width inside: leading segments that do not
+    /// fit are dropped, and a last one too long is cut in the middle.
+    pub(crate) fn of(
+        kept: &mut Option<Rc<Self>>,
+        location: PanelLocation,
+        badge: Option<SharedString>,
+        available: f32,
+        window: &Window,
+    ) -> Rc<Self> {
+        let font = window.text_style().font();
+        if let Some(kept) = kept
+            && kept.available == available
+            && kept.location == location
+            && kept.badge == badge
+            && kept.font == font
+        {
+            return kept.clone();
+        }
+        let new = Rc::new(Self::new(location, badge, available, font, window));
+        *kept = Some(new.clone());
+        new
+    }
+
+    fn new(
+        location: PanelLocation,
+        badge: Option<SharedString>,
+        available: f32,
+        font: gpui::Font,
+        window: &Window,
+    ) -> Self {
+        let size = px(HEADER_TEXT_SIZE);
+        let width_of = |text: &SharedString| f32::from(cut::width(text, &font, size, window));
+        let slash = width_of(&"/".into());
+        // A badge may take half of it.
+        let room = available - width_of(&PENCIL.into()) - CRUMB_PADDING - 1.;
+        let badge_width = badge
+            .as_ref()
+            .map_or(0., |badge| width_of(badge) + CRUMB_PADDING + BADGE_GAP);
+        let room = room - badge_width.min(room / 2.);
+        let all = breadcrumb_segments(location.clone());
+        let widths: Vec<f32> = all
+            .iter()
+            .enumerate()
+            .map(|(i, segment)| {
+                let separator = i + 1 < all.len() && has_separator(segment);
+                width_of(&segment.label.clone().into())
+                    + CRUMB_PADDING
+                    + if separator { slash } else { 0. }
+            })
+            .collect();
+        let ellipsis = width_of(&"…".into()) + CRUMB_PADDING + slash;
+        let (mut segments, last_room) = elide_segments(&all, &widths, ellipsis, room);
+        if let (Some(last_room), Some(last)) = (last_room, segments.last_mut()) {
+            let label = SharedString::from(last.label.clone());
+            let last_room = px(last_room - CRUMB_PADDING);
+            let cut = cut::fit(&label, Keep::Ends, last_room, font.clone(), size, window);
+            if let Some(cut) = cut {
+                last.label = cut.text.to_string();
+            }
+        }
+        let count = segments.len();
+        let shown = segments
+            .into_iter()
+            .enumerate()
+            .map(|(i, segment)| Crumb {
+                separator: i + 1 < count && has_separator(&segment),
+                label: segment.label.into(),
+                target: segment.target,
+            })
+            .collect();
+        Self {
+            location,
+            badge,
+            available,
+            font,
+            elided: all.len() - count,
+            shown,
+        }
+    }
+}
 
 /// The breadcrumb face of the header. `on_segment` is invoked with the
 /// clicked segment's target; `on_edit` when the header is clicked anywhere
-/// else (or the pencil at its end). `badge`, when set, follows the
-/// segments in the accent colour -- a tab showing fed search results
-/// (T-5.3.7) says so there, and its last segment (the search root) leads
-/// back to the root's own listing.
+/// else (or the pencil at its end). A badge follows the segments in the
+/// accent colour -- a tab showing fed search results (T-5.3.7) says so there,
+/// and its last segment (the search root) leads back to the root's own
+/// listing.
 pub(crate) fn breadcrumb_header(
     side: PanelSide,
-    location: PanelLocation,
-    badge: Option<SharedString>,
+    crumbs: Rc<Crumbs>,
     tokens: &TokenPalette,
     on_segment: SegmentHandler,
     on_edit: EditHandler,
 ) -> impl IntoElement {
-    let side_tag = match side {
-        PanelSide::Left => "left",
-        PanelSide::Right => "right",
+    let (side_tag, crumb_id, bar_id, edit_id) = match side {
+        PanelSide::Left => ("left", "crumb-left", "path-bar-left", "path-bar-edit-left"),
+        PanelSide::Right => (
+            "right",
+            "crumb-right",
+            "path-bar-right",
+            "path-bar-edit-right",
+        ),
     };
-    let segments = elide_segments(&breadcrumb_segments(location), BREADCRUMB_CHAR_BUDGET);
     let accent = tokens.color.accent;
     let muted = tokens.color.statusbar_fg;
     let hover_bg = tokens.color.tab_active_bg;
-    let count = segments.len();
+    let count = crumbs.shown.len();
+    let elided = crumbs.elided;
     let on_edit_for_bar = on_edit.clone();
     h_flex()
-        .id(SharedString::from(format!("path-bar-{side_tag}")))
+        .id(bar_id)
         .debug_selector(move || format!("path-bar-{side_tag}"))
         .w_full()
         .items_center()
@@ -749,16 +879,21 @@ pub(crate) fn breadcrumb_header(
         .overflow_hidden()
         .cursor_text()
         .on_click(move |_, window, cx| on_edit_for_bar(window, cx))
-        .children(segments.into_iter().enumerate().map(|(i, segment)| {
-            let target = segment.target.clone();
-            let on_segment = on_segment.clone();
+        .children(crumbs.shown.iter().enumerate().map(|(i, crumb)| {
+            let (all, on_segment) = (crumbs.clone(), on_segment.clone());
             let is_last = i + 1 == count;
+            // Its place in the whole path.
+            let nth = elided + i;
             h_flex()
+                .when(is_last, |this| {
+                    this.debug_selector(move || format!("crumb-{side_tag}-last"))
+                })
+                .flex_none()
                 .items_center()
                 .child(
                     div()
-                        .id(SharedString::from(format!("crumb-{side_tag}-{i}")))
-                        .debug_selector(move || format!("crumb-{side_tag}-{i}"))
+                        .id((crumb_id, i))
+                        .debug_selector(move || format!("crumb-{side_tag}-{nth}"))
                         .px_1()
                         .rounded_sm()
                         .cursor_pointer()
@@ -766,30 +901,31 @@ pub(crate) fn breadcrumb_header(
                         .hover(move |style| style.bg(hover_bg))
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
-                            on_segment(&target, window, cx);
+                            on_segment(&all.shown[i].target, window, cx);
                         })
-                        .child(SharedString::from(segment.label)),
+                        .child(crumb.label.clone()),
                 )
-                .when(!is_last && segment.target != *Path::new("/"), |this| {
+                .when(crumb.separator, |this| {
                     this.child(div().text_color(muted).child("/"))
                 })
         }))
-        .when_some(badge, |this, badge| {
+        .when_some(crumbs.badge.clone(), |this, badge| {
             this.child(
-                div()
+                cut_with_ellipsis(div().min_w_0())
                     .px_1()
                     .ml_2()
                     .rounded_sm()
                     .bg(hover_bg)
                     .text_color(accent)
-                    .truncate()
                     .child(badge),
             )
         })
         .child(div().flex_1())
         .child(
             div()
-                .id(SharedString::from(format!("path-bar-edit-{side_tag}")))
+                .id(edit_id)
+                .debug_selector(move || format!("path-bar-edit-{side_tag}"))
+                .flex_none()
                 .px_1()
                 .text_color(muted)
                 .cursor_pointer()
@@ -798,13 +934,31 @@ pub(crate) fn breadcrumb_header(
                     cx.stop_propagation();
                     on_edit(window, cx);
                 })
-                .child("✎"),
+                .child(PENCIL),
         )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn the_breadcrumb_is_made_once_for_a_place_and_a_width(cx: &mut gpui::TestAppContext) {
+        let vcx = cx.add_empty_window();
+        vcx.update(|window, _| {
+            let mut kept = None;
+            let mut of = |path: &str, badge: Option<&'static str>, width| {
+                let location = PanelLocation::Local(path.into());
+                Crumbs::of(&mut kept, location, badge.map(Into::into), width, window)
+            };
+            let first = of("/u/a", None, 300.);
+            assert!(Rc::ptr_eq(&first, &of("/u/a", None, 300.)));
+            assert!(!Rc::ptr_eq(&first, &of("/u/a", None, 299.)));
+            let other = of("/u/b", None, 299.);
+            assert_eq!(other.shown.last().unwrap().label, "b");
+            assert!(!Rc::ptr_eq(&other, &of("/u/b", Some("found"), 299.)));
+        });
+    }
 
     fn seg(label: &str, target: &str) -> Segment {
         Segment {
@@ -828,23 +982,46 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_written_out_once() {
+        let at: duet_types::VPath = "zip:file:///u/a.zip!/x".parse().unwrap();
+        for location in [
+            PanelLocation::Virtual(at.join("b\nc").unwrap()),
+            PanelLocation::Local("/u/b\nc".into()),
+        ] {
+            let last = breadcrumb_segments(location).pop().unwrap();
+            assert_eq!(last.label, "b[U+000A]c");
+        }
+    }
+
+    #[test]
     fn elide_keeps_the_tail_and_always_the_last_segment() {
         let segments = breadcrumb_segments(Path::new("/a/bb/ccc/dddd/eeeee"));
-        let elided = elide_segments(&segments, 16);
-        assert_eq!(elided[0].label, "…");
+        // One a character, one more for the separator.
+        let widths = [1., 2., 3., 4., 5., 5.];
+        let elide = |available| {
+            let (elided, last) = elide_segments(&segments, &widths, 2., available);
+            let labels: Vec<_> = elided.iter().map(|s| s.label.clone()).collect();
+            (labels.join(" "), last, elided)
+        };
+        let (labels, last, elided) = elide(12.);
+        assert_eq!((labels.as_str(), last), ("… dddd eeeee", None));
         assert_eq!(
             elided[0].target,
             PathBuf::from("/a/bb/ccc"),
             "the ellipsis navigates to the last hidden ancestor"
         );
+        assert_eq!(elide(11.9).0, "… eeeee");
+        assert_eq!(elide(7.).1, None);
+        assert_eq!(elide(6.).0, "… eeeee");
+        assert_eq!(elide(6.).1, Some(4.), "too long by itself");
+        assert_eq!(elide(20.).2, segments);
+        assert_eq!(elide(19.9).0, "… bb ccc dddd eeeee");
+        assert!(elide_segments(&[], &[], 2., 10.).0.is_empty());
+        let root = [seg("/", "/")];
         assert_eq!(
-            elided.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(),
-            vec!["…", "dddd", "eeeee"]
+            elide_segments(&root, &[9.], 2., 5.),
+            (root.to_vec(), Some(5.))
         );
-        let tiny = elide_segments(&segments, 1);
-        assert_eq!(tiny.last().unwrap().label, "eeeee");
-        assert_eq!(elide_segments(&segments, 1000), segments);
-        assert!(elide_segments(&[], 10).is_empty());
     }
 
     #[test]

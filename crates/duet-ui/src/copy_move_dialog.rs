@@ -115,12 +115,14 @@ use std::sync::Arc;
 
 use duet_index::DirectoryModel;
 use duet_ops::{
-    CancelToken, ConflictPolicy, ConflictResolver, JobKind, PlanOptions, PlannerError,
-    QueueManager, plan_copy, plan_move,
+    ConflictPolicy, ConflictResolver, JobKind, PlanOptions, PlannerError, QueueManager,
+    ShownFolder, Target, plan_copy, plan_move,
 };
 use duet_types::{EntryKind, VPath};
 use duet_vfs::{FileSystem, LocalFs};
-use duet_widgets::input::{Escape, IndentInline, InputEvent, InputState, NameField};
+use duet_widgets::input::{
+    Escape, IndentInline, InputEvent, InputState, NameField, focus_and_select,
+};
 use duet_widgets::theme::TokenPalette;
 use gpui::{
     App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, KeyBinding,
@@ -129,7 +131,12 @@ use gpui::{
 
 use gpui::prelude::FluentBuilder as _;
 
+use crate::as_shown::AsShown;
 use crate::delete_dialog::{whole_name_line, why_line};
+use crate::dialog_job::{
+    Handover, JobStart, NoPlan, NotPrepared, Planning, Plans, Prepared, checked, hint_or_preparing,
+    planning_cover, start_job,
+};
 use crate::file_table::local_vpath;
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, single_name};
 use crate::location::{name_for_title, title_line};
@@ -285,19 +292,15 @@ pub(crate) struct CopyMoveDialogState {
     /// priority than whatever's already running now, not a separate
     /// concept from priority itself.
     queued: bool,
-    /// Guards against a double-`Enter` re-entering `confirm` while a
-    /// previous plan is still being computed off the UI thread -- there's
-    /// no progress indicator in this dialog (T-5.2.2's job), so nothing
-    /// else stops a second Enter from starting a second, redundant
-    /// `plan_copy`/`plan_move` against the same sources.
-    planning_in_progress: bool,
+    /// Whether the job is being prepared.
+    planning: Planning,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     queue: Arc<QueueManager>,
     /// `duet_config::paths::duet_state_dir()`'s result, captured once at
     /// open time -- `None` under the same rare XDG-resolution failure
     /// `Workspace`'s other config paths already tolerate. `confirm`
-    /// refuses to enqueue (with a toast, dialog left open) rather than
+    /// refuses to enqueue (and the dialog says why) rather than
     /// guessing a fallback location for a job's crash-safety journal.
     state_dir: Option<PathBuf>,
     /// T-5.2.3: the live, interactive `ConflictResolver` `Workspace`
@@ -310,12 +313,29 @@ pub(crate) struct CopyMoveDialogState {
     /// T-6.1.13: set when the sources come from a flat listing (a branch
     /// view or fed search results) -- see `crate::flat_source`.
     flat: Option<FlatSource>,
+    /// What the files were when the key was pressed.
+    shown: Option<AsShown>,
+    /// See [`crate::own_removals::started_from`].
+    panel: Option<gpui::EntityId>,
     /// See [`crate::file_table::FileTargets::why`].
     why: Vec<String>,
+    /// What the field started with.
+    initial: String,
+    /// The folder that is, and which one it was: as the other
+    /// panel shows it. Only what is typed after it is made.
+    starts_in: Option<(VPath, Option<ShownFolder>)>,
+    /// The only source is a folder, as its panel shows it.
+    one_folder: bool,
     /// Keeps `destination`'s `PressEnter` subscription alive for as long
     /// as this view exists -- dropped (and the subscription cancelled)
     /// when `Workspace` sets `copy_move_dialog` back to `None`.
     _subscriptions: Vec<Subscription>,
+}
+
+impl Plans for CopyMoveDialogState {
+    fn planning(&mut self) -> &mut Planning {
+        &mut self.planning
+    }
 }
 
 impl CopyMoveDialogState {
@@ -336,9 +356,9 @@ impl CopyMoveDialogState {
         let destination = NameField::new(&initial_destination, "Destination directory", window, cx);
         let _subscriptions =
             vec![cx.subscribe_in(destination.state(), window, Self::on_destination_event)];
-        destination
-            .state()
-            .update(cx, |state, cx| state.focus(window, cx));
+        destination.state().update(cx, |state, cx| {
+            focus_and_select(state, usize::MAX, window, cx)
+        });
 
         Self {
             kind,
@@ -347,14 +367,21 @@ impl CopyMoveDialogState {
             conflict_choice: initial_conflict_choice,
             verify: false,
             queued: false,
-            planning_in_progress: false,
+            planning: Planning::default(),
             workspace,
             tokio_handle,
             queue,
             state_dir,
             conflict_resolver,
             flat: None,
+            shown: None,
+            panel: None,
             why: Vec::new(),
+            starts_in: local_vpath(Path::new(&initial_destination))
+                .ok()
+                .map(|folder| (folder, None)),
+            initial: initial_destination,
+            one_folder: false,
             _subscriptions,
         }
     }
@@ -370,9 +397,31 @@ impl CopyMoveDialogState {
         self.flat = flat;
     }
 
+    /// The panel the files are in.
+    pub(crate) fn set_panel(&mut self, panel: gpui::EntityId) {
+        self.panel = Some(panel);
+    }
+
+    /// What the panel showed of the files.
+    pub(crate) fn set_shown(&mut self, shown: AsShown) {
+        self.shown = Some(shown);
+    }
+
     /// Why the dialog is about a file the user did not choose, if it is.
     pub(crate) fn set_why(&mut self, why: Vec<String>) {
         self.why = why;
+    }
+
+    /// Which folder the one the field started with is.
+    pub(crate) fn set_shown_folder(&mut self, which: Option<ShownFolder>) {
+        if let Some((_, shown)) = &mut self.starts_in {
+            *shown = which;
+        }
+    }
+
+    /// Whether the only source is a folder, and not a link to one.
+    pub(crate) fn set_one_folder(&mut self, one_folder: bool) {
+        self.one_folder = one_folder;
     }
 
     #[cfg(test)]
@@ -395,9 +444,27 @@ impl CopyMoveDialogState {
         self.conflict_choice
     }
 
+    /// Everything the job is made from, for the tests.
+    #[cfg(test)]
+    pub(crate) fn chosen(&self, cx: &App) -> String {
+        let destination = self.destination_value(cx);
+        let (choice, verify, queued) = (self.conflict_choice, self.verify, self.queued);
+        format!("{destination} {choice:?} verify {verify} queued {queued}")
+    }
+
     #[cfg(test)]
     pub(crate) fn destination_is_focused(&self, window: &Window, cx: &App) -> bool {
         gpui::Focusable::focus_handle(self.destination.state().read(cx), cx).is_focused(window)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_destination(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.destination.set_value(text, window, cx);
     }
 
     #[cfg(test)]
@@ -408,34 +475,41 @@ impl CopyMoveDialogState {
     /// See the module doc comment's "Catching Enter/Escape/Tab" section:
     /// `InputState::enter` always emits `PressEnter`, live-`Window` or
     /// not (this callback always has one -- it only ever fires from a
-    /// real keypress). `confirm` itself needs no `Window` -- it only ever
-    /// reads/spawns, and defers its one close-path `Window` need (see
-    /// `Workspace::close_copy_move_dialog_deferred`'s doc comment) -- so
-    /// `_window` here is `subscribe_in`'s callback shape, not something
-    /// this handler itself uses.
+    /// real keypress).
     fn on_destination_event(
         &mut self,
         _emitter: &Entity<InputState>,
         event: &InputEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let InputEvent::PressEnter { .. } = event {
-            self.confirm(cx);
+        match event {
+            InputEvent::PressEnter { .. } => self.confirm(window, cx),
+            InputEvent::Change if self.planning.forget_failure() => cx.notify(),
+            _ => {}
         }
     }
 
     fn set_conflict_choice(&mut self, choice: ConflictChoice, cx: &mut Context<Self>) {
+        if self.planning.is_running() {
+            return;
+        }
         self.conflict_choice = choice;
         cx.notify();
     }
 
     fn toggle_verify(&mut self, cx: &mut Context<Self>) {
+        if self.planning.is_running() {
+            return;
+        }
         self.verify = !self.verify;
         cx.notify();
     }
 
     fn toggle_queued(&mut self, cx: &mut Context<Self>) {
+        if self.planning.is_running() {
+            return;
+        }
         self.queued = !self.queued;
         cx.notify();
     }
@@ -443,6 +517,7 @@ impl CopyMoveDialogState {
     /// Escape: cancel without doing anything, exactly like
     /// `HotlistDelegate::cancel`.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.planning.end();
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_copy_move_dialog(window, cx);
@@ -452,6 +527,9 @@ impl CopyMoveDialogState {
     /// Tab, inside the destination field -- see the module doc comment's
     /// "Tab-completion" section for the full, deliberately narrow scope.
     fn try_complete_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.planning.is_running() {
+            return;
+        }
         let text = self.destination.value(cx);
         let Some((parent, prefix)) = split_parent_prefix(&text) else {
             return;
@@ -488,36 +566,26 @@ impl CopyMoveDialogState {
     /// `Workspace::push_pending_notice` (this callback has no live
     /// `Window` -- see that method's own doc comment for why) rather than
     /// closing and losing the sources/options the user already set up.
-    fn confirm(&mut self, cx: &mut Context<Self>) {
-        if self.planning_in_progress {
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.planning.takes_enter(cx) {
             return;
         }
 
-        let dest_text = self.destination.value(cx);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let dest_text = what_was_typed(&self.destination.value(cx), &self.initial, home.as_deref());
         let Ok(dest_vpath) = local_vpath(Path::new(dest_text.as_str())) else {
-            let workspace = self.workspace.clone();
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.push_pending_notice(
-                    crate::workspace::NoticeLevel::Error,
-                    format!("\u{201c}{dest_text}\u{201d} isn't a valid destination path."),
-                    cx,
-                );
-            });
+            self.planning.refuse(
+                format!("\u{201c}{dest_text}\u{201d} isn't a valid destination path."),
+                cx,
+            );
+            cx.notify();
             return;
         };
         let Some(state_dir) = self.state_dir.clone() else {
-            let workspace = self.workspace.clone();
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.push_pending_notice(
-                    crate::workspace::NoticeLevel::Error,
-                    crate::dialog_job::NO_STATE_DIR.to_string(),
-                    cx,
-                );
-            });
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            cx.notify();
             return;
         };
-
-        self.planning_in_progress = true;
 
         let kind = self.kind;
         let sources = self.sources.clone();
@@ -530,84 +598,50 @@ impl CopyMoveDialogState {
         };
         let priority = if self.queued { 10 } else { 0 };
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-        let queue = self.queue.clone();
-        let workspace = self.workspace.clone();
-        let this_entity = cx.entity();
         let flat = self.flat.clone();
         let moved = self.sources.clone();
+        let starts_in = self.starts_in.clone();
 
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.tokio_handle.spawn(async move {
-            if let Err(message) = check_flat(flat.clone(), &sources).await {
-                let _ = tx.send(Err(message));
-                return;
+        let handover = Handover::new().of_panel(self.panel);
+        let cancel = handover.token().clone();
+        let work = async move {
+            check_flat(flat.clone(), &sources).await?;
+            let mut dest = Target::typed(&dest_vpath, &dest_text);
+            if let Some((folder, which)) = &starts_in {
+                dest = dest.starting_from(folder, *which);
             }
-            let cancel = CancelToken::new();
             let plan_result = match kind {
-                JobKind::Copy => {
-                    plan_copy(fs.as_ref(), &sources, &dest_vpath, options, &cancel).await
-                }
-                JobKind::Move => {
-                    plan_move(fs.as_ref(), &sources, &dest_vpath, options, &cancel).await
-                }
+                JobKind::Copy => plan_copy(fs.as_ref(), &sources, dest, options, &cancel).await,
+                JobKind::Move => plan_move(fs.as_ref(), &sources, dest, options, &cancel).await,
                 other => unreachable!(
                     "the copy/move dialog only ever plans JobKind::Copy/Move, got {other:?}"
                 ),
             };
-            let outcome = match plan_result {
-                Ok(mut plan) => Ok({
-                    crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref()).await;
-                    queue.enqueue(
-                        kind,
-                        plan,
-                        priority,
-                        fs,
-                        state_dir,
-                        JOB_CONCURRENCY,
-                        conflict_resolver,
-                    )
-                }),
-                Err(err) => Err(describe_planner_error(&err)),
-            };
-            let _ = tx.send(outcome);
-        });
-
-        cx.spawn(async move |_this, cx| {
-            let outcome = rx.await;
-            let _ = this_entity.update(cx, |this, cx| {
-                this.planning_in_progress = false;
-                cx.notify();
-            });
-            match outcome {
-                Ok(Ok(job)) => {
-                    let _ = workspace.update(cx, |workspace, cx| {
-                        if kind == JobKind::Move {
-                            workspace.files_go(&moved, job, cx);
-                        }
-                        workspace.close_copy_move_dialog_deferred(cx);
-                    });
-                }
-                Ok(Err(message)) => {
-                    let _ = workspace.update(cx, |workspace, cx| {
-                        workspace.push_pending_notice(
-                            crate::workspace::NoticeLevel::Error,
-                            format!("Couldn't plan the operation: {message}"),
-                            cx,
-                        );
-                    });
-                }
-                Err(_) => {
-                    let _ = workspace.update(cx, |workspace, cx| {
-                        workspace.push_pending_notice(
-                            crate::workspace::NoticeLevel::Error,
-                            crate::dialog_job::NOT_STARTED.to_string(),
-                            cx,
-                        );
-                    });
-                }
+            let mut plan = plan_result.map_err(|err| NoPlan::of(kind, &err))?;
+            crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref()).await;
+            Ok::<_, NoPlan>(Prepared {
+                kind,
+                plan,
+                priority,
+                fs,
+                state_dir,
+                resolver: conflict_resolver,
+            })
+        };
+        let work = checked::<NotPrepared, _>(self.shown.clone(), work, handover.token().clone());
+        let start = JobStart {
+            tokio_handle: self.tokio_handle.clone(),
+            queue: self.queue.clone(),
+            workspace: self.workspace.clone(),
+            handover,
+        };
+        let started = move |workspace: &mut Workspace, job, cx: &mut Context<Workspace>| {
+            if kind == JobKind::Move {
+                workspace.files_go(&moved, job, cx);
             }
-        })
-        .detach();
+            workspace.close_copy_move_dialog_deferred(cx);
+        };
+        start_job(self, start, work, started, window, cx);
     }
 }
 
@@ -618,6 +652,16 @@ impl CopyMoveDialogState {
             (Some(flat), sources) => single_name(&flat.root, sources),
             (None, [only]) => only.inner().file_name().map(str::to_string),
             (None, _) => None,
+        }
+    }
+
+    /// What becomes of a destination that is not there. (Whether it is, only
+    /// the disk could tell.)
+    pub(crate) fn what_is_made(&self) -> &'static str {
+        if self.sources.len() == 1 && !self.one_folder {
+            "A new path is a file\u{2019}s new name. End it with / to make a folder."
+        } else {
+            "A missing folder will be created."
         }
     }
 
@@ -651,6 +695,7 @@ impl Render for CopyMoveDialogState {
 
         div()
             .id("copy-move-dialog")
+            .relative()
             .key_context("CopyMoveDialog")
             .flex()
             .flex_col()
@@ -674,6 +719,12 @@ impl Render for CopyMoveDialogState {
             .child(
                 div()
                     .text_size(px(11.))
+                    .text_color(tokens.color.statusbar_fg)
+                    .child(self.what_is_made()),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
                     .text_color(conflict_color)
                     .child(format!(
                         "If a name exists: {conflict_label} (Ctrl+0\u{2013}3)"
@@ -693,12 +744,20 @@ impl Render for CopyMoveDialogState {
                         "Verify: {verify_label} (Ctrl+K)    Mode: {mode_label} (Ctrl+J)"
                     )),
             )
-            .child(
+            .child(hint_or_preparing(
                 div()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
                     .child("Enter to confirm, Esc to cancel, Tab to complete the destination"),
-            )
+                &self.planning,
+                if self.kind == JobKind::Move {
+                    "Preparing the move\u{2026} (Esc cancels)"
+                } else {
+                    "Preparing the copy\u{2026} (Esc cancels)"
+                },
+                tokens,
+            ))
+            .children(planning_cover(&self.planning))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &IndentInline, window, cx| {
                 this.try_complete_destination(window, cx);
@@ -717,6 +776,32 @@ impl Render for CopyMoveDialogState {
             }))
             .on_action(cx.listener(|this, _: &ToggleVerify, _window, cx| this.toggle_verify(cx)))
             .on_action(cx.listener(|this, _: &ToggleQueued, _window, cx| this.toggle_queued(cx)))
+    }
+}
+
+/// The path in the field: without the spaces and line breaks around it, which come
+/// with a paste, and with the home folder for `~`, as in the path bar. The text it
+/// started with, `initial`, is that of a folder, whose name can end in them.
+fn what_was_typed(text: &str, initial: &str, home: Option<&Path>) -> String {
+    let blank = [' ', '\t', '\r', '\n'];
+    let typed = text.trim_matches(blank);
+    let around = text.split_once(initial).filter(|_| !initial.is_empty());
+    if around.is_some_and(|(before, after)| {
+        before.trim_matches(blank).is_empty() && after.trim_matches(blank).is_empty()
+    }) {
+        return initial.to_string();
+    }
+    let rest = typed.strip_prefix('~');
+    match rest.filter(|rest| rest.is_empty() || rest.starts_with('/')) {
+        // (Not a `..` in it, which can lead through a link.)
+        Some(rest) => {
+            let home = crate::path_bar::expand_path("~", Path::new("/"), home);
+            match home.as_deref().and_then(Path::to_str) {
+                Some(home) => format!("{home}{rest}"),
+                None => typed.to_string(),
+            }
+        }
+        None => typed.to_string(),
     }
 }
 
@@ -763,7 +848,7 @@ pub(crate) fn complete_against_model(
     Some(completed)
 }
 
-/// Renders a [`PlannerError`] for a user-facing toast -- `PlannerError`
+/// Renders a [`PlannerError`] for a user-facing message -- `PlannerError`
 /// itself only derives `Debug` (there's no reason for `duet-ops` to carry
 /// a `Display` impl purely for these callers), so this is the one place
 /// that turns one into a readable message. `pub(crate)` because
@@ -778,6 +863,21 @@ pub(crate) fn describe_planner_error(err: &PlannerError) -> String {
         PlannerError::SameFile { source, dest } => format!(
             "{source} and {dest} are the same file; nothing can be copied or moved onto itself"
         ),
+        PlannerError::IntoItself { folder, dest } => format!(
+            "the folder {folder} can\u{2019}t be copied or moved into itself, and {dest} is that \
+             folder or in it. Nothing was changed"
+        ),
+        PlannerError::DestinationGone { folder, replaced } => {
+            let folder = crate::location::escape_for_display(folder.inner().as_str());
+            if *replaced {
+                format!(
+                    "The folder \u{201c}{folder}\u{201d} is not the one that was shown: it was \
+                     replaced, or its drive taken out or changed. Look at the panel and try again"
+                )
+            } else {
+                format!("The folder \u{201c}{folder}\u{201d} is no longer there")
+            }
+        }
     }
 }
 
@@ -794,6 +894,15 @@ mod tests {
         m
     }
 
+    #[test]
+    fn a_folder_that_would_go_into_itself_is_named() {
+        let at = |path| Box::new(VPath::local(duet_types::UnixPathBuf::new(path).unwrap()));
+        let (folder, dest) = (at("/src/a"), at("/mnt/sub"));
+        let said = describe_planner_error(&PlannerError::IntoItself { folder, dest });
+        assert!(said.contains("/src/a can\u{2019}t be copied or moved into itself"));
+        assert!(said.contains("/mnt/sub is that folder or in it"), "{said}");
+    }
+
     fn model_with(entries: &[(&str, Kind)]) -> DirectoryModel {
         let mut model = DirectoryModel::new();
         for (name, kind) in entries {
@@ -801,6 +910,34 @@ mod tests {
         }
         model.sort_by(duet_index::SortColumn::Name, true);
         model
+    }
+
+    #[test]
+    fn what_was_typed_is_a_path_without_what_is_around_it() {
+        let typed = |text| what_was_typed(text, "/to/photos ", Some(Path::new("/home/me")));
+        for (text, path) in [
+            ("/to/new ", "/to/new"),
+            (" \t/to/new/\r\n", "/to/new/"),
+            ("/to/a name", "/to/a name"),
+            // The folder the field started with is called so.
+            ("/to/photos ", "/to/photos "),
+            ("/to/photos  ", "/to/photos "),
+            ("\n/to/photos \n", "/to/photos "),
+            // Another one.
+            ("/to/photos", "/to/photos"),
+            ("/to/photos\n", "/to/photos"),
+            ("/to/photos /new ", "/to/photos /new"),
+            ("~", "/home/me"),
+            (" ~/x ", "/home/me/x"),
+            ("~/x/", "/home/me/x/"),
+            ("~/a/../x", "/home/me/a/../x"),
+            ("~x", "~x"),
+            ("/to/~", "/to/~"),
+            ("", ""),
+        ] {
+            assert_eq!(typed(text), path, "{text:?}");
+        }
+        assert_eq!(what_was_typed("~/x", "/to", None), "~/x");
     }
 
     // -- split_parent_prefix ---------------------------------------------
