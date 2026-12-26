@@ -83,10 +83,11 @@ impl TestDispatcherState {
 
     // DUET PATCH (drains that end)
     fn take_held_back(&mut self) {
-        for held in std::mem::take(&mut self.held_back) {
+        // They were there before what came meanwhile: in front, oldest first.
+        for held in std::mem::take(&mut self.held_back).into_iter().rev() {
             match held {
                 HeldBack::Foreground(id, runnable) => {
-                    self.foreground.entry(id).or_default().push_back(runnable)
+                    self.foreground.entry(id).or_default().push_front(runnable)
                 }
                 HeldBack::Background(runnable, label) => self.push_background(runnable, label),
             }
@@ -266,8 +267,10 @@ impl TestDispatcher {
     // DUET PATCH (drains that end): was `while self.tick(false) {}`, which
     // never returns if another thread (Duet's tests have a real Tokio runtime)
     // wakes something at intervals, and running that takes longer than the
-    // interval. What this thread causes is still run to its end, but for a task
-    // that gives way to others: it goes on in the next call.
+    // interval. So after a while two things are left for the next call: what
+    // other threads wake, and a main-thread task that gives way to others, also
+    // if only this thread feeds it. A test that says what did NOT happen must
+    // look at `drain_was_cut`.
     pub fn run_until_parked(&self) {
         let outer = {
             let mut state = self.state.lock();
@@ -279,6 +282,19 @@ impl TestDispatcher {
         };
         while self.tick_without_held_back(false) {}
         self.state.lock().drain = outer;
+    }
+
+    // DUET PATCH (drains that end)
+    /// Whether the last [`Self::run_until_parked`] left something for later.
+    pub fn drain_was_cut(&self) -> bool {
+        !self.state.lock().held_back.is_empty()
+    }
+
+    // DUET PATCH (drains that end)
+    /// The time goes on without anything being run, unlike
+    /// [`Self::advance_clock`]: for a test in the middle of a task.
+    pub fn let_time_pass(&self, by: Duration) {
+        self.state.lock().time += by;
     }
 
     pub fn parking_allowed(&self) -> bool {

@@ -1521,6 +1521,7 @@ fn made_but_not_on_disk(ctx: &ExecutorContext, step_index: u32, at: VPath, e: &V
     // Made durable, like every other one, by the records after it.
     ctx.journal.append_nowait(JournalRecord::Completion {
         step_index,
+        not_tried: false,
         outcome,
     });
     let _ = ctx.events.send(JobEvent::StepFailed {
@@ -2721,6 +2722,7 @@ pub async fn execute(
 ) -> JobReport {
     // (Not always the job's: `Journal::create`.)
     let journal_id = journal.job_id();
+    let goes_on_with = plan.goes_on_with;
     let journal = JournalHandle::spawn(journal);
     let mut report = JobReport::default();
     let job = run_job(
@@ -2740,7 +2742,21 @@ pub async fn execute(
     if let Err(panic) = std::panic::AssertUnwindSafe(job).catch_unwind().await {
         let what = panicked::what(&*panic);
         drop(panic);
-        panicked::end_job(job_id, what, &journal, &events, &control, &mut report).await;
+        // (Not on record yet: the one it goes on with still is.)
+        let left_open = match report.started_at {
+            Some(_) => journal_id,
+            None => goes_on_with.unwrap_or(journal_id),
+        };
+        panicked::end_job(
+            job_id,
+            what,
+            &journal,
+            &events,
+            &control,
+            &mut report,
+            left_open,
+        )
+        .await;
     }
     report
 }
@@ -2790,16 +2806,20 @@ async fn run_job(
             bytes_completed: 0,
             skipped: Vec::new(),
             errors: vec![StepFailure {
-                step_index: 0,
+                step_index: u32::MAX,
                 path: None,
                 kind: e.kind(),
                 message: format!("couldn't write the job's record: {e}"),
             }],
-            started_at: Some(started_at),
+            // Without one it never ran.
+            started_at: None,
             finished_at: Some(finished_at),
             renamed: Vec::new(),
             landed: Vec::new(),
             no_destination: false,
+            // The record can be there all the same.
+            left_open: Some(plan.goes_on_with.unwrap_or(journal_id)),
+            was_cancelled: control.state() == ControlState::Cancelled,
         };
         let _ = events.send(JobEvent::Finished {
             job_id,
@@ -3069,6 +3089,7 @@ async fn run_job(
     };
     let finished_at = Timestamp::from(SystemTime::now());
     report.finished_at = Some(finished_at);
+    report.was_cancelled = cancelled || ctx.control.state() == ControlState::Cancelled;
     ctx.control.published().settle();
     report.renamed = renamed_items(&plan, &ctx.outcomes.lock().unwrap());
     report.landed = ctx.own.landings();
@@ -3080,8 +3101,9 @@ async fn run_job(
     // Not written after a panic: what the step left is for a resume to look at,
     // as after a crash. (A job the user cancelled is over all the same; the
     // step's own `Intent` is still offered.)
-    let is_over = cancelled || !ctx.own.broken.load(Ordering::Relaxed);
-    if is_over
+    let is_broken = ctx.own.broken.load(Ordering::Relaxed);
+    report.left_open = is_broken.then_some(journal_id);
+    if (cancelled || !is_broken)
         && let Err(e) = ctx
             .journal
             .append(JournalRecord::JobFinished {
@@ -3090,8 +3112,9 @@ async fn run_job(
             })
             .await
     {
+        report.left_open = Some(journal_id);
         report.errors.push(StepFailure {
-            step_index: plan.steps.len() as u32,
+            step_index: u32::MAX,
             path: None,
             kind: e.kind(),
             message: format!("couldn't write the job's record: {e}"),
@@ -3220,6 +3243,7 @@ async fn run_batch(
             stage: Arc::clone(&stage),
             publish: Arc::clone(&publish),
             held: Mutex::new(None),
+            publishing: Mutex::new(None),
             turn,
             participant: participants.next(),
         };
@@ -3275,8 +3299,23 @@ struct CopyLane {
     stage: Arc<Semaphore>,
     publish: Arc<Semaphore>,
     held: Mutex<Option<OwnedSemaphorePermit>>,
+    /// [`PublishSlot`]'s.
+    publishing: Mutex<Option<OwnedSemaphorePermit>>,
     turn: Option<in_order::Turn>,
     participant: Option<Participant>,
+}
+
+/// The `publish` slot of a lane, given back when this goes. Not by a panic: the
+/// next copy would have it, and ask or replace something, before the job has
+/// stopped. Then it goes with the lane.
+struct PublishSlot<'a>(&'a CopyLane);
+
+impl Drop for PublishSlot<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.0.publishing.lock().unwrap().take();
+        }
+    }
 }
 
 impl CopyLane {
@@ -3299,6 +3338,14 @@ impl CopyLane {
 
     fn release_stage(&self) {
         self.held.lock().unwrap().take();
+    }
+
+    /// Holds a publish slot, waiting for one.
+    async fn hold_publish(&self) -> PublishSlot<'_> {
+        let permit = Arc::clone(&self.publish).acquire_owned().await;
+        let permit = permit.expect("semaphore never closed");
+        *self.publishing.lock().unwrap() = Some(permit);
+        PublishSlot(self)
     }
 
     /// The source is read: the next member of its archive can be.
@@ -3415,10 +3462,14 @@ async fn run_step_with_retry(
             // follows a skipped prerequisite is recorded, not reported.
             let follows_skip = ctx.own.no_destination.load(Ordering::Relaxed)
                 || dependency_block_reason(ctx, step).is_some_and(|blocked| blocked.follows_skip);
+            let was_tried = intent_durable && journaled_intent.is_none();
+            let not_tried = !was_tried && !follows_skip;
             let outcome = if follows_skip {
                 StepOutcome::Skipped {
                     reason: format!("not attempted: {reason}"),
                 }
+            } else if was_tried {
+                not_done(step_index, step, format!("stopped: {reason}"))
             } else {
                 not_attempted(step_index, step, &reason)
             };
@@ -3429,6 +3480,7 @@ async fn run_step_with_retry(
             if intent_durable {
                 let completion = JournalRecord::Completion {
                     step_index,
+                    not_tried,
                     outcome: outcome.clone(),
                 };
                 if redo_safe(step) {
@@ -3665,6 +3717,7 @@ async fn run_step_with_retry(
 
         let completion = JournalRecord::Completion {
             step_index,
+            not_tried: false,
             outcome: outcome.clone(),
         };
         // The window panicked, perhaps with the copy at its final name already:
@@ -3805,11 +3858,15 @@ async fn remove_abandoned_partials(ctx: &ExecutorContext, step: &Step, names: &m
 /// The outcome of a step the device guard kept from running: failed, with
 /// the reason the job was stopped.
 fn not_attempted(step_index: u32, step: &Step, reason: &str) -> StepOutcome {
+    not_done(step_index, step, format!("not attempted: {reason}"))
+}
+
+fn not_done(step_index: u32, step: &Step, message: String) -> StepOutcome {
     StepOutcome::Failed(StepFailure {
         step_index,
         path: step_primary_path(step),
         kind: ErrorKind::Fatal,
-        message: format!("not attempted: {reason}"),
+        message,
     })
 }
 
@@ -6416,12 +6473,7 @@ async fn copy_file_step(
                 coming.began(began);
             }
         }
-        publish_slot = Some(
-            Arc::clone(&lane.publish)
-                .acquire_owned()
-                .await
-                .expect("semaphore never closed"),
-        );
+        publish_slot = Some(lane.hold_publish().await);
     }
 
     // The destination folder must still be on its drive now, after the
@@ -7000,7 +7052,18 @@ impl JournalHandle {
     async fn let_go(&self) {
         let (done, when_done) = oneshot::channel();
         if self.tx.send(JournalMessage::LetGo(done)).is_ok() {
-            let _ = when_done.await;
+            self.answer(when_done).await;
+        }
+    }
+
+    /// The writer's answer to a message, or `None` if it panicked. One sent just
+    /// then can stay in the channel, with its reply's sender, for as long as this
+    /// handle is there: `reply` alone would wait for ever.
+    async fn answer<T>(&self, reply: oneshot::Receiver<T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            answer = reply => answer.ok(),
+            () = self.tx.closed() => None,
         }
     }
 
@@ -7041,12 +7104,12 @@ impl JournalHandle {
         self.tx
             .send(JournalMessage::Write((last, Some(reply_tx))))
             .map_err(|_| writer_gone())?;
-        reply_rx.await.map_err(|_| {
-            Box::new(VfsError::new(
+        self.answer(reply_rx).await.unwrap_or_else(|| {
+            Err(Box::new(VfsError::new(
                 ErrorKind::Fatal,
                 "journal writer task dropped its reply channel",
-            ))
-        })?
+            )))
+        })
     }
 
     /// Queues `record` without waiting for it: it rides in the next batch
@@ -7799,6 +7862,39 @@ mod tests {
         async fn journal_is_certain(&self, p: &VPath) -> bool {
             LocalFs.journal_is_certain(p).await
         }
+    }
+
+    /// Found by the review: a record sent while the writer panics stays in the channel,
+    /// and the job waited for its answer for ever.
+    #[tokio::test]
+    async fn a_message_the_journal_never_reads_is_not_waited_for() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let journal = JournalHandle { tx };
+        let append = tokio::spawn({
+            let journal = journal.clone();
+            async move {
+                journal
+                    .append(JournalRecord::Withdrawing { step_index: 0 })
+                    .await
+            }
+        });
+        let let_go = tokio::spawn({
+            let journal = journal.clone();
+            async move { journal.let_go().await }
+        });
+        while rx.len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        // It takes no more, and what is in it stays there.
+        rx.close();
+        let soon = Duration::from_secs(20);
+        let appended = tokio::time::timeout(soon, append).await.expect("it waits");
+        assert_eq!(appended.unwrap().unwrap_err().kind(), ErrorKind::Fatal);
+        tokio::time::timeout(soon, let_go)
+            .await
+            .expect("it waits")
+            .unwrap();
+        assert_eq!(rx.len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11180,6 +11276,32 @@ mod tests {
         );
     }
 
+    /// Found by a review: a fifth copy asked where four may at once. It had the slot
+    /// of one that had just panicked, before the job was stopped.
+    #[tokio::test]
+    async fn a_panic_keeps_the_publish_slot_until_its_lane_is_gone() {
+        let publish = Arc::new(Semaphore::new(1));
+        let lane = CopyLane {
+            stage: Arc::new(Semaphore::new(1)),
+            publish: Arc::clone(&publish),
+            held: Mutex::new(None),
+            publishing: Mutex::new(None),
+            turn: None,
+            participant: None,
+        };
+        drop(lane.hold_publish().await);
+        assert_eq!(publish.available_permits(), 1);
+        let panics = async {
+            let _slot = lane.hold_publish().await;
+            panic!("a mistake");
+        };
+        let panics = std::panic::AssertUnwindSafe(panics).catch_unwind();
+        assert!(panics.await.is_err());
+        assert_eq!(publish.available_permits(), 0);
+        drop(lane);
+        assert_eq!(publish.available_permits(), 1);
+    }
+
     #[tokio::test]
     async fn rename_step_overwrite_replaces_the_destination() {
         let dir = TempDir::new().unwrap();
@@ -12157,6 +12279,7 @@ mod tests {
             let JournalRecord::Completion {
                 step_index,
                 outcome: StepOutcome::Succeeded,
+                ..
             } = record
             else {
                 continue;
@@ -12315,6 +12438,7 @@ mod tests {
             if let JournalRecord::Completion {
                 step_index,
                 outcome: StepOutcome::Succeeded,
+                ..
             } = record
             {
                 // Only the `CreateDir` may have succeeded.
@@ -13880,6 +14004,7 @@ mod tests {
                 stage: Arc::new(Semaphore::new(1)),
                 publish: Arc::new(Semaphore::new(1)),
                 held: Mutex::new(None),
+                publishing: Mutex::new(None),
                 turn: None,
                 participant,
             };
@@ -14013,6 +14138,7 @@ mod tests {
             stage: Arc::new(Semaphore::new(1)),
             publish: Arc::new(Semaphore::new(1)),
             held: Mutex::new(None),
+            publishing: Mutex::new(None),
             turn: None,
             participant,
         };
@@ -14050,6 +14176,7 @@ mod tests {
             stage: Arc::new(Semaphore::new(1)),
             publish: Arc::new(Semaphore::new(1)),
             held: Mutex::new(None),
+            publishing: Mutex::new(None),
             turn: None,
             participant,
         };
@@ -14402,6 +14529,7 @@ mod tests {
             if let JournalRecord::Completion {
                 step_index,
                 outcome: StepOutcome::Succeeded,
+                ..
             } = record
             {
                 assert!(

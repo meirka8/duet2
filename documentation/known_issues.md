@@ -1631,14 +1631,18 @@ compares that.)
   treated the same way. Duet made such files itself: until 2026-12-25 every
   session numbered its jobs from 0, and wrote a second job into the journal
   of an earlier session's that had the same number.
-- **A resumed delete does not compare the files with those chosen.** The
-  dialog does, right before the job is queued, but the job's `Remove` steps
-  have only paths. A file that another program put under the same name after
-  the interruption is deleted when the job is resumed; the list of interrupted
-  jobs shows the paths (Space) but does not say that something is new. To
-  close this, `duet-ops` has to record in the plan which file each path was
-  (the dialog hands that over already, `delete_dialog::Checked`) and compare
-  before the removal, also in a job that waited in the queue.
+- **An interrupted permanent delete is not finished by Duet.** Since 2026-12-26 it
+  deletes nothing more, whether it is resumed or run again, nor does an interrupted
+  emptying of the trash: what has the old names by then can be new. "Resume" ends with
+  the list of what is left, and the user has to select it and delete it again. Until
+  the recovery dialog offers to go there, that list is only in the job's report,
+  which is gone once Duet closes. A folder that is named may be half empty. After an
+  emptying of the trash the `.trashinfo` of an item that had just been removed can be
+  left there, and is named too.
+- **A delete that waits does not compare the files with those chosen.** The dialog
+  does, right before the job is queued, but the job's `Remove` steps have only paths.
+  A file that another program puts under the same name while the job waits in the
+  queue is deleted, and so is what is added to a chosen folder.
 - **A crash between the start of a resumed job and closing the old
   journal** (a moment) left both listed as interrupted at the next start,
   and resuming both was not safe with "overwrite": a file changed between the
@@ -2300,6 +2304,23 @@ does not do:
 - **`panels.auto_refresh` is read at startup**, like the other panel
   settings; changing it takes effect at the next start. With it off the
   footer says "auto-refresh off".
+
+## Keys that come too early do nothing
+
+A key held down, or pressed twice in a row, is for what was on the screen when
+it was pressed. So for 0.3 s after something new is shown some keys do nothing:
+
+- **Trash:** Enter, D and E, after it opens and after each of them. "Press D
+  again" and "Press E again" want a second press after that time.
+- **A job's report:** Enter and R, after it opens.
+- **After a job's question is answered:** all keys in the panels, and Enter in
+  the command line.
+- **After another dialog or list closed with Enter,** and in a dialog opened
+  from the command palette: Enter.
+
+Keys held down stop at a change of window, too: an arrow key must be pressed
+again. Except in the delete and the attributes dialog nothing says that a key
+was not taken.
 
 ## T-3.2.5: when the file under the cursor is deleted by another program
 
@@ -3587,15 +3608,20 @@ doesn't know that it was the first one's own, and one it can't vouch for is kept
 another job could rely on it. To fix it, `prepare_resume` would have to hand over
 which ones the first job wrote.
 
-## A job stopped by a mistake in Duet is offered again even if it was run again
+## Going on with a job that a mistake in Duet stopped leaves changed files alone
 
-If the code of a step panics, the job ends with an error that names the file, and
-the next start offers to go on with it (`docs/crash-safety.md`, "A step that
-panics"). "Re-run failed" works at once, but doesn't close the first job's record,
-so the job is offered at the next start all the same. Going on with it then changes
-no file that is there already; a move reports the sources that are gone. Discard it
-instead. To fix it, a re-run would have to take the first job over, as a resume does
-(`QueueManager::enqueue_resumed`).
+If the code of a step panics, the job ends with an error that names the file.
+"Re-run failed" goes on with it, and so does the next start, if it wasn't run again
+(`docs/crash-safety.md`, "A step that panics"). As after a crash, a file that the job
+had begun with and that is there now is left alone, also if the job was to overwrite:
+it can't be told whether it is still the old one. It had begun with all that were
+being copied and with those that waited for the drive, so it can be many, in a small
+job all of them. The new job's report names each of
+them; copy or move those again.
+
+If you had also cancelled the job, "Re-run failed" does only what its report names.
+But where the cancel itself couldn't be put on record (the drive with Duet's own
+files was full, say), the next start doesn't know of it and offers all that was left.
 
 ## Names with a line break in them
 

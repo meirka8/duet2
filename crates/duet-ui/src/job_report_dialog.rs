@@ -12,7 +12,7 @@
 //! `duet_ops::JobReport` already carries every `StepFailure` and
 //! `SkipEntry` a job accumulated, and `JobState::Terminal` makes carrying
 //! one a type-level fact rather than a convention. The *re-planning* half
-//! is `duet_ops::plan_from_report` (T-5.2.4's `duet-ops` side). This
+//! is `duet_ops::run_again` (T-5.2.4's `duet-ops` side). This
 //! module is only the view on top: a read-only list, and one key that
 //! re-enqueues the rebuilt plan.
 //!
@@ -97,9 +97,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use duet_ops::{
-    ConflictResolver, JobId, JobKind, JobReport, Plan, QueueManager, SkipEntry, StepFailure,
-    plan_from_report,
+    ConflictResolver, JobId, JobKind, JobReport, NotAgain, NotTaken, Plan, QueueManager, SkipEntry,
+    StepFailure, run_again,
 };
+use duet_vfs::{FileSystem, LocalFs};
 use duet_widgets::input::Escape;
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
@@ -110,9 +111,11 @@ use gpui::{
 };
 
 use crate::dialog_job::{
-    Handover, JobStart, Planning, Plans, hint_or_preparing, planning_cover, prepare, start_job,
+    Handover, JobStart, NotPrepared, Planning, Plans, Prepared, hint_or_preparing, planning_cover,
+    start_job,
 };
 use crate::operation_manager::describe_kind;
+use crate::pause::Pause;
 use crate::workspace::Workspace;
 
 // This dialog's own two actions. See the module doc comment for why both
@@ -145,12 +148,15 @@ pub(crate) struct JobReportDialogState {
     /// copy) and the title can name it.
     kind: JobKind,
     /// The finished job's whole plan -- the step list
-    /// `duet_ops::plan_from_report` clones the redo set out of. See the
+    /// `duet_ops::run_again` clones the redo set out of. See the
     /// module doc comment on why this is a snapshot. Shared with the
     /// queue's `Job`, never copied.
     plan: Arc<Plan>,
     report: JobReport,
     focus_handle: FocusHandle,
+    /// The Enter that opened this can come twice, and the list of jobs may
+    /// have had another one: neither runs the job again.
+    pause: Pause,
     /// Whether the job is being prepared.
     planning: Planning,
     workspace: WeakEntity<Workspace>,
@@ -203,6 +209,7 @@ impl JobReportDialogState {
             plan,
             report,
             focus_handle,
+            pause: Pause::begun(),
             planning: Planning::default(),
             workspace,
             tokio_handle,
@@ -254,36 +261,42 @@ impl JobReportDialogState {
         });
     }
 
-    /// `R`/Enter: rebuilds the failed-and-skipped subset of this job's plan
-    /// (`duet_ops::plan_from_report`) and enqueues it as a fresh job of the
-    /// same kind, off the UI thread through the shared
-    /// [`prepare`]. The rebuilt plan is already in hand and
-    /// needs no planner run at all, so the closure simply hands it back as
-    /// `Ok(...)` -- the same shape `crate::link_dialog`'s own
-    /// `LinkKind::Symlink` arm uses for the equally synchronous,
-    /// infallible `plan_symlink`.
+    /// `R`/Enter: enqueues what is left of this job (`duet_ops::run_again`: its
+    /// failed and skipped items, or, if it was left open, what its journal says)
+    /// as a fresh job of the same kind, prepared off the UI thread.
     ///
     /// On success the dialog closes immediately without waiting for the
     /// retry job itself (this app's own "dialog closes, operation proceeds
     /// in background" convention); on failure it stays open and says why.
     fn rerun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.planning.takes_enter(cx) || !has_anything_to_report(&self.report) {
+        if !self.pause.takes_a_press(cx)
+            || !self.planning.takes_enter(cx)
+            || !has_anything_to_report(&self.report)
+        {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
-            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR);
             cx.notify();
             return;
         };
 
-        let plan = plan_from_report(&self.plan, &self.report);
-        let work = prepare(
-            self.kind,
-            state_dir,
-            self.conflict_resolver.clone(),
-            None,
-            move |_fs| async move { Ok(plan) },
-        );
+        let (kind, plan, report) = (self.kind, Arc::clone(&self.plan), self.report.clone());
+        let resolver = self.conflict_resolver.clone();
+        let work = async move {
+            let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+            let again = run_again(&*fs, &plan, &report, &state_dir).await;
+            let again = again.map_err(|why| NotPrepared::new(not_again(&why)))?;
+            Ok::<_, NotPrepared>(Prepared {
+                kind,
+                plan: again.plan,
+                priority: 0,
+                fs,
+                state_dir,
+                resolver: Some(resolver),
+                goes_on_with: again.goes_on_with,
+            })
+        };
         let start = JobStart {
             tokio_handle: self.tokio_handle.clone(),
             queue: self.queue.clone(),
@@ -300,6 +313,37 @@ impl JobReportDialogState {
 impl Focusable for JobReportDialogState {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+/// Why nothing was run again.
+fn not_again(why: &NotAgain) -> String {
+    const LATER: &str = "Nothing was re-run. Duet offers to go on with this job the next time it \
+                         starts.";
+    match why {
+        NotAgain::NotTaken(NotTaken::Closed) => {
+            "This job was already continued or discarded, so nothing was re-run.".to_string()
+        }
+        NotAgain::NotTaken(why) => format!("This job can't be continued now: {why}. {LATER}"),
+        NotAgain::NotResumed(why) => {
+            let why = crate::plain_errors::in_plain_words(&why.to_string(), None);
+            format!("This job can't be continued now: {why}. {LATER}")
+        }
+        NotAgain::NeverBegan => "This job never began: nothing was changed, and there is nothing \
+                                 to continue. Close this and start it again."
+            .to_string(),
+        NotAgain::AllDone => {
+            "Everything this job still had to do turned out to be done. Nothing was re-run."
+                .to_string()
+        }
+        NotAgain::Cancelled => {
+            "You had cancelled this job, and nothing in it failed that could be \
+                                tried again. Nothing was re-run."
+                .to_string()
+        }
+        NotAgain::Nothing => {
+            "There is nothing in this job to run again. Nothing was re-run.".to_string()
+        }
     }
 }
 
@@ -370,6 +414,8 @@ fn skip_path(entry: &SkipEntry) -> String {
 
 impl Render for JobReportDialogState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Pause::drawn(self, |this| &mut this.pause, cx);
+        crate::dialog_job::drawn(self, cx);
         let tokens = TokenPalette::current(cx);
         let title = report_title(self.kind, &self.report);
 

@@ -85,7 +85,7 @@ use crate::conflict::ConflictPolicy;
 use crate::destination::file_in_the_way;
 use crate::drives::Watched;
 use crate::executor::sources::{Asked, Look, Looks};
-use crate::job::JobKind;
+use crate::job::{JobKind, JobOutcome};
 #[cfg(any(test, feature = "failpoints"))]
 use crate::journal::Journal;
 use crate::journal::{Interrupted, RecoveryReport};
@@ -94,8 +94,10 @@ use crate::planner::{Passwords, left_out, unchecked};
 use crate::step::{Step, StepKind};
 
 mod archives;
+mod deletes;
 
 pub use archives::pin_archives;
+pub(crate) use deletes::is_left_by_a_delete;
 
 /// Builds the "finish what was interrupted" plan for a `RecoveryReport`:
 /// every step named by `report.incomplete_steps`, cloned out of
@@ -207,7 +209,8 @@ pub async fn prepare_resume(
     report: &RecoveryReport,
     state_dir: &Path,
 ) -> std::result::Result<ResumePlan, ResumeError> {
-    decide(&watched(fs, report, tell(report, state_dir)), report).await
+    let fs = watched(fs, report, tell(report, state_dir));
+    decide(&fs, report, None).await
 }
 
 impl Interrupted {
@@ -242,7 +245,26 @@ impl Interrupted {
         fs: &dyn FileSystem,
     ) -> std::result::Result<ResumePlan, ResumeError> {
         let report = self.report();
-        decide(&watched(fs, report, self.tell_of_drives()), report).await
+        let fs = watched(fs, report, self.tell_of_drives());
+        decide(&fs, report, None).await
+    }
+
+    /// [`Interrupted::prepare_resume`] for a job the user had cancelled, which its
+    /// journal need not say. Only `failed`, the steps its report names, is done, and
+    /// what follows from them, under the same rules: nothing is made again over
+    /// something new. (The journal alone would not do. Copies have their `Intent`
+    /// long before they begin.)
+    ///
+    /// # Errors
+    /// As there.
+    pub(crate) async fn prepare_re_run(
+        &self,
+        fs: &dyn FileSystem,
+        failed: &BTreeSet<u32>,
+    ) -> std::result::Result<ResumePlan, ResumeError> {
+        let report = self.report();
+        let fs = watched(fs, report, self.tell_of_drives());
+        decide(&fs, report, Some(failed)).await
     }
 
     /// Removes every scratch file the interrupted job left behind -- the whole
@@ -291,9 +313,11 @@ impl Interrupted {
     }
 }
 
+/// `only`: [`Interrupted::prepare_re_run`].
 async fn decide(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
+    only: Option<&BTreeSet<u32>>,
 ) -> std::result::Result<ResumePlan, ResumeError> {
     // First: a folder in an archive that is gone is not there either.
     let containers = archives::unchanged(fs, &report.plan, &archives::open_steps(report)).await?;
@@ -303,6 +327,9 @@ async fn decide(
         plan,
         ..report.clone()
     };
+    if deletes::deletes_for_good(report.kind) {
+        return Ok(deletes::decide(fs, report, only).await);
+    }
     roots_are_there(fs, report).await?;
     let mut cleared = clear_up(fs, report).await.map_err(ResumeError::Partial)?;
     if let Some(partial) = cleared.left_alone.pop() {
@@ -312,6 +339,18 @@ async fn decide(
     if let Some((folder, error)) = cleared.unseen.pop() {
         return Err(ResumeError::Unseen { folder, error });
     }
+    let mut report = std::borrow::Cow::Borrowed(report);
+    if let Some(only) = only {
+        let report = report.to_mut();
+        let (begun, not_begun): (Vec<u32>, Vec<u32>) = report
+            .incomplete_steps
+            .iter()
+            .partition(|index| only.contains(index));
+        report.incomplete_steps = begun;
+        report.not_started_steps.extend(not_begun);
+        report.last_outcome = Some(JobOutcome::Cancelled);
+    }
+    let report = &*report;
     // Inspected under the job's own symlink-swap guard too, so a step is
     // never found done by looking through a folder swapped since: a
     // refused inspection means "redo it", and the executor refuses again.
@@ -468,14 +507,19 @@ async fn decide(
         );
     }
 
+    let is_step = |index: &u32| (*index as usize) < report.plan.steps.len();
+    let failed = only.into_iter().flatten().copied().filter(is_step);
+    redo.extend(failed.filter(|index| !report.incomplete_steps.contains(index)));
+
     // Re-gate: any step about to be redone whose dependency chain reaches
     // a step that completed *unsuccessfully* drags that step back in, so
     // the executor re-attempts it and re-evaluates the gate, instead of
     // `rebuild_subset` clearing the dependency as if it had been met.
     // (For an interrupted job every unsuccessful step is already in; this
     // is what covers a job that reached `JobFinished` -- cancelled, say --
-    // with intents still dangling.)
-    let unsuccessful: BTreeSet<u32> = report.unsuccessful_steps.iter().copied().collect();
+    // with intents still dangling.) So does one that was not tried at all.
+    let unsuccessful = [&report.unsuccessful_steps, &report.not_started_steps];
+    let unsuccessful: BTreeSet<u32> = unsuccessful.into_iter().flatten().copied().collect();
     let mut frontier: Vec<u32> = redo.iter().copied().collect();
     while let Some(index) = frontier.pop() {
         let dependency = report
@@ -516,12 +560,18 @@ async fn decide(
     };
     // Without a completion that says it was done.
     let undone = |index: u32| open.contains(&index);
+    // What was not tried for want of the destination folder. In a job that ended
+    // it was not begun: nobody wants it any more.
+    let not_tried = |index: u32| {
+        let ended = !report.was_interrupted() && report.not_started_steps.contains(&index);
+        undone(index) && !ended
+    };
     let mut examined: BTreeSet<u32> = BTreeSet::new();
     loop {
         // Also those that come with a step that is redone: a job that was
         // cancelled has removals it never reached.
         let mut reach = redo.clone();
-        crate::rerun::include_consequences(&report.plan, &mut reach, &undone);
+        crate::rerun::include_consequences(&report.plan, &mut reach, &not_tried);
         let mut removals: Vec<(u32, u32, VPath)> = reach
             .into_iter()
             .filter(|index| redo.contains(index) || open.contains(index))
@@ -586,7 +636,7 @@ async fn decide(
     // (One that was not is wanted, also in a job that was cancelled: the
     // copy it waits for is being made after all.)
     let to_do = redo.clone();
-    crate::rerun::include_consequences(&report.plan, &mut redo, &undone);
+    crate::rerun::include_consequences(&report.plan, &mut redo, &not_tried);
     redo.retain(|index| {
         to_do.contains(index)
             || open.contains(index) && !stands.contains(index)
@@ -613,7 +663,8 @@ async fn decide(
     let mut plan = report.plan.clone();
     let mut still_to_set: BTreeMap<u32, VPath> = BTreeMap::new();
     for &index in &redo {
-        let started = !(report.was_interrupted() && not_started.contains(&index));
+        let wanted = report.was_interrupted() || only.is_some_and(|only| only.contains(&index));
+        let started = !(wanted && not_started.contains(&index));
         let Some(step) = plan.steps.get_mut(index as usize) else {
             continue;
         };
@@ -662,9 +713,11 @@ async fn decide(
                     }
                     There::ItsOwn => {}
                     There::SomethingElse => {
-                        let done = !report.incomplete_steps.contains(&index)
-                            && !report.unsuccessful_steps.contains(&index);
-                        let why = if done { Why::Changed } else { Why::InTheWay };
+                        let why = if !undone(index) {
+                            Why::Changed
+                        } else {
+                            Why::InTheWay
+                        };
                         kept.insert(index, Kept::by(fs, why, step).await);
                     }
                     There::CannotTell(error) => {
@@ -1980,7 +2033,7 @@ mod tests {
             }
         };
         let (dst, src) = (AnchorRole::Destination, AnchorRole::Source);
-        let delete = JobKind::Delete { permanent: true };
+        let delete = JobKind::Delete { permanent: false };
         for (lent, dev, boot, given_up) in [
             (true, NONE, &*is.boot, true),
             (true, dev, "another boot", true),
@@ -2108,7 +2161,7 @@ mod tests {
     async fn a_resumed_delete_needs_its_folder_only_if_another_one_is_there() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut report = interrupted_copy(dir.path()).await;
-        report.kind = JobKind::Delete { permanent: true };
+        report.kind = JobKind::Delete { permanent: false };
         report.orphaned_partials.clear();
         report.plan.roots.remove(0);
         report.plan.steps = vec![Step::Remove {

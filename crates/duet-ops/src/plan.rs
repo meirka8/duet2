@@ -216,6 +216,11 @@ pub struct Plan {
     /// ([`crate::JournalReader::scan_each`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) goes_on_with: Option<crate::JobId>,
+    /// Of that job, which the user had cancelled, the steps that were to be tried
+    /// again: its journal says neither, and this one has none until it began
+    /// ([`crate::run_again`]).
+    #[serde(skip)]
+    pub(crate) tries_again: Option<std::collections::BTreeSet<u32>>,
     /// In a resumed move, how the sources and copies looked just before
     /// they were found to be the same: the job need not read them again if
     /// they still look so. Never written to a journal, since another resume
@@ -500,6 +505,7 @@ impl Plan {
             drives: Default::default(),
             containers: Vec::new(),
             goes_on_with: None,
+            tries_again: None,
             looks: Default::default(),
             began: None,
         }
