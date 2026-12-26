@@ -93,6 +93,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use duet_types::{ErrorKind, Result, Timestamp, VPath, VfsError};
+use duet_vfs::local::flush_written;
 use serde::{Deserialize, Serialize};
 
 use crate::job::{JobId, JobKind, JobOutcome, StepFailure};
@@ -150,6 +151,13 @@ pub enum JournalRecord {
     /// retire an `Intent` — see [`StepOutcome`].
     Completion {
         step_index: u32,
+        /// The job was stopped before it did anything at all for the step, in any
+        /// attempt: a resume treats it as one that was never reached
+        /// ([`RecoveryReport::not_started_steps`]). Only this says so, no message
+        /// does: an older Duet wrote “not attempted” of a step it had tried, too. It
+        /// ignores the field, and takes the step for one that failed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        not_tried: bool,
         outcome: StepOutcome,
     },
     /// `step_index` is about to publish its output under `dest` instead of
@@ -205,6 +213,17 @@ fn kinds(records: &[JournalRecord]) -> String {
     kinds.join(", ")
 }
 
+/// What the log says of `records` that could not be written: without what they say,
+/// since it is kept, and read by others when something is wrong. Names of files,
+/// which an archive may keep secret, are not for them.
+fn forgotten(journal: &Path, records: &[JournalRecord], e: &VfsError) -> String {
+    format!(
+        "{journal:?}: what came after the end of the job could not be written, and is forgotten \
+         when Duet is closed: {}: {e}",
+        kinds(records)
+    )
+}
+
 /// How a journaled step ended, recorded in its [`JournalRecord::Completion`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StepOutcome {
@@ -258,7 +277,8 @@ pub struct RecoveryReport {
     pub unsuccessful_steps: Vec<u32>,
     /// Steps of `plan` the journal holds no record for at all -- neither
     /// `Intent` nor `Completion`: the part of the job that had not been
-    /// reached when the journal ends. Sorted ascending.
+    /// reached when the journal ends. So are those of which it only says that
+    /// nothing was tried, because the job had stopped. Sorted ascending.
     ///
     /// For a job with no `JobFinished` record this is most of "the exact
     /// remaining work": a process killed at file 300 of 10 000 has a few
@@ -567,12 +587,7 @@ impl Journal {
             written
         });
         if let Err(e) = &written {
-            tracing::warn!(
-                "{:?}: what came after the end of the job could not be written, and is forgotten \
-                 when Duet is closed: {}: {e}",
-                self.path,
-                kinds(records)
-            );
+            tracing::warn!("{}", forgotten(&self.path, records, e));
         }
         written
     }
@@ -705,7 +720,7 @@ impl Journal {
         if missing_newline {
             self.file.write_all(b"\n").map_err(io_error)?;
         }
-        self.file.sync_all().map_err(io_error)
+        flush_written(&self.file).map_err(io_error)
     }
 
     /// Read through the descriptor that has the lock: where locks are not only
@@ -778,7 +793,7 @@ impl Journal {
             buf.push(b'\n');
         }
         self.file.write_all(&buf).map_err(io_error)?;
-        self.file.sync_all().map_err(io_error)?;
+        flush_written(&self.file).map_err(io_error)?;
         Ok(())
     }
 
@@ -813,6 +828,7 @@ impl Journal {
         for &step_index in &report.incomplete_steps {
             self.append(&JournalRecord::Completion {
                 step_index,
+                not_tried: false,
                 outcome: StepOutcome::Skipped {
                     reason: reason.to_string(),
                 },
@@ -1156,7 +1172,7 @@ impl JournalReader {
             job_id,
             plan,
             kind,
-            started_at: _,
+            started_at,
         } = first
         else {
             return Err(corrupt(
@@ -1190,7 +1206,15 @@ impl JournalReader {
                 JournalRecord::Withdrawing { step_index } => withdrawn.push(*step_index),
                 JournalRecord::Completion {
                     step_index,
+                    not_tried: true,
+                    ..
+                } => {
+                    intents.remove(step_index);
+                }
+                JournalRecord::Completion {
+                    step_index,
                     outcome,
+                    ..
                 } => {
                     completed.insert(*step_index);
                     succeeded.insert(*step_index, matches!(outcome, StepOutcome::Succeeded));
@@ -1241,6 +1265,7 @@ impl JournalReader {
         let mut plan = plan.clone();
         landed.sort_by_key(|landing| landing.step_index);
         plan.landed = landed;
+        plan.began = Some(*started_at);
         plan.drives.failed.append(&mut drives_failed);
         // For every job of this process, a new one too.
         crate::drives::remember(&plan.drives.failed);
@@ -1403,6 +1428,7 @@ mod tests {
         };
         let intact = serde_json::to_string(&JournalRecord::Completion {
             step_index: 0,
+            not_tried: false,
             outcome: StepOutcome::Succeeded,
         })
         .unwrap();
@@ -1518,6 +1544,7 @@ mod tests {
         journal
             .append(&JournalRecord::Completion {
                 step_index: 0,
+                not_tried: false,
                 outcome: StepOutcome::Succeeded,
             })
             .unwrap();
@@ -1583,6 +1610,7 @@ mod tests {
         journal
             .append(&JournalRecord::Completion {
                 step_index: 0,
+                not_tried: false,
                 outcome: StepOutcome::Succeeded,
             })
             .unwrap();
@@ -1646,6 +1674,7 @@ mod tests {
         journal
             .append(&JournalRecord::Completion {
                 step_index: 0,
+                not_tried: false,
                 outcome: StepOutcome::Skipped {
                     reason: "special file".to_string(),
                 },
@@ -1789,6 +1818,7 @@ mod tests {
         journal
             .append(&JournalRecord::Completion {
                 step_index: 0,
+                not_tried: false,
                 outcome: StepOutcome::Succeeded,
             })
             .unwrap();
@@ -1847,6 +1877,7 @@ mod tests {
         let completions: Vec<JournalRecord> = (0..197u32)
             .map(|i| JournalRecord::Completion {
                 step_index: i,
+                not_tried: false,
                 outcome: StepOutcome::Succeeded,
             })
             .collect();
@@ -1931,6 +1962,7 @@ mod tests {
         journal
             .append(&JournalRecord::Completion {
                 step_index: 0,
+                not_tried: false,
                 outcome: StepOutcome::Succeeded,
             })
             .unwrap();
@@ -2080,42 +2112,24 @@ mod tests {
         assert_eq!(report.last_outcome, Some(JobOutcome::Cancelled));
     }
 
-    /// The log is kept, and read by others when something is wrong: names of
-    /// files, which an archive may keep secret, are not in it.
+    /// (The text and not the log: a subscriber of one thread is not always asked
+    /// while other tests run in the same process.)
     #[test]
     fn a_record_that_cannot_be_written_is_logged_without_its_content() {
-        #[derive(Clone, Default)]
-        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Log {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         let dir = TempDir::new().unwrap();
         let mut journal = Journal::open(JobId(1), dir.path()).unwrap();
         journal.append(&started(1)).unwrap();
         journal.let_go();
         let _other = Journal::open(JobId(1), dir.path()).unwrap();
-        let log = Log::default();
-        let sink = log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || sink.clone())
-            .finish();
         let landed = JournalRecord::Landed {
             step_index: 0,
             dest: "file:///home/a-secret-name".parse().unwrap(),
         };
-        tracing::subscriber::with_default(subscriber, || {
-            journal.note(&[landed, finished()]).unwrap_err();
-        });
-        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-        assert!(log.contains("Landed, JobFinished"), "{log}");
-        assert!(!log.contains("secret"), "{log}");
+        let records = [landed, finished()];
+        let e = journal.note(&records).unwrap_err();
+        let said = forgotten(&journal.path, &records, &e);
+        assert!(said.contains("Landed, JobFinished"), "{said}");
+        assert!(!said.contains("secret"), "{said}");
     }
 
     #[test]
@@ -2393,6 +2407,7 @@ mod tests {
         // why a torn record can only ever be the last one).
         let completion = JournalRecord::Completion {
             step_index: 0,
+            not_tried: false,
             outcome: StepOutcome::Succeeded,
         };
         let full_line = serde_json::to_string(&completion).unwrap();

@@ -651,7 +651,7 @@ pub fn run() {
         .expect("failed to start the core's Tokio runtime");
     let tokio_handle = tokio_rt.handle().clone();
     // Declared after the runtime, so dropped before it.
-    let _quit_icons = crate::svg_helper::QuitIcons(&crate::svg_helper::ICONS);
+    let quit_icons = crate::svg_helper::QuitIcons(&crate::svg_helper::ICONS);
 
     // T-6.1.1: the mount table archives are opened through. What a crashed
     // instance left of its temporary copies is removed now, this one's when
@@ -782,7 +782,15 @@ pub fn run() {
     if let Ok(tidying) = tidying {
         let _ = tidying.join();
     }
+    // A read from a drive that has gone away never ends, and dropping the
+    // runtime waits for all that it runs on its blocking threads.
+    drop(quit_icons);
+    tokio_rt.shutdown_timeout(QUIT_WITHIN);
 }
+
+/// How long Duet, whose windows are gone, waits for its last reads and
+/// writes when it ends. What a job had not finished by then is in its journal.
+const QUIT_WITHIN: Duration = Duration::from_secs(10);
 
 /// Diagnostics-only hook for the Wayland out-of-date swapchain freeze
 /// (ADR-007, `vendor/README.md`'s verification recipe): when
@@ -950,6 +958,8 @@ enum Told {
     /// `session.json` could not be written: what to say, once for as long as
     /// that goes on. `None`: it could be again.
     SessionNotSaved(Option<String>),
+    /// Saves of earlier left files the user has to look at: what to say.
+    Kept(String),
 }
 
 impl Persistence {
@@ -1002,22 +1012,47 @@ impl Persistence {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(tx);
+        if fresh {
+            persistence.look_for_kept_files();
+        }
         (persistence.settings.clone(), persistence.state.clone(), rx)
+    }
+
+    /// Says which files earlier saves left beside `settings.toml` and
+    /// `hotlist.toml`, if any.
+    fn look_for_kept_files(&self) {
+        let subscribers = self.error_subscribers.clone();
+        let hotlist = duet_config::paths::hotlist_path().ok();
+        let files: Vec<_> = self.settings_path.iter().cloned().chain(hotlist).collect();
+        let look = move || {
+            for path in files {
+                let kept = duet_config::kept_files(&path);
+                if let Some(text) = crate::settings_notice::kept_at_start_text(&path, &kept) {
+                    Self::tell(&subscribers, &Told::Kept(text));
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().name("duet-kept-files".into());
+        if let Err(err) = thread.spawn(look) {
+            tracing::warn!(target: "duet_ui::workspace", "kept files not looked for: {err}");
+        }
+    }
+
+    /// Tells every window. Windows that closed drop out here.
+    fn tell(
+        subscribers: &std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Told>>>,
+        told: &Told,
+    ) {
+        subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|tx| tx.send(told.clone()).is_ok());
     }
 
     fn start(settings_path: Option<PathBuf>) -> Self {
         let error_subscribers: Arc<
             std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Told>>>,
         > = Arc::default();
-        let tell =
-            |subscribers: &std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Told>>>,
-             told: Told| {
-                // Windows that closed drop out here.
-                subscribers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|tx| tx.send(told.clone()).is_ok());
-            };
         let subscribers = error_subscribers.clone();
         let settings = settings_path.clone().and_then(|path| {
             let of: Arc<Path> = path.as_path().into();
@@ -1026,7 +1061,7 @@ impl Persistence {
                     path: of.clone(),
                     how: how.map_err(Arc::new),
                 };
-                tell(&subscribers, Told::Settings(saved));
+                Self::tell(&subscribers, &Told::Settings(saved));
             })
             .map_err(|err| {
                 tracing::warn!(
@@ -1050,7 +1085,7 @@ impl Persistence {
                     let text = how
                         .err()
                         .map(|err| crate::settings_notice::session_not_saved_text(path, err));
-                    tell(&subscribers, Told::SessionNotSaved(text));
+                    Self::tell(&subscribers, &Told::SessionNotSaved(text));
                 }
             },
         )
@@ -1849,6 +1884,15 @@ impl Workspace {
             while let Some(told) = errors_rx.recv().await {
                 let Saved { path, how } = match told {
                     Told::Settings(saved) => saved,
+                    Told::Kept(message) => {
+                        let level = NoticeLevel::WarningThatStays;
+                        let alive =
+                            this.update(cx, |ws, cx| ws.push_pending_notice(level, message, cx));
+                        match alive {
+                            Ok(()) => continue,
+                            Err(_) => break,
+                        }
+                    }
                     Told::SessionNotSaved(message) => {
                         let alive = this.update(cx, |ws, cx| ws.set_session_notice(message, cx));
                         match alive {
@@ -1862,8 +1906,14 @@ impl Workspace {
                     Ok(()) => SettingsNotice::was_read(&path, false, None, cx),
                     Err(why) if SettingsNotice::was_not_saved(&path, &why, cx) => {}
                     Err(why) => {
-                        let message = crate::settings_notice::not_saved_text(&path, &why);
-                        ws.push_pending_notice(NoticeLevel::Warning, message, cx);
+                        let (level, message) = match crate::settings_notice::kept_text(&why) {
+                            Some(kept) => (NoticeLevel::WarningThatStays, kept),
+                            None => (
+                                NoticeLevel::Warning,
+                                crate::settings_notice::not_saved_text(&path, &why),
+                            ),
+                        };
+                        ws.push_pending_notice(level, message, cx);
                     }
                 });
                 if alive.is_err() {
@@ -2214,7 +2264,9 @@ impl Workspace {
                             report,
                         } => {
                             let notice = summarize_job_finished(outcome, &report);
-                            if let Some((level, message)) = notice {
+                            if report.lists_what_is_left() {
+                                this.tell_what_is_left(job_id, &report, cx);
+                            } else if let Some((level, message)) = notice {
                                 this.push_pending_notice(level, message, cx);
                             }
                             this.request_panel_refresh_after_job();
@@ -4152,23 +4204,27 @@ impl Workspace {
         writer.send("hotlist.toml", move || {
             let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
             let how = duet_config::hotlist::save(&mut file, &entries);
-            use duet_config::ConfigError;
-            let saved = matches!(how, Ok(()) | Err(ConfigError::NotSynced { .. }));
-            let notice = how
-                .as_ref()
-                .err()
+            let err = how.as_ref().err();
+            let saved = err.is_none_or(duet_config::ConfigError::is_saved);
+            // (That one stays whatever becomes of the next save.)
+            let kept = err.and_then(crate::settings_notice::kept_text);
+            let notice = err
+                .filter(|_| kept.is_none())
                 .map(|err| crate::settings_notice::hotlist_not_saved_text(file.path(), err));
-            let _ = tx.send((saved, notice));
+            let _ = tx.send((saved, notice, kept));
             how
         });
         cx.spawn(async move |this, cx| {
             // (Without an answer this one went into a later change, which says
             // how that went.)
-            let Ok((saved, notice)) = saved.await else {
+            let Ok((saved, notice, kept)) = saved.await else {
                 return;
             };
             let _ = this.update(cx, |ws, cx| {
                 ws.set_hotlist_notice(notice, cx);
+                if let Some(message) = kept {
+                    ws.push_pending_notice(NoticeLevel::WarningThatStays, message, cx);
+                }
                 if let (true, Some(added)) = (saved, added) {
                     let message = format!("Bookmarked {added}");
                     ws.push_pending_notice(NoticeLevel::Success, message, cx);
@@ -6400,6 +6456,39 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The job that went on with an interrupted delete has ended: its report is the
+    /// list the user asked for in the dialog, if that still waits for it.
+    fn tell_what_is_left(&mut self, job: JobId, report: &JobReport, cx: &mut Context<Self>) {
+        let job = self.queue.job(job);
+        let asked = self.recovery_dialog.clone().zip(job);
+        let is_shown = asked
+            .is_some_and(|(dialog, job)| dialog.update(cx, |dialog, _| dialog.takes_the_list(job)));
+        if !is_shown {
+            self.push_what_is_left(report.skipped.len(), cx);
+        }
+    }
+
+    /// Opens the list of what an interrupted delete left. A job's question that is open
+    /// keeps the keyboard; a notice says then where the list is.
+    pub(crate) fn show_what_is_left(
+        &mut self,
+        job: duet_ops::Job,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.conflict_dialog.is_some() {
+            self.push_what_is_left(crate::recovery_dialog::items_left(&job), cx);
+        } else {
+            self.open_job_report_dialog(job, window, cx);
+        }
+    }
+
+    /// Says how many items an interrupted delete left, and where the list of them is.
+    pub(crate) fn push_what_is_left(&mut self, items: usize, cx: &mut Context<Self>) {
+        let message = what_is_left(items, self.recovery_dialog.is_some());
+        self.push_pending_notice(NoticeLevel::WarningThatStays, message, cx);
+    }
+
     /// The one close path with no live `Window` --
     /// `JobReportDialogState::rerun`'s async enqueue success callback.
     /// Mirrors `close_delete_dialog_deferred` exactly; see
@@ -7298,7 +7387,7 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &file_table::QuickSearchCancel, window, cx| {
                     if !this.give_up_pastes(window, cx) {
-                        window.clear_notifications(cx);
+                        window.clear_drawn_notifications(cx);
                     }
                 }),
             )
@@ -7424,11 +7513,11 @@ impl Render for Workspace {
             .when_some(self.operation_manager.clone(), |this, state| {
                 this.child(Layer::OperationManager.over_all(operation_manager_overlay(&state, cx)))
             })
-            .when_some(self.job_report_dialog.clone(), |this, state| {
-                this.child(Layer::JobReport.over_all(job_report_dialog_overlay(&state, cx)))
-            })
             .when_some(self.recovery_dialog.clone(), |this, state| {
                 this.child(Layer::Recovery.over_all(recovery_dialog_overlay(&state, cx)))
+            })
+            .when_some(self.job_report_dialog.clone(), |this, state| {
+                this.child(Layer::JobReport.over_all(job_report_dialog_overlay(&state, cx)))
             })
             .when_some(self.trash_dialog.clone(), |this, state| {
                 this.child(Layer::Trash.over_all(trash_dialog_overlay(&state, cx)))
@@ -8027,9 +8116,12 @@ fn recovery_dialog_overlay(
                 .rounded_md()
                 .child(state.clone())
                 .on_click_outside(cx.listener(|this, _event, window, cx| {
-                    // Nor is a click for it so early.
+                    // Nor is a click for it so early, or one on what lies over it: a
+                    // job's report or question. (Only the card's bounds are compared.)
+                    let is_covered =
+                        this.job_report_dialog.is_some() || this.conflict_dialog.is_some();
                     let list = this.recovery_dialog.as_ref();
-                    if list.is_some_and(|list| !list.read(cx).takes_no_key(cx)) {
+                    if !is_covered && list.is_some_and(|list| !list.read(cx).takes_no_key(cx)) {
                         this.close_recovery_dialog(window, cx);
                     }
                 })),
@@ -8635,11 +8727,31 @@ fn footer_line(long: SharedString, panel: Entity<Panel>) -> impl IntoElement {
         )
 }
 
-/// What the footer of `table` says in `width`, and whether it fits: `long`,
+/// What the footer of `table` says in `width`, and whether it fits:
+/// [`footer_text_of_list`], and which files are not in the list if there is room
+/// for that as well.
+fn footer_text(
+    long: SharedString,
+    table: &FileTable,
+    width: Pixels,
+    window: &Window,
+    cx: &App,
+) -> (SharedString, bool) {
+    let (text, fits) = footer_text_of_list(long, table, width, window, cx);
+    if let (true, Some(unfinished)) = (fits, table.unfinished_text()) {
+        let whole = SharedString::from(format!("{text} \u{b7} {unfinished}"));
+        if line_width(&whole, window) <= width {
+            return (whole, true);
+        }
+    }
+    (text, fits)
+}
+
+/// What the footer says of what is in the list of `table`: `long`,
 /// or the longest of the shorter forms there is room for. With nothing
 /// selected, a name its row has no room for comes before the counts: names
 /// that differ in the middle can be cut to the same.
-fn footer_text(
+fn footer_text_of_list(
     long: SharedString,
     table: &FileTable,
     width: Pixels,
@@ -9120,6 +9232,21 @@ fn finished_with_skips(files: u64, skipped: usize) -> String {
     }
 }
 
+/// After an interrupted delete was gone on with, where its report can't be opened.
+/// Ctrl+O does nothing while the list of interrupted jobs is open.
+fn what_is_left(items: usize, list_is_open: bool) -> String {
+    let (left, them) = match items {
+        1 => ("1 item is left".to_string(), "it"),
+        n => (format!("{n} items are left"), "them"),
+    };
+    let how = if list_is_open {
+        "close this list, then press Ctrl+O and Enter"
+    } else {
+        "press Ctrl+O, then Enter"
+    };
+    format!("Nothing more was deleted. {left}: {how}, to see {them}.")
+}
+
 /// Turns a finished T-5.2.1 copy/move job's outcome/report into one
 /// human-readable toast, for `Workspace::new`'s `QueueManager` event-
 /// consumer loop. A job that did everything asked gets none: the panels show
@@ -9141,7 +9268,7 @@ fn summarize_job_finished(
             let first = report
                 .errors
                 .first()
-                .map(|e| crate::plain_errors::in_plain_words(&e.message, e.path.as_ref()))
+                .map(crate::plain_errors::why_it_failed)
                 .unwrap_or_else(|| "unknown error".to_string());
             let suffix = if report.errors.len() > 1 {
                 format!(" ({} errors total)", report.errors.len())
@@ -9245,6 +9372,7 @@ mod tests {
     mod second_press;
     mod stale_rows;
     mod the_same_file;
+    mod unfinished_files;
     mod while_planning;
 
     /// Marks the calling thread as the UI thread for both guards
@@ -19296,6 +19424,7 @@ mod tests {
                 journal
                     .append(&JournalRecord::Completion {
                         step_index: 0,
+                        not_tried: false,
                         outcome: StepOutcome::Succeeded,
                     })
                     .unwrap();

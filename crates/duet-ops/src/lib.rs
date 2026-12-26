@@ -170,10 +170,12 @@ pub use plan::{Durability, JobRoot, Landing, Plan, PlanOptions, PlanTotals, Same
 pub use planner::{CancelToken, PlannerError, plan_copy};
 pub use published::Published;
 pub use queue::{QueueError, QueueManager, QueueMove};
-pub use recovery::{Discarded, ResumeError, ResumePlan, orphaned_partial_path, plan_from_recovery};
+pub use recovery::{
+    Discarded, ResumeError, ResumePlan, orphaned_partial_path, pin_archives, plan_from_recovery,
+};
 // Without the journal's lock, for tests: see [`Interrupted`] for the real ones.
 #[cfg(any(test, feature = "failpoints"))]
 pub use recovery::{discard_orphaned_partials, prepare_resume};
-pub use rerun::plan_from_report;
+pub use rerun::{Again, NotAgain, plan_from_report, run_again};
 pub use step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 pub use trash_restore::{plan_trash_purge, plan_trash_restore};

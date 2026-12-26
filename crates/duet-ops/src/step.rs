@@ -341,6 +341,17 @@ impl Step {
         }
     }
 
+    /// The file whose content the step reads. (A [`Step::Link`] may have to, but
+    /// is made of a file with a number, which a member of an archive is not.)
+    pub(crate) fn reads(&self) -> Option<&VPath> {
+        match self {
+            Step::CopyFile { source, .. }
+            | Step::Reflink { source, .. }
+            | Step::Verify { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+
     /// The path beside which the step makes its entry under a scratch name
     /// (`Intent`'s `partial_name`) before it gets this one. A link only does
     /// where it replaces something, or has to copy the file after all.

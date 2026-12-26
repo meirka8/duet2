@@ -121,6 +121,19 @@ pub fn interrupted(kind: JobKind, plan: Plan) -> RecoveryReport {
     }
 }
 
+/// What a resume says of an interrupted delete, which does nothing else.
+#[track_caller]
+pub fn named_only(report: &RecoveryReport) -> Vec<(PathBuf, String)> {
+    let state = crate::harness::no_journals();
+    let resumed = block_on(duet_ops::prepare_resume(&LocalFs, report, state)).unwrap();
+    let steps = resumed.plan.steps.into_iter();
+    let named = steps.map(|step| match step {
+        Step::Skip { path, reason } => (real(&path), reason),
+        step => panic!("{step:?}"),
+    });
+    named.collect()
+}
+
 /// Resuming is refused, and so the journal stays.
 #[track_caller]
 pub fn assert_waits_for_the_drive(report: &RecoveryReport) {
@@ -140,7 +153,8 @@ pub fn assert_waits_for_the_drive(report: &RecoveryReport) {
 
 /// The drive is pulled out while a restore or purge is unfinished: its
 /// folder is gone, or empty and another one. The job must not be found
-/// finished ("nothing there any more"), and goes on when the drive is back.
+/// finished ("nothing there any more"). A restore goes on when the drive is back; a
+/// purge removes nothing more, and only says that it can't tell.
 #[test]
 fn restore_and_purge_wait_for_a_drive_that_is_away() {
     for purge in [false, true] {
@@ -160,17 +174,28 @@ fn restore_and_purge_wait_for_a_drive_that_is_away() {
         let entries = std::slice::from_ref(&entry);
         let (kind, plan) = if purge {
             let plan = block_on(plan_trash_purge(&LocalFs, entries, options, &cancel));
-            (JobKind::Delete { permanent: true }, plan)
+            (JobKind::PurgeTrash, plan)
         } else {
             let plan = block_on(plan_trash_restore(&LocalFs, entries, options, &cancel));
             (JobKind::RestoreFromTrash, plan)
         };
         let report = interrupted(kind, plan.unwrap());
         let elsewhere = world.root.join("elsewhere");
+        let waits = || {
+            if !purge {
+                return assert_waits_for_the_drive(&report);
+            }
+            let named = named_only(&report);
+            let [(path, reason)] = &named[..] else {
+                panic!("{named:?}");
+            };
+            assert_eq!(path, &entry.content_path);
+            assert!(reason.starts_with("Duet can't tell whether"), "{reason}");
+        };
         std::fs::rename(&drive, &elsewhere).unwrap();
-        assert_waits_for_the_drive(&report);
+        waits();
         std::fs::create_dir(&drive).unwrap();
-        assert_waits_for_the_drive(&report);
+        waits();
         // It can be given up all the same, also with its steps failed.
         let unseen = [vp(&trash.join("files"))];
         let mut failed = report.clone();
@@ -186,6 +211,13 @@ fn restore_and_purge_wait_for_a_drive_that_is_away() {
         }
         std::fs::remove_dir(&drive).unwrap();
         std::fs::rename(&elsewhere, &drive).unwrap();
+        if purge {
+            let named = named_only(&report);
+            assert_eq!(named.len(), 1, "{named:?}");
+            assert!(named[0].1.starts_with("Still in the trash."), "{named:?}");
+            assert!(entry.content_path.exists() && entry.info_path.exists());
+            continue;
+        }
         let resumed = block_on(duet_ops::prepare_resume(
             &LocalFs,
             &report,
@@ -194,7 +226,7 @@ fn restore_and_purge_wait_for_a_drive_that_is_away() {
         .unwrap();
         clean(&run(Backend::Local, kind, resumed.plan));
         assert!(!entry.content_path.exists() && !entry.info_path.exists());
-        assert_eq!(entry.original_path.exists(), !purge);
+        assert!(entry.original_path.exists());
     }
 }
 

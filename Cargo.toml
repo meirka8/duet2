@@ -87,6 +87,9 @@ criterion = "0.8"
 # in design.md §7.5's dependency list ("blake3/sha2 (hashing)").
 blake3 = "1.8"
 
+# No profile may set `panic = "abort"`: a step, a flush or a journal that panics is
+# caught so that its job ends and can be gone on with (docs/crash-safety.md, "A step
+# that panics"). With "abort" the whole program would go down with it.
 [profile.dev]
 # debug_assertions must stay on: T-3.1.6's UI-thread blocking guard is a
 # debug_assert!-based check and is load-bearing for NFR-02, not decorative.

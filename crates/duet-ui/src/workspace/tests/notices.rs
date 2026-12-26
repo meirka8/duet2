@@ -79,9 +79,78 @@ fn few_notices_at_once_and_errors_until_dismissed(cx: &mut TestAppContext) {
         let last = vcx.debug_bounds("four").unwrap();
         assert!(last.origin.x > area.width / 2., "{last:?}");
         assert!(last.origin.y > area.height / 2., "{last:?}");
-        // The panel's Esc: first what it otherwise does, here nothing.
+        assert!(vcx.debug_bounds("more-notices").is_some());
+        // The panel's Esc: first what it otherwise does, here nothing. The
+        // oldest was not seen yet.
+        let left =
+            |vcx: &mut VisualTestContext| vcx.update(|window, cx| window.notifications(cx).len());
         vcx.simulate_keystrokes("escape");
-        assert!(vcx.update(|window, cx| window.notifications(cx).is_empty()));
+        assert_eq!(left(vcx), 1);
+        draw(vcx);
+        assert!(vcx.debug_bounds("one").is_some());
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(left(vcx), 0);
+    });
+}
+
+/// Long notices in a small window: each is drawn whole or not at all, and Esc
+/// takes down no other than the ones that are.
+#[gpui::test]
+fn notices_without_room_wait_for_it(cx: &mut TestAppContext) {
+    const LONG: &str = "settings.toml, line 3, column 16: invalid boolean, expected `true`. \
+        Duet is using its default settings and leaves the file as it is. Fix it, then restart \
+        Duet. The file is in /home/somebody/with/a/long/name/config/duet.";
+    type Place = (usize, gpui::Bounds<Pixels>);
+    with_workspace(cx, |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        focus_left_panel_at(&workspace, vcx, dir.path());
+        for (width, height) in [(640., 480.), (640., 300.), (300., 480.), (1600., 1200.)] {
+            vcx.simulate_resize(gpui::size(px(width), px(height)));
+            draw(vcx);
+            let places: std::rc::Rc<std::cell::RefCell<Vec<Place>>> = std::rc::Rc::default();
+            vcx.update(|window, cx| {
+                for ix in 0..3 {
+                    let places = places.clone();
+                    let note = toast::warning_that_stays("").content(move |_, _, _| {
+                        let places = places.clone();
+                        let text = gpui::div().child(LONG);
+                        let place = gpui::canvas(
+                            move |bounds, _, _| places.borrow_mut().push((ix, bounds)),
+                            |_, _, _, _| {},
+                        );
+                        let text = text.relative().child(place.absolute().inset_0());
+                        text.into_any_element()
+                    });
+                    window.push_notification(note, cx);
+                }
+            });
+            let mut left = 3;
+            while left > 0 {
+                // (Each comes from above.)
+                draw(vcx);
+                std::thread::sleep(Duration::from_millis(300));
+                places.borrow_mut().clear();
+                draw(vcx);
+                let now = places.borrow().clone();
+                assert!(!now.is_empty(), "{width}x{height}");
+                for (nth, (ix, bounds)) in now.iter().enumerate() {
+                    assert_eq!(*ix, left - 1 - nth, "{width}x{height}");
+                    assert!(bounds.top() >= px(0.), "{width}x{height}: {bounds:?}");
+                    // (One alone is higher than the lowest window.)
+                    let low = bounds.bottom() <= px(height) || height < 400.;
+                    assert!(low, "{width}x{height}: {bounds:?}");
+                }
+                for two in now.windows(2) {
+                    let (below, above) = (two[0].1, two[1].1);
+                    assert!(above.bottom() < below.top(), "{width}x{height}: {two:?}");
+                }
+                assert!(now.len() == 3 || width < 1600., "{now:?}");
+                vcx.simulate_keystrokes("escape");
+                left -= now.len();
+                let count = vcx.update(|window, cx| window.notifications(cx).len());
+                assert_eq!(count, left, "{width}x{height}");
+            }
+        }
     });
 }
 

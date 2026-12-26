@@ -144,10 +144,11 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use duet_ops::{
-    AnchorRole, ConflictResolver, Discarded, Interrupted, JobId, JobKind, NotTaken, Plan,
-    QueueManager, RecoveryReport, ResumeError, Step,
+    AnchorRole, ConflictResolver, Discarded, Interrupted, Job, JobId, JobKind, JobState, NotTaken,
+    Plan, QueueManager, RecoveryReport, ResumeError, Step,
 };
 use duet_types::VPath;
 use duet_vfs::{FileSystem, LocalFs};
@@ -239,6 +240,9 @@ pub(crate) struct RecoveryDialogState {
     conflict_resolver: Arc<dyn ConflictResolver>,
     /// See [`Self::takes_no_key`].
     pause: Pause,
+    /// While the user waits for what is left of a delete: the job that was
+    /// interrupted, and who opens the report of the one that lists it.
+    wants_the_list: Option<(JobId, tokio::sync::oneshot::Sender<Job>)>,
 }
 
 impl RecoveryDialogState {
@@ -272,7 +276,15 @@ impl RecoveryDialogState {
             state_dir,
             conflict_resolver,
             pause: Pause::begun(),
+            wants_the_list: None,
         }
+    }
+
+    /// Whether the report of `job`, which has ended, is shown from here.
+    pub(crate) fn takes_the_list(&mut self, job: Job) -> bool {
+        let is_it = |(of, _): &mut (JobId, _)| job.plan.goes_on_with() == Some(*of);
+        let wanted = self.wants_the_list.take_if(is_it);
+        wanted.is_some_and(|(_, shows)| shows.send(job).is_ok())
     }
 
     /// Whether the user has had [`crate::pause::ENTER_HELD`] to see the job under the cursor,
@@ -366,10 +378,15 @@ impl RecoveryDialogState {
         if self.busy {
             return;
         }
-        let Some(job_id) = self.reports.get(self.cursor).map(|report| report.job_id) else {
+        let Some((job_id, kind)) = self.reports.get(self.cursor).map(|r| (r.job_id, r.kind)) else {
             return;
         };
         self.busy = true;
+        let list = kind.deletes_for_good().then(|| {
+            let (shows, list) = tokio::sync::oneshot::channel();
+            self.wants_the_list = Some((job_id, shows));
+            list
+        });
         cx.notify();
 
         let state_dir = self.state_dir.clone();
@@ -391,7 +408,7 @@ impl RecoveryDialogState {
             let interrupted = match take(job_id, &state_dir).await {
                 Ok(interrupted) => interrupted,
                 Err(e) => {
-                    let _ = tx.send(not_taken(&e));
+                    let _ = tx.send(not_taken(&e).map(Settled::with));
                     return;
                 }
             };
@@ -412,7 +429,7 @@ impl RecoveryDialogState {
                     "nothing left to resume: every interrupted step had already taken effect";
                 let resolved = interrupted
                     .resolve(reason)
-                    .map(|()| None)
+                    .map(|()| Settled::default())
                     .map_err(|e| not_resolved(&e));
                 let _ = tx.send(resolved);
                 return;
@@ -428,13 +445,16 @@ impl RecoveryDialogState {
             );
             // It can wait behind others for long: this dialog does not. (What
             // was left behind the resumed job reports itself.)
-            let _ = tx.send(Ok(None));
+            let _ = tx.send(Ok(Settled {
+                notice: None,
+                goes_on: true,
+            }));
             if let Ok(Err(e)) = closed.await {
                 let _ = later_tx.send(not_resolved(&e));
             }
         });
 
-        self.finish_action(job_id, rx, Some(later), window, cx);
+        self.finish_action(job_id, rx, Some(later), list, window, cx);
     }
 
     /// `D`: deletes every orphaned `.duet-partial-*` file the cursor
@@ -469,7 +489,7 @@ impl RecoveryDialogState {
             let interrupted = match take(job_id, &state_dir).await {
                 Ok(interrupted) => interrupted,
                 Err(e) => {
-                    let _ = tx.send(not_taken(&e));
+                    let _ = tx.send(not_taken(&e).map(Settled::with));
                     return;
                 }
             };
@@ -483,12 +503,12 @@ impl RecoveryDialogState {
             };
             let resolved = interrupted
                 .resolve("discarded at startup recovery")
-                .map(|()| left_behind(&discarded))
+                .map(|()| Settled::with(left_behind(&discarded)))
                 .map_err(|e| not_resolved(&e));
             let _ = tx.send(resolved);
         });
 
-        self.finish_action(job_id, rx, None, window, cx);
+        self.finish_action(job_id, rx, None, None, window, cx);
     }
 
     /// The shared "await the tokio task, then reconcile GPUI state" half of
@@ -496,7 +516,8 @@ impl RecoveryDialogState {
     /// they differ only in what runs *before* this (enqueue-then-resolve
     /// versus delete-partials-then-resolve), never in how the outcome is
     /// folded back. `later`: a problem that shows only after the report has
-    /// left the dialog.
+    /// left the dialog. `list`: see [`Self::wants_the_list`]; the dialog waits for it
+    /// a moment ([`WAITS_FOR_THE_LIST`]), and what comes later is a notice.
     ///
     /// Uses `window.spawn`, not `cx.spawn` -- see the module doc comment's
     /// own section on why that gives [`Self::retire`] a live `&mut Window`
@@ -506,8 +527,9 @@ impl RecoveryDialogState {
     fn finish_action(
         &mut self,
         job_id: JobId,
-        rx: tokio::sync::oneshot::Receiver<Result<Option<(NoticeLevel, String)>, String>>,
+        rx: tokio::sync::oneshot::Receiver<Result<Settled, String>>,
         later: Option<tokio::sync::oneshot::Receiver<String>>,
+        list: Option<tokio::sync::oneshot::Receiver<Job>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -516,11 +538,27 @@ impl RecoveryDialogState {
         window
             .spawn(cx, async move |cx| {
                 let outcome = rx.await;
-                let _ = weak.update_in(cx, |this, window, cx| {
+                let mut listed = None;
+                if let (Ok(Ok(Settled { goes_on: true, .. })), Some(list)) = (&outcome, list) {
+                    let waited = cx.background_executor().timer(WAITS_FOR_THE_LIST);
+                    listed = tokio::select! {
+                        biased;
+                        job = list => job.ok(),
+                        () = waited => None,
+                    };
+                }
+                let left = listed.as_ref().map(items_left);
+                let shown = weak.update_in(cx, |this, window, cx| {
                     this.busy = false;
+                    this.wants_the_list = None;
                     match outcome {
-                        Ok(Ok(notice)) => {
+                        Ok(Ok(Settled { notice, .. })) => {
                             this.retire(job_id, window, cx);
+                            if let Some(job) = listed {
+                                let _ = workspace.update(cx, |workspace, cx| {
+                                    workspace.show_what_is_left(job, window, cx);
+                                });
+                            }
                             if let Some((level, notice)) = notice {
                                 let _ = workspace.update(cx, |workspace, cx| {
                                     workspace.push_pending_notice(level, notice, cx);
@@ -545,6 +583,12 @@ impl RecoveryDialogState {
                         }
                     }
                 });
+                // Closed with the list on its way.
+                if let (Err(_), Some(left)) = (shown, left) {
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        workspace.push_what_is_left(left, cx);
+                    });
+                }
                 if let Some(later) = later
                     && let Ok(problem) = later.await
                 {
@@ -590,8 +634,45 @@ impl Focusable for RecoveryDialogState {
     }
 }
 
+/// How long "Working…" is shown for the list of what a delete left. It is there at
+/// once, unless its job has to wait for others.
+const WAITS_FOR_THE_LIST: Duration = Duration::from_secs(2);
+
+/// What became of the job at the cursor, which leaves the list.
+#[derive(Default)]
+struct Settled {
+    notice: Option<(NoticeLevel, String)>,
+    /// Another job is queued, which goes on with it.
+    goes_on: bool,
+}
+
+impl Settled {
+    fn with(notice: Option<(NoticeLevel, String)>) -> Self {
+        let goes_on = false;
+        Self { notice, goes_on }
+    }
+}
+
+pub(crate) fn items_left(job: &Job) -> usize {
+    match &job.state {
+        JobState::Terminal { report, .. } => report.skipped.len(),
+        _ => 0,
+    }
+}
+
 fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
+}
+
+/// What the keys do for the report at the cursor.
+fn hint(deletes_for_good: bool) -> &'static str {
+    if deletes_for_good {
+        "Up/Down select \u{2022} Enter show what is left (deletes nothing) \u{2022} D discard \
+         without a list \u{2022} Space inspect \u{2022} Esc later"
+    } else {
+        "Up/Down select \u{2022} Enter resume \u{2022} D discard \u{2022} Space inspect \u{2022} \
+         Esc close (reappears next launch)"
+    }
 }
 
 /// One report's collapsed summary line: kind, job id (so a repeated kind
@@ -599,6 +680,16 @@ fn plural(count: usize) -> &'static str {
 /// attention. A free function so it's unit-testable without a GPUI
 /// harness, same reasoning as `job_report_dialog::report_title`.
 fn report_summary(report: &RecoveryReport) -> String {
+    if report.kind.deletes_for_good() {
+        let what = match report.kind {
+            JobKind::PurgeTrash => "Emptying the trash",
+            _ => "Permanent delete",
+        };
+        return format!(
+            "{what} (job #{}): stopped before it finished. Duet will not delete anything more.",
+            report.job_id.0
+        );
+    }
     let steps = report.incomplete_steps.len();
     let partials = report.orphaned_partials.len();
     // What the job had not finished when it died, beyond the steps caught
@@ -703,9 +794,8 @@ impl Render for RecoveryDialogState {
         let hint = if self.busy {
             "Working\u{2026}".to_string()
         } else {
-            "Up/Down select \u{2022} Enter resume \u{2022} D discard \u{2022} Space inspect \
-             \u{2022} Esc close (reappears next launch)"
-                .to_string()
+            let at_cursor = self.reports.get(self.cursor);
+            hint(at_cursor.is_some_and(|report| report.kind.deletes_for_good())).to_string()
         };
 
         div()
@@ -1010,6 +1100,28 @@ fn not_resumed(job: &RecoveryReport, error: &ResumeError) -> String {
                  Nothing was changed; you can resume later."
             )
         }
+        ResumeError::Archive { archive, gone } => {
+            let archive = path_str(archive);
+            let why = match gone {
+                true => format!(
+                    "{archive} isn't there. If it's on a drive that isn't connected, connect it \
+                     and resume again"
+                ),
+                false => format!(
+                    "{archive} has changed since the job began, so its files could come from two \
+                     different versions"
+                ),
+            };
+            format!(
+                "Can't resume: {why}. Nothing was changed. You can also discard the job: files \
+                 that were already copied stay."
+            )
+        }
+        ResumeError::Unopened { archive, error } => format!(
+            "The job wasn't resumed: Duet couldn't open {} ({error}). Nothing was changed; you \
+             can resume later.",
+            path_str(archive)
+        ),
         ResumeError::Partial(error) => format!(
             "The job wasn't resumed: a partial file it left couldn't be removed ({error}). You \
              can try again later."
@@ -1285,6 +1397,25 @@ mod tests {
             report_summary(&r),
             "Create directory (job #1) \u{2014} 1 step interrupted"
         );
+    }
+
+    #[test]
+    fn report_summary_says_that_a_delete_goes_no_further() {
+        for (kind, goes_no_further) in [
+            (JobKind::Delete { permanent: true }, true),
+            (JobKind::PurgeTrash, true),
+            (JobKind::Delete { permanent: false }, false),
+            (JobKind::Move, false),
+        ] {
+            let text = report_summary(&report(kind, vec![0], Vec::new()));
+            let said = text.ends_with("Duet will not delete anything more.");
+            assert_eq!(said, goes_no_further, "{text}");
+            assert_eq!(kind.deletes_for_good(), goes_no_further, "{text}");
+        }
+        let text = report_summary(&report(JobKind::PurgeTrash, vec![0], Vec::new()));
+        assert!(text.starts_with("Emptying the trash (job #"), "{text}");
+        assert!(hint(true).contains("Enter show what is left (deletes nothing)"));
+        assert!(hint(false).contains("Enter resume"));
     }
 
     // -- describe_incomplete_step ---------------------------------------------
