@@ -1659,10 +1659,14 @@ async fn claimed_index(ctx: &ExecutorContext) -> &ClaimedIndex {
 /// output (`owned`): never overwritten, whatever the policy.
 fn own_output_conflict(dest: &VPath, owned: &VPath) -> Box<VfsError> {
     let message = if owned == dest {
+        let check = drives::DriveCheck::of(dest);
         format!(
             "{dest} was already written by this job, from another item with the same name (or \
-             from this one, just before the job was interrupted); it was not overwritten. \
-             Compare the two, then rename one and carry this one over again, or delete one"
+             from this one, just before the job was interrupted); it was not overwritten. If the \
+             drive was unplugged or lost power, check it for errors first: {}. Then compare the \
+             two, and rename one and carry this one over again, or delete one{}",
+            check.how(),
+            check.below()
         )
     } else {
         format!(
@@ -3326,9 +3330,10 @@ async fn run_step_with_retry(
                         let message = format!(
                             "{e}. But the drive shows {free} free, and a write to it failed \
                              before: it can no longer tell what is free. Before you copy or \
-                             delete anything there, check it for errors: {}. Then mount it again \
-                             (unplug a USB drive first) and try again",
-                            check.whole()
+                             delete anything there, check it for errors: {}. Unplug a USB drive \
+                             before you mount it again. Then try again{}",
+                            check.how(),
+                            check.below()
                         );
                         StepOutcome::Failed(StepFailure {
                             step_index,
@@ -3511,10 +3516,12 @@ async fn say_if_still_staged(ctx: &ExecutorContext, step: &Step, name: &str) -> 
     };
     match ctx.fs.remove(&path, RemoveKind::File).await {
         Err(e) if e.kind() != ErrorKind::NotFound && ctx.fs.stat(&path, false).await.is_ok() => {
+            let check = drives::DriveCheck::of(&path);
             format!(
                 ". An unfinished copy is still there: {path} ({e}). Check its drive for errors \
-                 before you delete it: {}",
-                drives::DriveCheck::of(&path).whole()
+                 before you delete it: {}{}",
+                check.how(),
+                check.below()
             )
         }
         _ => String::new(),
@@ -5103,14 +5110,16 @@ where
     // have numbers such a `dest` was refused before.
     match ctx.fs.remove(&partial, RemoveKind::File).await {
         Err(e) if e.kind() != ErrorKind::NotFound && ctx.fs.stat(&partial, false).await.is_ok() => {
+            let check = drives::DriveCheck::of(&partial);
             Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {
                 step_index,
                 path: Some(dest.clone()),
                 kind: e.kind(),
                 message: format!(
                     "{dest} is the link it should be, but its scratch name is still there too: \
-                     {partial} ({e}). Check its drive for errors before you delete it: {}",
-                    drives::DriveCheck::of(&partial).whole()
+                     {partial} ({e}). Check its drive for errors before you delete it: {}{}",
+                    check.how(),
+                    check.below()
                 ),
             })))
         }
@@ -6278,9 +6287,12 @@ async fn withdraw(
         return format!("{at} was written but its directory entry could not be made durable: {e}");
     }
     let unconfirmed = || {
+        let check = drives::DriveCheck::of(at);
         format!(
-            "{at} was written but could not be confirmed to be on disk; a damaged file may be \
-             left under that name (check the drive for errors before you delete it): {e}"
+            "{at} was written but could not be confirmed to be on disk: {e}. A damaged file may \
+             be left under that name. Check the drive for errors before you delete it: {}{}",
+            check.how(),
+            check.below()
         )
     };
     let Some(written) = written else {
@@ -6323,13 +6335,17 @@ async fn withdraw(
         Some(Ok(())) => {
             format!("{at} could not be confirmed to be on disk and was removed again: {e}")
         }
-        Some(Err(why)) => format!(
-            "{at} was written but could not be confirmed to be on disk: {e}. What was under that \
+        Some(Err(why)) => {
+            let check = drives::DriveCheck::of(partial);
+            format!(
+                "{at} was written but could not be confirmed to be on disk: {e}. What was under that \
              name is now called {partial} ({why}). It is a copy that may be damaged, or a file \
              another program put there. Check the drive for errors first: {}. Then look at the \
-             file, and rename or delete it.",
-            drives::DriveCheck::of(partial).whole()
-        ),
+             file, and rename or delete it.{}",
+                check.how(),
+                check.below()
+            )
+        }
         None => unconfirmed(),
     }
 }

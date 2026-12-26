@@ -139,9 +139,8 @@ fn no_text_names_our_papers() {
 /// Texts that say to delete a file without a word about a check, and may: their
 /// drive has a journal, or answered just before and two names of one file, or two
 /// files of the job, were seen there. None is about what a cut can leave.
-const NOT_AFTER_A_CUT: [&str; 6] = [
+const NOT_AFTER_A_CUT: [&str; 5] = [
     "Delete that copy and",
-    "carry this one over again, or delete one",
     "a second hard link; delete one of the two",
     "look before you delete either name",
     "another program saved it again; compare",
@@ -151,7 +150,7 @@ const NOT_AFTER_A_CUT: [&str; 6] = [
 
 /// Whether `text` advises to delete a file, and names no check before that.
 fn deletes_unchecked(text: &str) -> bool {
-    let text = text.to_lowercase();
+    let text = text.to_lowercase().replace("don't delete", "keep");
     let advice = [
         "delete it",
         "delete them",
@@ -169,7 +168,10 @@ fn deletes_unchecked(text: &str) -> bool {
         "by hand",
     ];
     let first = advice.iter().filter_map(|advice| text.find(advice)).min();
-    first.is_some_and(|at| !text[..at].contains("check"))
+    first.is_some_and(|at| {
+        let mut words = text[..at].split(|c: char| !c.is_alphanumeric());
+        !words.any(|word| word == "check" || word == "checked")
+    })
 }
 
 /// On a drive that lost its power or was pulled out, deleting what a job left
@@ -182,11 +184,17 @@ fn no_text_of_a_job_says_to_delete_leftovers_without_a_check() {
         "you can delete them.",
         "look at it, then rename or delete it",
         "Delete it. If it was unplugged, check the drive first.",
+        "Its checksum is wrong: delete it",
+        "Don't delete it now; you can delete it later",
     ] {
         assert!(deletes_unchecked(bad), "{bad}");
     }
-    let good = "Check the drive before you delete it.";
-    assert!(!deletes_unchecked(good));
+    for good in [
+        "Check the drive before you delete it.",
+        "Don't delete it yet.",
+    ] {
+        assert!(!deletes_unchecked(good), "{good}");
+    }
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = vec![crates.join("duet-ui/src/recovery_dialog.rs")];
     rust_files(&crates.join("duet-ops/src"), &mut files);

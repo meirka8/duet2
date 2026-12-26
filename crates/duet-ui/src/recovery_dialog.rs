@@ -104,6 +104,12 @@
 //! extra `Entity`. Shows the job's kind, "`N` of `M` steps remaining", and
 //! one short line per still-dangling step ([`describe_incomplete_step`]).
 //!
+//! # A refusal is shown here, not in a notice
+//!
+//! What keeps a job in the list ([`Refusal`]) is long: how the drive has to be
+//! checked, with commands. It is shown above the list while its job is under
+//! the cursor, scrolls (PgUp and PgDn), and `C` copies the commands.
+//!
 //! # Resume/discard's off-thread shape, and why there is no `_deferred`
 //! close variant here
 //!
@@ -149,8 +155,8 @@ use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Context, FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement,
-    KeyBinding, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    WeakEntity, Window, actions, div, px,
+    KeyBinding, ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, Window, actions, div, px,
 };
 
 use crate::copy_move_dialog::JOB_CONCURRENCY;
@@ -173,6 +179,9 @@ actions!(
         RecoveryDialogToggleInspect,
         RecoveryDialogResume,
         RecoveryDialogDiscard,
+        RecoveryDialogCopyCommands,
+        RecoveryDialogScrollUp,
+        RecoveryDialogScrollDown,
     ]
 );
 
@@ -188,7 +197,36 @@ pub(crate) fn bind_recovery_dialog_keys(cx: &mut App) {
         KeyBinding::new("space", RecoveryDialogToggleInspect, Some("RecoveryDialog")),
         KeyBinding::new("enter", RecoveryDialogResume, Some("RecoveryDialog")),
         KeyBinding::new("d", RecoveryDialogDiscard, Some("RecoveryDialog")),
+        KeyBinding::new("c", RecoveryDialogCopyCommands, Some("RecoveryDialog")),
+        KeyBinding::new("pageup", RecoveryDialogScrollUp, Some("RecoveryDialog")),
+        KeyBinding::new("pagedown", RecoveryDialogScrollDown, Some("RecoveryDialog")),
     ]);
+}
+
+/// Why nothing was done with a job, and what to do about it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    before: String,
+    /// To type in a terminal, one line each.
+    commands: Vec<String>,
+    after: String,
+}
+
+impl From<String> for Refusal {
+    fn from(before: String) -> Refusal {
+        Refusal {
+            before,
+            ..Refusal::default()
+        }
+    }
+}
+
+/// What the user is told about a job that has left the list.
+#[derive(Debug, PartialEq, Eq)]
+struct Notice {
+    level: NoticeLevel,
+    text: String,
+    commands: Vec<String>,
 }
 
 /// T-5.2.5's startup recovery view. See the module doc comment for the
@@ -217,6 +255,12 @@ pub(crate) struct RecoveryDialogState {
     /// previous one is still running, same reasoning as every sibling
     /// dialog's own `planning` guard.
     busy: bool,
+    /// Of the last action, and the job it is about.
+    refused: Option<(JobId, Refusal)>,
+    /// Its commands were copied.
+    copied: bool,
+    refused_scroll: ScrollHandle,
+    list_scroll: ScrollHandle,
     focus_handle: FocusHandle,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
@@ -253,6 +297,10 @@ impl RecoveryDialogState {
             cursor: 0,
             inspecting: false,
             busy: false,
+            refused: None,
+            copied: false,
+            refused_scroll: ScrollHandle::new(),
+            list_scroll: ScrollHandle::new(),
             focus_handle,
             workspace,
             tokio_handle,
@@ -286,6 +334,7 @@ impl RecoveryDialogState {
     /// establish for a plain row cursor.
     fn cursor_up(&mut self, cx: &mut Context<Self>) {
         self.cursor = self.cursor.saturating_sub(1);
+        self.list_scroll.scroll_to_item(self.cursor);
         cx.notify();
     }
 
@@ -293,13 +342,48 @@ impl RecoveryDialogState {
         let len = self.reports.len();
         if len > 0 {
             self.cursor = (self.cursor + 1).min(len - 1);
+            self.list_scroll.scroll_to_item(self.cursor);
         }
         cx.notify();
+    }
+
+    /// How far down the refusal is (0 or less).
+    #[cfg(test)]
+    pub(crate) fn scrolled(&self) -> gpui::Pixels {
+        self.refused_scroll.offset().y
     }
 
     #[cfg(test)]
     pub(crate) fn busy(&self) -> bool {
         self.busy
+    }
+
+    /// What is shown above the list: about the job under the cursor.
+    pub(crate) fn refusal(&self) -> Option<&Refusal> {
+        let (job_id, refusal) = self.refused.as_ref()?;
+        let selected = self.reports.get(self.cursor)?;
+        (selected.job_id == *job_id).then_some(refusal)
+    }
+
+    /// `C`.
+    fn copy_commands(&mut self, cx: &mut Context<Self>) {
+        let Some(refusal) = self.refusal().filter(|shown| !shown.commands.is_empty()) else {
+            return;
+        };
+        let commands = refusal.commands.join("\n");
+        crate::clipboard::write_text(cx, commands);
+        self.copied = true;
+        cx.notify();
+    }
+
+    /// PgUp (`by` is -1) and PgDn (1).
+    fn scroll_refusal(&mut self, by: f32, cx: &mut Context<Self>) {
+        let scroll = &self.refused_scroll;
+        let mut offset = scroll.offset();
+        let page = scroll.bounds().size.height * 0.8;
+        offset.y = (offset.y - page * by).clamp(-scroll.max_offset().height, px(0.));
+        scroll.set_offset(offset);
+        cx.notify();
     }
 
     fn toggle_inspect(&mut self, cx: &mut Context<Self>) {
@@ -332,6 +416,7 @@ impl RecoveryDialogState {
             return;
         };
         self.busy = true;
+        self.refused = None;
         cx.notify();
 
         let state_dir = self.state_dir.clone();
@@ -353,7 +438,7 @@ impl RecoveryDialogState {
             let interrupted = match take(job_id, &state_dir).await {
                 Ok(interrupted) => interrupted,
                 Err(e) => {
-                    let _ = tx.send(not_taken(&e));
+                    let _ = tx.send(not_taken(&e).map_err(Refusal::from));
                     return;
                 }
             };
@@ -375,7 +460,7 @@ impl RecoveryDialogState {
                 let resolved = interrupted
                     .resolve(reason)
                     .map(|()| None)
-                    .map_err(|e| not_resolved(&e));
+                    .map_err(|e| not_resolved(&e).into());
                 let _ = tx.send(resolved);
                 return;
             }
@@ -422,6 +507,7 @@ impl RecoveryDialogState {
             return;
         };
         self.busy = true;
+        self.refused = None;
         cx.notify();
 
         let state_dir = self.state_dir.clone();
@@ -431,7 +517,7 @@ impl RecoveryDialogState {
             let interrupted = match take(job_id, &state_dir).await {
                 Ok(interrupted) => interrupted,
                 Err(e) => {
-                    let _ = tx.send(not_taken(&e));
+                    let _ = tx.send(not_taken(&e).map_err(Refusal::from));
                     return;
                 }
             };
@@ -439,14 +525,14 @@ impl RecoveryDialogState {
                 Ok(discarded) => discarded,
                 Err(e) => {
                     drop(interrupted);
-                    let _ = tx.send(Err(not_resolved(&e)));
+                    let _ = tx.send(Err(not_resolved(&e).into()));
                     return;
                 }
             };
             let resolved = interrupted
                 .resolve("discarded at startup recovery")
                 .map(|()| left_behind(&discarded, DriveCheck::of))
-                .map_err(|e| not_resolved(&e));
+                .map_err(|e| not_resolved(&e).into());
             let _ = tx.send(resolved);
         });
 
@@ -468,7 +554,7 @@ impl RecoveryDialogState {
     fn finish_action(
         &mut self,
         job_id: JobId,
-        rx: tokio::sync::oneshot::Receiver<Result<Option<(NoticeLevel, String)>, String>>,
+        rx: tokio::sync::oneshot::Receiver<Result<Option<Notice>, Refusal>>,
         later: Option<tokio::sync::oneshot::Receiver<String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -477,33 +563,31 @@ impl RecoveryDialogState {
         let weak = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
-                let outcome = rx.await;
+                let outcome = rx.await.unwrap_or_else(|_| {
+                    let dropped = "The recovery task was dropped before completing.";
+                    Err(dropped.to_string().into())
+                });
+                // Also if the dialog was closed meanwhile.
+                if let Ok(Some(notice)) = &outcome {
+                    let Notice {
+                        level,
+                        text,
+                        commands,
+                    } = notice;
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        workspace.push_notice_with_commands(*level, text, commands.clone(), cx);
+                    });
+                }
                 let _ = weak.update_in(cx, |this, window, cx| {
                     this.busy = false;
                     match outcome {
-                        Ok(Ok(notice)) => {
-                            this.retire(job_id, window, cx);
-                            if let Some((level, notice)) = notice {
-                                let _ = workspace.update(cx, |workspace, cx| {
-                                    workspace.push_pending_notice(level, notice, cx);
-                                });
-                            }
-                        }
-                        Ok(Err(problem)) => {
+                        Ok(_) => this.retire(job_id, window, cx),
+                        Err(refusal) => {
+                            this.refused = Some((job_id, refusal));
+                            this.copied = false;
+                            this.refused_scroll = ScrollHandle::new();
+                            this.list_scroll.scroll_to_item(this.cursor);
                             cx.notify();
-                            let _ = workspace.update(cx, |workspace, cx| {
-                                workspace.push_pending_notice(NoticeLevel::Error, problem, cx);
-                            });
-                        }
-                        Err(_) => {
-                            cx.notify();
-                            let _ = workspace.update(cx, |workspace, cx| {
-                                workspace.push_pending_notice(
-                                    NoticeLevel::Error,
-                                    "The recovery task was dropped before completing.".to_string(),
-                                    cx,
-                                );
-                            });
                         }
                     }
                 });
@@ -622,8 +706,16 @@ fn path_str(p: &VPath) -> &str {
 }
 
 impl Render for RecoveryDialogState {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
+        // Where the card begins (`workspace::recovery_dialog_overlay`), and some
+        // space below it.
+        let room = window.viewport_size().height - px(96. + 8.);
+        let refusal = self.refusal();
+        let has_commands = refusal.is_some_and(|refusal| !refusal.commands.is_empty());
+        let has_refusal = refusal.is_some();
+        let list_height = if has_refusal { px(56.) } else { px(320.) };
+        let refusal = refusal.map(|refusal| render_refusal(refusal, &self.refused_scroll, tokens));
         let title = format!(
             "{} interrupted operation{} \u{2014} review",
             self.reports.len(),
@@ -651,6 +743,13 @@ impl Render for RecoveryDialogState {
              \u{2022} Esc close (reappears next launch)"
                 .to_string()
         };
+        let hint = match (has_commands, self.copied) {
+            (false, _) => hint,
+            (true, false) => {
+                format!("C copy the commands \u{2022} PgUp/PgDn scroll \u{2022} {hint}")
+            }
+            (true, true) => format!("Commands copied \u{2022} PgUp/PgDn scroll \u{2022} {hint}"),
+        };
 
         div()
             .id("recovery-dialog")
@@ -660,19 +759,25 @@ impl Render for RecoveryDialogState {
             .flex_col()
             .gap_2()
             .p_3()
-            .child(div().font_weight(FontWeight::BOLD).child(title))
+            .max_h(room)
+            .child(div().flex_none().font_weight(FontWeight::BOLD).child(title))
+            .children(refusal)
             .child(
                 div()
                     .id("recovery-dialog-list")
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .max_h(px(320.))
+                    .max_h(list_height)
+                    .when(has_refusal, |this| this.flex_none())
                     .overflow_y_scroll()
+                    .track_scroll(&self.list_scroll)
                     .children(rows),
             )
             .child(
                 div()
+                    .debug_selector(|| "recovery-hint".to_string())
+                    .flex_none()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
                     .child(hint),
@@ -701,7 +806,51 @@ impl Render for RecoveryDialogState {
             .on_action(cx.listener(|this, _: &RecoveryDialogDiscard, window, cx| {
                 this.discard_selected(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &RecoveryDialogCopyCommands, _, cx| {
+                this.copy_commands(cx);
+            }))
+            .on_action(cx.listener(|this, _: &RecoveryDialogScrollUp, _, cx| {
+                this.scroll_refusal(-1., cx);
+            }))
+            .on_action(cx.listener(|this, _: &RecoveryDialogScrollDown, _, cx| {
+                this.scroll_refusal(1., cx);
+            }))
     }
+}
+
+/// Why the job under the cursor is still in the list ([`Refusal`]).
+fn render_refusal(
+    refusal: &Refusal,
+    scroll: &ScrollHandle,
+    tokens: &TokenPalette,
+) -> impl IntoElement {
+    let commands = (!refusal.commands.is_empty()).then(|| {
+        div()
+            .id("recovery-dialog-commands")
+            .font_family("monospace")
+            .px_2()
+            .py_1()
+            .bg(tokens.color.panel_bg_inactive)
+            .children(refusal.commands.iter().cloned())
+    });
+    div()
+        .id("recovery-dialog-refusal")
+        .debug_selector(|| "recovery-refusal".to_string())
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .min_h(px(0.))
+        .border_1()
+        .border_color(tokens.color.error)
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .text_size(px(12.))
+        .child(div().flex_none().child(refusal.before.clone()))
+        .children(commands)
+        .when(!refusal.after.is_empty(), |this| {
+            this.child(div().flex_none().child(refusal.after.clone()))
+        })
 }
 
 /// One report's row: the collapsed summary, plus (only for the cursor row,
@@ -775,11 +924,10 @@ fn render_inspect_detail(report: &RecoveryReport, tokens: &TokenPalette) -> impl
 /// What the user is told about files a discard did not remove, and how
 /// loudly: that something may be left on a drive stays until it is read. Not to
 /// delete it: on a drive that was cut off, that can destroy a finished file
-/// ([`DriveCheck`]; `check` finds that of a path).
-fn left_behind(
-    discarded: &Discarded,
-    check: impl Fn(&VPath) -> DriveCheck,
-) -> Option<(NoticeLevel, String)> {
+/// ([`DriveCheck`]; `check` finds that of a path). The originals are needed after
+/// the check too: `fsck.vfat` empties one of two files on the same blocks, and
+/// that can be the finished one.
+fn left_behind(discarded: &Discarded, check: impl Fn(&VPath) -> DriveCheck) -> Option<Notice> {
     // One by its path; of several the first, and every folder they are in.
     let named = |files: &[VPath]| {
         let first = path_str(files.first()?);
@@ -793,8 +941,19 @@ fn left_behind(
         let folders = Vec::from_iter(folders).join(", ");
         Some(format!("{first} and {} more in {folders}", files.len() - 1))
     };
-    let first = discarded.left.first();
-    let how = first.map_or(DriveCheck::UNKNOWN, &check).short();
+    // Of files on several drives, what holds for any.
+    let check_of = |files: &[&VPath]| match files {
+        [] => DriveCheck::UNKNOWN,
+        [first, rest @ ..] => {
+            let first = check(first);
+            match rest.iter().all(|file| check(file) == first) {
+                true => first,
+                false => DriveCheck::UNKNOWN,
+            }
+        }
+    };
+    let check_left = check_of(&Vec::from_iter(&discarded.left));
+    let how = check_left.how();
     let left = named(&discarded.left).map(|files| {
         if discarded.left.len() == 1 {
             format!(
@@ -815,13 +974,13 @@ fn left_behind(
     let partials = named(&discarded.partials).map(|files| {
         if discarded.partials.len() == 1 {
             format!(
-                "An unfinished file may be left: {files}. Duet didn't remove it because its \
-                 folder is missing or can't be recognised."
+                "An unfinished file may be left: {files}. Don't delete it yet, or other files may \
+                 be damaged."
             )
         } else {
             format!(
-                "Unfinished files may be left: {files}. Duet didn't remove them because their \
-                 folder is missing or can't be recognised."
+                "Unfinished files may be left: {files}. Don't delete them yet, or other files may \
+                 be damaged."
             )
         }
     });
@@ -830,19 +989,34 @@ fn left_behind(
         let folders = folders.join(", ");
         format!(
             "Duet couldn't look into {folders}. Files whose names start with “.duet-partial-” \
-             may be left there."
+             may be left there. Don't delete them yet, or other files may be damaged."
         )
     });
-    let first = discarded.partials.first().or(discarded.unseen.first());
-    let before = first.map(|at| {
+    let not_cleared = !(discarded.partials.is_empty() && discarded.unseen.is_empty());
+    // Their folder was not there, or could not be recognised.
+    let unclear: Vec<_> = (discarded.partials.iter())
+        .chain(&discarded.unseen)
+        .collect();
+    let check_unclear = check_of(&unclear).of_one_not_seen();
+    let before = not_cleared.then(|| {
         format!(
-            "Don't delete such a file or copy anything to its drive until you have checked the \
-             drive for errors: if it was unplugged or lost power, that can destroy other files. \
-             To check it, {}. Keep your originals until then.",
-            check(at).short()
+            "First check the drive for errors, also before you copy to it: {}. Keep your originals \
+             until you have compared the copies with them, also after the check: it can empty one \
+             of two damaged files.",
+            check_unclear.how()
         )
     });
-    let not_cleared = before.is_some();
+    let mut commands = match not_cleared {
+        true => check_unclear.commands(),
+        false => Vec::new(),
+    };
+    if left.is_some() {
+        for command in check_left.commands() {
+            if !commands.contains(&command) {
+                commands.push(command);
+            }
+        }
+    }
     let level = if not_cleared {
         NoticeLevel::Error
     } else {
@@ -853,7 +1027,11 @@ fn left_behind(
         .into_iter()
         .flatten()
         .collect();
-    (!told.is_empty()).then(|| (level, told.join(" ")))
+    (!told.is_empty()).then(|| Notice {
+        level,
+        text: told.join(" "),
+        commands,
+    })
 }
 
 fn folder_in(role: AnchorRole) -> &'static str {
@@ -875,14 +1053,15 @@ async fn take(job_id: JobId, state_dir: &Path) -> Result<Interrupted, NotTaken> 
 /// How an action on a job ends that is not this Duet's (any more). One that
 /// another Duet has done leaves the list, as if it had been done here; one that
 /// is being worked on stays: it may be there again later.
-fn not_taken(why: &NotTaken) -> Result<Option<(NoticeLevel, String)>, String> {
+fn not_taken(why: &NotTaken) -> Result<Option<Notice>, String> {
     match why {
-        NotTaken::Closed => Ok(Some((
-            NoticeLevel::Warning,
-            "Another Duet has already resumed or discarded this operation. Nothing was changed \
-             here."
+        NotTaken::Closed => Ok(Some(Notice {
+            level: NoticeLevel::Warning,
+            text: "Another Duet has already resumed or discarded this operation. Nothing was \
+                   changed here."
                 .to_string(),
-        ))),
+            commands: Vec::new(),
+        })),
         NotTaken::InUse => Err(
             "This operation is still being worked on, perhaps by another Duet. Nothing was \
              changed. Try again later; if it is finished there, it leaves this list."
@@ -921,85 +1100,101 @@ fn overwrote(plan: &Plan) -> bool {
 /// the job did not flush its copies (`copy_durability` is `none`), one whose
 /// content never got there. If it did not, "Overwrite" would replace the files
 /// it had left alone, and a move would then remove their sources.
+///
+/// The files to compare with, and that they are needed after the check too: see
+/// [`left_behind`].
 fn how_to_finish(report: &RecoveryReport) -> &'static str {
     match (report.kind, overwrote(&report.plan)) {
         (JobKind::Copy, true) => {
-            "Your originals are untouched. To finish, after the check: press D to discard this job, plug the \
-             drive in if it isn't, then press F5 again and choose “Overwrite”."
+            "Then press D, and F5 again with “Overwrite”. Keep your originals until you have \
+             compared the copies with them, also after the check: it can empty one of two damaged \
+             files."
         }
         (JobKind::Copy, false) => {
-            "Your originals are untouched. To finish, after the check: press D to discard this job, plug the \
-             drive in if it isn't, then press F5 again. Files that were already there before \
-             would be replaced by “Overwrite”: skip those, and overwrite only what this job left \
-             unfinished."
+            "Then press D, and F5 again. “Overwrite” also replaces files that were already there \
+             before: skip those, and overwrite only what this job left unfinished. Keep your \
+             originals until you have compared the copies with them, also after the check: it can \
+             empty one of two damaged files."
         }
         (JobKind::Move, true) => {
-            "Files not yet moved are still in the source folder. To finish, after the check: press D to discard \
-             this job, plug the drive in if it isn't, then select what is still to be moved, \
-             press F6 and choose “Overwrite”."
+            "Then press D, select what is still in the source folder, and press F6 with \
+             “Overwrite”. Look at the files that were already moved, also after the check: it can \
+             empty one of two damaged files."
         }
         (JobKind::Move, false) => {
-            "Files not yet moved are still in the source folder. To finish, after the check: press D to discard \
-             this job, plug the drive in if it isn't, then select what is still to be moved and \
-             press F6. Files that were already there before would be replaced by “Overwrite”: \
-             skip those, and overwrite only what this job left unfinished."
+            "Then press D, select what is still in the source folder, and press F6. “Overwrite” \
+             also replaces files that were already there before: skip those, and overwrite only \
+             what this job left unfinished. Look at the files that were already moved, also after \
+             the check: it can empty one of two damaged files."
         }
-        _ => {
-            "After the check, press D to discard this job, look at the folder, then start the \
-             operation again."
-        }
+        _ => "Then press D, look at the folder, and start the operation again.",
     }
 }
 
 /// What the user is told when a resume of the job of `job` was refused and
 /// nothing was run. `check`: how to check the drive a path is on. Each of these
 /// can come after a cut, and what they say to do next writes to the drive.
+///
+/// No device is ever named: the drive was not recognised, or is away, and the
+/// one that has its name now can be another.
 fn not_resumed(
     job: &RecoveryReport,
     error: &ResumeError,
     check: impl Fn(&VPath) -> DriveCheck,
-) -> String {
-    let how = |at: Option<&VPath>| at.map_or(DriveCheck::UNKNOWN, &check).whole();
-    let check_of = |at| {
-        format!(
-            "If the drive was unplugged or lost power, check it for errors before that: {}.",
-            how(at)
-        )
+) -> Refusal {
+    let checked = |before: String, check: DriveCheck| {
+        let check = check.of_one_not_seen();
+        Refusal {
+            before: format!(
+                "{before} If the drive was unplugged or lost power, check it for errors before \
+                 that: {}.",
+                check.how()
+            ),
+            commands: check.commands(),
+            after: String::new(),
+        }
     };
+    let there = |at: Option<&VPath>| at.map_or(DriveCheck::UNKNOWN, &check);
     match error {
         ResumeError::NeverAgain { role, error } => {
             let at = error.path().map(path_str).unwrap_or_default();
-            format!(
-                "Can't resume: {} ({at}) was on a FAT or exFAT drive, and Duet can't recognise \
-                 such a drive again once it has been unmounted or unplugged, or the computer \
-                 restarted. Nothing was changed.\n\nCheck the drive first, \
-                 before you copy anything to it or delete anything from it: if it was unplugged or \
-                 lost power during the job, that can destroy other files there, even ones that \
-                 look fine. To check it, {}. Keep your originals until you have looked at the \
-                 copies this job made.\n\n{}",
-                folder_in(*role).to_lowercase(),
-                how(error.path()),
-                how_to_finish(job),
-            )
+            Refusal {
+                before: format!(
+                    "Can't resume: Duet can't recognise the FAT or exFAT drive of {} ({at}) \
+                     again. Nothing was changed.\n\nCheck the drive before you copy to it or \
+                     delete from it. After a power cut or unplugging, two files can share the \
+                     same space, and deleting one damages the other.\n\n1. Unmount the drive \
+                     everywhere (don't eject it).\n2. In a terminal, find its name and its kind \
+                     with the first line, then run the check for that kind:",
+                    folder_in(*role).to_lowercase(),
+                ),
+                commands: DriveCheck::FAT_OR_EXFAT.commands(),
+                after: format!("3. Mount it again.\n\n{}", how_to_finish(job)),
+            }
         }
-        ResumeError::Away { role, error } => {
-            let folder = folder_in(*role);
+        ResumeError::Away { role, error } => checked(
             format!(
-                "{folder} isn't there or isn't the same one ({error}). Is the drive connected? \
-                 Nothing was changed; you can resume later. {}",
-                check_of(error.path())
-            )
-        }
-        ResumeError::Partial(error) => format!(
-            "The job wasn't resumed: a partial file it left couldn't be removed ({error}). You \
-             can try again later. {}",
-            check_of(error.path())
+                "{} isn't there or isn't the same one ({error}). Is the drive connected? Nothing \
+                 was changed; you can resume later.",
+                folder_in(*role)
+            ),
+            // (Whatever is there now is not it.)
+            DriveCheck::UNKNOWN,
         ),
-        ResumeError::Unseen { folder, error } => format!(
-            "The job wasn't resumed: Duet couldn't look into {} for files that an unfinished \
-             rename may have left there ({error}). You can try again later. {}",
-            path_str(folder),
-            check_of(Some(folder))
+        ResumeError::Partial(error) => checked(
+            format!(
+                "The job wasn't resumed: a partial file it left couldn't be removed ({error}). \
+                 You can try again later."
+            ),
+            there(error.path()),
+        ),
+        ResumeError::Unseen { folder, error } => checked(
+            format!(
+                "The job wasn't resumed: Duet couldn't look into {} for files that an unfinished \
+                 rename may have left there ({error}). You can try again later.",
+                path_str(folder)
+            ),
+            there(Some(folder)),
         ),
     }
 }
@@ -1026,10 +1221,16 @@ mod tests {
         DriveCheck::UNKNOWN
     }
 
+    /// All of it, as it is read.
+    fn whole(refusal: &Refusal) -> String {
+        let commands = refusal.commands.join("\n");
+        format!("{}\n{commands}\n{}", refusal.before, refusal.after)
+    }
+
     /// What another Duet has done leaves the list; what it is busy with stays.
     #[test]
     fn a_job_of_another_duet_leaves_the_list_only_when_it_is_done() {
-        let (_, done) = not_taken(&NotTaken::Closed).unwrap().unwrap();
+        let done = not_taken(&NotTaken::Closed).unwrap().unwrap().text;
         let busy = not_taken(&NotTaken::InUse).unwrap_err();
         let unclear = NotTaken::Unclear("/state/jobs/7.journal".into(), "new".to_string());
         let unclear = not_taken(&unclear).unwrap_err();
@@ -1063,13 +1264,14 @@ mod tests {
                 role,
                 error: Box::new(error),
             };
-            let text = not_resumed(&report(JobKind::Copy, vec![], vec![]), &error, away);
+            let refusal = not_resumed(&report(JobKind::Copy, vec![], vec![]), &error, away);
+            let text = whole(&refusal);
             assert!(text.starts_with(folder), "{text}");
             assert!(text.contains("/mnt/stick"), "{text}");
             assert!(
                 text.contains(
                     "Nothing was changed; you can resume later. If the drive was unplugged or \
-                     lost power, check it for errors before that: unmount the drive, then run"
+                     lost power, check it for errors before that: unmount the drive everywhere"
                 ),
                 "{text}"
             );
@@ -1087,41 +1289,43 @@ mod tests {
             let error = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, "refused: why")
                 .with_path(vpath("/mnt/stick/dst"));
             let error = Box::new(error);
-            not_resumed(&job(kind), &ResumeError::NeverAgain { role, error }, away)
+            whole(&not_resumed(
+                &job(kind),
+                &ResumeError::NeverAgain { role, error },
+                away,
+            ))
         };
         let copy = told(AnchorRole::Destination, JobKind::Copy);
         assert_eq!(
             copy,
-            "Can't resume: the destination folder (/mnt/stick/dst) was on a FAT or exFAT drive, \
-             and Duet can't recognise such a drive again once it has been unmounted or \
-             unplugged, or the computer restarted. Nothing was changed.\n\nCheck the drive \
-             first, before you copy anything to it or delete anything from it: if it was \
-             unplugged or lost power during the job, that can destroy other files there, even \
-             ones that look fine. To check it, unmount the drive, then run “sudo fsck.vfat -a -w \
-             /dev/…” for FAT, “sudo fsck.exfat -y /dev/…” for exFAT, or chkdsk in Windows for \
-             NTFS (“lsblk -f” shows the kind and the device). Keep your originals until you have \
-             looked at the copies this job made.\n\nYour originals are untouched. To finish, \
-             after the check: press D to discard this job, plug the drive in if it isn't, \
-             then press F5 again and choose “Overwrite”."
+            "Can't resume: Duet can't recognise the FAT or exFAT drive of the destination folder \
+             (/mnt/stick/dst) again. Nothing was changed.\n\nCheck the drive before you copy to it \
+             or delete from it. After a power cut or unplugging, two files can share the same \
+             space, and deleting one damages the other.\n\n1. Unmount the drive everywhere (don't \
+             eject it).\n2. In a terminal, find its name and its kind with the first line, then \
+             run the check for that kind:\nlsblk -f\nsudo fsck.vfat -a -w /dev/…\nsudo fsck.exfat \
+             -y /dev/…\n3. Mount it again.\n\nThen press D, and F5 again with “Overwrite”. Keep \
+             your originals until you have compared the copies with them, also after the check: it \
+             can empty one of two damaged files."
         );
         let moved = told(AnchorRole::Source, JobKind::Move);
-        assert!(moved.contains(": the folder the files come from (/mnt/stick/dst) was on"));
-        assert!(!moved.contains("originals are untouched"), "{moved}");
+        assert!(moved.contains("drive of the folder the files come from (/mnt/stick/dst) again"));
+        assert!(!moved.contains("originals"), "{moved}");
         assert!(
-            moved.ends_with(
-                "then select what is still to be moved, press F6 and choose “Overwrite”."
-            )
+            moved.contains("still in the source folder, and press F6 with “Overwrite”."),
+            "{moved}"
         );
         let delete = told(AnchorRole::Source, JobKind::Delete { permanent: true });
         assert!(!delete.contains("F5") && !delete.contains("F6"), "{delete}");
         for text in [copy, moved, delete] {
             // Before anything it says to do.
-            let check = text.find("Check the drive first").unwrap();
+            let check = text.find("Check the drive before").unwrap();
             assert!(check < text.find("ress D").unwrap(), "{text}");
             assert!(
-                text.contains("press D") || text.contains("Press D"),
+                text.contains("3. Mount it again.\n\nThen press D"),
                 "{text}"
             );
+            assert!(!text.contains("NTFS"), "{text}");
             assert!(!text.contains("later") && !text.contains("connected?"));
         }
     }
@@ -1132,7 +1336,7 @@ mod tests {
     fn a_job_that_did_not_overwrite_is_not_finished_by_overwriting() {
         use duet_ops::ConflictPolicy;
         for (kind, key) in [
-            (JobKind::Copy, "press F5 again."),
+            (JobKind::Copy, "press D, and F5 again."),
             (JobKind::Move, "press F6."),
         ] {
             let mut job = report(kind, vec![], vec![]);
@@ -1145,10 +1349,10 @@ mod tests {
                 job.plan.options.default_conflict = policy;
                 let text = how_to_finish(&job);
                 assert!(text.contains(key), "{text}");
-                assert!(text.contains("“Overwrite”: skip those"), "{text}");
+                assert!(text.contains("already there before: skip those"), "{text}");
             }
             job.plan.options.default_conflict = ConflictPolicy::Overwrite;
-            assert!(how_to_finish(&job).ends_with("choose “Overwrite”."));
+            assert!(how_to_finish(&job).contains("with “Overwrite”."));
             let mut one = copy_file("x");
             if let Step::CopyFile { conflict, .. } = &mut one {
                 *conflict = Some(ConflictPolicy::Skip);
@@ -1166,55 +1370,139 @@ mod tests {
             ..Discarded::default()
         };
         let one = left_behind(&discarded, away).unwrap();
+        assert_eq!(one.level, NoticeLevel::Error);
         assert_eq!(
-            one,
-            (
-                NoticeLevel::Error,
-                "Job discarded. An unfinished file may be left: /mnt/stick/.duet-partial-1-a. \
-                 Duet didn't remove it because its folder is missing or can't be recognised. \
-                 Don't delete such a file or copy anything to its drive until you have checked \
-                 the drive for errors: if it was unplugged or lost power, that can destroy other \
-                 files. To check it, unmount the drive and run fsck, or chkdsk in Windows. Keep \
-                 your originals until then."
-                    .to_string()
-            )
+            one.text,
+            "Job discarded. An unfinished file may be left: /mnt/stick/.duet-partial-1-a. Don't \
+             delete it yet, or other files may be damaged. First check the drive for errors, also \
+             before you copy to it: unmount the drive everywhere (don't eject it), find its name \
+             and its kind with “lsblk -f”, run the check below for that kind (for NTFS “chkdsk X: \
+             /f” in Windows, for others their own fsck), and mount it again. Keep your originals \
+             until you have compared the copies with them, also after the check: it can empty one \
+             of two damaged files."
         );
+        assert_eq!(one.commands, DriveCheck::UNKNOWN.commands());
         discarded.unseen = vec![vpath("/mnt/stick"), vpath("/mnt/other")];
         discarded
             .partials
             .push(vpath("/mnt/other/.duet-partial-1-b"));
-        let (level, text) = left_behind(&discarded, away).unwrap();
+        let Notice { level, text, .. } = left_behind(&discarded, away).unwrap();
         assert_eq!(level, NoticeLevel::Error);
         assert!(
             text.contains("-1-a and 1 more in /mnt/other, /mnt/stick."),
             "{text}"
         );
         assert_eq!(text.matches("discarded").count(), 1, "{text}");
-        assert_eq!(text.matches("Don't delete such").count(), 1, "{text}");
+        assert_eq!(text.matches("First check").count(), 1, "{text}");
         assert!(
             text.contains("Duet couldn't look into /mnt/stick, /mnt/other."),
             "{text}"
         );
         discarded.partials.clear();
-        let (level, text) = left_behind(&discarded, away).unwrap();
+        let Notice { level, text, .. } = left_behind(&discarded, away).unwrap();
         assert_eq!(level, NoticeLevel::Error);
         assert!(text.starts_with("Job discarded. Duet couldn't"), "{text}");
-        assert!(text.contains("Don't delete such"), "{text}");
+        assert!(text.contains("Don't delete them yet"), "{text}");
         discarded.unseen.clear();
         discarded.left = vec![vpath("/a/x"), vpath("/a/y")];
-        let (level, text) = left_behind(&discarded, away).unwrap();
+        let Notice { level, text, .. } = left_behind(&discarded, away).unwrap();
         assert_eq!(level, NoticeLevel::WarningThatStays);
         assert!(
-            text.ends_with("chkdsk in Windows. Then look at the files, and rename or delete them."),
+            text.ends_with("mount it again. Then look at the files, and rename or delete them."),
             "{text}"
         );
         discarded.left.pop();
-        let (_, text) = left_behind(&discarded, away).unwrap();
+        let text = left_behind(&discarded, away).unwrap().text;
         assert!(
-            text.ends_with("chkdsk in Windows. Then look at the file, and rename or delete it."),
+            text.ends_with("mount it again. Then look at the file, and rename or delete it."),
             "{text}"
         );
         assert!(left_behind(&Discarded::default(), away).is_none());
+    }
+
+    /// `mounted` here: what the path is on now, which need not be the drive of the
+    /// job. Its device in a command is that of a stranger's drive.
+    #[test]
+    fn no_refusal_names_a_device() {
+        let table = std::cell::Cell::new(0);
+        let mounted = |_: &VPath| {
+            table.set(table.get() + 1);
+            DriveCheck::for_tests("/dev/sdz9")
+        };
+        let named = mounted(&vpath("/x")).commands();
+        assert!(named[1].ends_with(" /dev/sdz9"), "{named:?}");
+        let error = || {
+            let error = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, "why");
+            Box::new(error.with_path(vpath("/mnt/stick/a")))
+        };
+        let role = AnchorRole::Destination;
+        for refused in [
+            ResumeError::NeverAgain {
+                role,
+                error: error(),
+            },
+            ResumeError::Away {
+                role,
+                error: error(),
+            },
+            ResumeError::Partial(error()),
+            ResumeError::Unseen {
+                folder: vpath("/mnt/stick"),
+                error: error(),
+            },
+        ] {
+            let refusal = not_resumed(&report(JobKind::Copy, vec![], vec![]), &refused, mounted);
+            let text = whole(&refusal);
+            assert!(!text.contains("sdz9"), "{text}");
+            assert_eq!(refusal.commands[0], "lsblk -f");
+            assert!(refusal.commands[1].ends_with(" /dev/…"), "{text}");
+            assert!(text.contains("ount it again"), "{text}");
+        }
+        assert_eq!(table.get(), 3, "one of each of the last two, and the first");
+        let discarded = Discarded {
+            partials: vec![vpath("/mnt/stick/.duet-partial-1-a")],
+            ..Discarded::default()
+        };
+        let notice = left_behind(&discarded, mounted).unwrap();
+        assert!(!notice.commands.concat().contains("sdz9"), "{notice:?}");
+    }
+
+    /// What was left there is there: its drive is the one of the path.
+    #[test]
+    fn files_seen_on_different_drives_are_not_checked_on_the_first_ones() {
+        let check = |at: &VPath| match path_str(at).starts_with("/a/") {
+            true => DriveCheck::for_tests("/dev/sdy1"),
+            false => DriveCheck::for_tests("/dev/sdz1"),
+        };
+        let mut discarded = Discarded {
+            left: vec![vpath("/a/x"), vpath("/a/y")],
+            ..Discarded::default()
+        };
+        let notice = left_behind(&discarded, check).unwrap();
+        assert!(notice.commands[1].ends_with("/dev/sdy1"), "{notice:?}");
+        discarded.left.push(vpath("/b/x"));
+        let notice = left_behind(&discarded, check).unwrap();
+        assert_eq!(notice.commands, DriveCheck::UNKNOWN.commands());
+    }
+
+    /// The check can empty the finished file and leave the unfinished one.
+    #[test]
+    fn the_originals_are_kept_beyond_the_check() {
+        let needed = "until you have compared the copies with them, also after the check";
+        let discarded = Discarded {
+            unseen: vec![vpath("/mnt/stick")],
+            ..Discarded::default()
+        };
+        let text = left_behind(&discarded, away).unwrap().text;
+        assert!(text.contains(needed), "{text}");
+        let mut job = report(JobKind::Copy, vec![], vec![]);
+        for policy in [
+            duet_ops::ConflictPolicy::Skip,
+            duet_ops::ConflictPolicy::Overwrite,
+        ] {
+            job.plan.options.default_conflict = policy;
+            assert!(how_to_finish(&job).contains(needed));
+        }
     }
 
     fn create_dir(path: &str) -> Step {

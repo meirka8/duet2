@@ -538,30 +538,37 @@ pub(crate) async fn why_kept(
         };
         let failed = has_failed(&now);
         if failed.as_ref().is_some_and(|mount| mount.dev.is_none()) {
+            // (After a restart it can have another name.)
+            let check = DriveCheck::of(at).of_one_not_seen();
             return Some(format!(
                 "a write failed, and it could not be told on which drive, so it can have been the \
                  one {at} is on. Before you copy or delete anything there, restart the computer and \
-                 check the drive for errors: {}. Then move again",
-                DriveCheck::of(at).whole()
+                 check the drive for errors: {}. Then move again{}",
+                check.how(),
+                check.below()
             ));
         }
         if failed.is_some() {
+            let check = DriveCheck::of(at);
             return Some(format!(
                 "a write to the drive {at} is on failed, and Duet can't tell whether more is \
                  missing there. Before you copy or delete anything there, check it for errors: {}. \
-                 Then mount it again (unplug a USB drive first) and move again",
-                DriveCheck::of(at).whole()
+                 Unplug a USB drive before you mount it again. Then move again{}",
+                check.how(),
+                check.below()
             ));
         }
         if let Some(began_on) = began_on
             && !began_on.iter().any(|then| then.is_surely(&now))
         {
+            let check = DriveCheck::of(at);
             return Some(format!(
                 "the drive {at} is on was mounted again since the operation began, or that cannot \
                  be told. It keeps no journal, so a copy finished before can be damaged without a \
                  sign of it. Before you copy or delete anything there, check it for errors: {}. \
-                 Then move again",
-                DriveCheck::of(at).whole()
+                 Then move again{}",
+                check.how(),
+                check.below()
             ));
         }
     }

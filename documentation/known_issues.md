@@ -194,23 +194,30 @@ second move alone was enough in some runs. None was lost when the drive was
 checked first.
 
 **What to do,** before anything is copied to such a drive or deleted from it: keep
-the originals, unmount the drive, and check it (`lsblk -f` shows its kind and its
-device).
+the originals, unmount the drive everywhere it is mounted (don't eject it: the
+check needs its device), check it, and mount it again. `lsblk -f` shows its kind and
+its device; look each time, as the name changes when a drive is plugged in again.
 
 | Drive | Check |
 |---|---|
 | FAT, FAT32 | `sudo fsck.vfat -a -w /dev/…` |
 | exFAT | `sudo fsck.exfat -y /dev/…` |
+| `ext2`, `ext4` made without a journal | `sudo e2fsck -f /dev/…` |
 | NTFS | in Windows: `chkdsk X: /f` |
 
-Then compare the files the job had copied or replaced with their originals. After
-the check unfinished files can be deleted.
+**The check itself can empty a finished file:** of two names for the same data
+`fsck.vfat` cuts off the second it comes to, and that can be the finished copy. So
+keep the originals after the check too, and compare the files the job had copied or
+replaced with them. Unfinished files can be deleted once the finished ones match
+their originals.
 
 Duet's texts say so since 2026-12-26; before, the notice after a discard advised
 deleting the unfinished files. **But Duet does not hold up a new job** on such a
 drive, and on NTFS and `ext2` a resume still copies to the drive and removes the
 unfinished files by itself, without a check (it keeps the sources of a move). A
-network drive has to be checked on the computer it is connected to.
+network drive has to be checked on the computer it is connected to. The command in
+a text names the device only if there is no doubt which one it is, and never when a
+resume is refused, or for unfinished files whose folder a discard could not find.
 
 **To close this out:** remember the cut, also after a discard, and ask before the
 next job writes to that drive; touch nothing there in a resume or discard before
@@ -1303,12 +1310,15 @@ its last step; the sources stayed. Now:
   plainly as well. Two files without one are never taken for the same.
 - **If a driver's numbers stop telling files apart** after Duet looked at the
   scratch files, or a file has no number any more, the first file moved there
-  keeps both names, and the step fails saying so. Delete the old name by hand.
+  keeps both names, and the step fails saying so. Delete the old name by hand; if
+  the drive was unplugged or lost power, check it first (see "a drive that was cut
+  off has to be checked").
   The files after it are renamed plainly.
 - **Killed right after the link**, a file being moved has both names, whole
   under each. Two hard links that were there before the job look exactly the
   same, so neither a resumed job nor "discard" removes one: the resumed job
-  skips the item and reports it. Delete the old name by hand. The same goes
+  skips the item and reports it. Check the drive (see "a drive that was cut off has
+  to be checked"), then delete the old name by hand. The same goes
   for a file that was being given another name ("Rename automatically"); there
   the report says that the two are one file. Killed any later, a resume finds
   the item done.

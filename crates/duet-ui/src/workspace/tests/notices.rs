@@ -42,7 +42,8 @@ fn a_click_on_a_notice_leaves_the_dialog_under_it_open(cx: &mut TestAppContext) 
         push_notice(vcx);
         let focused = vcx.update(|window, cx| window.focused(cx));
         assert!(focused.is_some());
-        let at = vcx.debug_bounds("the-notice").expect("drawn").center();
+        // (Where it ends up: it slides in, and the test draws one frame.)
+        let at = vcx.debug_bounds("notice").expect("drawn").center();
         vcx.simulate_click(at, gpui::Modifiers::default());
         assert!(workspace.read_with(vcx, |ws, _| ws.mkdir_dialog.is_some()));
         assert_eq!(vcx.update(|window, cx| window.focused(cx)), focused);
@@ -107,5 +108,45 @@ fn an_operation_that_worked_shows_no_notice(cx: &mut TestAppContext) {
         }
         draw(vcx);
         assert_eq!(vcx.update(|window, cx| window.notifications(cx).len()), 0);
+    });
+}
+
+/// Long ones too: their first line is inside the smallest window, and one that
+/// has commands stays when it is clicked, but gives them to the clipboard.
+#[gpui::test]
+fn a_long_notice_stays_inside_a_small_window(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let size = gpui::size(px(640.), px(420.));
+        vcx.simulate_resize(size);
+        let commands = vec!["lsblk -f".to_string(), "sudo check /dev/…".to_string()];
+        for count in 1..=4 {
+            workspace.update(vcx, |ws, cx| {
+                let text = format!("{count}. {}", "Check the drive first. ".repeat(60));
+                ws.push_notice_with_commands(NoticeLevel::Error, text, commands.clone(), cx);
+            });
+            draw(vcx);
+            draw(vcx);
+            let drawn = vcx.debug_bounds("notice").unwrap();
+            assert!(drawn.size.height > px(60.), "{count}: {drawn:?}");
+            assert!(drawn.bottom() <= size.height, "{count}: {drawn:?}");
+            let tops = drawn.size.height * (count.min(3) as f32);
+            assert!(tops < size.height, "{count}: {drawn:?}");
+            assert!(drawn.top() >= px(0.), "{count}: {drawn:?}");
+        }
+        let last = vcx.debug_bounds("notice").unwrap();
+        vcx.simulate_click(last.center(), gpui::Modifiers::default());
+        assert_eq!(vcx.update(|window, cx| window.notifications(cx).len()), 4);
+        vcx.update(|window, cx| window.clear_notifications(cx));
+        let short = "Check the drive.".to_string();
+        workspace.update(vcx, |ws, cx| {
+            ws.push_notice_with_commands(NoticeLevel::Error, short, commands.clone(), cx);
+        });
+        draw(vcx);
+        draw(vcx);
+        let at = vcx.debug_bounds("notice-commands").unwrap().center();
+        vcx.simulate_click(at, gpui::Modifiers::default());
+        let copied = vcx.update(|_, cx| cx.read_from_clipboard()).unwrap();
+        assert_eq!(copied.text().unwrap(), commands.join("\n"));
+        assert_eq!(vcx.update(|window, cx| window.notifications(cx).len()), 1);
     });
 }

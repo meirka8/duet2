@@ -1681,6 +1681,8 @@ fn copied_text_notice(count: usize, names_only: bool) -> String {
 pub(crate) struct PendingNotice {
     level: NoticeLevel,
     message: String,
+    /// To type in a terminal: such a notice stays until its x is clicked.
+    commands: Vec<String>,
 }
 
 /// A drive action in flight (`Workspace::drive_pending`).
@@ -1956,6 +1958,7 @@ impl Workspace {
         let mut pending_notice: Vec<PendingNotice> = pending_notice
             .into_iter()
             .map(|message| PendingNotice {
+                commands: Vec::new(),
                 level: NoticeLevel::Warning,
                 message,
             })
@@ -1984,6 +1987,7 @@ impl Workspace {
         // corrupt journal as to a corrupt session file.
         if let Some(message) = recovery_scan_notice {
             pending_notice.push(PendingNotice {
+                commands: Vec::new(),
                 level: NoticeLevel::Error,
                 message,
             });
@@ -3183,6 +3187,7 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| {
                 if choices.is_empty() {
                     this.pending_notice.push(PendingNotice {
+                        commands: Vec::new(),
                         level: NoticeLevel::Warning,
                         message: if mimes.len() > 1 {
                             format!(
@@ -3269,6 +3274,7 @@ impl Workspace {
             if let Err(message) = result {
                 let _ = this.update(cx, |this, cx| {
                     this.pending_notice.push(PendingNotice {
+                        commands: Vec::new(),
                         level: NoticeLevel::Error,
                         message,
                     });
@@ -3953,10 +3959,26 @@ impl Workspace {
         message: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
+        self.push_notice_with_commands(level, message, Vec::new(), cx);
+    }
+
+    /// The same with `commands` below it that can be copied
+    /// ([`toast::with_commands`]).
+    pub(crate) fn push_notice_with_commands(
+        &mut self,
+        level: NoticeLevel,
+        message: impl Into<String>,
+        commands: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         let message = message.into();
         #[cfg(test)]
         self.told.push(message.clone());
-        self.pending_notice.push(PendingNotice { level, message });
+        self.pending_notice.push(PendingNotice {
+            level,
+            message,
+            commands,
+        });
         cx.notify();
     }
 
@@ -6625,6 +6647,11 @@ impl Render for Workspace {
         // more than one of these before the next render ever runs.
         for notice in self.pending_notice.drain(..) {
             let toast = match notice.level {
+                level if !notice.commands.is_empty() => {
+                    let is_error = level == NoticeLevel::Error;
+                    let copy = |text, cx: &mut App| crate::clipboard::write_text(cx, text);
+                    toast::with_commands(is_error, notice.message, &notice.commands, copy)
+                }
                 NoticeLevel::Success => toast::success(notice.message),
                 NoticeLevel::Warning => toast::warning(notice.message),
                 NoticeLevel::WarningThatStays => toast::warning_that_stays(notice.message),
@@ -17840,6 +17867,46 @@ mod tests {
         });
     }
 
+    /// A reason that asks to check the drive first: Enter, pressed without
+    /// reading, writes nothing to it. R does.
+    #[gpui::test]
+    fn enter_re_runs_nothing_when_the_drive_is_to_be_checked_first(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            let at = crate::file_table::local_vpath(&dir.path().join("a")).unwrap();
+            for (reason, by_enter) in [("Check it for errors first: x", false), ("x", true)] {
+                let plan = duet_ops::Plan::new(
+                    vec![duet_ops::Step::Skip {
+                        path: at.clone(),
+                        reason: reason.to_string(),
+                    }],
+                    duet_ops::PlanOptions::default(),
+                );
+                let (queue, state_dir, tokio_handle) = queue_state_dir_and_handle(&workspace, vcx);
+                let _in_runtime = tokio_handle.enter();
+                let fs = Arc::new(duet_vfs::LocalFs);
+                let job_id = queue.enqueue(JobKind::Copy, plan, 0, fs, state_dir, 1, None);
+                wait_for_terminal(vcx, &queue, job_id);
+                let job = queue.job(job_id).unwrap();
+                focus_left_panel(&workspace, vcx);
+                workspace.update_in(vcx, |ws, window, cx| {
+                    ws.open_job_report_dialog(job, window, cx);
+                });
+                draw(vcx);
+                vcx.simulate_keystrokes("enter");
+                if !by_enter {
+                    vcx.run_until_parked();
+                    assert_eq!(queue.snapshot().len(), 1);
+                    assert!(workspace.read_with(vcx, |ws, _| ws.job_report_dialog.is_some()));
+                    vcx.simulate_keystrokes("r");
+                }
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| ws.job_report_dialog.is_none())
+                });
+            }
+        });
+    }
+
     /// The other half of the AC's "actionable": re-running from the report
     /// genuinely re-attempts the failed work, and -- with the permission
     /// that caused the failure restored first -- genuinely succeeds this
@@ -18260,6 +18327,27 @@ mod tests {
                 assert_eq!(original.incomplete_steps, [0]);
                 assert!(original.last_outcome.is_none());
                 assert!(!away.exists());
+
+                // Why, in the dialog itself: all of it inside the smallest
+                // window, with a key for the commands.
+                let size = gpui::size(px(640.), px(420.));
+                vcx.simulate_resize(size);
+                draw(vcx);
+                workspace.read_with(vcx, |ws, _| assert!(ws.told.is_empty(), "{:?}", ws.told));
+                let shown = vcx.debug_bounds("recovery-refusal").unwrap();
+                let hint = vcx.debug_bounds("recovery-hint").unwrap();
+                assert!(shown.size.height > px(60.), "{shown:?}");
+                assert!(shown.bottom() < hint.top(), "{shown:?} {hint:?}");
+                assert!(hint.bottom() <= size.height, "{hint:?}");
+                vcx.simulate_keystrokes("c");
+                let copied = vcx.update(|_, cx| cx.read_from_clipboard()).unwrap();
+                let copied = copied.text().unwrap();
+                assert!(copied.starts_with("lsblk -f\nsudo fsck.vfat -a -w /dev/…\n"));
+                state.read_with(vcx, |state, _| assert_eq!(state.scrolled(), px(0.)));
+                vcx.simulate_keystrokes("pagedown");
+                state.read_with(vcx, |state, _| assert!(state.scrolled() < px(0.)));
+                vcx.simulate_keystrokes("pageup pageup");
+                state.read_with(vcx, |state, _| assert_eq!(state.scrolled(), px(0.)));
 
                 std::fs::create_dir(&away).unwrap();
                 vcx.dispatch_action(RecoveryDialogResume);

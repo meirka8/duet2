@@ -158,6 +158,28 @@ pub(super) fn journal_is_certain(f_type: i64, dev: u64) -> bool {
     }
 }
 
+/// Whether the mounted `ext2`, `ext3` or `ext4` on the block device of these
+/// numbers has a journal. Looks only at what the kernel lists.
+pub fn ext_has_a_journal(major: u32, minor: u32) -> bool {
+    super::guard::assert_not_ui_thread();
+    block_device(rustix::fs::makedev(major, minor))
+        .is_some_and(|name| has_a_journal(Path::new("/proc/fs"), &name))
+}
+
+/// Whether the device file `name` is now that of the block device of these
+/// numbers, and the kernel still has that device. A filesystem can stay mounted
+/// after its drive was pulled out, and the drive's name go to another one.
+pub fn device_has_name(name: &Path, major: u32, minor: u32) -> bool {
+    super::guard::assert_not_ui_thread();
+    let is_there = Path::new(&format!("/sys/dev/block/{major}:{minor}")).exists();
+    // (`/dev` is in memory: no drive is asked.)
+    is_there
+        && rustix::fs::stat(name).is_ok_and(|st| {
+            rustix::fs::FileType::from_raw_mode(st.st_mode).is_block_device()
+                && st.st_rdev == rustix::fs::makedev(major, minor)
+        })
+}
+
 /// The kernel's name for the block device `dev`, as `/proc/fs` has it.
 fn block_device(dev: u64) -> Option<String> {
     let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
@@ -344,6 +366,30 @@ mod tests {
 
     fn vp(p: &std::path::Path) -> VPath {
         VPath::local(UnixPathBuf::new(p.to_str().unwrap()).unwrap())
+    }
+
+    /// With a block device of this computer, if there is one. Nothing is opened.
+    #[test]
+    fn only_the_device_with_these_numbers_has_the_name() {
+        let listed = std::fs::read_dir("/sys/dev/block");
+        let mut names = listed.into_iter().flatten().flatten().filter_map(|entry| {
+            let numbers = entry.file_name().into_string().ok()?;
+            let (major, minor) = numbers.split_once(':')?;
+            let (major, minor) = (major.parse().ok()?, minor.parse().ok()?);
+            let name = block_device(rustix::fs::makedev(major, minor))?;
+            let name = Path::new("/dev").join(name);
+            name.exists().then_some((name, major, minor))
+        });
+        if let Some((name, major, minor)) = names.next() {
+            assert!(device_has_name(&name, major, minor), "{name:?}");
+            // Gone, and another in its place.
+            assert!(!device_has_name(&name, 4000, minor), "{name:?}");
+            if let Some((_, major, minor)) = names.next() {
+                assert!(!device_has_name(&name, major, minor), "{name:?}");
+            }
+        }
+        assert!(!device_has_name(Path::new("/dev/null"), 1, 3));
+        assert!(!ext_has_a_journal(4000, 1));
     }
 
     /// Every kind of entry is confirmed on a healthy filesystem, and

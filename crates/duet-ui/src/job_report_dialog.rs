@@ -36,8 +36,9 @@
 //!   `"JobReport"` key context -- so it never competes with the operation
 //!   manager's own bare `R` (resume), which lives in the
 //!   `"OperationManager"` context and is not in this dialog's dispatch
-//!   path. **Enter** is bound to the same action, matching every other
-//!   dialog in this crate where Enter means "do the thing."
+//!   path. **Enter** does the same, matching every other
+//!   dialog in this crate where Enter means "do the thing" -- unless a
+//!   reason says to check the drive first: then only `R` does.
 //! - **Escape** closes, like every sibling overlay.
 //!
 //! Both chords were confirmed unclaimed against every other
@@ -119,7 +120,10 @@ use crate::workspace::Workspace;
 // chords are this codebase's own disclosed defaults rather than verified
 // TC bindings, and why bare `R` here can never collide with the operation
 // manager's own bare `R` (resume).
-actions!(duet_job_report_dialog, [RerunFailedItems, CloseJobReport]);
+actions!(
+    duet_job_report_dialog,
+    [RerunFailedItems, RerunOnEnter, CloseJobReport]
+);
 
 /// Registers this dialog's own keybindings, scoped to `"JobReport"` (set
 /// on [`JobReportDialogState::render`]'s own root `div`). Called once from
@@ -128,7 +132,7 @@ actions!(duet_job_report_dialog, [RerunFailedItems, CloseJobReport]);
 pub(crate) fn bind_job_report_dialog_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("r", RerunFailedItems, Some("JobReport")),
-        KeyBinding::new("enter", RerunFailedItems, Some("JobReport")),
+        KeyBinding::new("enter", RerunOnEnter, Some("JobReport")),
         KeyBinding::new("escape", CloseJobReport, Some("JobReport")),
     ]);
 }
@@ -148,6 +152,8 @@ pub(crate) struct JobReportDialogState {
     /// queue's `Job`, never copied.
     plan: Arc<Plan>,
     report: JobReport,
+    /// [`asks_for_a_check`] of it.
+    to_check: bool,
     focus_handle: FocusHandle,
     /// Whether the job is being prepared.
     planning: Planning,
@@ -197,6 +203,7 @@ impl JobReportDialogState {
         Self {
             kind,
             plan,
+            to_check: asks_for_a_check(&report),
             report,
             focus_handle,
             planning: Planning::default(),
@@ -324,6 +331,16 @@ fn report_title(kind: JobKind, report: &JobReport) -> String {
     format!("{} \u{2014} {counts}", describe_kind(kind))
 }
 
+/// Whether a reason in `report` asks for a check of the drive before anything
+/// is written there or deleted.
+fn asks_for_a_check(report: &JobReport) -> bool {
+    let errors = report.errors.iter().map(|failure| &failure.message);
+    let skipped = report.skipped.iter().map(|entry| &entry.reason);
+    errors
+        .chain(skipped)
+        .any(|text| duet_ops::DriveCheck::is_asked_for_in(text))
+}
+
 fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
@@ -362,6 +379,11 @@ impl Render for JobReportDialogState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
         let title = report_title(self.kind, &self.report);
+        let hint = if self.to_check {
+            "When the drive is checked: R to re-run the failed and skipped items. Esc to close"
+        } else {
+            "Enter/R to re-run the failed and skipped items, Esc to close"
+        };
 
         let error_rows: Vec<_> = self
             .report
@@ -425,7 +447,7 @@ impl Render for JobReportDialogState {
                 div()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
-                    .child("Enter/R to re-run the failed and skipped items, Esc to close"),
+                    .child(hint),
                 &self.planning,
                 "Preparing the new job\u{2026} (Esc cancels)",
                 tokens,
@@ -434,6 +456,11 @@ impl Render for JobReportDialogState {
             // Esc, as `planning_cover` has it.
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &RerunFailedItems, window, cx| this.rerun(window, cx)))
+            .on_action(cx.listener(|this, _: &RerunOnEnter, window, cx| {
+                if !this.to_check {
+                    this.rerun(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &CloseJobReport, window, cx| this.cancel(window, cx)))
     }
 }
@@ -575,6 +602,22 @@ mod tests {
             skipped: vec![skip("/c", "already there")],
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn a_reason_that_asks_for_a_check_is_seen_in_either_list() {
+        let says = "check it for errors first: unmount it";
+        assert!(asks_for_a_check(&JobReport {
+            errors: vec![failure(None, ErrorKind::Space, says)],
+            ..Default::default()
+        }));
+        let mut report = JobReport {
+            skipped: vec![skip("/c", "already there")],
+            ..Default::default()
+        };
+        assert!(!asks_for_a_check(&report));
+        report.skipped.push(skip("/d", says));
+        assert!(asks_for_a_check(&report));
     }
 
     // -- row text ----------------------------------------------------------------
