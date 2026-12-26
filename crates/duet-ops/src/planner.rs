@@ -193,6 +193,14 @@ pub enum PlannerError {
         folder: Box<VPath>,
         dest: Box<VPath>,
     },
+    /// Something is mounted in `folder`, at `mount` seen from there, or at the
+    /// folder itself if that is empty: what is on it would go with the folder.
+    /// `moved`: into another place, across drives, and not deleted.
+    MountedInside {
+        folder: Box<VPath>,
+        mount: String,
+        moved: bool,
+    },
     /// The destination, or the folder it was to be made in, was there when the
     /// user chose it and is not now ([`crate::Target::starting_from`]).
     /// `replaced`: there is another one at its path, as when its drive was taken
@@ -214,6 +222,24 @@ pub enum PlannerError {
 }
 
 pub(crate) use foreign::{PASSWORD_PROTECTED, refuse_move_out};
+
+/// Refuses to remove `folders` with all in them if anything is mounted there,
+/// see [`PlannerError::MountedInside`]: nobody means to empty a drive by
+/// deleting a folder around it.
+pub(crate) async fn refuse_mounted(
+    fs: &dyn FileSystem,
+    folders: &[VPath],
+    moved: bool,
+) -> Result<(), PlannerError> {
+    match fs.mount_inside(folders).await {
+        Some((index, mount)) => Err(PlannerError::MountedInside {
+            folder: Box::new(folders[index].clone()),
+            mount,
+            moved,
+        }),
+        None => Ok(()),
+    }
+}
 
 /// Refuses to plan `source` onto `dest` when both name the same inode --
 /// see [`PlannerError::SameFile`]. Only a top-level source is checked:

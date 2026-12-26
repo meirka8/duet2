@@ -420,6 +420,17 @@ impl FileSystem for Vfs {
         }
     }
 
+    async fn mount_inside(&self, folders: &[VPath]) -> Option<(usize, String)> {
+        for (index, folder) in folders.iter().enumerate() {
+            if let Ok((p, lease)) = self.lease(folder).await
+                && let Some((_, at)) = self.on(&lease).mount_inside(&[p]).await
+            {
+                return Some((index, at));
+            }
+        }
+        None
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;

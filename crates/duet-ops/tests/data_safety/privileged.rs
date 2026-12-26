@@ -1628,6 +1628,49 @@ fn loop_device_enospc_at_writeback_surfaces_at_the_window_flush_and_publishes_no
     );
 }
 
+// ------------------------------------------- a drive inside a folder
+
+/// A real drive, and a folder of the same drive mounted in another.
+#[test]
+#[ignore = "needs root (loop device): run by CI's data-safety (privileged) job"]
+fn loop_a_drive_mounted_inside_a_folder_is_not_emptied_with_it() {
+    let scratch = scratch();
+    let folder = scratch.path().canonicalize().unwrap().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    write_file(&folder.join("f"), b"mine");
+    let drive = LoopFs::new_in(&folder, 16);
+    let precious = drive.mnt.join("deep/precious");
+    write_file(&precious, b"precious");
+    let mnt = drive.mnt.canonicalize().unwrap();
+    let below = mnt.strip_prefix(&folder).unwrap().to_str().unwrap();
+    crate::mounted_inside::every_way_is_refused(&folder, below);
+    assert_eq!(std::fs::read(&precious).unwrap(), b"precious");
+
+    let (theirs, with) = (drive.mnt.join("theirs"), drive.mnt.join("with"));
+    write_file(&theirs.join("precious"), b"precious");
+    write_file(&with.join("f"), b"mine");
+    let _bind = BindMount::new(&theirs, &with.join("bound"));
+    crate::mounted_inside::every_way_is_refused(&with, "bound");
+    assert_eq!(std::fs::read(theirs.join("precious")).unwrap(), b"precious");
+}
+
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_flakey_btrfs_subvolumes_are_deleted_as_before() {
+    let Some(fs) = FlakeyFs::big("btrfs") else {
+        eprintln!("skipped: no tool to make this one");
+        return;
+    };
+    crate::mounted_inside::subvolumes_are_deleted(&fs.mnt, |at| {
+        let made = Command::new("btrfs")
+            .args(["subvolume", "create"])
+            .arg(at)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    });
+}
+
 // ----------------------------------------------------------- bind mount
 
 /// A directory bind-mounted at a second path, unmounted on drop.

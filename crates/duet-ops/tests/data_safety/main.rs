@@ -69,6 +69,7 @@ mod harness;
 mod journal_lock;
 mod linked_folder;
 mod model;
+mod mounted_inside;
 mod new_name;
 mod no_rename_flags;
 mod permissions;

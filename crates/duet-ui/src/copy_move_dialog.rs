@@ -902,6 +902,26 @@ pub(crate) fn describe_planner_error(err: &PlannerError) -> String {
             "the folder {folder} can\u{2019}t be copied or moved into itself, and {dest} is that \
              folder or in it. Nothing was changed"
         ),
+        PlannerError::MountedInside {
+            folder,
+            mount,
+            moved,
+        } => {
+            let shown = |name: &str| crate::location::escape_for_display(name).into_owned();
+            let folder = shown(folder.inner().file_name().unwrap_or("/"));
+            let is = match mount.as_str() {
+                "" => format!("\u{201c}{folder}\u{201d} is a mounted drive"),
+                mount => format!(
+                    "\u{201c}{}\u{201d} is a mounted drive inside the folder \
+                     \u{201c}{folder}\u{201d}",
+                    shown(mount)
+                ),
+            };
+            match moved {
+                false => format!("{is}. Unmount it first; nothing was deleted."),
+                true => format!("{is}. Unmount it first, or copy instead; nothing was moved."),
+            }
+        }
         PlannerError::DestinationGone {
             folder,
             replaced,
@@ -950,6 +970,28 @@ mod tests {
         m.size = size;
         m.modified = Some(Timestamp::new(0, 0));
         m
+    }
+
+    #[test]
+    fn a_mounted_drive_that_keeps_a_folder_from_going_is_named() {
+        let said = |path: &str, mount: &str, moved| {
+            describe_planner_error(&PlannerError::MountedInside {
+                folder: Box::new(VPath::local(duet_types::UnixPathBuf::new(path).unwrap())),
+                mount: mount.to_string(),
+                moved,
+            })
+        };
+        assert_eq!(
+            said("/u/photos", "sub/stick", false),
+            "\u{201c}sub/stick\u{201d} is a mounted drive inside the folder \u{201c}photos\u{201d}. \
+             Unmount it first; nothing was deleted."
+        );
+        assert_eq!(
+            said("/u/stick", "", true),
+            "\u{201c}stick\u{201d} is a mounted drive. Unmount it first, or copy instead; nothing \
+             was moved."
+        );
+        assert!(!said("/u/a\u{202e}b", "x\ny", false).contains(['\u{202e}', '\n']));
     }
 
     /// Another folder than the one the panel shows was typed: the panel has

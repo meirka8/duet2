@@ -155,7 +155,7 @@ use gpui::{
     WeakEntity, Window, actions, div, px,
 };
 
-use crate::copy_move_dialog::JOB_CONCURRENCY;
+use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
 use crate::file_table::write_date;
 use crate::workspace::{NoticeLevel, Workspace};
 
@@ -545,22 +545,29 @@ impl TrashDialogState {
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio_handle.spawn(async move {
             let mut results = Vec::with_capacity(targets.len());
+            let mut refused = Vec::new();
             for (index, entry) in targets {
-                let ok =
+                let ran =
                     run_one_trash_job(action, queue.as_ref(), &state_dir, resolver.clone(), &entry)
                         .await;
-                results.push((index, ok));
+                results.push((index, matches!(ran, Ok(true))));
+                refused.extend(ran.err());
             }
-            let _ = tx.send(results);
+            let _ = tx.send((results, refused));
         });
 
         let weak = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
-                let results = rx.await.unwrap_or_default();
+                let (results, refused) = rx.await.unwrap_or_default();
                 let _ = weak.update_in(cx, |this, window, cx| {
                     this.busy = false;
                     this.apply_job_results(&results, window, cx);
+                    let _ = this.workspace.update(cx, |workspace, cx| {
+                        for why in refused {
+                            workspace.push_pending_notice(NoticeLevel::Error, why, cx);
+                        }
+                    });
                 });
             })
             .detach();
@@ -604,17 +611,15 @@ impl TrashDialogState {
 /// enqueues, and waits for exactly one entry's restore/purge job to reach
 /// `JobState::Terminal`, folding its outcome down to the one bit this
 /// dialog's list needs (did this entry's own content genuinely move/get
-/// removed). A planner failure (essentially unreachable in practice per
-/// `duet_ops::trash_restore`'s own doc comment, but handled honestly rather
-/// than assumed away) counts as failure without ever reaching the queue --
-/// there is no `JobId` to poll in that case.
+/// removed). `Err`: there is no job, so nothing else tells why (a drive is
+/// mounted in the folder, say).
 async fn run_one_trash_job(
     action: TrashAction,
     queue: &QueueManager,
     state_dir: &Path,
     resolver: Arc<dyn ConflictResolver>,
     entry: &TrashEntry,
-) -> bool {
+) -> Result<bool, String> {
     let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
     let cancel = CancelToken::new();
     let entries = std::slice::from_ref(entry);
@@ -626,9 +631,16 @@ async fn run_one_trash_job(
             plan_trash_purge(fs.as_ref(), entries, PlanOptions::default(), &cancel).await
         }
     };
-    let Ok(plan) = plan else {
-        return false;
-    };
+    let plan = plan.map_err(|err| {
+        format!(
+            "Couldn't {} the item in the trash: {}",
+            match action {
+                TrashAction::Restore => "restore",
+                TrashAction::Purge => "delete",
+            },
+            describe_planner_error(&err)
+        )
+    })?;
 
     let job_id = queue.enqueue(
         action.job_kind(),
@@ -643,7 +655,7 @@ async fn run_one_trash_job(
         if let Some(job) = queue.job(job_id)
             && let JobState::Terminal { report, .. } = job.state
         {
-            return report.errors.is_empty();
+            return Ok(report.errors.is_empty());
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }

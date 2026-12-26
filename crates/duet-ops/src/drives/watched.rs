@@ -471,6 +471,10 @@ where
         self.fs.journal_is_certain(p).await
     }
 
+    async fn mount_inside(&self, folders: &[VPath]) -> Option<(usize, String)> {
+        self.fs.mount_inside(folders).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         let on = self.drive_of(here(p)).await;
         let flushed = self.fs.sync_fs(p).await;

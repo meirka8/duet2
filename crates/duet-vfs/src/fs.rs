@@ -468,6 +468,7 @@ pub trait FileSystem: Send + Sync {
     ///   writable/removable.
     /// - `Conflict` — kind/target mismatch (`RemoveKind::File` on a
     ///   directory, `RemoveKind::EmptyDir` on a non-empty one).
+    /// - `CrossMount` — `Recursive`, and something is mounted at `p` or in it.
     /// - `Retryable` / `Fatal` — as for any I/O.
     async fn remove(&self, p: &VPath, kind: RemoveKind) -> Result<()>;
 
@@ -779,6 +780,19 @@ pub trait FileSystem: Send + Sync {
     async fn journal_is_certain(&self, p: &VPath) -> bool {
         let _ = p;
         false
+    }
+
+    /// The first of `folders` in which something is mounted, a drive or another
+    /// folder (a bind mount), or which is itself where something is mounted: its
+    /// index, and the mount's path from that folder, which is empty for the
+    /// folder itself. Deleting such a folder with all in it is refused before
+    /// anything is gone.
+    ///
+    /// `None`: none that is known of (the provided answer). It is no promise,
+    /// [`RemoveKind::Recursive`] keeps off other mounts whatever this says.
+    async fn mount_inside(&self, folders: &[VPath]) -> Option<(usize, String)> {
+        let _ = folders;
+        None
     }
 
     /// Makes everything written so far to the filesystem containing `p`

@@ -600,6 +600,19 @@ pub fn run_case(case: &str, small: &Path) {
         "a_drive_that_vanishes_under_a_call_of_a_move_loses_nothing" => {
             crate::unmount::vanishes(small)
         }
+        "a_folder_with_a_drive_in_it_is_neither_deleted_nor_emptied" => {
+            crate::mounted_inside::a_drive(small)
+        }
+        "a_folder_beside_a_mounted_drive_is_deleted_as_before" => {
+            crate::mounted_inside::beside(small)
+        }
+        "a_folder_of_an_overlay_is_deleted_as_before" => crate::mounted_inside::an_overlay(small),
+        "a_drive_mounted_after_the_plan_was_made_is_not_emptied" => {
+            crate::mounted_inside::meanwhile(small)
+        }
+        "a_drive_mounted_after_a_move_was_planned_loses_nothing" => {
+            crate::mounted_inside::before_a_move(small)
+        }
         other => panic!("unknown case {other:?}"),
     }
 }
