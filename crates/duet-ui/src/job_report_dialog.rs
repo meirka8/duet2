@@ -100,8 +100,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use duet_ops::{
-    ConflictResolver, JobId, JobKind, JobReport, NotAgain, NotTaken, Plan, QueueManager, SkipEntry,
-    StepFailure, run_again,
+    ConflictResolver, JobId, JobKind, JobReport, NotAgain, NotTaken, Plan, QueueManager,
+    ResumeError, SkipEntry, StepFailure, run_again,
 };
 use duet_vfs::{FileSystem, LocalFs};
 use duet_widgets::input::Escape;
@@ -333,6 +333,15 @@ fn not_again(kind: JobKind, why: &NotAgain) -> String {
             "This job was already continued or discarded, so nothing was re-run.".to_string()
         }
         NotAgain::NotTaken(why) => format!("This job can't be continued now: {why}. {later}"),
+        // (The next start can't do it either.)
+        NotAgain::NotResumed(ResumeError::UnknownDrive { error, .. }) => {
+            let at = error.path().map(crate::recovery_dialog::path_str);
+            format!(
+                "This job can't be continued: Duet can't tell whether {} is still on the same \
+                 drive. Nothing was re-run. Choose the files again.",
+                at.unwrap_or("its folder")
+            )
+        }
         NotAgain::NotResumed(why) => {
             let why = crate::plain_errors::in_plain_words(&why.to_string(), None);
             format!("This job can't be continued now: {why}. {later}")
@@ -564,6 +573,21 @@ mod tests {
             assert_eq!(said.contains("the list of what is left"), lists, "{said}");
             assert_eq!(said.contains("go on with this job"), !lists, "{said}");
         }
+    }
+
+    #[test]
+    fn a_job_whose_drive_is_unknown_is_not_offered_for_later() {
+        let error = duet_types::VfsError::new(ErrorKind::Fatal, "refused: why");
+        let why = NotAgain::NotResumed(ResumeError::UnknownDrive {
+            role: duet_ops::AnchorRole::Source,
+            error: Box::new(error.with_path(vpath("/mnt/stick/a"))),
+            of_an_older_duet: false,
+        });
+        assert_eq!(
+            not_again(JobKind::Delete { permanent: false }, &why),
+            "This job can't be continued: Duet can't tell whether /mnt/stick/a is still on the \
+             same drive. Nothing was re-run. Choose the files again."
+        );
     }
 
     fn vpath(p: &str) -> VPath {

@@ -753,7 +753,7 @@ fn describe_incomplete_step(step: &Step) -> String {
 /// The plain absolute path, not `VPath`'s `file:///...` `Display` form --
 /// same choice `job_report_dialog::error_path`/`crate::link_dialog` already
 /// make for a line a user is scanning for a filename.
-fn path_str(p: &VPath) -> &str {
+pub(crate) fn path_str(p: &VPath) -> &str {
     p.inner().as_str()
 }
 
@@ -1093,13 +1093,25 @@ fn not_resumed(job: &RecoveryReport, error: &ResumeError) -> String {
                 how_to_finish(job),
             )
         }
-        ResumeError::UnknownDrive { error, .. } => {
+        ResumeError::UnknownDrive {
+            error,
+            of_an_older_duet,
+            ..
+        } => {
             let at = error.path().map(path_str).unwrap_or_default();
-            format!(
-                "Can't resume: an older version of Duet saved this job without noting which drive \
-                 {at} was on, so continuing isn't safe: it could take files from another drive. \
-                 Nothing was changed. Press D to discard this job."
-            )
+            match of_an_older_duet {
+                true => format!(
+                    "Can't resume: an older version of Duet saved this job without noting which \
+                     drive {at} was on, so continuing isn't safe: it could take files from \
+                     another drive. Nothing was changed. Press D to discard this job."
+                ),
+                false => format!(
+                    "Can't resume: this drive doesn't record when it was formatted, and it was \
+                     unmounted or the computer restarted since, so Duet can't tell whether {at} \
+                     is still on the same drive. Nothing was changed. Press D to discard this \
+                     job, then choose the files again."
+                ),
+            }
         }
         ResumeError::Away { role, error } => {
             let folder = folder_in(*role);
@@ -1230,18 +1242,28 @@ mod tests {
 
     #[test]
     fn a_job_whose_drive_is_unknown_is_not_put_off_either() {
-        let error = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, "refused: why")
-            .with_path(vpath("/mnt/stick/a"));
-        let error = ResumeError::UnknownDrive {
-            role: AnchorRole::Source,
-            error: Box::new(error),
+        let error = |of_an_older_duet| {
+            let error = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, "refused: why")
+                .with_path(vpath("/mnt/stick/a"));
+            ResumeError::UnknownDrive {
+                role: AnchorRole::Source,
+                error: Box::new(error),
+                of_an_older_duet,
+            }
         };
         let job = report(JobKind::Delete { permanent: false }, vec![], vec![]);
         assert_eq!(
-            not_resumed(&job, &error),
+            not_resumed(&job, &error(true)),
             "Can't resume: an older version of Duet saved this job without noting which drive \
              /mnt/stick/a was on, so continuing isn't safe: it could take files from another \
              drive. Nothing was changed. Press D to discard this job."
+        );
+        assert_eq!(
+            not_resumed(&job, &error(false)),
+            "Can't resume: this drive doesn't record when it was formatted, and it was unmounted \
+             or the computer restarted since, so Duet can't tell whether /mnt/stick/a is still \
+             on the same drive. Nothing was changed. Press D to discard this job, then choose \
+             the files again."
         );
     }
 

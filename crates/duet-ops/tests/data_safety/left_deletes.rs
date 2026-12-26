@@ -525,7 +525,13 @@ pub fn unplugged(_: &Path) {
         let unknown = older(TO_TRASH, target, false);
         let is_unknown = |report: &RecoveryReport| {
             let resumed = prepare(report);
-            let is_so = matches!(resumed, Err(duet_ops::ResumeError::UnknownDrive { .. }));
+            let is_so = matches!(
+                resumed,
+                Err(duet_ops::ResumeError::UnknownDrive {
+                    of_an_older_duet: true,
+                    ..
+                })
+            );
             assert!(is_so, "{target:?}: {resumed:?}");
         };
         is_unknown(&unknown);
@@ -543,7 +549,7 @@ pub fn unplugged(_: &Path) {
             root.identity = Some((now.dev(), now.ino()));
         }
         let before = crate::model::Tree::capture(std::slice::from_ref(&other));
-        is_unknown(&report);
+        assert_waits_for_the_drive(&report);
         let after = crate::model::Tree::capture(std::slice::from_ref(&other));
         assert_eq!(after, before);
         unmount(&stick);
@@ -562,12 +568,43 @@ pub fn unplugged(_: &Path) {
         root.identity = Some((now.dev(), now.ino()));
     }
     let before = crate::model::Tree::capture(std::slice::from_ref(&other));
-    let resumed = prepare(&report);
-    let is_unknown = matches!(resumed, Err(duet_ops::ResumeError::UnknownDrive { .. }));
-    assert!(is_unknown, "{resumed:?}");
+    assert_waits_for_the_drive(&report);
     let after = crate::model::Tree::capture(std::slice::from_ref(&other));
     assert_eq!(after, before);
     unmount(&place);
+    // One that keeps no such times is another one as well.
+    bind(&drive, &place);
+    let mut blind = crate::harness::BufferedOnly::default();
+    blind.no_births = true;
+    let journals = crate::harness::no_journals();
+    let report = older(TO_TRASH, &place.join("photos/b"), true);
+    let resumed = block_on(duet_ops::prepare_resume(&blind, &report, journals));
+    let waits = matches!(resumed, Err(duet_ops::ResumeError::Away { .. }));
+    assert!(waits, "{resumed:?}");
+    unmount(&place);
+    // The mount was noted, but not what it was mounted at.
+    let no_top = |has_birth: bool| {
+        let mut report = with_mounts(
+            &left_by(TO_TRASH, std::slice::from_ref(&deep), &data),
+            |m| {
+                m.as_object_mut().unwrap().remove("top");
+            },
+        );
+        for root in &mut report.plan.roots {
+            root.born = root.born.filter(|_| has_birth);
+        }
+        report
+    };
+    assert!(prepare(&no_top(true)).is_ok());
+    let resumed = prepare(&no_top(false));
+    let is_unknown = matches!(
+        resumed,
+        Err(duet_ops::ResumeError::UnknownDrive {
+            of_an_older_duet: false,
+            ..
+        })
+    );
+    assert!(is_unknown, "{resumed:?}");
 
     // Only one of the two keeps times of birth.
     let mut blind = crate::harness::BufferedOnly::default();
@@ -598,9 +635,20 @@ pub fn unplugged(_: &Path) {
         unmount(&stick);
         plug();
         for report in [&report, &restarted] {
+            // It is there, and what was recorded never comes back.
             let resumed = prepare_blind(report);
-            let waits = matches!(resumed, Err(duet_ops::ResumeError::Away { .. }));
-            assert_eq!(waits, kind == TO_TRASH, "{kind:?} {target:?}: {resumed:?}");
+            let is_unknown = matches!(
+                resumed,
+                Err(duet_ops::ResumeError::UnknownDrive {
+                    of_an_older_duet: false,
+                    ..
+                })
+            );
+            assert_eq!(
+                is_unknown,
+                kind == TO_TRASH,
+                "{kind:?} {target:?}: {resumed:?}"
+            );
         }
     }
 

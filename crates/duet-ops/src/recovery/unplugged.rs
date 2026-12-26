@@ -23,6 +23,9 @@ const FOR_DRIVES: [&str; 3] = ["/run/media", "/media", "/mnt"];
 pub(super) enum Drive {
     /// Nothing is mounted there, or another one: worth waiting for.
     Unplugged,
+    /// One is there that can be the job's or another, and that will not change: nothing on
+    /// it or in the job says which.
+    CannotTell,
     /// It is made anew at every start, as `/tmp` is on many systems: what the job left
     /// there is gone, and nobody can plug it in.
     MadeAnew,
@@ -63,16 +66,14 @@ pub(super) async fn drive_of(
         return Drive::MadeAnew;
     }
     let Some((mount, top)) = mount.and_then(|mount| Some((mount, mount.top.as_ref()?))) else {
-        let is_away = match found {
-            Found::ItsNumbers => {
-                let in_memory = mount.is_some_and(|mount| mount.in_memory);
-                !in_memory && takes_files_from(report, root) && can_be_anothers(fs, root).await
+        let in_memory = mount.is_some_and(|mount| mount.in_memory);
+        return match found {
+            Found::ItsNumbers if !in_memory && takes_files_from(report, root) => {
+                by_its_folder(fs, root).await
             }
-            _ => is_missing_among_drives(fs, &root.path).await,
-        };
-        return match is_away {
-            true => Drive::Unplugged,
-            false => Drive::There,
+            Found::ItsNumbers => Drive::There,
+            _ if is_missing_among_drives(fs, &root.path).await => Drive::Unplugged,
+            _ => Drive::There,
         };
     };
     let is_the_systems = top.path.parent().is_none();
@@ -113,9 +114,11 @@ pub(super) async fn drive_of(
         // what is there can do without; a job that would take files from it can't.
         (None, None) if found == Found::Missing || takes_files_from(report, root) => {
             let id = now.and_then(|now| now.mount_id).unwrap_or(NO_MOUNT_IDS);
-            match mount.boot == boot_id() && mount.id == id {
-                true => Drive::There,
-                false => Drive::Unplugged,
+            match found {
+                _ if mount.boot == boot_id() && mount.id == id => Drive::There,
+                // The mount that was recorded never comes back.
+                Found::ItsNumbers => Drive::CannotTell,
+                _ => Drive::Unplugged,
             }
         }
         (None, None) => Drive::There,
@@ -133,15 +136,14 @@ fn takes_files_from(report: &RecoveryReport, root: &JobRoot) -> bool {
     report.plan.steps.iter().any(is_taken)
 }
 
-/// For a job of an older Duet: whether `root`, which has the numbers of its folder, can
-/// be on another drive in the place of the job's. Not if it was made at the same time;
-/// certainly, wherever that is, if it was made at another.
-async fn can_be_anothers(fs: &dyn FileSystem, root: &JobRoot) -> bool {
+/// The same where the job did not note what its drive was mounted at (it is of an older
+/// Duet, or that could not be found out): by `root` itself, which has the numbers of the
+/// job's folder. Only made at the same time it is that one.
+async fn by_its_folder(fs: &dyn FileSystem, root: &JobRoot) -> Drive {
     let now = fs.stat(&root.path, true).await.ok();
     let now = now.as_ref().and_then(birth_of);
-    let same_birth = root.born.zip(now).map(|(then, now)| then == now);
-    if same_birth == Some(true) {
-        return false;
+    if root.born.is_some() && root.born == now {
+        return Drive::There;
     }
     let system = UnixPathBuf::new("/").ok().map(VPath::local);
     let system = match &system {
@@ -151,11 +153,17 @@ async fn can_be_anothers(fs: &dyn FileSystem, root: &JobRoot) -> bool {
     if let (Some(its), Some(system)) = (on(fs, &root.path).await, system)
         && !is_other_mount(its, system)
     {
-        return false;
+        return Drive::There;
     }
-    same_birth == Some(false)
-        || is_where_sticks_are(&root.path).await
-        || crate::drives::is_removable(&root.path).await
+    if root.born.is_some() {
+        // At another time, or on a drive that keeps no such times: wherever that is.
+        Drive::Unplugged
+    } else if is_where_sticks_are(&root.path).await || crate::drives::is_removable(&root.path).await
+    {
+        Drive::CannotTell
+    } else {
+        Drive::There
+    }
 }
 
 /// Whether `top` is one of [`FOR_DRIVES`] or in it, links followed: `/mnt` can be one

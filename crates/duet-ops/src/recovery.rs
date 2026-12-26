@@ -154,12 +154,14 @@ pub enum ResumeError {
         role: AnchorRole,
         error: Box<VfsError>,
     },
-    /// The job, a move to the trash, was saved by an older Duet, which did not note the
-    /// drive: whether the one that is there is the job's cannot be told, also not
-    /// later. The job can only be discarded. Nothing was touched.
+    /// Whether the drive that is there is the one the job, a move to the trash, was on
+    /// cannot be told, also not later: the drive does not say when it was formatted and
+    /// was unmounted since, or the job is of an older Duet, which did not note the drive
+    /// (`of_an_older_duet`). It can only be discarded. Nothing was touched.
     UnknownDrive {
         role: AnchorRole,
         error: Box<VfsError>,
+        of_an_older_duet: bool,
     },
     /// An archive that the rest of the job is to be read from is another one by now
     /// (it was changed or replaced), or is `gone`: deleted, moved, or on a drive
@@ -913,21 +915,18 @@ async fn roots_are_there(
         };
         let away = match drive {
             Drive::Unplugged => {
-                problems.push(match away {
-                    Some(away) => away,
-                    None => {
-                        let fatal = |why| wrong(&root.path, ErrorKind::Fatal, why);
-                        match root.mount {
-                            Some(_) => ResumeError::Away {
-                                role,
-                                error: fatal("another drive is there"),
-                            },
-                            None => ResumeError::UnknownDrive {
-                                role,
-                                error: fatal("the job did not note which drive it was on"),
-                            },
-                        }
-                    }
+                problems.push(away.unwrap_or_else(|| ResumeError::Away {
+                    role,
+                    error: wrong(&root.path, ErrorKind::Fatal, "another drive is there"),
+                }));
+                continue;
+            }
+            Drive::CannotTell => {
+                let why = "it can be the job's drive or another one";
+                problems.push(ResumeError::UnknownDrive {
+                    role,
+                    error: wrong(&root.path, ErrorKind::Fatal, why),
+                    of_an_older_duet: root.mount.is_none(),
                 });
                 continue;
             }

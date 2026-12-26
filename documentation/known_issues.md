@@ -1642,10 +1642,10 @@ compares that.)
   An interrupted move to the trash could take a file from another drive, so it is only
   continued as follows:
   - Records from 24 December 2026 on have the time the file's folder was made. If the
-    folder that is there now was made at that time, the job goes on; if at another, it is
-    refused.
-  - If one of the two times is missing (an earlier record, or a drive that keeps no such
-    times), it is refused on a drive that can be taken out, also if it is the right one:
+    folder that is there now was made at that time, the job goes on; if at another, or if
+    the drive there keeps no such times, it is refused until the right one is connected.
+  - If the record has no such time (an earlier one, or of a drive that keeps none), it is
+    refused on a drive that can be taken out, also if it is the right one:
     below those three folders, on USB, a card in a reader, one that the kernel calls
     removable, and an image or encrypted drive on one of these.
   - **Not covered:** without those times, a drive that is mounted elsewhere and that the
