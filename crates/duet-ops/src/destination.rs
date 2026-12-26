@@ -610,6 +610,7 @@ mod tests {
                 id,
                 boot: String::new(),
                 lent: false,
+                top: None,
             }),
             role: AnchorRole::Destination,
         };

@@ -280,6 +280,124 @@ fn an_interrupted_delete_says_what_it_cannot_tell() {
     }
 }
 
+/// The folder a desktop mounted the stick on goes with the stick.
+#[test]
+fn an_interrupted_delete_waits_for_a_stick_that_is_unplugged() {
+    crate::enospc::in_namespace("an_interrupted_delete_waits_for_a_stick_that_is_unplugged");
+}
+
+/// In a namespace of its own: `/mnt` is this test's there.
+pub fn unplugged(small: &Path) {
+    let run = |command: &str, args: &[&Path]| {
+        let done = std::process::Command::new(command).args(args).status();
+        assert!(done.unwrap().success(), "{command} {args:?}");
+    };
+    let bind = |from: &Path, to: &Path| {
+        std::fs::create_dir_all(to).unwrap();
+        run("mount", &[Path::new("--bind"), from, to]);
+    };
+    let world = World::new();
+    let mnt = Path::new("/mnt");
+    let mine = world.root.join("mnt");
+    std::fs::create_dir_all(&mine).unwrap();
+    bind(&mine, mnt);
+    // `small` is the drive, a mount of its own that stays.
+    let by_link = world.root.join("link");
+    let stick = mnt.join("STICK");
+    std::os::unix::fs::symlink(stick.join("photos"), &by_link).unwrap();
+    let elsewhere = world.root.join("disk/x");
+    let (top, deep) = (stick.join("a"), stick.join("photos/b"));
+    let linked = by_link.join("b");
+    for at in [small.join("a"), small.join("photos/b"), elsewhere.clone()] {
+        write_file(&at, b"old");
+    }
+    let plug = || bind(small, &stick);
+    let pull = |leaves_a_folder: bool| {
+        run("umount", &[&stick]);
+        if !leaves_a_folder {
+            std::fs::remove_dir(&stick).unwrap();
+        }
+    };
+    // Another drive, with nothing of it.
+    let other = world.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let tmpfs = ["-t", "tmpfs", "tmpfs"].map(Path::new);
+    run("mount", &[&tmpfs[..], &[&other]].concat());
+
+    plug();
+    for (name, targets, on_stick) in [
+        ("its top folder", vec![top.clone()], 1),
+        ("a folder on it", vec![deep.clone()], 1),
+        ("through a link", vec![linked.clone()], 1),
+        ("and the disk", vec![deep.clone(), elsewhere.clone()], 1),
+        ("the disk", vec![elsewhere.clone()], 0),
+    ] {
+        let report = interrupted(PERMANENT, delete(&targets));
+        // As it is read from the journal.
+        let text = serde_json::to_string(&report.plan).unwrap();
+        let mut report = RecoveryReport {
+            plan: serde_json::from_str(&text).unwrap(),
+            ..report
+        };
+        for is_old in [false, true] {
+            let what = format!("{name}, old journal {is_old}");
+            if is_old {
+                let mut roots = report.plan.roots.iter_mut();
+                assert!(roots.all(|root| root.mount.take().is_some()), "{what}");
+            }
+            let is_told = |count: usize| {
+                let named = named_only(&report);
+                assert_eq!(named.len(), count, "{what}: {named:?}");
+                let there = |n: &&(PathBuf, String)| n.1.starts_with("Still there");
+                assert_eq!(named.iter().filter(there).count(), count, "{what}");
+            };
+            is_told(targets.len());
+            for leaves_a_folder in [false, true] {
+                pull(leaves_a_folder);
+                // (An older Duet knew nothing of where the link leads.)
+                let is_known = !(is_old && name == "through a link");
+                match on_stick {
+                    0 => is_told(targets.len()),
+                    _ if is_known => {
+                        assert_waits_for_the_drive(&report);
+                        // But the user can always give it up.
+                        let discarded = block_on(duet_ops::discard_orphaned_partials(
+                            &LocalFs,
+                            &report,
+                            crate::harness::no_journals(),
+                        ));
+                        assert!(discarded.is_ok(), "{what}: {discarded:?}");
+                    }
+                    _ => {}
+                }
+                if on_stick > 0 && !is_old {
+                    bind(&other, &stick);
+                    assert_waits_for_the_drive(&report);
+                    run("umount", &[&stick]);
+                }
+                plug();
+                is_told(targets.len());
+            }
+        }
+    }
+
+    // With the stick there, it is the user who deleted the folder.
+    for is_old in [false, true] {
+        let mut report = interrupted(PERMANENT, delete(std::slice::from_ref(&deep)));
+        if is_old {
+            report.plan.roots[0].mount = None;
+        }
+        std::fs::remove_dir_all(small.join("photos")).unwrap();
+        let named = named_only(&report);
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert!(named[0].1.starts_with("Duet can't tell"), "{named:?}");
+        write_file(&small.join("photos/b"), b"old");
+    }
+    for at in [&stick, &other, &mnt.to_path_buf()] {
+        run("umount", &[at]);
+    }
+}
+
 /// Another folder is in its place: the one a drive was mounted on, say. The journal
 /// stays, or nobody could say what was left once the drive is back.
 #[test]
@@ -294,7 +412,7 @@ fn an_interrupted_delete_waits_for_its_drive() {
     std::fs::rename(&drive, &away).unwrap();
     std::fs::create_dir(&drive).unwrap();
     assert_waits_for_the_drive(&report);
-    // Of one something can be said: then neither is waited for.
+    // Of one something can be said, and no drive is missing.
     let named = named_only(&both);
     let of = |at: &PathBuf| &named.iter().find(|(path, _)| path == at).unwrap().1;
     assert_eq!(named.len(), 2, "{named:?}");

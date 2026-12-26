@@ -1620,7 +1620,10 @@ compares that.)
   deletes nothing more, whether it is resumed or run again, nor does an interrupted
   emptying of the trash: what has the old names by then can be new. “Resume” deletes
   nothing; the job's report then lists what is left, and the user has to select it and
-  delete it again. That list is gone once Duet closes. A folder that is named may be half empty. After an
+  delete it again. That list is gone once Duet closes. If one of the drives it deleted
+  from is not connected, "Resume" is refused until it is; a FAT or exFAT stick is never
+  recognised again, so such a job can only be discarded, or lists that part as unknown.
+  A folder that is named may be half empty. After an
   emptying of the trash the `.trashinfo` of an item that had just been removed can be
   left there, and is named too.
 - **A delete that waits does not compare the files with those chosen.** The dialog

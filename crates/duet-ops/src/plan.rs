@@ -261,6 +261,59 @@ pub struct RootMount {
     /// is never known again.
     #[serde(default)]
     pub lent: bool,
+    /// The folder it is mounted at. `None` if that could not be found out, and in
+    /// journals from before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<MountTop>,
+}
+
+/// [`RootMount::top`]: `/` for what is always there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountTop {
+    /// Above the root as that is written: a symlink to a folder on a drive counts as
+    /// the drive.
+    pub path: VPath,
+    /// When that folder was made, on the drive. Another drive's was at another time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub born: Option<Timestamp>,
+}
+
+/// Whether two folders are on two mounts. (The subvolumes of a btrfs are on one, with
+/// a device number each.)
+pub(crate) fn is_other_mount(a: DeviceIdentity, b: DeviceIdentity) -> bool {
+    match (a.mount_id, b.mount_id) {
+        (Some(a), Some(b)) => a != b,
+        _ => a.dev != b.dev,
+    }
+}
+
+/// What the mount `path` is on is mounted at. `asked`: the answers so far.
+async fn mount_top(
+    fs: &dyn FileSystem,
+    path: &VPath,
+    asked: &mut HashMap<VPath, Option<DeviceIdentity>>,
+) -> Option<MountTop> {
+    let mut on = async |at: &VPath| match asked.get(at) {
+        Some(on) => *on,
+        None => {
+            let on = fs.device_of(at).await.ok();
+            asked.insert(at.clone(), on);
+            on
+        }
+    };
+    let its = on(path).await?;
+    let mut top = path.clone();
+    while let Some(above) = top.parent() {
+        if is_other_mount(on(&above).await?, its) {
+            break;
+        }
+        top = above;
+    }
+    let born = fs.stat(&top, true).await.ok()?;
+    Some(MountTop {
+        born: birth_of(&born),
+        path: top,
+    })
 }
 
 /// The backend gives none (Linux before 5.8).
@@ -608,6 +661,7 @@ impl Plan {
     /// when the job starts. A root that cannot be looked at, or whose
     /// backend reports no inode, stays unrecorded.
     pub async fn record_root_identities(&mut self, fs: &dyn FileSystem) {
+        let mut asked = HashMap::new();
         for root in &mut self.roots {
             if root.identity.is_some() {
                 continue;
@@ -622,11 +676,14 @@ impl Plan {
                 // (Without an id, still worth it if the numbers are lent.)
                 let id = mount.and_then(|on| on.mount_id);
                 let id = id.or(lent.then_some(NO_MOUNT_IDS));
-                root.mount = root.identity.and(id).map(|id| RootMount {
-                    id,
-                    boot: boot_id().to_string(),
-                    lent,
-                });
+                if let Some(id) = root.identity.and(id) {
+                    root.mount = Some(RootMount {
+                        id,
+                        boot: boot_id().to_string(),
+                        lent,
+                        top: mount_top(fs, &root.path, &mut asked).await,
+                    });
+                }
             }
         }
     }
@@ -792,6 +849,7 @@ mod tests {
             id: super::NO_MOUNT_IDS,
             boot: crate::drives::boot_id().to_string(),
             lent: true,
+            top: None,
         });
         let told = &plan.confine_roots()[0];
         assert_eq!(

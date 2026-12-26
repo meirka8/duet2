@@ -95,6 +95,7 @@ use crate::step::{Step, StepKind};
 
 mod archives;
 mod deletes;
+mod unplugged;
 
 pub use archives::pin_archives;
 pub(crate) use deletes::is_left_by_a_delete;
@@ -795,7 +796,9 @@ fn tell(report: &RecoveryReport, state_dir: &Path) -> crate::drives::Tell {
 
 /// `Err` unless the job's folders can be looked at and are the ones it was
 /// planned for: each one it writes into, and at least one of those its
-/// sources are in (the user may have deleted another since).
+/// sources are in (the user may have deleted another since). A delete waits for each
+/// whose drive is not plugged in ([`unplugged`]), or nobody could say any more what it
+/// left there: it does nothing but say that once it goes on.
 ///
 /// Of several that are not, one that may come back is reported before one
 /// that is lost for good: the user is told to give the job up only if no
@@ -834,6 +837,7 @@ async fn roots_are_there(
     }
     // The guard refuses every call below a root that is another folder.
     let guard = plan.confined(fs);
+    let deletes = matches!(report.kind, JobKind::Delete { .. } | JobKind::PurgeTrash);
     let mut sources = Vec::new();
     for root in &plan.roots {
         // (Archives are looked at before: `archives::unchanged`.)
@@ -879,10 +883,17 @@ async fn roots_are_there(
         };
         match (root.role, away) {
             (AnchorRole::Destination, away) => problems.extend(away),
+            // (One that is lost for good is not worth keeping back what can be said of
+            // the others.)
+            (AnchorRole::Source, Some(away @ ResumeError::Away { .. }))
+                if deletes && unplugged::is_unplugged(fs, root).await =>
+            {
+                problems.push(away);
+            }
             (AnchorRole::Source, away) => sources.push(away),
         }
     }
-    // Any other job may have removed the folder itself; one that is there and
+    // Another job than a copy may have removed the folder itself; one that is there and
     // refused is another matter.
     let copies = matches!(report.kind, JobKind::Copy | JobKind::Move);
     if sources.iter().all(Option::is_some) {
@@ -2022,6 +2033,7 @@ mod tests {
                 id: is.id + if dev == NONE { NO_MOUNT } else { 0 },
                 boot: boot.to_string(),
                 lent,
+                top: None,
             });
             match prepare_resume(&duet_vfs::LocalFs, &report, no_journals()).await {
                 Err(ResumeError::NeverAgain { role: of, error }) => {

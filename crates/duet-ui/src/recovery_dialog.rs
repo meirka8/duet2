@@ -1095,9 +1095,19 @@ fn not_resumed(job: &RecoveryReport, error: &ResumeError) -> String {
         }
         ResumeError::Away { role, error } => {
             let folder = folder_in(*role);
+            let then = match job.kind.deletes_for_good() {
+                true => {
+                    "Nothing was deleted. Once it is back, Enter shows what is left. Or press D \
+                     to discard this job without that list."
+                }
+                false => {
+                    "Nothing was changed. You can resume once it is back, or press D to discard \
+                     this job."
+                }
+            };
             format!(
                 "{folder} isn't there or isn't the same one ({error}). Is the drive connected? \
-                 Nothing was changed; you can resume later."
+                 {then}"
             )
         }
         ResumeError::Archive { archive, gone } => {
@@ -1189,13 +1199,24 @@ mod tests {
                 role,
                 error: Box::new(error),
             };
-            let text = not_resumed(&report(JobKind::Copy, vec![], vec![]), &error);
-            assert!(text.starts_with(folder), "{text}");
-            assert!(text.contains("/mnt/stick"), "{text}");
-            assert!(
-                text.ends_with("Nothing was changed; you can resume later."),
-                "{text}"
-            );
+            let ends = [
+                (
+                    JobKind::Copy,
+                    "Nothing was changed. You can resume once it is back, or press D to \
+                     discard this job.",
+                ),
+                (
+                    JobKind::Delete { permanent: true },
+                    "Nothing was deleted. Once it is back, Enter shows what is left. Or press \
+                     D to discard this job without that list.",
+                ),
+            ];
+            for (kind, end) in ends {
+                let text = not_resumed(&report(kind, vec![], vec![]), &error);
+                assert!(text.starts_with(folder), "{text}");
+                assert!(text.contains("/mnt/stick"), "{text}");
+                assert!(text.ends_with(end), "{text}");
+            }
         }
     }
 
