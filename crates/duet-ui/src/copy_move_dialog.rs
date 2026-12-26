@@ -629,15 +629,14 @@ impl CopyMoveDialogState {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let dest_text = what_was_typed(&self.destination.value(cx), &self.initial, home.as_deref());
         let Ok(dest_vpath) = local_vpath(Path::new(dest_text.as_str())) else {
-            self.planning.refuse(
-                format!("\u{201c}{dest_text}\u{201d} isn't a valid destination path."),
-                cx,
-            );
+            self.planning.refuse(format!(
+                "\u{201c}{dest_text}\u{201d} isn't a valid destination path."
+            ));
             cx.notify();
             return;
         };
         let Some(state_dir) = self.state_dir.clone() else {
-            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR);
             cx.notify();
             return;
         };
@@ -739,6 +738,7 @@ impl CopyMoveDialogState {
 
 impl Render for CopyMoveDialogState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::dialog_job::drawn(self, cx);
         let tokens = TokenPalette::current(cx);
         let title = self.headline();
         let whole_name = self.single_name().and_then(|name| name_for_title(&name).1);

@@ -7838,7 +7838,8 @@ impl FileTable {
             };
             self.accept_cursor(cx);
             self.navigate_to(target, History::Push, NextCursor::First, window, cx);
-        } else {
+        } else if !duet_widgets::compat::key_is_held(cx) {
+            // (Held down, it would start a program many times.)
             self.open_cursor_file(window, cx);
         }
     }

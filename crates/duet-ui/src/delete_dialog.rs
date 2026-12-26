@@ -93,7 +93,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use duet_ops::{
     CancelToken, DeleteMode, FOLDER_OF_SKIPPED_REASON, JobId, JobKind, Plan, PlanOptions,
@@ -120,6 +120,7 @@ use crate::dialog_job::{
 use crate::file_table::TargetFile;
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, scope_lines, single_name};
 use crate::location::{escape_to_tell_apart, name_for_title, title_line};
+use crate::pause::Pause;
 use crate::workspace::Workspace;
 
 // This dialog's own three actions. Enter/Escape are the same
@@ -229,17 +230,22 @@ pub(crate) struct DeleteDialogState {
     /// Targets that turned out to be something else on Enter.
     replaced: Vec<ReplacedTarget>,
     /// See [`Self::hold_enter`].
-    enter_held_until: Option<Instant>,
-    /// An Enter was not taken for the answer; the dialog says how to give
-    /// one.
-    enter_ignored: bool,
+    pause: Pause,
+    /// A key was not taken; the dialog says so, and which one to press again.
+    ignored: Option<Ignored>,
+}
+
+/// A key that came too early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ignored {
+    /// Enter, or another answer.
+    Answer,
+    /// Ctrl+T. (Enter would delete in the mode the user meant to change.)
+    Mode,
 }
 
 /// A question that comes later than this after its key was not waited for.
 pub(crate) const LATE: Duration = Duration::from_millis(100);
-/// How long a late question takes no Enter, and the panel none after an F8
-/// that opened no dialog.
-pub(crate) const ENTER_HELD: Duration = Duration::from_millis(300);
 
 /// The planned delete, held while the user answers the write-protected
 /// prompt, and the files it is about.
@@ -368,8 +374,8 @@ impl DeleteDialogState {
             why: Vec::new(),
             known,
             replaced: Vec::new(),
-            enter_held_until: None,
-            enter_ignored: false,
+            pause: Pause::default(),
+            ignored: None,
         }
     }
 
@@ -395,9 +401,10 @@ impl DeleteDialogState {
     }
 
     /// The question came late: an Enter on its way was meant for something
-    /// else, and is not taken for the answer for a moment.
-    pub(crate) fn hold_enter(&mut self, cx: &App) {
-        self.enter_held_until = Some(cx.background_executor().now() + ENTER_HELD);
+    /// else, and is not taken for the answer before the user could see it.
+    pub(crate) fn hold_enter(&mut self, cx: &mut Context<Self>) {
+        self.pause = Pause::begun();
+        cx.notify();
     }
 
     /// What to delete, as asked about.
@@ -482,7 +489,7 @@ impl DeleteDialogState {
     /// answer to it.
     pub(crate) fn ignore_early_enter(&mut self, cx: &mut Context<Self>) {
         self.hold_enter(cx);
-        self.enter_ignored = true;
+        self.ignored = Some(Ignored::Answer);
         cx.notify();
     }
 
@@ -555,12 +562,16 @@ impl DeleteDialogState {
     pub(crate) fn hint(&self) -> &'static str {
         if self.nothing_goes() {
             "Enter or Esc to close"
-        } else if self.enter_ignored && self.write_protected.is_some() {
+        } else if self.ignored.is_some() && self.write_protected.is_some() {
             "Too early for this question. Press the key again to answer, Esc to cancel"
-        } else if self.enter_ignored {
-            "Press Enter again to confirm, Esc to cancel"
         } else {
-            "Enter to confirm, Esc to cancel"
+            match self.ignored {
+                Some(Ignored::Answer) => "Press Enter again to confirm, Esc to cancel",
+                Some(Ignored::Mode) => {
+                    "Too early: the delete mode didn't change. Press Ctrl+T again."
+                }
+                None => "Enter to confirm, Esc to cancel",
+            }
         }
     }
 
@@ -707,6 +718,16 @@ impl DeleteDialogState {
         if self.permanent_forced || self.planning.is_running() || self.write_protected.is_some() {
             return;
         }
+        // Like Enter: what it changes is what Enter does then.
+        if !self.pause.takes_a_press(cx) {
+            // (Else it is held down after it did change the mode.)
+            if !self.pause.is_over(cx) {
+                self.ignored = Some(Ignored::Mode);
+                cx.notify();
+            }
+            return;
+        }
+        self.ignored = None;
         self.permanent = !self.permanent;
         cx.notify();
     }
@@ -726,12 +747,10 @@ impl DeleteDialogState {
     /// or the key is held down: it answers none that it was not pressed for.
     /// The dialog says so then.
     fn is_no_answer(&mut self, cx: &mut Context<Self>) -> bool {
-        let now = cx.background_executor().now();
-        let too_soon = self.enter_held_until.is_some_and(|until| now < until);
-        if !too_soon && !duet_widgets::compat::key_is_held(cx) {
+        if self.pause.takes_a_press(cx) {
             return false;
         }
-        self.enter_ignored = true;
+        self.ignored = Some(Ignored::Answer);
         cx.notify();
         true
     }
@@ -761,7 +780,7 @@ impl DeleteDialogState {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
-            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR);
             cx.notify();
             return;
         };
@@ -790,7 +809,7 @@ impl DeleteDialogState {
     ) {
         // Its work looks at the token all the way.
         drop(begin_planning(self, handover, cx));
-        self.enter_ignored = false;
+        self.ignored = None;
         let queue = self.queue.clone();
         let workspace = self.workspace.clone();
         let targets = self.targets.clone();
@@ -840,7 +859,7 @@ impl DeleteDialogState {
                 match outcome {
                     Ok(_) => this.planning.end(),
                     Err(why) => {
-                        this.planning.fail(why, cx);
+                        this.planning.fail(why);
                         // Its plan is spent: Enter plans the delete again,
                         // and asks again.
                         this.write_protected = None;
@@ -895,7 +914,7 @@ impl DeleteDialogState {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
-            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR);
             cx.notify();
             return;
         };
@@ -1440,6 +1459,8 @@ fn write_protected_labels(protected: usize, others: usize) -> [&'static str; 3] 
 
 impl Render for DeleteDialogState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Pause::drawn(self, |this| &mut this.pause, cx);
+        crate::dialog_job::drawn(self, cx);
         let tokens = TokenPalette::current(cx);
         if let Some(prompt) = &self.write_protected {
             let (question, ask) = write_protected_question(&prompt.paths);
@@ -1518,7 +1539,8 @@ impl Render for DeleteDialogState {
                     tokens,
                 ))
                 .children(
-                    self.enter_ignored
+                    self.ignored
+                        .is_some()
                         .then(|| hint_line(self.hint(), true, tokens)),
                 )
                 .on_action(
@@ -1602,7 +1624,7 @@ impl Render for DeleteDialogState {
                     .child(warning)
             }))
             .child(hint_or_preparing(
-                hint_line(self.hint(), self.enter_ignored, tokens),
+                hint_line(self.hint(), self.ignored.is_some(), tokens),
                 &self.planning,
                 PREPARING,
                 tokens,

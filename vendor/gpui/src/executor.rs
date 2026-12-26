@@ -409,6 +409,20 @@ impl BackgroundExecutor {
         self.dispatcher.as_test().unwrap().run_until_parked()
     }
 
+    // DUET PATCH (drains that end)
+    /// in tests, whether the last `run_until_parked` left something for later.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn drain_was_cut(&self) -> bool {
+        self.dispatcher.as_test().unwrap().drain_was_cut()
+    }
+
+    // DUET PATCH (drains that end)
+    /// in tests, `advance_clock` without running what is due.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn let_time_pass(&self, duration: Duration) {
+        self.dispatcher.as_test().unwrap().let_time_pass(duration)
+    }
+
     /// in tests, prevents `run_until_parked` from panicking if there are outstanding tasks.
     /// This is useful when you are integrating other (non-GPUI) futures, like disk access, that
     /// do take real async time to run.
