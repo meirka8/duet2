@@ -39,7 +39,7 @@ fn differ<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
 }
 
 /// See [`duet_vfs::local::births_change`].
-async fn births_change(folder: &VPath) -> bool {
+pub(crate) async fn births_change(folder: &VPath) -> bool {
     let Ok(folder) = local_path(folder) else {
         return false;
     };

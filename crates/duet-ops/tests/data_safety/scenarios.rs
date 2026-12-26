@@ -76,7 +76,26 @@ impl Carried {
 
 impl Scenario {
     fn new(kind: JobKind, steps: Vec<Step>) -> Scenario {
-        Scenario::planned(kind, Plan::new(steps, PlanOptions::default()))
+        let mut roots: Vec<duet_ops::JobRoot> = Vec::new();
+        for step in &steps {
+            // As `plan_delete` has them: without, nothing that is gone counts as deleted.
+            if let Step::Remove { target, .. } = step
+                && kind == (JobKind::Delete { permanent: true })
+                && let Some(path) = target.parent()
+                && !roots.iter().any(|root| root.path == path)
+            {
+                roots.push(duet_ops::JobRoot {
+                    path,
+                    role: duet_ops::AnchorRole::Source,
+                    identity: None,
+                    born: None,
+                    mount: None,
+                });
+            }
+        }
+        let mut plan = Plan::new(steps, PlanOptions::default()).with_roots(roots);
+        crate::harness::block_on(plan.record_root_identities(&duet_vfs::LocalFs));
+        Scenario::planned(kind, plan)
     }
 
     pub fn planned(kind: JobKind, plan: Plan) -> Scenario {

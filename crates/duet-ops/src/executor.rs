@@ -3887,9 +3887,16 @@ fn apply_outcome(report: &mut JobReport, step_index: u32, step: &Step, outcome: 
             }
         }
         StepOutcome::Skipped { reason } => {
+            // Of a file that is to be chosen again, where that is.
+            let left = match step {
+                Step::Rename { source, .. } if crate::chosen::is_for_the_user(&reason) => {
+                    Some(source.clone())
+                }
+                step => step_primary_path(step),
+            };
             report.skipped.push(crate::job::SkipEntry {
                 step_index,
-                path: step_primary_path(step)
+                path: left
                     .unwrap_or_else(|| VPath::local(duet_types::UnixPathBuf::new("/").unwrap())),
                 reason,
             });
@@ -4005,8 +4012,10 @@ fn dependency_block_reason(ctx: &ExecutorContext, step: &Step) -> Option<Blocked
                 "prerequisite step {dep} failed ({}), refusing to proceed",
                 failure.message
             ),
-            // Said once for each file, not again for its time or its source.
-            follows_skip: ctx.own.left_alone.lock().unwrap().contains(&dep),
+            // Said once for each file, not again for its time or its source, nor
+            // for the `.trashinfo` of what stays in the trash.
+            follows_skip: ctx.own.left_alone.lock().unwrap().contains(&dep)
+                || matches!(ctx.plan.steps.get(dep as usize), Some(Step::Remove { .. })),
         }),
         Some(StepOutcome::Skipped { reason }) => Some(Blocked {
             reason: format!(
@@ -4238,6 +4247,9 @@ async fn dispatch_step(
             if ctx.kind == (JobKind::Delete { permanent: false }) {
                 refuse_mounted_since(&*ctx.fs, source).await?;
             }
+            if let Some(kept) = sources::not_the_chosen(ctx, step_index, source).await? {
+                return Ok(kept);
+            }
             rename_step(ctx, step_index, *conflict, source, dest).await
         }
         Step::SetMeta {
@@ -4273,6 +4285,9 @@ async fn dispatch_step(
                     sources::Removal::Kept(attempt) => return Ok(attempt),
                     sources::Removal::Now(hold) => _hold = hold,
                 }
+            }
+            if let Some(kept) = sources::not_the_chosen(ctx, step_index, target).await? {
+                return Ok(kept);
             }
             // (Until the end of it.)
             remove_step(&*ctx.fs, target, *mode).await

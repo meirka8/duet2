@@ -389,7 +389,9 @@ fn enter_on_an_interrupted_delete_shows_what_is_left(cx: &mut TestAppContext) {
             assert_eq!(is_open, others > 0);
             let lines = report.read_with(vcx, |report, _| report.skip_lines());
             assert_eq!(lines.len(), 1, "{lines:?}");
-            assert!(lines[0].contains("Still there"), "{lines:?}");
+            assert!(lines[0].ends_with(" Still there"), "{lines:?}");
+            let title = report.read_with(vcx, |report, _| report.title_text());
+            assert_eq!(title, "Permanent delete stopped: 1 item left");
             // The second Enter of a double one is for nothing below it.
             vcx.simulate_keystrokes("enter");
             run_until_idle(vcx);
@@ -397,6 +399,11 @@ fn enter_on_an_interrupted_delete_shows_what_is_left(cx: &mut TestAppContext) {
             let jobs = workspace.read_with(vcx, |ws, _| ws.queue.snapshot().len());
             assert_eq!(jobs, nth + 1);
             assert_eq!(fast_keys::told(&workspace, vcx), Vec::<String>::new());
+            // There is nothing to run again, and nothing is said of it.
+            questions_take_keys(vcx);
+            vcx.simulate_keystrokes("r");
+            run_until_idle(vcx);
+            report.read_with(vcx, |report, _| assert_eq!(report.failure(), None));
             questions_take_keys(vcx);
             vcx.simulate_keystrokes("escape");
             assert!(workspace.read_with(vcx, |ws, _| ws.job_report_dialog.is_none()));

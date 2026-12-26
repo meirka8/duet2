@@ -52,6 +52,7 @@ use super::{
     verify_step,
 };
 use crate::anchor::AnchorRole;
+use crate::chosen::{Compare, NOTE_OF_ANOTHER, differs};
 use crate::drives::{self, Mount};
 use crate::durability::settle;
 use crate::job::{JobKind, StepFailure};
@@ -60,6 +61,7 @@ use crate::plan::Durability;
 use crate::planner::metadata_to_patch;
 use crate::recovery::producer_of;
 use crate::step::{Step, StepKind, VerifyAlgorithm};
+use crate::trash_restore::content_of_note;
 
 /// How files looked, by path.
 pub(crate) type Looks = HashMap<VPath, Look>;
@@ -627,6 +629,61 @@ fn why_kept(source: &VPath, copy: &VPath, why: &Compared) -> String {
              version. Move it again"
         ),
     }
+}
+
+/// Before `step_index` takes `path` away: how the step ends if that is not the item
+/// the user chose any more ([`crate::chosen`]).
+///
+/// A delete also leaves a file that was written to since, if the job had to wait. A
+/// move takes that along; only where nothing else tells one file from another does
+/// it count there too.
+pub(super) async fn not_the_chosen(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    path: &VPath,
+) -> Result<Option<StepAttempt>> {
+    let of_the_trash = matches!(ctx.kind, JobKind::RestoreFromTrash | JobKind::PurgeTrash);
+    let about = content_of_note(path).filter(|_| of_the_trash);
+    if let Some(about) = &about {
+        // The job has taken that away before it comes here.
+        match ctx.fs.stat(about, false).await {
+            Ok(_) => return Ok(Some(skipped(NOTE_OF_ANOTHER.to_string()))),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let chosen = &ctx.plan.chosen;
+    let Some(item) = chosen.get(step_index) else {
+        return Ok(None);
+    };
+    let meta = match ctx.fs.stat(path, false).await {
+        Ok(meta) => meta,
+        // For the step to report.
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let deletes = !ctx.sources.is_move;
+    let number = meta.dev.zip(meta.ino);
+    let compare = if !chosen.has_waited()
+        || !deletes && crate::chosen::numbers_are_kept(&*ctx.fs, path).await
+    {
+        Compare::Itself
+    } else if number.is_some_and(|n| ctx.sources.unlinked.lock().unwrap().contains(&n)) {
+        Compare::ContentUnlinked
+    } else {
+        Compare::Content
+    };
+    if let Some(differs) = differs(&*ctx.fs, item, path, &meta, compare).await {
+        let reason = match about {
+            Some(_) => NOTE_OF_ANOTHER.to_string(),
+            None => differs.reason(deletes),
+        };
+        return Ok(Some(skipped(reason)));
+    }
+    if let Some(number) = number.filter(|_| deletes && meta.nlink > Some(1)) {
+        ctx.sources.unlinked.lock().unwrap().insert(number);
+    }
+    Ok(None)
 }
 
 fn skipped(reason: String) -> StepAttempt {

@@ -206,13 +206,12 @@ pub struct JobReport {
 }
 
 impl JobReport {
-    /// Whether all it has to say is what an interrupted delete left
-    /// ([`JobKind::deletes_for_good`]).
+    /// Whether it is that of a job which only named what an interrupted delete left
+    /// ([`JobKind::deletes_for_good`]), with what the user had kept from the start.
     pub fn lists_what_is_left(&self) -> bool {
         let mut skipped = self.skipped.iter();
         self.errors.is_empty()
-            && !self.skipped.is_empty()
-            && skipped.all(|skip| crate::recovery::is_left_by_a_delete(&skip.reason))
+            && skipped.any(|skip| crate::recovery::is_left_by_a_delete(&skip.reason))
     }
 }
 

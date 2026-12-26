@@ -99,6 +99,7 @@ use duet_types::{ErrorKind, UnixPathBuf, VPath};
 use duet_vfs::FileSystem;
 use duet_vfs::local::local_path;
 
+use crate::chosen::Chosen;
 use crate::conflict::ConflictPolicy;
 use crate::plan::{Plan, PlanOptions};
 use crate::planner::{CancelToken, PlannerError, refuse_mounted};
@@ -168,6 +169,7 @@ async fn plan_trash_delete(
     let data_home_path = local_path(data_home).map_err(PlannerError::Vfs)?;
     let mut steps = Vec::new();
     let mut reservations = duet_platform::trash::TrashReservations::new();
+    let mut chosen = Chosen::now();
 
     // What is in another target goes there with it, and comes back with it. Not
     // what is only seen through a link in it, or through a target that is one:
@@ -188,11 +190,11 @@ async fn plan_trash_delete(
         // A target that's already gone (a concurrent delete elsewhere) is
         // silently skipped, matching `plan_permanent_delete`'s own
         // "already gone is success" convention one function up.
-        match fs.stat(target, false).await {
-            Ok(_) => {}
+        let meta = match fs.stat(target, false).await {
+            Ok(meta) => meta,
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => return Err(PlannerError::Vfs(e)),
-        }
+        };
 
         let resolved = duet_platform::trash::resolve_trash_destination(
             &target_path,
@@ -212,6 +214,7 @@ async fn plan_trash_delete(
             info_path,
             content: resolved.trashinfo,
         });
+        chosen.add(steps.len(), &meta);
         steps.push(Step::Rename {
             source: target.clone(),
             dest: content_path,
@@ -272,6 +275,7 @@ async fn plan_trash_delete(
     }
     Ok(Plan::new(steps, options)
         .with_roots(roots)
+        .with_chosen(chosen)
         .with_recorded_roots(fs)
         .await)
 }
@@ -332,6 +336,7 @@ async fn plan_permanent_delete(
     cancel: &CancelToken,
 ) -> Result<Plan, PlannerError> {
     let mut steps = Vec::new();
+    let mut chosen = Chosen::now();
     for target in inner_first(targets) {
         if cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
@@ -346,6 +351,7 @@ async fn plan_permanent_delete(
         } else {
             RemoveMode::File
         };
+        chosen.add(steps.len(), &meta);
         steps.push(Step::Remove {
             target: target.clone(),
             mode,
@@ -354,6 +360,7 @@ async fn plan_permanent_delete(
     }
     Ok(Plan::new(steps, options)
         .with_roots(crate::plan::roots_of(targets, None))
+        .with_chosen(chosen)
         .with_recorded_roots(fs)
         .await)
 }
@@ -447,6 +454,7 @@ pub fn skip_write_protected(plan: Plan, keep: &[VPath]) -> Plan {
         steps,
         options,
         roots,
+        chosen,
         ..
     } = plan;
     let steps = steps
@@ -463,7 +471,9 @@ pub fn skip_write_protected(plan: Plan, keep: &[VPath]) -> Plan {
             other => other,
         })
         .collect();
-    Plan::new(steps, options).with_roots(roots)
+    Plan::new(steps, options)
+        .with_roots(roots)
+        .with_chosen(*chosen)
 }
 
 /// `true` for a step [`skip_write_protected`] made: a user's "skip it",

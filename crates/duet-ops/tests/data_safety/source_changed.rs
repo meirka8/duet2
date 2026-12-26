@@ -33,7 +33,7 @@ use crate::harness::{
 
 /// What a drive's inode numbers are good for.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Numbers {
+pub enum Numbers {
     Kept,
     /// Another at every look (FAT, once the file was out of the cache).
     Changing,
@@ -45,7 +45,7 @@ enum Numbers {
 type Action = Box<dyn FnOnce() + Send>;
 
 /// `LocalFs` where another program acts at a chosen moment.
-struct MeanwhileFs {
+pub struct MeanwhileFs {
     numbers: Numbers,
     /// It keeps no times.
     timeless: bool,
@@ -99,7 +99,7 @@ impl Drop for Hold {
 }
 
 impl MeanwhileFs {
-    fn new(numbers: Numbers) -> MeanwhileFs {
+    pub fn new(numbers: Numbers) -> MeanwhileFs {
         MeanwhileFs {
             numbers,
             timeless: false,

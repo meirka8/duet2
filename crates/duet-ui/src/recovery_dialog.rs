@@ -733,8 +733,11 @@ fn report_summary(report: &RecoveryReport) -> String {
 /// explicitly (no wildcard arm), same "a future variant fails to compile
 /// here rather than silently getting a placeholder" convention `Step::
 /// kind`/`Step::depends_on` themselves already establish.
-fn describe_incomplete_step(step: &Step) -> String {
+fn describe_incomplete_step(step: &Step, deletes_for_good: bool) -> String {
     match step {
+        Step::Remove { target, .. } if deletes_for_good => {
+            format!("Was being deleted: {}", path_str(target))
+        }
         Step::CreateDir { dest, .. } => format!("Create directory {}", path_str(dest)),
         Step::CopyFile { dest, .. } => format!("Copy to {}", path_str(dest)),
         Step::Reflink { dest, .. } => format!("Reflink to {}", path_str(dest)),
@@ -900,10 +903,10 @@ fn render_inspect_detail(report: &RecoveryReport) -> impl IntoElement {
         .iter()
         .filter_map(|&ix| report.plan.steps.get(ix as usize).map(|step| (ix, step)))
         .map(|(ix, step)| {
-            div()
-                .text_size(px(11.))
-                .min_w(px(0.))
-                .child(format!("step {ix}: {}", describe_incomplete_step(step)))
+            div().text_size(px(11.)).min_w(px(0.)).child(format!(
+                "step {ix}: {}",
+                describe_incomplete_step(step, report.kind.deletes_for_good())
+            ))
         })
         .collect();
 
@@ -1424,13 +1427,29 @@ mod tests {
     #[test]
     fn describe_incomplete_step_names_the_destination_for_a_copy() {
         let step = copy_file("a.txt");
-        assert_eq!(describe_incomplete_step(&step), "Copy to /dst/a.txt");
+        assert_eq!(describe_incomplete_step(&step, false), "Copy to /dst/a.txt");
     }
 
     #[test]
     fn describe_incomplete_step_names_the_target_for_a_create_dir() {
         let step = create_dir("/dst");
-        assert_eq!(describe_incomplete_step(&step), "Create directory /dst");
+        assert_eq!(
+            describe_incomplete_step(&step, false),
+            "Create directory /dst"
+        );
+    }
+
+    #[test]
+    fn describe_incomplete_step_does_not_announce_a_removal_that_will_not_come() {
+        let step = Step::Remove {
+            target: vpath("/a b/c"),
+            mode: duet_ops::RemoveMode::File,
+            depends_on: None,
+        };
+        let said = |for_good| describe_incomplete_step(&step, for_good);
+        assert_eq!(said(true), "Was being deleted: /a b/c");
+        // That of a move, which goes on.
+        assert_eq!(said(false), "Remove /a b/c");
     }
 
     // -- plural ----------------------------------------------------------------

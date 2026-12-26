@@ -1620,13 +1620,28 @@ compares that.)
   deletes nothing more, whether it is resumed or run again, nor does an interrupted
   emptying of the trash: what has the old names by then can be new. “Resume” deletes
   nothing; the job's report then lists what is left, and the user has to select it and
-  delete it again. That list is gone once Duet closes. A folder that is named may be half empty. After an
-  emptying of the trash the `.trashinfo` of an item that had just been removed can be
-  left there, and is named too.
-- **A delete that waits does not compare the files with those chosen.** The dialog
-  does, right before the job is queued, but the job's `Remove` steps have only paths.
-  A file that another program puts under the same name while the job waits in the
-  queue is deleted, and so is what is added to a chosen folder.
+  delete it again. That list is gone once Duet closes. A folder that is named may be
+  half empty. After an emptying of the trash, the `.trashinfo` of an item that had just
+  been removed goes too, if nobody touched it since; any other is left there and named.
+  In a job saved by an older Duet, what isn't found is named as well: that Duet did not
+  note which drive it was on.
+- **What is added to a folder while its deletion waits goes too.** Before each item
+  goes, Duet looks whether it is still the one that was chosen, and leaves a file
+  that was written to while the job waited for more than 10 s. Of a folder it knows only
+  the folder itself. The same goes for what is put in after a delete failed and before
+  “Re-run failed”. On FAT, FUSE drives and servers a file counts as the same if kind,
+  time of birth, size and time of the last write are (without a wait only the first
+  two).
+- **A hard link can be left behind by a delete that waited.** If a folder in the
+  selection holds another name of a selected file, removing the folder changes that
+  file's change time, and the file is said to have been changed. Nothing is lost;
+  delete it again.
+- **A file saved while it waits to be moved or deleted can stay.** Many editors write
+  a new file and rename it over the old one. That is another file to Duet: it is
+  skipped, with the reason, and has to be selected again.
+- **A note can stay in the trash.** If a move to the trash was interrupted and another
+  file is there when it goes on, the `.trashinfo` written before stays, without
+  content.
 - **A crash between the start of a resumed job and closing the old
   journal** (a moment) left both listed as interrupted at the next start,
   and resuming both was not safe with "overwrite": a file changed between the

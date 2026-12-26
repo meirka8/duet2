@@ -10,24 +10,20 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use duet_types::{ErrorKind, VPath, VfsError};
-use duet_vfs::FileSystem;
+use duet_vfs::{FileSystem, RemoveKind};
 
 use super::{ResumePlan, why_untouchable};
 use crate::job::JobKind;
 use crate::journal::RecoveryReport;
-use crate::plan::Plan;
+use crate::plan::{JobRoot, Plan};
 use crate::step::{RemoveMode, Step};
 
-const STILL_THERE: &str = "Still there. Duet doesn't go on deleting by itself after an \
-                           interruption: select it and delete it again if you don't need it.";
-const IN_THE_TRASH: &str = "Still in the trash. Duet doesn't go on emptying the trash by itself \
-                            after an interruption: empty it again if you don't need it.";
-const PARTLY: &str = "Perhaps partly deleted: the job stopped in the middle of it. Duet doesn't \
-                      go on by itself: look into it, then delete it again if you don't need it.";
-const CANNOT_TELL: &str = "Duet can't tell whether this is still there";
-const NOTE: &str = "What the trash noted about an item that isn't in it any more. Another program \
-                    may be using that name now, so Duet left the note there; if none is, it can \
-                    be deleted.";
+// (What to do about them is said once, above the list.)
+const STILL_THERE: &str = "Still there";
+const IN_THE_TRASH: &str = "Still in the trash";
+const PARTLY: &str = "May be partly deleted: look inside before you delete the rest";
+const CANNOT_TELL: &str = "Can't check: ";
+const NOTE: &str = "Leftover trash note. Delete it if no other program is using the trash";
 
 /// Whether a step was skipped because an interrupted delete left its item: only the
 /// user can choose that again.
@@ -43,15 +39,9 @@ fn is_note(plan: &Plan, index: u32) -> Option<Option<u32>> {
         Some(Step::Remove { target, .. }) => Some(target),
         _ => None,
     };
-    let note = target(index)?;
-    let about = note.inner().file_name()?.strip_suffix(".trashinfo")?;
-    if note.parent()?.inner().file_name() != Some("info") {
-        return None;
-    }
-    let content = index.checked_sub(1).filter(|&content| {
-        target(content).is_some_and(|content| content.inner().file_name() == Some(about))
-    });
-    Some(content)
+    let about = crate::trash_restore::content_of_note(target(index)?)?;
+    let content = index.checked_sub(1);
+    Some(content.filter(|&content| target(content) == Some(&about)))
 }
 
 enum Now {
@@ -73,28 +63,28 @@ async fn untold(fs: &dyn FileSystem, plan: &Plan) -> HashMap<VPath, Box<VfsError
 }
 
 /// The deepest root `path` is below.
-fn root_of<'a>(plan: &'a Plan, path: &VPath) -> Option<&'a VPath> {
-    let roots = plan.roots.iter().map(|root| &root.path);
-    let above = roots.filter(|root| crate::plan::is_within(path, root));
-    above.max_by_key(|root| root.inner().components().count())
+fn root_of<'a>(plan: &'a Plan, path: &VPath) -> Option<&'a JobRoot> {
+    let roots = plan.roots.iter();
+    let above = roots.filter(|root| crate::plan::is_within(path, &root.path));
+    above.max_by_key(|root| root.path.inner().components().count())
 }
 
 async fn look(fs: &dyn FileSystem, plan: &Plan, path: &VPath) -> Now {
     match fs.stat(path, false).await {
         Ok(_) => Now::There,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            // A journal without roots: at least the folder has to be there.
-            let folder = path.parent().filter(|_| root_of(plan, path).is_none());
-            match folder {
-                Some(folder) if fs.stat(&folder, true).await.is_err() => {
-                    Now::CannotTell(plainly(&VfsError::new(ErrorKind::NotFound, "")))
-                }
-                _ => Now::Gone,
+            // Unless the job knows its folder again (journals of an older Duet had no
+            // roots), it can be the empty one a drive that is away was mounted on.
+            match root_of(plan, path).and_then(|root| root.identity) {
+                Some(_) => Now::Gone,
+                None => Now::CannotTell(NO_DRIVE.to_string()),
             }
         }
         Err(e) => Now::CannotTell(plainly(&e)),
     }
 }
+
+const NO_DRIVE: &str = "it isn't at its path, and the job didn't note which drive it was on";
 
 fn plainly(why: &VfsError) -> String {
     match why.kind() {
@@ -154,7 +144,7 @@ pub(super) async fn decide(
             // (These jobs have no others.)
             _ => continue,
         };
-        let why = root_of(plan, target).and_then(|root| untold_at.get(root));
+        let why = root_of(plan, target).and_then(|root| untold_at.get(&root.path));
         let now = match why {
             Some(why) => Now::CannotTell(plainly(why)),
             None => match found.remove(&index) {
@@ -174,13 +164,19 @@ pub(super) async fn decide(
                 already_applied.push(index);
                 continue;
             }
-            Now::There if note.is_some() => NOTE.to_string(),
+            Now::There if let Some(content) = note => {
+                if is_note_of_nothing(fs, report, only, index, content).await
+                    && fs.remove(target, RemoveKind::File).await.is_ok()
+                {
+                    already_applied.push(index);
+                    continue;
+                }
+                NOTE.to_string()
+            }
             Now::There if mode == RemoveMode::Recursive && is_open => PARTLY.to_string(),
             Now::There if report.kind == JobKind::PurgeTrash => IN_THE_TRASH.to_string(),
             Now::There => STILL_THERE.to_string(),
-            Now::CannotTell(why) => format!(
-                "{CANNOT_TELL} ({why}). It doesn't go on deleting by itself after an interruption."
-            ),
+            Now::CannotTell(why) => format!("{CANNOT_TELL}{why}"),
         };
         named.insert(index);
         redo.push(index);
@@ -194,4 +190,36 @@ pub(super) async fn decide(
         redo,
         already_applied,
     }
+}
+
+/// Whether the `.trashinfo` step `index` is about is of something this job removed,
+/// step `content`, and nobody has touched it since. Else another program may be
+/// moving something into the trash under that name just now: it writes this first.
+async fn is_note_of_nothing(
+    fs: &dyn FileSystem,
+    report: &RecoveryReport,
+    only: Option<&BTreeSet<u32>>,
+    index: u32,
+    content: Option<u32>,
+) -> bool {
+    let Some(content) = content else {
+        return false;
+    };
+    let not_done = [&report.unsuccessful_steps, &report.not_started_steps];
+    let is_ours = !not_done.into_iter().flatten().any(|&step| step == content)
+        && !only.is_some_and(|only| only.contains(&content));
+    let plan = &report.plan;
+    let (Some(Step::Remove { target: was, .. }), Some(Step::Remove { target: note, .. })) = (
+        plan.steps.get(content as usize),
+        plan.steps.get(index as usize),
+    ) else {
+        return false;
+    };
+    let Some(item) = plan.chosen.get(index).filter(|_| is_ours) else {
+        return false;
+    };
+    super::is_absent(fs, was).await
+        && crate::chosen::is_untouched(fs, item, note)
+            .await
+            .unwrap_or(false)
 }

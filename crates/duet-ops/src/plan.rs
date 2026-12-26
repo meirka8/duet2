@@ -210,6 +210,12 @@ pub struct Plan {
     /// field existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub containers: Vec<ContainerStamp>,
+    /// Which items the steps that take one away were planned for: the removals of
+    /// a delete, and the renames into the trash and of a move. The executor leaves
+    /// alone what is another by then (`crate::chosen`). Empty in journals written
+    /// before the field existed, whose jobs take what they find.
+    #[serde(default, skip_serializing_if = "crate::chosen::Chosen::is_empty")]
+    pub(crate) chosen: Box<crate::chosen::Chosen>,
     /// The interrupted job this one goes on with, which it therefore takes the
     /// place of from its `JobStarted` on, also if Duet ends before that job's
     /// journal is closed: only this one is offered again
@@ -509,6 +515,7 @@ impl Plan {
             makes_first: None,
             drives: Default::default(),
             containers: Vec::new(),
+            chosen: Default::default(),
             goes_on_with: None,
             tries_again: None,
             looks: Default::default(),
@@ -575,6 +582,12 @@ impl Plan {
         let destination = self.makes_first.as_ref();
         matches!(step, Step::CreateDir { dest, .. }
             if destination.is_some_and(|destination| is_within(destination, dest)))
+    }
+
+    /// The same plan, of these items (`Plan::chosen`).
+    pub(crate) fn with_chosen(mut self, chosen: crate::chosen::Chosen) -> Self {
+        self.chosen = Box::new(chosen);
+        self
     }
 
     /// The same plan, with `roots` (see [`Plan::roots`]).

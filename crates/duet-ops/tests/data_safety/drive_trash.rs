@@ -190,7 +190,7 @@ fn restore_and_purge_wait_for_a_drive_that_is_away() {
                 panic!("{named:?}");
             };
             assert_eq!(path, &entry.content_path);
-            assert!(reason.starts_with("Duet can't tell whether"), "{reason}");
+            assert!(reason.starts_with("Can't check: "), "{reason}");
         };
         std::fs::rename(&drive, &elsewhere).unwrap();
         waits();
@@ -214,7 +214,7 @@ fn restore_and_purge_wait_for_a_drive_that_is_away() {
         if purge {
             let named = named_only(&report);
             assert_eq!(named.len(), 1, "{named:?}");
-            assert!(named[0].1.starts_with("Still in the trash."), "{named:?}");
+            assert_eq!(named[0].1, "Still in the trash");
             assert!(entry.content_path.exists() && entry.info_path.exists());
             continue;
         }
@@ -250,7 +250,8 @@ fn a_failed_move_into_the_trash_leaves_no_sidecar() {
             match failure {
                 "not allowed" => allow(0o500),
                 "taken" => write_file(&entry.content_path, b"other"),
-                _ => std::fs::remove_file(&file).unwrap(),
+                // (Another file there would not be taken.)
+                _ => std::fs::rename(&file, dir.join("elsewhere")).unwrap(),
             }
             let what = format!("{folder} {failure}");
             let kind = JobKind::Delete { permanent: false };
@@ -264,7 +265,7 @@ fn a_failed_move_into_the_trash_leaves_no_sidecar() {
                     assert_eq!(std::fs::read(&entry.content_path).unwrap(), b"other");
                     std::fs::remove_file(&entry.content_path).unwrap();
                 }
-                _ => write_file(&file, b"mine"),
+                _ => std::fs::rename(dir.join("elsewhere"), &file).unwrap(),
             }
             assert_eq!(std::fs::read(&file).unwrap(), b"mine", "{what}");
             let again = duet_ops::plan_from_report(&plan, &report);

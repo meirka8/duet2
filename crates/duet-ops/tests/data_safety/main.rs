@@ -55,7 +55,8 @@
 //!   the time the job is planned.
 //! - [`panics`] -- a mistake in the code of a step: its job ends, and is
 //!   offered again as after a crash.
-//! - [`left_deletes`] -- an interrupted delete deletes nothing more.
+//! - [`left_deletes`] -- an interrupted delete deletes nothing more, and one that
+//!   waited takes only what it was planned for.
 //! - [`two_jobs`] -- two jobs of one Duet writing to a drive that goes.
 //! - [`checklist`] -- keeps the table in `docs/crash-safety.md` and the
 //!   tests here from drifting apart.

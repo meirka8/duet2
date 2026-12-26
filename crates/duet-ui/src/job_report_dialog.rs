@@ -247,6 +247,11 @@ impl JobReportDialogState {
     }
 
     #[cfg(test)]
+    pub(crate) fn failure(&self) -> Option<&str> {
+        self.planning.failure()
+    }
+
+    #[cfg(test)]
     pub(crate) fn kind(&self) -> JobKind {
         self.kind
     }
@@ -272,6 +277,7 @@ impl JobReportDialogState {
         if !self.pause.takes_a_press(cx)
             || !self.planning.takes_enter(cx)
             || !has_anything_to_report(&self.report)
+            || self.report.lists_what_is_left()
         {
             return;
         }
@@ -368,6 +374,13 @@ pub(crate) fn has_anything_to_report(report: &JobReport) -> bool {
 fn report_title(kind: JobKind, report: &JobReport) -> String {
     let errors = report.errors.len();
     let skipped = report.skipped.len();
+    if report.lists_what_is_left() {
+        let what = match kind {
+            JobKind::PurgeTrash => "Emptying the trash",
+            _ => "Permanent delete",
+        };
+        return format!("{what} stopped: {skipped} item{} left", plural(skipped));
+    }
     let counts = match (errors, skipped) {
         (0, 0) => "nothing to report".to_string(),
         (0, s) => format!("{s} skipped"),
@@ -375,6 +388,26 @@ fn report_title(kind: JobKind, report: &JobReport) -> String {
         (e, s) => format!("{e} error{}, {s} skipped", plural(e)),
     };
     format!("{} \u{2014} {counts}", describe_kind(kind))
+}
+
+/// Above the list of what an interrupted delete left.
+const WHAT_IS_LEFT: &str = "Duet stopped before this delete finished and will not delete anything \
+                            more by itself. Delete again whatever you don't need.";
+
+fn skips_heading(report: &JobReport) -> &'static str {
+    match report.lists_what_is_left() {
+        true => "Left",
+        false => "Skipped",
+    }
+}
+
+fn footer(report: &JobReport) -> &'static str {
+    match report.lists_what_is_left() {
+        true => {
+            "Delete these yourself in the panel. This list is gone when you close Duet. Esc closes."
+        }
+        false => "Enter/R to re-run the failed and skipped items, Esc to close",
+    }
 }
 
 fn plural(count: usize) -> &'static str {
@@ -423,6 +456,7 @@ impl Render for JobReportDialogState {
         crate::dialog_job::drawn(self, cx);
         let tokens = TokenPalette::current(cx);
         let title = report_title(self.kind, &self.report);
+        let only_lists = self.report.lists_what_is_left();
 
         let error_rows: Vec<_> = self
             .report
@@ -461,13 +495,21 @@ impl Render for JobReportDialogState {
             .gap_2()
             .p_3()
             .child(div().font_weight(FontWeight::BOLD).child(title))
+            .when(only_lists, |this| {
+                let what = div().text_size(px(12.)).min_w(px(0.));
+                this.child(what.child(WHAT_IS_LEFT))
+            })
             .child(
                 div()
                     .id("job-report-list")
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .max_h(crate::workspace::list_height(window, 320., 110.))
+                    .max_h(crate::workspace::list_height(
+                        window,
+                        320.,
+                        if only_lists { 150. } else { 110. },
+                    ))
                     // The AC's whole point: fifty failures are fifty rows
                     // in one scrollable list, never fifty dialogs. The
                     // bound plus scrolling is what keeps the card a fixed
@@ -478,7 +520,10 @@ impl Render for JobReportDialogState {
                     })
                     .children(error_rows)
                     .when(!skip_rows.is_empty(), |this| {
-                        this.child(section_heading("Skipped", tokens.color.statusbar_fg))
+                        this.child(section_heading(
+                            skips_heading(&self.report),
+                            tokens.color.statusbar_fg,
+                        ))
                     })
                     .children(skip_rows),
             )
@@ -486,7 +531,7 @@ impl Render for JobReportDialogState {
                 div()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
-                    .child("Enter/R to re-run the failed and skipped items, Esc to close"),
+                    .child(footer(&self.report)),
                 &self.planning,
                 "Preparing the new job\u{2026} (Esc cancels)",
                 tokens,
@@ -624,6 +669,46 @@ mod tests {
             report_title(JobKind::Move, &report),
             "Move \u{2014} 2 skipped"
         );
+    }
+
+    #[test]
+    fn a_report_of_what_a_delete_left_offers_no_re_run() {
+        let permanent = JobKind::Delete { permanent: true };
+        let mut report = JobReport {
+            skipped: vec![skip("/a", "Still there")],
+            ..Default::default()
+        };
+        let title = |kind, report: &JobReport| report_title(kind, report);
+        assert_eq!(
+            title(permanent, &report),
+            "Permanent delete stopped: 1 item left"
+        );
+        // One the user had kept from the start is among them.
+        report
+            .skipped
+            .push(skip("/b", "write-protected, left alone"));
+        report.skipped.push(skip("/c", "Can't check: no answer"));
+        assert_eq!(
+            title(permanent, &report),
+            "Permanent delete stopped: 3 items left"
+        );
+        assert_eq!(
+            title(JobKind::PurgeTrash, &report),
+            "Emptying the trash stopped: 3 items left"
+        );
+        assert_eq!(skips_heading(&report), "Left");
+        assert!(!footer(&report).contains("re-run"));
+
+        let other = JobReport {
+            skipped: vec![skip("/a", "already there")],
+            ..Default::default()
+        };
+        assert_eq!(
+            title(permanent, &other),
+            "Delete (permanent) \u{2014} 1 skipped"
+        );
+        assert_eq!(skips_heading(&other), "Skipped");
+        assert!(footer(&other).contains("re-run"));
     }
 
     /// Unreachable through the UI (the operation manager refuses to open a

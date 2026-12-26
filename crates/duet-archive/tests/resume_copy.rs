@@ -257,18 +257,29 @@ impl Disk {
 
     /// Runs the job in a process of its own until it dies at `point`.
     fn crash(&self, point: &str) {
-        let ended = self.child(point, false);
+        let ended = self.child(point, false, false);
         let said = String::from_utf8_lossy(&ended.stderr);
         assert_eq!(ended.status.signal(), Some(9), "{point} not met: {said}");
     }
 
-    fn child(&self, point: &str, resuming: bool) -> std::process::Output {
+    /// Runs the job in a process of its own, where a step panics at `point`.
+    fn panic(&self, point: &str) {
+        let ended = self.child(point, false, true);
+        let said = String::from_utf8_lossy(&ended.stderr);
+        assert!(ended.status.success(), "{point}: {said}");
+        assert!(!self.is_finished(), "{point}");
+    }
+
+    fn child(&self, point: &str, resuming: bool, panics: bool) -> std::process::Output {
         let mut job = vec![self.password.unwrap_or("").to_string()];
         job.extend(self.sources.iter().map(VPath::to_string));
         std::fs::write(self.dir.join("job"), job.join("\n")).unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap());
         if resuming {
             child.env(RESUMING, "1");
+        }
+        if panics {
+            child.env("DUET_FAILPOINT_PANIC", "1");
         }
         child
             .args(["--exact", "child_process_entry", "--test-threads=1"])
@@ -414,7 +425,7 @@ fn backends() -> Vec<(&'static str, Disk)> {
     ]
 }
 
-/// Killed anywhere: what has its name is whole, and a resume makes the rest, so
+/// Killed anywhere, or stopped by a mistake in Duet: what has its name is whole, and a resume makes the rest, so
 /// that it is as if nothing had happened.
 #[test]
 fn data_safety_a_killed_copy_is_finished_by_a_resume() {
@@ -432,13 +443,18 @@ fn data_safety_a_killed_copy_is_finished_by_a_resume() {
         whole.check_whole(&finished, kind);
         // (Unpacking a block takes long in a test build.)
         let few = |p: &&str| kind == "tar.gz" || p.contains("mid_write") || p.contains('#');
-        for point in POINTS.into_iter().filter(few) {
-            let what = format!("{kind}, {point}");
+        let killed = POINTS.into_iter().filter(few).map(|point| (point, false));
+        let panicked = ["copy.mid_write", "copy.data_synced#3"].map(|point| (point, true));
+        for (point, panics) in killed.chain(panicked) {
+            let what = format!("{kind}, {point}, panics {panics}");
             std::fs::remove_dir_all(&whole.out).unwrap();
             std::fs::remove_dir_all(&whole.state).unwrap();
             std::fs::create_dir(&whole.out).unwrap();
             std::fs::create_dir(&whole.state).unwrap();
-            whole.crash(point);
+            match panics {
+                true => whole.panic(point),
+                false => whole.crash(point),
+            }
             whole.check_whole(&look(&whole.out), &what);
             whole.resume(None).expect(&what).assert_no_problem(&what);
             assert_same(&look(&whole.out), &finished, &what);
@@ -460,7 +476,7 @@ fn data_safety_a_killed_resume_is_finished_by_another() {
         let d = Disk::with("tar", &compress(Comp::Gz, &tar_of(&members())));
         d.crash(first);
         d.check_whole(&look(&d.out), &what);
-        let ended = d.child(second, true);
+        let ended = d.child(second, true, false);
         assert_eq!(
             ended.status.signal(),
             Some(9),

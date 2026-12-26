@@ -95,6 +95,7 @@ use duet_vfs::{FileSystem, ListFields, ListOpts};
 use futures_util::StreamExt;
 
 use crate::anchor::AnchorBuilder;
+use crate::chosen::Chosen;
 use crate::destination::{Destination, Target};
 use crate::job::JobKind;
 use crate::plan::{Plan, PlanOptions};
@@ -188,6 +189,7 @@ pub async fn plan_move(
     // name": a move of `a/mod.rs` and `b/mod.rs` must not end with one file.
     let (top_level, renamed) =
         top_level_destinations(fs, sources, &destination, JobKind::Move, cancel).await?;
+    let mut chosen = Chosen::now();
     // Of the folder itself: a link to it can be on another drive.
     let dest_dev = destination.dev;
     for TopLevel {
@@ -208,6 +210,7 @@ pub async fn plan_move(
         // as a file. Kind only matters across devices, in phase 2.
         let same_device = matches!((meta.dev, dest_dev), (Some(a), Some(b)) if a == b);
         if same_device {
+            chosen.add(steps.len(), &meta);
             steps.push(Step::Rename {
                 source: source.clone(),
                 dest,
@@ -506,6 +509,7 @@ pub async fn plan_move(
         .with_roots(crate::plan::roots_of(sources, Some(&destination.there)))
         .with_first_made(destination.makes_first())
         .with_renamed(renamed)
+        .with_chosen(chosen)
         .with_recorded_roots(fs)
         .await;
     destination.confirm(plan).await

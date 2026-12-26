@@ -128,8 +128,8 @@ pub fn plan_from_report(original: &Plan, report: &JobReport) -> Plan {
 }
 
 /// The steps `report` names as failed or skipped, but for what the user chose to
-/// skip, and what an interrupted delete left: only another choice of theirs can take
-/// that away.
+/// skip, and what only another choice of theirs can take away: what isn't the item
+/// they chose any more, and what an interrupted delete left.
 fn steps_that_failed(original: &Plan, report: &JobReport) -> BTreeSet<u32> {
     // A `BTreeSet` does two jobs at once: it dedups an index that shows up
     // in *both* lists (an executor could plausibly record a step as
@@ -152,6 +152,7 @@ fn steps_that_failed(original: &Plan, report: &JobReport) -> BTreeSet<u32> {
                     .steps
                     .get(skip.step_index as usize)
                     .is_some_and(crate::deleter::is_write_protected_skip)
+                    && !crate::chosen::is_for_the_user(&skip.reason)
                     && !crate::recovery::is_left_by_a_delete(&skip.reason)
             })
             .map(|skip| skip.step_index),
@@ -341,6 +342,9 @@ pub(crate) fn compare_before_removal(mut plan: Plan, copies: &HashMap<VPath, VPa
         steps.push(step);
     }
     plan.steps = steps;
+    *plan.chosen = plan
+        .chosen
+        .renumbered(|old| new_index.get(old as usize).copied());
     plan
 }
 
@@ -537,6 +541,7 @@ pub(crate) fn rebuild_subset(
     plan.claimed = claimed;
     plan.drives = crate::drives::Drives::of_the_rest(original);
     plan.containers = original.containers.clone();
+    *plan.chosen = original.chosen.of_the_rest(&new_index_of);
     plan
 }
 
