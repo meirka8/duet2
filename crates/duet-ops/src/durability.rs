@@ -709,8 +709,19 @@ impl Coordinator {
         let number = self.flushes;
         self.flushes += 1;
         self.flushing.fetch_add(1, Ordering::Relaxed);
+        // The one that panicked can have been told of a failed write, and the
+        // system tells that only once: another flush would say all is well.
+        let before = self.panicked.get().cloned();
+        let gone_wrong = |what: &str| {
+            let e = VfsError::new(ErrorKind::Fatal, format!("the flush failed: {what}"));
+            let each = waiters.iter().map(|w| Err(failed(&w.target, &e)));
+            each.collect()
+        };
         // A panic answers those that wait, with an error, and not with silence.
         let flushed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(what) = &before {
+                return gone_wrong(what);
+            }
             match &self.begins {
                 Some(begins) => begins(),
                 None => duet_vfs::failpoint::hit("sync_window.before_flush", number),
@@ -721,9 +732,7 @@ impl Coordinator {
         let results = flushed.unwrap_or_else(|panic| {
             let what = crate::executor::what_panicked(&*panic);
             let _ = self.panicked.set(what.clone());
-            let e = VfsError::new(ErrorKind::Fatal, format!("the flush failed: {what}"));
-            let each = waiters.iter().map(|w| Err(failed(&w.target, &e)));
-            each.collect()
+            gone_wrong(&what)
         });
         for (waiter, result) in waiters.into_iter().zip(results) {
             if let Some(parked) = self.members.get_mut(&waiter.id)
@@ -859,7 +868,7 @@ impl Coordinator {
             }
             Ok(Err(e)) => WholeFlush::Failed(e),
             Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                left_running(self.fs.scheme(), group, &running);
+                left_running(group, &running);
                 WholeFlush::Skipped
             }
             // The helper thread died without answering.
@@ -1010,7 +1019,8 @@ fn other_dirs(members: &[&Waiter], dir: &VPath) -> impl Iterator<Item = VPath> {
 
 /// Runs one `sync_fs` for the filesystem of `dir` on a thread of its own,
 /// which hands the outcome to `answer`. Returns the flag that is set while
-/// it runs; `None` if the thread could not be started.
+/// it runs; `None` if the thread could not be started. If the flush panics,
+/// `answer` is dropped uncalled: the files are then flushed one by one.
 fn start_sync_fs(
     fs: &Arc<dyn FileSystem>,
     handle: &tokio::runtime::Handle,
@@ -1026,9 +1036,17 @@ fn start_sync_fs(
             Arc::clone(&running),
         );
         move || {
-            let outcome = handle.block_on(fs.sync_fs(&dir));
+            let flush = std::panic::AssertUnwindSafe(|| handle.block_on(fs.sync_fs(&dir)));
+            let outcome = std::panic::catch_unwind(flush);
             running.store(false, Ordering::Release);
-            answer(outcome);
+            match outcome {
+                Ok(outcome) => answer(outcome),
+                Err(panic) => tracing::error!(
+                    "the flush of the drive with {dir} panicked ({}); its files are flushed one \
+                     by one",
+                    crate::executor::what_panicked(&*panic)
+                ),
+            }
         }
     };
     std::thread::Builder::new()
@@ -1082,25 +1100,28 @@ fn in_parallel<T: Sync>(items: &[T], work: impl Fn(&T) -> Result<()> + Sync) -> 
 /// as long as writing all of that data back.
 static OVERRUN_SYNCFS: Mutex<Option<OverrunMap>> = Mutex::new(None);
 
-/// `(backend scheme, filesystem)` -> "still running".
-type OverrunMap = HashMap<(&'static str, Group), Arc<AtomicBool>>;
+/// Filesystem -> "still running". (A device number of a backend that counts its own
+/// can be that of a drive here: then each file is flushed by itself, for nothing.
+/// The other way round, a job on the router and one on the local backend have to see
+/// each other's.)
+type OverrunMap = HashMap<Group, Arc<AtomicBool>>;
 
 /// Nobody waits any longer for the `syncfs` that `running` stands for.
-fn left_running(scheme: &'static str, on: &Group, running: &Arc<AtomicBool>) {
+fn left_running(on: &Group, running: &Arc<AtomicBool>) {
     OVERRUN_SYNCFS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
-        .insert((scheme, on.clone()), Arc::clone(running));
+        .insert(on.clone(), Arc::clone(running));
 }
 
 /// Whether an overrunning `syncfs` of `on` is still running, forgetting
 /// those that have returned.
-fn overrun(scheme: &'static str, on: &Group) -> bool {
+fn overrun(on: &Group) -> bool {
     let mut map = OVERRUN_SYNCFS.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     map.retain(|_, running| running.load(Ordering::Acquire));
-    map.contains_key(&(scheme, on.clone()))
+    map.contains_key(on)
 }
 
 /// Whether a `syncfs` of `on` is worth starting now, and how long it may be
@@ -1117,7 +1138,7 @@ fn whole_flush_budget(
     let busy = fs
         .pending_writeback_bytes()
         .is_some_and(|pending| pending > worth.max(limits.busy_floor));
-    (!busy && !overrun(fs.scheme(), on)).then(|| without.max(limits.budget_floor))
+    (!busy && !overrun(on)).then(|| without.max(limits.budget_floor))
 }
 
 /// The error one waiter gets for a failed flush: the flush's kind (so
@@ -1673,7 +1694,7 @@ async fn flush_drive(
                 () = tokio::time::sleep(CANCEL_POLL) => {
                     let stop = cancelled();
                     if stop || started.elapsed() >= budget {
-                        left_running(shared.scheme(), &drive, &running);
+                        left_running(&drive, &running);
                         return (!stop).then_some(WholeDrive::Skipped);
                     }
                 }
@@ -2438,6 +2459,26 @@ mod tests {
         assert_eq!(disk.confirmed(), 100, "the window retracted nothing");
     }
 
+    /// The one that panicked can have been told of a write that failed, and the
+    /// next would not be. That goes for both windows of the job.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_is_flushed_after_a_flush_that_panicked() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            ..CountingFs::default()
+        });
+        let window = SyncWindow::spawn_with(fs.clone(), LONG).unwrap();
+        let begins = Box::new(|| panic!("a mistake"));
+        let beside = window.spawn_beside(fs.clone(), LONG, begins).unwrap();
+        for window in [&beside, &beside, &window] {
+            let member = window.join(1).remove(0);
+            let err = member.park(data(0), 1, None).await.unwrap_err();
+            assert!(err.message().contains("a mistake"), "{err}");
+        }
+        assert!(fs.sync_fs_calls.lock().unwrap().is_empty());
+        assert_eq!(fs.sync_calls.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_flush_fails_every_request_in_the_window_with_its_kind() {
         let fs = Arc::new(CountingFs {
@@ -2975,9 +3016,9 @@ mod tests {
         assert_eq!(budget(Some(much + 1), much, secs(9)), None);
 
         let running = Arc::new(AtomicBool::new(true));
-        left_running("file", &on, &running);
+        left_running(&on, &running);
         assert_eq!(budget(None, 0, secs(0)), None);
-        assert!(!overrun("file", &Group::Device(78)));
+        assert!(!overrun(&Group::Device(78)));
         running.store(false, Ordering::SeqCst);
         assert!(budget(None, 0, secs(0)).is_some());
     }

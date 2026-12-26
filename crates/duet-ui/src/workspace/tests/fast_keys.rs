@@ -49,6 +49,7 @@ pub(super) fn give_it_time(vcx: &mut VisualTestContext, time: Duration) {
         vcx.run_until_parked();
         std::thread::sleep(Duration::from_millis(5));
     }
+    run_until_idle(vcx);
 }
 
 /// Search results shown in a tab that was in an archive: the archive is
@@ -160,7 +161,7 @@ fn an_opening_kept_when_the_shown_place_goes_can_be_given_up(cx: &mut TestAppCon
             shown_goes_while_opening(&workspace, vcx, &table, (&file, &wanted));
             // Until the footer says so, Esc and file keys leave it alone.
             vcx.executor().advance_clock(Duration::from_secs(1));
-            vcx.run_until_parked();
+            run_until_idle(vcx);
             vcx.simulate_keystrokes(key);
             assert!(!table.read_with(vcx, |t, _| t.is_opening()));
             drop(held);
@@ -1128,6 +1129,7 @@ pub(super) fn settle(vcx: &mut VisualTestContext) {
         vcx.run_until_parked();
         std::thread::sleep(Duration::from_millis(10));
     }
+    run_until_idle(vcx);
 }
 
 /// The delete dialog's question.

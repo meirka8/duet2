@@ -255,9 +255,14 @@ the job waited for the test's answer.
 
 - `run_until_parked`: after 250 ms, what *other threads* wake is held back,
   and so is a main-thread task that yields (`yield_once` in the workspace's
-  loop over a job's events, which otherwise always finds another one). All else
-  that the test's own thread causes is still run to its end.
-- `tick`: what was held back is run next.
+  loop over a job's events, which otherwise always finds another one), also one
+  that only the test's own thread feeds.
+- `tick` and the next `run_until_parked`: what was held back is run first, the
+  oldest before the others.
+- `drain_was_cut`: whether something was held back. A test that says that
+  something did *not* happen must not pass because of that: `duet-ui`'s
+  `run_until_idle` goes on until nothing is left, and panics after 10 s.
+- `let_time_pass`: moves the clock and runs nothing, for a slow draw.
 
 Covered by `duet-ui`'s
 `workspace::tests::slow_draws_do_not_keep_a_key_until_the_job_is_over`. To

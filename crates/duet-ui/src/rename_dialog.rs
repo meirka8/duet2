@@ -251,7 +251,7 @@ impl RenameDialogState {
             return;
         }
         if new_name.is_empty() {
-            self.planning.refuse("A new name is required.", cx);
+            self.planning.refuse("A new name is required.");
             cx.notify();
             return;
         }
@@ -265,12 +265,12 @@ impl RenameDialogState {
             None
         };
         if let Some(why) = not_a_name {
-            self.planning.refuse(why, cx);
+            self.planning.refuse(why);
             cx.notify();
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
-            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR);
             cx.notify();
             return;
         };
@@ -304,6 +304,7 @@ impl RenameDialogState {
 
 impl Render for RenameDialogState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::dialog_job::drawn(self, cx);
         let tokens = TokenPalette::current(cx);
         div()
             .id("rename-dialog")

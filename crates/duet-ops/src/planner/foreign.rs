@@ -26,8 +26,8 @@ use crate::step::Step;
 /// back from a journal.
 pub(crate) const PASSWORD_PROTECTED: &str = "password-protected";
 
-/// So many files in a row that the known password does not open, and it is taken
-/// for the wrong one for the rest too. After as many that fail in another way
+/// So many files, before any that it opens, that the known password does not open,
+/// and it is taken for the wrong one for the rest too. After as many that fail in another way
 /// the rest is left to the job. (Each try can cost a key derivation.)
 const TRIES: u32 = 16;
 
@@ -153,10 +153,7 @@ pub(super) async fn arrange(
                 return Err(PlannerError::Cancelled);
             }
             if let Some(why) = passwords.missing(fs, source).await {
-                skipped.push(Step::Skip {
-                    path: source.clone(),
-                    reason: format!("{PASSWORD_PROTECTED}: {why}; left out of the copy"),
-                });
+                skipped.push(left_out(source, why));
                 continue;
             }
         }
@@ -170,9 +167,27 @@ pub(super) async fn arrange(
     })
 }
 
+/// Instead of the copy of `source`, which cannot be read ([`Passwords::missing`]).
+pub(crate) fn left_out(source: &VPath, why: &str) -> Step {
+    Step::Skip {
+        path: source.clone(),
+        reason: format!("{PASSWORD_PROTECTED}: {why}; left out of the copy"),
+    }
+}
+
+/// The same of one whose copy an interrupted job seems to have made.
+pub(crate) fn unchecked(source: &VPath, why: &str) -> Step {
+    Step::Skip {
+        path: source.clone(),
+        reason: format!(
+            "{PASSWORD_PROTECTED}: {why}; the copy is there, but it could not be checked"
+        ),
+    }
+}
+
 /// What is known of the passwords of the archives.
 #[derive(Default)]
-struct Passwords(HashMap<MountId, Password>);
+pub(crate) struct Passwords(HashMap<MountId, Password>);
 
 #[derive(Clone, Copy)]
 enum Password {
@@ -191,7 +206,11 @@ impl Passwords {
     /// Why the protected file `source` cannot be read, if so. Opens it unless
     /// the answer is known: that asks nobody, and unpacks no more than a format
     /// needs to tell a wrong password (7z: the beginning of a block).
-    async fn missing(&mut self, fs: &dyn FileSystem, source: &VPath) -> Option<&'static str> {
+    pub(crate) async fn missing(
+        &mut self,
+        fs: &dyn FileSystem,
+        source: &VPath,
+    ) -> Option<&'static str> {
         const MISSING: &str = "its password is not known";
         const WRONG: &str = "the password that was given does not open it";
         let (wrong, other) = match self.0.get(source.mount()) {
@@ -231,6 +250,10 @@ impl Passwords {
 /// only down. (`a/../b` is `b` only as long as `a` is no link.) Each link that
 /// is made leads down from a folder above itself, and so then do several in a
 /// row.
+///
+/// A link the user already has at the destination is another matter: one of the
+/// archive's that leads to its name leads on through it, wherever the user had it
+/// lead. Nothing is written there.
 pub(super) struct Links<'a> {
     dest_dir: &'a VPath,
     /// The names the job puts into the destination folder.
@@ -417,9 +440,10 @@ async fn is_container(
         // two files only if the folder lists both.
         None => {
             let folders = file.parent().zip(dest.parent());
-            // (Or a short name, `ARCHIV~1.ZIP`, which no folder lists.)
+            // (Or a short name, `ARCHIV~1.ZIP`, which no folder lists. One that
+            // cannot be looked up may be one.)
             let same_look = (meta.size, meta.modified) == (there.size, there.modified);
-            (alike || same_look && is_listed(fs, dest).await == Some(false))
+            (alike || same_look && is_listed(fs, dest).await != Some(true))
                 && folders.and_then(|(a, b)| duet_vfs::local::same_folder(&a, &b)) != Some(false)
                 && !(is_listed(fs, file).await == Some(true)
                     && is_listed(fs, dest).await == Some(true)
@@ -525,6 +549,24 @@ mod tests {
             assert!(links.stays_inside(&deep, "../long"));
         }
         assert!(began.elapsed().as_secs() < 30, "{:?}", began.elapsed());
+    }
+
+    /// Local files, of which there can be millions, stay as they were planned.
+    #[tokio::test]
+    async fn what_needs_no_order_is_not_arranged() {
+        let copy = |name: &str| Step::CopyFile {
+            source: p(name),
+            dest: p("/d/x"),
+            size: 1,
+            conflict: None,
+        };
+        let steps = vec![copy("/b"), copy("/a")];
+        let fs = duet_vfs::LocalFs;
+        let got = arrange(&fs, steps.clone(), &CancelToken::new()).await;
+        let got = got.unwrap();
+        assert!(got.is_as_it_was());
+        assert_eq!(got.steps, steps);
+        assert_eq!((got.now_at(1), got.skipped.len()), (Some(1), 0));
     }
 
     #[test]

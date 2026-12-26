@@ -94,7 +94,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
 
 use duet_ops::{ConflictResolver, JobKind, QueueManager, plan_attributes};
 use duet_types::{MetaPatch, Timestamp, VPath};
@@ -107,13 +106,14 @@ use gpui::{
 };
 
 use crate::as_shown::AsShown;
-use crate::delete_dialog::{ENTER_HELD, hint_line, why_line};
+use crate::delete_dialog::{hint_line, why_line};
 use crate::dialog_job::{
     Handover, JobStart, NotPrepared, Planning, Plans, checked, hint_or_preparing, planning_cover,
     prepare, start_job,
 };
 use crate::file_table::{civil_from_unix, unix_from_civil, write_date};
 use crate::flat_source::FlatSource;
+use crate::pause::Pause;
 use crate::workspace::Workspace;
 
 // This dialog's one option. `Ctrl+R` is **this codebase's own reasonable
@@ -224,7 +224,7 @@ pub(crate) struct AttributesDialogState {
     /// not edited, and is not written. A time is shown without its seconds.
     shown: ShownFields,
     /// See [`Self::hold_enter`].
-    enter_held_until: Option<Instant>,
+    pause: Pause,
     /// An Enter was not taken; the dialog says so.
     enter_ignored: bool,
     _subscriptions: Vec<Subscription>,
@@ -376,7 +376,7 @@ impl AttributesDialogState {
             conflict_resolver,
             flat: None,
             shown,
-            enter_held_until: None,
+            pause: Pause::default(),
             enter_ignored: false,
             _subscriptions,
         }
@@ -384,8 +384,9 @@ impl AttributesDialogState {
 
     /// The dialog came late: an Enter on its way was meant for something
     /// else, and is not taken for a moment.
-    pub(crate) fn hold_enter(&mut self, cx: &App) {
-        self.enter_held_until = Some(cx.background_executor().now() + ENTER_HELD);
+    pub(crate) fn hold_enter(&mut self, cx: &mut Context<Self>) {
+        self.pause = Pause::begun();
+        cx.notify();
     }
 
     /// An Enter was pressed for this dialog before it was there. It is not
@@ -606,10 +607,7 @@ impl AttributesDialogState {
         if !self.planning.takes_enter(cx) {
             return;
         }
-        let too_soon = self
-            .enter_held_until
-            .is_some_and(|until| cx.background_executor().now() < until);
-        if too_soon || duet_widgets::compat::key_is_held(cx) {
+        if !self.pause.takes_a_press(cx) {
             self.enter_ignored = true;
             cx.notify();
             return;
@@ -760,7 +758,7 @@ impl AttributesDialogState {
 
     /// What was typed is no good: the dialog says so and stays open.
     fn reject(&mut self, message: String, cx: &mut Context<Self>) {
-        self.planning.refuse(message, cx);
+        self.planning.refuse(message);
         cx.notify();
     }
 }
@@ -945,6 +943,8 @@ pub(crate) fn parse_date_time(text: &str) -> Option<Timestamp> {
 
 impl Render for AttributesDialogState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Pause::drawn(self, |this| &mut this.pause, cx);
+        crate::dialog_job::drawn(self, cx);
         let tokens = TokenPalette::current(cx);
         let title = match &self.single_name {
             Some(name) => format!(

@@ -77,6 +77,12 @@ although something can be missing, if
 After a failed write the safe way is to unplug the drive, or to restart the
 computer.
 
+**Copies of files that not everybody may read** are for your eyes only until the
+job ends, or for good if Duet is killed and the job not resumed: the mode, group and
+access list are set after the last file. (Of a file with an access list that keeps
+out some of those everybody else is let in with, the copy can be read by them until
+then, if the kernel makes the copy.)
+
 **A mount that uploads later.** With a write cache of its own (`rclone mount
 --vfs-cache-mode writes` or `full`) a mount says that a file was written, flushed
 and closed before any of it was sent. If the upload then fails, or the computer is
@@ -87,6 +93,12 @@ without that cache. A driver that says it only to a flush of the same open file,
 and neither when that is closed nor to a later flush of the file, is not heard
 either; none is known. What a driver says when the file is closed (sshfs, NFS) is
 heard: that file is not published and no source removed.
+
+Duet's own journal of a job stays open while the job runs, and is flushed at every
+entry. With the state folder (`~/.local/state/duet`) on a drive that says nothing
+to a flush and tells a failed write only at the close, an entry can be missing
+although Duet believes it is written; a recovery after a crash then knows less than
+happened.
 
 **Filesystems that cannot answer.** On FUSE (so NTFS through `ntfs-3g`)
 and network filesystems a read past the page cache is answered by the
@@ -1618,14 +1630,57 @@ compares that.)
   treated the same way. Duet made such files itself: until 2026-12-25 every
   session numbered its jobs from 0, and wrote a second job into the journal
   of an earlier session's that had the same number.
-- **A resumed delete does not compare the files with those chosen.** The
-  dialog does, right before the job is queued, but the job's `Remove` steps
-  have only paths. A file that another program put under the same name after
-  the interruption is deleted when the job is resumed; the list of interrupted
-  jobs shows the paths (Space) but does not say that something is new. To
-  close this, `duet-ops` has to record in the plan which file each path was
-  (the dialog hands that over already, `delete_dialog::Checked`) and compare
-  before the removal, also in a job that waited in the queue.
+- **An interrupted permanent delete is not finished by Duet.** Since 2026-12-26 it
+  deletes nothing more, whether it is resumed or run again, nor does an interrupted
+  emptying of the trash: what has the old names by then can be new. “Resume” deletes
+  nothing; the job's report then lists what is left, and the user has to select it and
+  delete it again. That list is gone once Duet closes. If one of the drives it deleted
+  from is not connected, "Resume" is refused until it is; a FAT or exFAT stick is never
+  recognised again, so such a job can only be discarded, or lists that part as unknown.
+  A drive that keeps no times of birth (NTFS through ntfs-3g, ext4 made with small
+  inodes) can't be told from another one in its place that has the same folders. Nor can
+  a card written from the same image. So a move to the trash that was interrupted on such
+  a drive can only be resumed as long as the drive was not unmounted since, nor the
+  computer restarted. After that, discard the job and choose the files again.
+  A disk that is mounted outside `/run/media`, `/media` and `/mnt` is given up if, after a
+  restart, another one is at its place that was formatted since: that is what an
+  encrypted `/tmp` looks like. Nothing on the other one is touched.
+  A folder that is named may be half empty. After an
+  emptying of the trash the `.trashinfo` of an item that had just been removed can be
+  left there, and is named too.
+- **An interrupted delete from an older version of Duet goes by names.** Its record does
+  not say what its folders were mounted at. It waits for a missing folder below
+  `/run/media`, `/media` or `/mnt`, but its list is shown, and the job closed, if another
+  drive is mounted at that place, if the drive was mounted elsewhere (`/data`, through a
+  link or a bind mount) or at `/mnt` itself, or was mounted inside another drive.
+  An interrupted move to the trash could take a file from another drive, so it is only
+  continued as follows:
+  - Records from 24 December 2026 on have the time the file's folder was made. If the
+    folder that is there now was made at that time, the job goes on; if at another, or if
+    the drive there keeps no such times, it is refused until the right one is connected.
+  - If the record has no such time (an earlier one, or of a drive that keeps none), it is
+    refused on a drive that can be taken out, also if it is the right one:
+    below those three folders, on USB, a card in a reader, one that the kernel calls
+    removable, and an image or encrypted drive on one of these.
+  - **Not covered:** without those times, a drive that is mounted elsewhere and that the
+    kernel does not call removable goes by its numbers, and another one can have the same:
+    SATA or NVMe disks changed while the computer runs, network folders, and some FUSE
+    drives. Discard such a job if another disk is there now.
+
+  A job that is refused stays in the list until you discard it.
+  Discarding and choosing the files again is always right.
+- **A copy or move that is resumed can take another drive for its own.** If Duet was
+  interrupted, and another stick is plugged in at the same place, it usually has the
+  device number of the first, and a folder in the same position the same inode number.
+  Duet then goes on there: the rest of the files is written to that stick, or read from
+  it. A move compares each file with its copy before it removes it. Before resuming, make
+  sure that the right drive is connected. (Not on FAT and exFAT, where a drive that was
+  unplugged is always refused; an interrupted delete looks at when the drive was
+  formatted as well.)
+- **A delete that waits does not compare the files with those chosen.** The dialog
+  does, right before the job is queued, but the job's `Remove` steps have only paths.
+  A file that another program puts under the same name while the job waits in the
+  queue is deleted, and so is what is added to a chosen folder.
 - **A crash between the start of a resumed job and closing the old
   journal** (a moment) left both listed as interrupted at the next start,
   and resuming both was not safe with "overwrite": a file changed between the
@@ -2292,6 +2347,23 @@ does not do:
   settings; changing it takes effect at the next start. With it off the
   footer says "auto-refresh off".
 
+## Keys that come too early do nothing
+
+A key held down, or pressed twice in a row, is for what was on the screen when
+it was pressed. So for 0.3 s after something new is shown some keys do nothing:
+
+- **Trash:** Enter, D and E, after it opens and after each of them. "Press D
+  again" and "Press E again" want a second press after that time.
+- **A job's report:** Enter and R, after it opens.
+- **After a job's question is answered:** all keys in the panels, and Enter in
+  the command line.
+- **After another dialog or list closed with Enter,** and in a dialog opened
+  from the command palette: Enter.
+
+Keys held down stop at a change of window, too: an arrow key must be pressed
+again. Except in the delete and the attributes dialog nothing says that a key
+was not taken.
+
 ## T-3.2.5: when the file under the cursor is deleted by another program
 
 The cursor moves to the neighbour, as after a delete in Duet. F8 and Shift+F8
@@ -2824,9 +2896,41 @@ that does not do yet is the next section.
   destination. So a link in `bin` to `../lib` is left out if only `bin` is
   copied. One that goes down and up again (`a/../b`) is left out too, also where
   it is harmless: where it leads depends on whether `a` is a link then.
-- **Files whose password is not known** are left out and counted. After 16 files
-  in a row that the given password does not open, the rest of that archive counts
+- **A link can still lead out through one you already have there.** If the
+  destination has a link `A` that leads elsewhere, the archive's link `l` to `A/x`
+  leads there too. Nothing is written through it.
+- **With "skip" or "rename", a link can lead to a file of yours.** If `x` is there
+  already and is kept, the archive's link `l` to `x` leads to yours, not to the
+  archive's.
+- **Files whose password is not known** are left out and counted. If a password
+  opens none of the first 16 files it is tried on, the rest of that archive counts
   as not to be opened with it.
+- **A copy resumed after a restart does not know the password any more.** The files
+  that need it are left out and counted. One that was copied, but not finished
+  when Duet ended, gets its time and mode, and the report says that it is there but
+  could not be checked.
+- **A copy is only resumed out of the same archive.** If it was changed, replaced,
+  moved or deleted since, the resume is refused; the job can be discarded. An
+  archive that was rewritten with the same size and got its old times back is
+  taken for the old one if the files still to be read have the same names, sizes
+  and times: one copy can then hold files of two versions.
+- **If the drive with an archive stops answering, a copy can still be cancelled,**
+  paused or left at once, but the read it waited for goes on in the background
+  until the drive answers or is taken away. After 32 of those, copies out of
+  archives fail with "timed out" until one ends. Quitting Duet waits up to 10
+  seconds for them. Opening the archive when a job starts or is resumed, and a
+  destination drive that stops answering, are not covered.
+- **On a drive that cannot exchange two files** (FAT, exFAT, NTFS, some network
+  drives), an archive that another program moves onto the very file Duet is
+  replacing with a copy, in that same moment, is lost: 11 of 4,206 times in a test
+  that tries to. The archive is looked for just before the file is replaced, and
+  there the two cannot be one step.
+- **An archive inside another one can fail to open, or to be read, if the drive
+  with the cache folder** (`~/.cache/duet`) **does not keep the copy that is made
+  of it there.** There is no second way, as there is for files of a compressed tar
+  or a 7z, which are unpacked again. What is read there is compared with checksums,
+  so that nothing else is taken for the archive's content. Not compared by Duet is
+  a RAR archive's own copy there: the checksums in it have to do.
 - **If files in a read-only folder could not be copied,** "re-run failed" ends
   with "permission denied" for them: the folder is read-only by then. Make it
   writable first.
@@ -2839,6 +2943,14 @@ that does not do yet is the next section.
 - **Hard links in a tar or rpm** become files of their own, each with the full
   size.
 - **Nothing is moved out of an archive.** Copy instead.
+- **An archive that is written over with the same size, and gets its old times
+  back, is not noticed** where the drive keeps no change time (FAT, exFAT, some
+  network drives). Elsewhere it is. The other way round, a `chmod`, a rename or a
+  new hard link of the archive ends a copy that is running, since it looks like
+  that. The files copied until then stay.
+- **Files of one archive are read one at a time,** in the order they lie in it. A
+  copy of many small ones is limited by that on a very fast drive
+  (`docs/perf-baseline.md`).
 
 ## FR-NAV-10 / T-6.1.13: what the branch view does not do yet
 
@@ -3214,13 +3326,30 @@ second half; writing 7z is B13.
   third one waits, and the dialog says that it is being checked.
 - **A password for a file over 16 MiB may turn out wrong later.** Duet reads
   up to 16 MiB before it says that a password fits, and before the viewer
-  shows an encrypted file, so F3 on one takes a moment longer each time. A wrong ZipCrypto one
-  that passes the quick check (1 in 256), or a 7z one with no small file to
-  try it on, shows garbage at first. The viewer says in its bottom line that
-  the password is not confirmed yet, and reads on to the end of the file by
-  itself; a wrong one is then found out, the garbage goes, and it asks again.
-  A file over 1 GiB is read to its end only if it is text (whose lines are
-  counted), and the quick view reads no file further: the line stays there.
+  shows an encrypted file, so the first F3 on one takes a moment longer. A
+  wrong ZipCrypto one that passes the quick check (1 in 256), or a 7z one with
+  no small file to try it on, shows garbage at first. The viewer says in its
+  bottom line that the password is not confirmed yet, and reads on to the end
+  of the file by itself; a wrong one is then found out, the garbage goes, and
+  it asks again. A file over 1 GiB is read to its end only if it is text (whose
+  lines are counted), and the quick view reads no file further: there the line
+  stays, beside the keys. A file read to its end is remembered for as long as
+  its archive stays open; opened again, the file is checked again. On a network
+  mount that reads up to 1 GiB over the network for one F3, until the viewer is
+  closed. Moving about in the file does not interrupt that, except as below. If
+  other work has the memory it takes to unpack the file, the line says so and
+  the file is not checked before the next F3. With a very large dictionary
+  (7-Zip's highest levels) there is memory for one reader at a time: moving to
+  another place in the file interrupts the check, which begins again 2 seconds
+  later at the earliest, and a jump in the file takes a second longer
+  meanwhile.
+- **Damage further on in a file is found only when that part is read.** F3 on a
+  text in an archive shows the first page before the rest is read. While its
+  lines are counted the whole file is read, and the viewer then says in its
+  bottom line that it is damaged or cut short. The quick view counts no lines,
+  and of a file that is no text, without a password, only the part shown is
+  read: there nothing is said until you get there, and of a file that is stored
+  without compression in a zip not even then, if you jump to its end.
 - **Files compressed with Deflate, Deflate64, Brotli or LZ4 do not open.**
   They are listed, and opening one names the method. 7-Zip uses these in a
   7z only when told to (Brotli and LZ4 come from modified versions). The
@@ -3538,15 +3667,20 @@ doesn't know that it was the first one's own, and one it can't vouch for is kept
 another job could rely on it. To fix it, `prepare_resume` would have to hand over
 which ones the first job wrote.
 
-## A job stopped by a mistake in Duet is offered again even if it was run again
+## Going on with a job that a mistake in Duet stopped leaves changed files alone
 
-If the code of a step panics, the job ends with an error that names the file, and
-the next start offers to go on with it (`docs/crash-safety.md`, "A step that
-panics"). "Re-run failed" works at once, but doesn't close the first job's record,
-so the job is offered at the next start all the same. Going on with it then changes
-no file that is there already; a move reports the sources that are gone. Discard it
-instead. To fix it, a re-run would have to take the first job over, as a resume does
-(`QueueManager::enqueue_resumed`).
+If the code of a step panics, the job ends with an error that names the file.
+"Re-run failed" goes on with it, and so does the next start, if it wasn't run again
+(`docs/crash-safety.md`, "A step that panics"). As after a crash, a file that the job
+had begun with and that is there now is left alone, also if the job was to overwrite:
+it can't be told whether it is still the old one. It had begun with all that were
+being copied and with those that waited for the drive, so it can be many, in a small
+job all of them. The new job's report names each of
+them; copy or move those again.
+
+If you had also cancelled the job, "Re-run failed" does only what its report names.
+But where the cancel itself couldn't be put on record (the drive with Duet's own
+files was full, say), the next start doesn't know of it and offers all that was left.
 
 ## Names with a line break in them
 

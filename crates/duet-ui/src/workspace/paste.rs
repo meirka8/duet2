@@ -252,8 +252,8 @@ impl Workspace {
                         };
                         this.push_pending_notice(NoticeLevel::Error, message, cx);
                         if why.other_destination {
-                            this.paste_refused_until =
-                                Some(cx.background_executor().now() + ENTER_HELD);
+                            this.paste_pause = crate::pause::Pause::begun();
+                            cx.notify();
                             this.request_panel_refresh(cx);
                         }
                         if why.replaced {

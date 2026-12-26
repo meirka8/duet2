@@ -248,6 +248,25 @@ async fn seeks_read_the_right_bytes_and_going_back_is_kept() {
     assert_eq!(raw.state.decoded_bytes(), decoded);
 }
 
+/// The cache folder can be on a drive that says only at a close that it could not
+/// keep what it took: nothing is read back from it then, and the file is right.
+#[tokio::test]
+async fn data_safety_what_the_cache_did_not_keep_is_read_from_the_archive() {
+    let members = many(6, 3 << 20);
+    for (name, kept) in [("lost-EIO", false), ("fine", true)] {
+        let cache = format!("{}/{name}/mounts", duet_vfs::failpoint::LATE_ERRORS);
+        let src = raw_source(&solid(&members), None);
+        let raw = Raw::caching_in(src, SevenZFormat::default(), &cache).await;
+        let (member, data) = &members[4];
+        for _ in 0..3 {
+            assert!(&raw.read(member).await == data, "{name}");
+        }
+        let decoded = raw.state.decoded_bytes();
+        assert!(&raw.read(member).await == data, "{name}");
+        assert_eq!(raw.state.decoded_bytes() > decoded, !kept, "{name}");
+    }
+}
+
 #[tokio::test]
 async fn stored_members_are_read_in_place_and_checked() {
     let data = pattern(500_000, 9);

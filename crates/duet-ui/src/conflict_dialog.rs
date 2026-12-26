@@ -173,7 +173,8 @@
 //! conflict-per-job count).
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
 
 use duet_ops::{
     ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ConflictScope,
@@ -192,8 +193,8 @@ use gpui::{
 };
 use tokio::io::AsyncReadExt;
 
-use crate::delete_dialog::ENTER_HELD;
 use crate::file_table::{write_byte_count, write_date};
+use crate::pause::Pause;
 use crate::rename_dialog::split_stem_extension;
 use crate::workspace::Workspace;
 
@@ -237,10 +238,17 @@ impl ConflictResolver for InteractiveConflictResolver {
             // left to ever answer it.
             return ConflictResolution::once(ConflictPolicy::Skip);
         }
+        // Sent just when the consumer went, the request can stay in the channel, with
+        // the sender of its answer, for as long as this resolver is there.
+        const LOOKS_EVERY: Duration = Duration::from_millis(250);
         tokio::task::block_in_place(|| {
-            response_rx
-                .recv()
-                .unwrap_or_else(|_| ConflictResolution::once(ConflictPolicy::Skip))
+            loop {
+                match response_rx.recv_timeout(LOOKS_EVERY) {
+                    Ok(answer) => return answer,
+                    Err(RecvTimeoutError::Timeout) if !self.request_tx.is_closed() => {}
+                    Err(_) => return ConflictResolution::once(ConflictPolicy::Skip),
+                }
+            }
         })
     }
 }
@@ -421,9 +429,8 @@ pub(crate) struct ConflictDialogState {
     /// `Window`" section for why this can't simply be built in `Self::new`.
     rename_input: Option<NameField>,
     rename_error: Option<String>,
-    was_drawn: bool,
-    /// See [`Self::takes_no_key`]; `None` until the question is on the screen.
-    keys_held_until: Option<Instant>,
+    /// See [`Self::takes_no_key`].
+    pause: Pause,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -452,21 +459,19 @@ impl ConflictDialogState {
             renaming: false,
             rename_input: None,
             rename_error: None,
-            was_drawn: false,
-            keys_held_until: None,
+            pause: Pause::begun(),
             _subscriptions: Vec::new(),
         }
     }
 
-    /// Whether the user has had [`ENTER_HELD`] to see the question.
+    /// Whether the user has had [`crate::pause::ENTER_HELD`] to see the question.
     fn was_seen(&self, cx: &App) -> bool {
-        let now = cx.background_executor().now();
-        self.keys_held_until.is_some_and(|until| now >= until)
+        self.pause.is_over(cx)
     }
 
     /// The question comes whenever the job gets there, also between two keys
     /// meant for something else, and a letter of it overwrites a file. So
-    /// none is for it before the user has had [`ENTER_HELD`] to see it, nor
+    /// none is for it before the user has had [`crate::pause::ENTER_HELD`] to see it, nor
     /// one held down since before. What was pressed while the question was
     /// being drawn comes before that time begins.
     pub(crate) fn takes_no_key(&self, cx: &App) -> bool {
@@ -883,15 +888,7 @@ fn metadata_lines(meta: &duet_types::Metadata) -> (String, String) {
 
 impl Render for ConflictDialogState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !std::mem::replace(&mut self.was_drawn, true) {
-            // This frame first.
-            cx.spawn(async move |this, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.keys_held_until = Some(cx.background_executor().now() + ENTER_HELD);
-                });
-            })
-            .detach();
-        }
+        Pause::drawn(self, |this| &mut this.pause, cx);
         // Extracted as plain `Hsla` values (not a held `&TokenPalette`)
         // specifically so this doesn't keep an immutable borrow of `cx`
         // alive across the `cx.listener(...)` calls further down --
@@ -1245,6 +1242,25 @@ mod tests {
             .await
             .expect("resolve() must not panic with no listener at all");
         assert_eq!(resolution, ConflictResolution::once(ConflictPolicy::Skip));
+    }
+
+    /// A question sent just when the consumer went stays in the channel unread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_does_not_wait_for_a_question_nobody_will_read() {
+        let (request_tx, mut request_rx) =
+            tokio::sync::mpsc::unbounded_channel::<ConflictRequest>();
+        let resolver = InteractiveConflictResolver::new(request_tx);
+        let prompt = sample_prompt();
+        let (told, answer) = std::sync::mpsc::channel();
+        tokio::spawn(async move { told.send(resolver.resolve(&prompt)) });
+        while request_rx.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        request_rx.close();
+        let answer = answer.recv_timeout(Duration::from_secs(20));
+        // (Read now, so that a resolver that still waits ends with the test.)
+        drop(request_rx);
+        assert_eq!(answer, Ok(ConflictResolution::once(ConflictPolicy::Skip)));
     }
 
     // -- hash_one_path -------------------------------------------------------

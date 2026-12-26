@@ -169,11 +169,17 @@ async fn plan_trash_delete(
     let mut steps = Vec::new();
     let mut reservations = duet_platform::trash::TrashReservations::new();
 
-    // What is in another target goes there with it, and comes back with it.
+    // What is in another target goes there with it, and comes back with it. Not
+    // what is only seen through a link in it, or through a target that is one:
+    // the trash gets the link alone, and the file, which was chosen as well,
+    // needs a step of its own, before the link that leads to it goes.
     let all: HashSet<&VPath> = targets.iter().collect();
-    for target in targets.iter().filter(|t| !is_in_one_of(t, &all)) {
+    for target in inner_first(targets) {
         if cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
+        }
+        if is_in_one_of(target, &all) && is_really_in_one_of(fs, target, &all).await {
+            continue;
         }
         // Before anything looks at it: the trash is on the local disk, and
         // moving a file from inside an archive "to the trash" by its inner
@@ -289,6 +295,21 @@ fn path_to_vpath(path: &Path, target: &VPath) -> Result<VPath, PlannerError> {
 /// Whether one of `folders` is above `path`.
 fn is_in_one_of(path: &VPath, folders: &HashSet<&VPath>) -> bool {
     std::iter::successors(path.parent(), VPath::parent).any(|above| folders.contains(&above))
+}
+
+/// Whether one of `folders` goes with `path` in it: none of the folders from
+/// there down to `path` is a link.
+async fn is_really_in_one_of(fs: &dyn FileSystem, path: &VPath, folders: &HashSet<&VPath>) -> bool {
+    for above in std::iter::successors(path.parent(), VPath::parent) {
+        // (One that is gone has nothing in it to go by itself.)
+        if fs.stat(&above, false).await.is_ok_and(|m| !m.kind.is_dir()) {
+            return false;
+        }
+        if folders.contains(&above) {
+            return true;
+        }
+    }
+    false
 }
 
 /// `targets`, what is in another one of them (in search results, say) before
@@ -1004,6 +1025,49 @@ mod tests {
         assert_eq!(mode, 0o600);
     }
 
+    /// A file chosen by its path through a chosen link goes itself, as in a
+    /// permanent delete: the link takes only itself along. One really in a
+    /// chosen folder goes with that.
+    #[tokio::test]
+    async fn a_file_seen_through_a_chosen_link_goes_to_the_trash_too() {
+        for link_in_folder in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let (away, folder) = (dir.path().join("away"), dir.path().join("folder"));
+            std::fs::create_dir(&away).unwrap();
+            std::fs::create_dir(&folder).unwrap();
+            for file in ["chosen", "stays"] {
+                std::fs::write(away.join(file), file).unwrap();
+            }
+            std::fs::write(folder.join("in it"), "").unwrap();
+            let link = match link_in_folder {
+                true => folder.join("link"),
+                false => dir.path().join("link"),
+            };
+            std::os::unix::fs::symlink(&away, &link).unwrap();
+            let mut targets = vec![folder.clone(), folder.join("in it"), link.join("chosen")];
+            if !link_in_folder {
+                targets.push(link.clone());
+            }
+            let targets: Vec<VPath> = targets.iter().map(|t| vpath_for(t)).collect();
+
+            let data_home = TempDir::new().unwrap();
+            let state = TempDir::new().unwrap();
+            let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+            let mode = DeleteMode::Trash {
+                data_home: data_home_vpath(&data_home),
+            };
+            let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+            let plan = plan_delete(&*fs, &targets, mode, options, &cancel).await;
+            let report = run(fs, plan.unwrap(), state.path()).await;
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert!(!folder.exists() && link.symlink_metadata().is_err());
+            assert!(!away.join("chosen").exists() && away.join("stays").exists());
+            let trash = data_home.path().join("Trash/files");
+            assert_eq!(std::fs::read(trash.join("chosen")).unwrap(), b"chosen");
+            assert!(trash.join("folder/in it").exists() && !trash.join("in it").exists());
+        }
+    }
+
     /// The freedesktop-spec-mandated collision behaviour: trashing two
     /// different files that happen to share a basename must not silently
     /// overwrite (or skip) the second one, and each one's `.trashinfo`
@@ -1192,6 +1256,7 @@ mod tests {
             journal
                 .append(&crate::journal::JournalRecord::Completion {
                     step_index: 0,
+                    not_tried: false,
                     outcome: crate::journal::StepOutcome::Succeeded,
                 })
                 .unwrap();
