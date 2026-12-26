@@ -77,6 +77,12 @@ although something can be missing, if
 After a failed write the safe way is to unplug the drive, or to restart the
 computer.
 
+**Copies of files that not everybody may read** are for your eyes only until the
+job ends, or for good if Duet is killed and the job not resumed: the mode, group and
+access list are set after the last file. (Of a file with an access list that keeps
+out some of those everybody else is let in with, the copy can be read by them until
+then, if the kernel makes the copy.)
+
 **A mount that uploads later.** With a write cache of its own (`rclone mount
 --vfs-cache-mode writes` or `full`) a mount says that a file was written, flushed
 and closed before any of it was sent. If the upload then fails, or the computer is
@@ -2839,12 +2845,31 @@ that does not do yet is the next section.
   opens none of the first 16 files it is tried on, the rest of that archive counts
   as not to be opened with it.
 - **A copy resumed after a restart does not know the password any more.** The files
-  that need it are left out and counted, also one that was copied but not finished
-  when Duet ended: it is there, without its time and mode.
+  that need it are left out and counted. One that was copied, but not finished
+  when Duet ended, gets its time and mode, and the report says that it is there but
+  could not be checked.
 - **A copy is only resumed out of the same archive.** If it was changed, replaced,
-  moved or deleted since, the resume is refused; the job can be discarded. A
-  replacement of the same size with the old times back is noticed only by its
-  files' names, sizes and times.
+  moved or deleted since, the resume is refused; the job can be discarded. An
+  archive that was rewritten with the same size and got its old times back is
+  taken for the old one if the files still to be read have the same names, sizes
+  and times: one copy can then hold files of two versions.
+- **If the drive with an archive stops answering, a copy can still be cancelled,**
+  paused or left at once, but the read it waited for goes on in the background
+  until the drive answers or is taken away. After 32 of those, copies out of
+  archives fail with "timed out" until one ends. Quitting Duet waits up to 10
+  seconds for them. Opening the archive when a job starts or is resumed, and a
+  destination drive that stops answering, are not covered.
+- **On a drive that cannot exchange two files** (FAT, exFAT, NTFS, some network
+  drives), an archive that another program moves onto the very file Duet is
+  replacing with a copy, in that same moment, is lost: 11 of 4,206 times in a test
+  that tries to. The archive is looked for just before the file is replaced, and
+  there the two cannot be one step.
+- **An archive inside another one can fail to open, or to be read, if the drive
+  with the cache folder** (`~/.cache/duet`) **does not keep the copy that is made
+  of it there.** There is no second way, as there is for files of a compressed tar
+  or a 7z, which are unpacked again. What is read there is compared with checksums,
+  so that nothing else is taken for the archive's content. Not compared by Duet is
+  a RAR archive's own copy there: the checksums in it have to do.
 - **If files in a read-only folder could not be copied,** "re-run failed" ends
   with "permission denied" for them: the folder is read-only by then. Make it
   writable first.

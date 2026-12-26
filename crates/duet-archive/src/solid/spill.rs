@@ -94,6 +94,9 @@ pub struct TailRing {
     cap: u64,
     lo: u64,
     hi: u64,
+    /// It could not be read back (a cache drive that is gone): it holds nothing
+    /// any more, and what was in it is decoded.
+    broken: AtomicBool,
 }
 
 /// Splits `[at, at + len)` of the stream into runs of the ring file.
@@ -119,16 +122,23 @@ impl TailRing {
     }
 
     pub fn covers(&self, at: u64, len: u64) -> bool {
-        at >= self.lo && at.checked_add(len).is_some_and(|e| e <= self.hi)
+        !self.broken.load(Ordering::Relaxed)
+            && at >= self.lo
+            && at.checked_add(len).is_some_and(|e| e <= self.hi)
     }
 
-    /// Reads `buf.len()` bytes at stream offset `at` (covered). Blocking.
-    pub fn read(&self, at: u64, buf: &mut [u8]) -> io::Result<()> {
+    /// Reads `buf.len()` bytes at stream offset `at` (covered). `false` if they
+    /// cannot be had: the ring is not used any more, by nobody. Blocking.
+    pub fn read(&self, at: u64, buf: &mut [u8]) -> bool {
         for (off, phys, n) in runs(self.start, self.cap, at, buf.len() as u64) {
-            self.file
-                .read_exact_at(&mut buf[off as usize..(off + n) as usize], phys)?;
+            let part = &mut buf[off as usize..(off + n) as usize];
+            if let Err(e) = self.file.read_exact_at(part, phys) {
+                tracing::debug!(%e, "tail ring read failed; not using it");
+                self.broken.store(true, Ordering::Relaxed);
+                return false;
+            }
         }
-        Ok(())
+        true
     }
 }
 
@@ -306,13 +316,19 @@ impl RingWriter {
             tracing::debug!(%e, "tail ring dropped: the drive did not keep it");
             return None;
         }
-        let lo = self.start.max(self.hi.saturating_sub(self.cap));
+        let mut lo = self.start.max(self.hi.saturating_sub(self.cap));
+        if lo > self.start {
+            // A block that was overwritten in part cannot be checked any more.
+            let at = (lo - self.start) % self.cap;
+            lo += file.readable_from(at).unwrap_or(self.cap) - at;
+        }
         (self.hi > lo).then_some(TailRing {
             file,
             start: self.start,
             cap: self.cap,
             lo,
             hi: self.hi,
+            broken: AtomicBool::new(false),
         })
     }
 }
@@ -533,23 +549,29 @@ mod tests {
             at += n;
         }
         let ring = w.finish().unwrap();
-        assert_eq!(ring.range(), (total - cap, total));
-        assert!(!ring.covers(total - cap - 1, 1));
+        // Less the rest of a block that was overwritten in part.
+        let (lo, hi) = ring.range();
+        assert!(
+            (total - cap..total - cap + (64 << 10)).contains(&lo),
+            "{lo}"
+        );
+        assert_eq!(hi, total);
+        assert!(ring.covers(lo, 1) && !ring.covers(lo - 1, 1));
         let mut buf = vec![0u8; 100_000];
         let from = total - 300_000;
-        ring.read(from, &mut buf).unwrap();
+        assert!(ring.read(from, &mut buf));
         assert!(
             buf.iter()
                 .enumerate()
                 .all(|(i, &b)| b == byte(from + i as u64))
         );
         // Across the wrap point.
-        let mut all = vec![0u8; cap as usize];
-        ring.read(total - cap, &mut all).unwrap();
+        let mut all = vec![0u8; (hi - lo) as usize];
+        assert!(ring.read(lo, &mut all));
         assert!(
             all.iter()
                 .enumerate()
-                .all(|(i, &b)| b == byte(total - cap + i as u64))
+                .all(|(i, &b)| b == byte(lo + i as u64))
         );
     }
 
@@ -605,7 +627,7 @@ mod tests {
                     // Whatever it claims is right.
                     let (lo, hi) = ring.range();
                     let mut buf = vec![0u8; (hi - lo) as usize];
-                    ring.read(lo, &mut buf).unwrap();
+                    assert!(ring.read(lo, &mut buf));
                     let wrong = buf
                         .iter()
                         .enumerate()

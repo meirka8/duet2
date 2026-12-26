@@ -61,7 +61,6 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -78,6 +77,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, ReadBuf};
 use tokio::runtime::Handle;
 
 use super::provider::{CancelToken, OpenPhase, OpenProgress};
+use super::sums::{Checked, Sums};
 use crate::local::assert_not_ui_thread;
 use crate::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
@@ -654,6 +654,7 @@ impl SpillArea {
             Ok(Arc::new(SpillFile {
                 display,
                 file: Arc::new(file),
+                sums: Arc::default(),
                 bytes: used,
                 acct,
             }))
@@ -682,7 +683,9 @@ impl SpillArea {
                 ));
             }
             let g = guard.clone();
+            let at = total - n as u64;
             blocking(self.handle.as_ref(), move || {
+                g.sums.wrote(at, &buf[..n]);
                 (&*g.file)
                     .write_all(&buf[..n])
                     .map_err(|e| io_err(e, "cannot write", &g.display))
@@ -791,6 +794,7 @@ impl SpillArea {
 pub(crate) struct SpillFile {
     display: PathBuf,
     file: Arc<File>,
+    sums: Arc<Sums>,
     bytes: u64,
     acct: Arc<Accounting>,
 }
@@ -804,6 +808,7 @@ impl SpillFile {
         (
             Arc::new(SpillFs {
                 file: self.file.clone(),
+                sums: self.sums.clone(),
             }),
             VPath::local(path),
         )
@@ -820,6 +825,7 @@ impl Drop for SpillFile {
 /// path it is asked for. Reads are `pread`s at a per-reader position.
 struct SpillFs {
     file: Arc<File>,
+    sums: Arc<Sums>,
 }
 
 impl SpillFs {
@@ -864,7 +870,10 @@ impl FileSystem for SpillFs {
 
     async fn open_read(&self, _p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
         Ok(Box::new(PreadReader {
+            len: self.file.metadata().map_err(VfsError::from_io)?.len(),
             file: self.file.clone(),
+            sums: self.sums.clone(),
+            last: Checked::default(),
             pos: 0,
             pending: None,
         }))
@@ -917,6 +926,9 @@ impl FileSystem for SpillFs {
 /// `LocalFs`'s do (guarded against the UI thread).
 struct PreadReader {
     file: Arc<File>,
+    len: u64,
+    sums: Arc<Sums>,
+    last: Checked,
     pos: u64,
     pending: Option<io::Result<u64>>,
 }
@@ -928,17 +940,20 @@ impl AsyncRead for PreadReader {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         assert_not_ui_thread();
-        let pos = self.pos;
-        let n = self.file.read_at(buf.initialize_unfilled(), pos)?;
+        let me = &mut *self;
+        let left = me.len.saturating_sub(me.pos);
+        let n = left.min(buf.remaining() as u64) as usize;
+        let into = buf.initialize_unfilled_to(n);
+        me.sums.read(&me.file, into, me.pos, &mut me.last)?;
         buf.advance(n);
-        self.pos += n as u64;
+        me.pos += n as u64;
         Poll::Ready(Ok(()))
     }
 }
 
 impl AsyncSeek for PreadReader {
     fn start_seek(mut self: Pin<&mut Self>, position: io::SeekFrom) -> io::Result<()> {
-        let len = self.file.metadata()?.len() as i128;
+        let len = i128::from(self.len);
         let target = match position {
             io::SeekFrom::Start(n) => n as i128,
             io::SeekFrom::End(d) => len + d as i128,

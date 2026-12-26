@@ -243,20 +243,23 @@ impl FileSystem for Vfs {
 
     async fn open_read(&self, p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
         let (p, lease) = self.lease(p).await?;
-        let p = &p;
-        match self.on(&lease).open_read(p).await {
-            Ok(inner) => Ok(self.reader(inner, lease)),
-            Err(e) => Err(self.explained(&lease, e).await),
+        let fs = self.on(&lease);
+        if let Some(handle) = self.for_a_job(&lease) {
+            return self.open_for_a_job(handle, lease, fs, p).await;
         }
+        let inner = self
+            .opening(&lease, async move { fs.open_read(&p).await })
+            .await?;
+        Ok(self.reader(inner, lease))
     }
 
     async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
         let (p, lease) = self.lease(p).await?;
-        let p = &p;
-        match self.on(&lease).open_regular(p).await {
-            Ok(inner) => Ok(inner.map(|inner| self.reader(inner, lease))),
-            Err(e) => Err(self.explained(&lease, e).await),
-        }
+        let fs = self.on(&lease);
+        let inner = self
+            .opening(&lease, async move { fs.open_regular(&p).await })
+            .await?;
+        Ok(inner.map(|inner| self.reader(inner, lease)))
     }
 
     async fn open_regular_with_metadata(
@@ -264,11 +267,14 @@ impl FileSystem for Vfs {
         p: &VPath,
     ) -> Result<Option<(Box<dyn AsyncReadSeek>, Metadata)>> {
         let (p, lease) = self.lease(p).await?;
-        let p = &p;
-        match self.on(&lease).open_regular_with_metadata(p).await {
-            Ok(opened) => Ok(opened.map(|(inner, meta)| (self.reader(inner, lease), meta))),
-            Err(e) => Err(self.explained(&lease, e).await),
-        }
+        let fs = self.on(&lease);
+        let opened = self
+            .opening(
+                &lease,
+                async move { fs.open_regular_with_metadata(&p).await },
+            )
+            .await?;
+        Ok(opened.map(|(inner, meta)| (self.reader(inner, lease), meta)))
     }
 
     async fn hold_off_writers(&self, p: &VPath) -> Result<Writers> {

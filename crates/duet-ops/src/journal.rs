@@ -1162,7 +1162,7 @@ impl JournalReader {
             job_id,
             plan,
             kind,
-            started_at: _,
+            started_at,
         } = first
         else {
             return Err(corrupt(
@@ -1247,6 +1247,7 @@ impl JournalReader {
         let mut plan = plan.clone();
         landed.sort_by_key(|landing| landing.step_index);
         plan.landed = landed;
+        plan.began = Some(*started_at);
         plan.drives.failed.append(&mut drives_failed);
         // For every job of this process, a new one too.
         crate::drives::remember(&plan.drives.failed);

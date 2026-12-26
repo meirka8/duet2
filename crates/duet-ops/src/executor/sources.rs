@@ -259,7 +259,9 @@ pub(super) async fn copy_instead(
     let durable = ctx.plan.options.durability != Durability::None;
     // Counted as the link it was planned as: the totals have neither its
     // bytes nor it. It is shown as the current file.
+    let patch = metadata_to_patch(&meta);
     let uncounted = ExecutorContext {
+        staged_modes: Arc::new([(step_index, crate::plan::made_with(&patch))].into()),
         durable_publish: ctx.durable_publish || durable,
         counters: Arc::new(ProgressCounters {
             active_copies: Arc::clone(&ctx.counters.active_copies),
@@ -284,7 +286,7 @@ pub(super) async fn copy_instead(
     // What the steps after it do for a planned copy.
     let at = ctx.own.follow(&ctx.plan, Some(step_index), dest);
     let finish = async {
-        ctx.fs.set_meta(&at, &metadata_to_patch(&meta)).await?;
+        ctx.fs.set_meta(&at, &patch).await?;
         if ctx.plan.options.durability == Durability::None {
             return Ok(());
         }
