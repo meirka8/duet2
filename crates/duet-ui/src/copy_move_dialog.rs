@@ -878,6 +878,15 @@ pub(crate) fn describe_planner_error(err: &PlannerError) -> String {
                 format!("The folder \u{201c}{folder}\u{201d} is no longer there")
             }
         }
+        PlannerError::OverItsArchive { archive, dest } if archive == dest => format!(
+            "{dest} is the archive that is copied from; it can\u{2019}t be replaced by something \
+             in it. Choose another folder. Nothing was changed"
+        ),
+        PlannerError::OverItsArchive { archive, dest } => format!(
+            "{dest} is the same file as {archive}, the archive that is copied from; it \
+             can\u{2019}t be replaced by something in it. Choose another folder. Nothing was \
+             changed"
+        ),
     }
 }
 
@@ -901,6 +910,23 @@ mod tests {
         let said = describe_planner_error(&PlannerError::IntoItself { folder, dest });
         assert!(said.contains("/src/a can\u{2019}t be copied or moved into itself"));
         assert!(said.contains("/mnt/sub is that folder or in it"), "{said}");
+    }
+
+    #[test]
+    fn an_archive_that_would_be_replaced_by_its_member_is_named() {
+        let at = |path| Box::new(VPath::local(duet_types::UnixPathBuf::new(path).unwrap()));
+        let say = |archive, dest| {
+            let (archive, dest) = (at(archive), at(dest));
+            describe_planner_error(&PlannerError::OverItsArchive { archive, dest })
+        };
+        let said = say("/d/a.zip", "/d/a.zip");
+        assert!(said.contains("/d/a.zip is the archive that is copied from"));
+        assert!(said.contains("Nothing was changed"), "{said}");
+        let said = say("/d/a.zip", "/d/A.ZIP");
+        assert!(
+            said.contains("/d/A.ZIP is the same file as file:///d/a.zip"),
+            "{said}"
+        );
     }
 
     fn model_with(entries: &[(&str, Kind)]) -> DirectoryModel {

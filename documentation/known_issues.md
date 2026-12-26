@@ -2674,6 +2674,27 @@ that does not do yet is the next section.
 - **A notification can cover the right edge of a dialog in a narrow
   window.** Clicking it, or Esc once the dialog is closed, takes it down.
 
+## FR-VFS-06 / T-6.1.10: what a copy out of an archive leaves out
+
+(Planned and tested; the copy command does not offer it yet.)
+
+- **Symbolic links that lead out of what is copied** are not made, and the
+  report names them: they would lead to something else at the destination. So a
+  link in `bin` to `../lib` is left out if only `bin` is copied. A link that was
+  left out counts for those that go through it.
+- **Files whose password is not known** are left out and counted. After 16 files
+  in a row that the given password does not open, the rest of that archive counts
+  as not to be opened with it.
+- **Two names that a drive takes for one** (`README` and `readme` on FAT or
+  exFAT): the first is copied, the second is reported as left out. That is not
+  known before the copy.
+- **Owner, group, extended attributes and setuid, setgid and sticky bits** are
+  not taken over; the other permissions are, as far as the umask allows.
+  A folder nobody may enter gets the right to for its owner.
+- **Hard links in a tar or rpm** become files of their own, each with the full
+  size.
+- **Nothing is moved out of an archive.** Copy instead.
+
 ## FR-NAV-10 / T-6.1.13: what the branch view does not do yet
 
 **Found during:** T-6.1.13 (branch view, Ctrl+B), 2026-12-24; review round

@@ -419,6 +419,7 @@ pub(crate) fn rebuild_subset(
         .with_first_made(original.makes_first.clone());
     plan.claimed = claimed;
     plan.drives = crate::drives::Drives::of_the_rest(original);
+    plan.containers = original.containers.clone();
     plan
 }
 
@@ -534,6 +535,23 @@ mod tests {
             mode: RemoveMode::File,
             depends_on,
         }
+    }
+
+    /// The archives a job reads from are still the ones it was planned for.
+    #[test]
+    fn the_archives_stay_known() {
+        let archive = duet_types::ContainerStamp {
+            path: vpath("/a.zip"),
+            size: 1,
+            dev: None,
+            ino: None,
+            created: None,
+            modified: None,
+            changed: None,
+        };
+        let plan = four_step_plan().with_containers([archive.clone(), archive.clone()]);
+        let rebuilt = rebuild_subset(&plan, [1].into_iter().collect(), &[]);
+        assert_eq!(rebuilt.containers, [archive]);
     }
 
     fn failure(step_index: u32) -> StepFailure {

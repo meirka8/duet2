@@ -102,7 +102,7 @@ use crate::job::JobKind;
 use crate::plan::{Plan, PlanOptions};
 use crate::planner::{
     CancelToken, Carry, HardlinkGraph, PlannerError, TopLevel, metadata_to_patch, non_regular_step,
-    top_level_destinations,
+    refuse_move_out, top_level_destinations,
 };
 use crate::step::{RemoveMode, Step, VerifyAlgorithm};
 
@@ -175,6 +175,7 @@ pub async fn plan_move(
     options: PlanOptions,
     cancel: &CancelToken,
 ) -> Result<Plan, PlannerError> {
+    refuse_move_out(sources)?;
     let destination = Destination::new(fs, sources, dest.into(), cancel).await?;
     let mut steps = destination.steps();
     // The folders this job works in and their devices, so the executor
