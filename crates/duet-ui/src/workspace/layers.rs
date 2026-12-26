@@ -255,7 +255,8 @@ impl Workspace {
     /// the password of the file in the viewer, say, the user goes back to them.
     ///
     /// The panels get it as well, with the command line, where Enter runs what
-    /// is in it: for every key after a job's question, and for Enter after
+    /// is in it: for every key after a job's question (in the command line for
+    /// Enter: a text without its beginning is another command), and for Enter after
     /// whatever else closed with one. And so does, for Enter, a dialog opened from
     /// the command palette, by an Enter that may come twice.
     fn see_what_closed(&mut self, cx: &mut Context<Self>) {
@@ -368,7 +369,10 @@ impl Workspace {
             self.came_back = None;
             return false;
         }
-        if back.only_enter && key != "enter" {
+        // Half a command would be another one, which the next Enter runs.
+        let only_enter = back.only_enter
+            || (back.layer.is_none() && self.command_line.read(cx).has_focus(window, cx));
+        if only_enter && key != "enter" {
             return false;
         }
         // These two say why nothing happens.
@@ -450,6 +454,7 @@ impl Workspace {
     pub(super) fn keep_the_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.see_what_closed(cx);
         Pause::drawn(self, |this| &mut this.pause, cx);
+        Pause::drawn(self, |this| &mut this.paste_pause, cx);
         // Before the first frame nothing has a key context, and no key came.
         if !std::mem::replace(&mut self.was_drawn, true) {
             let covered = self.is_covered();

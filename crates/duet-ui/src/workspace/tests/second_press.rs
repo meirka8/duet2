@@ -199,20 +199,29 @@ fn after_a_question_neither_enter_nor_the_mode_key_is_taken(cx: &mut TestAppCont
             delete.read_with(vcx, |d, _| d.permanent())
         };
         let _answered = ask_over_it(&workspace, vcx);
+        let hint = |vcx: &mut VisualTestContext| delete.read_with(vcx, |d, _| d.hint());
         vcx.simulate_keystrokes("alt-n ctrl-t");
         assert!(!permanent(vcx));
+        let too_early = "Too early: the delete mode didn't change. Press Ctrl+T again.";
+        assert_eq!(hint(vcx), too_early);
         questions_take_keys(vcx);
         hold_down(vcx, "ctrl-t");
         assert!(!permanent(vcx));
+        assert_eq!(hint(vcx), too_early);
         vcx.simulate_keystrokes("ctrl-t");
         assert!(permanent(vcx));
+        // It did change: the repeats of the same press say nothing else.
+        hold_down(vcx, "ctrl-t");
+        assert!(permanent(vcx));
+        assert_eq!(hint(vcx), "Enter to confirm, Esc to cancel");
     });
 }
 
 /// A job's question with nothing below it: a key too many does not run what is
-/// in the command line, nor does it write anything there.
+/// in the command line. What the user types on there is not lost, as the rest of
+/// a command is another command.
 #[gpui::test]
-fn after_a_question_no_key_goes_to_the_command_line(cx: &mut TestAppContext) {
+fn after_a_question_no_enter_runs_the_command_line(cx: &mut TestAppContext) {
     for answer in ["alt-n", "escape", "alt-r q enter"] {
         with_policy(cx, "always", |workspace, vcx| {
             let dir = tempfile::tempdir().unwrap();
@@ -223,10 +232,10 @@ fn after_a_question_no_key_goes_to_the_command_line(cx: &mut TestAppContext) {
             vcx.update(|window, _| window.focus(&focus));
             // Of the shell itself: tests start no program.
             let typed = ": > made";
-            vcx.simulate_input(typed);
+            vcx.simulate_input(": > ma");
             let _answered = ask_over_it(&workspace, vcx);
             vcx.simulate_keystrokes(answer);
-            vcx.simulate_keystrokes("enter x");
+            vcx.simulate_keystrokes("enter d enter e");
             hold_down(vcx, "enter");
             questions_take_keys(vcx);
             hold_down(vcx, "enter");
@@ -238,6 +247,23 @@ fn after_a_question_no_key_goes_to_the_command_line(cx: &mut TestAppContext) {
             wait_until(vcx, |_| made.exists());
         });
     }
+}
+
+/// In a panel nothing is taken in that time.
+#[gpui::test]
+fn after_a_question_no_key_is_for_the_panel(cx: &mut TestAppContext) {
+    with_policy(cx, "always", |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "").unwrap();
+        at(&workspace, vcx, dir.path(), "a");
+        let _answered = ask_over_it(&workspace, vcx);
+        vcx.simulate_keystrokes("alt-n f7");
+        run_until_idle(vcx);
+        assert_eq!(dialogs(&workspace, vcx), Vec::<&str>::new());
+        questions_take_keys(vcx);
+        vcx.simulate_keystrokes("f7");
+        wait_until(vcx, |vcx| dialogs(&workspace, vcx) == ["mkdir"]);
+    });
 }
 
 /// The same for the Enter that a dialog took: it does not go into the folder

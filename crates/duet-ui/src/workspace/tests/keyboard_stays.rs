@@ -309,11 +309,10 @@ fn a_question_that_comes_while_a_command_is_typed(cx: &mut TestAppContext) {
         assert!(workspace.read_with(vcx, |ws, _| ws.conflict_dialog.is_some()));
         vcx.executor().advance_clock(Duration::from_millis(310));
         vcx.simulate_keystrokes("escape");
-        // Not at once: that would be for the question too.
+        // At once, but for Enter: that would be for the question too.
+        vcx.simulate_keystrokes("enter");
         vcx.simulate_input("OF");
-        assert_eq!(command_line(&workspace, vcx), "touch PRO");
-        questions_take_keys(vcx);
-        vcx.simulate_input("OF");
+        vcx.simulate_keystrokes("enter");
         assert_eq!(command_line(&workspace, vcx), "touch PROOF");
         give_it_time(vcx, Duration::from_millis(50));
         assert!(!dir.path().join("PROOF").exists());

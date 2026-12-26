@@ -184,6 +184,8 @@ const MIN_RESULT_ROWS: f32 = 3.0;
 /// In a window lower than this the dialog's lines are closer together.
 const LOW_WINDOW: f32 = 640.;
 const ROW_HEIGHT: f32 = 20.0;
+/// A window that keeps its width for this long is not being dragged.
+const WINDOW_IS_STILL: Duration = Duration::from_millis(150);
 const ROW_TEXT_SIZE: Pixels = px(12.);
 const ROW_PADDING: f32 = 8.;
 const COLUMN_GAP: f32 = 12.;
@@ -622,6 +624,14 @@ pub(crate) struct SearchDialogState {
     /// for the whole form, as far as is known.
     window_size: gpui::Size<Pixels>,
     whole_from: Pixels,
+    /// The width that was found at.
+    whole_at: Pixels,
+    /// Runs while a folded form may have room again, until the window is not
+    /// being made wider any more: to find out, all of it is drawn once.
+    unfolding: Option<gpui::Task<()>>,
+    /// Frames with the whole form.
+    #[cfg(test)]
+    pub(crate) unfolded_frames: usize,
     scroll: UniformListScrollHandle,
     phase: Phase,
     progress: SearchProgress,
@@ -722,6 +732,10 @@ impl SearchDialogState {
             pending_field: None,
             window_size: gpui::Size::default(),
             whole_from: Pixels::ZERO,
+            whole_at: Pixels::ZERO,
+            unfolding: None,
+            #[cfg(test)]
+            unfolded_frames: 0,
             scroll: UniformListScrollHandle::new(),
             phase: Phase::Idle,
             progress: SearchProgress::default(),
@@ -1466,10 +1480,20 @@ impl SearchDialogState {
         let size = window.viewport_size();
         if self.folded {
             // There may be fewer lines in a wider form: it is measured anew.
-            if size.width >= self.window_size.width + px(1.) {
-                self.whole_from = Pixels::ZERO;
+            if size.width < self.whole_at + px(1.) {
+                self.unfolding = None;
+            } else if self.window_size != size {
+                self.unfolding = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(WINDOW_IS_STILL).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.whole_from = Pixels::ZERO;
+                        cx.notify();
+                    });
+                }));
             }
         } else {
+            self.unfolding = None;
+            self.whole_at = self.window_size.width;
             // How much of the form the last frame had no room for.
             let missing = self.form_scroll.max_offset().height;
             self.whole_from = if missing < px(1.) {
@@ -1493,6 +1517,10 @@ impl SearchDialogState {
         let folds = self.may_fold && has_rows;
         let was_folded = self.folded;
         self.folded = folds && size.height < self.whole_from;
+        #[cfg(test)]
+        if !self.folded {
+            self.unfolded_frames += 1;
+        }
         if was_folded && !self.folded && self.cursor_in_sight().0 {
             // The list gets lower in this frame, from below. (Out of sight
             // the user scrolled the row away.)

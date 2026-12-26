@@ -183,10 +183,12 @@ use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Context, FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement,
-    KeyBinding, ParentElement as _, Render, Styled as _, WeakEntity, Window, actions, div, px,
+    KeyBinding, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    WeakEntity, Window, actions, div, px,
 };
 
 use crate::file_table::write_byte_count;
+use crate::follow_cursor::{FollowCursor, least_height};
 use crate::workspace::Workspace;
 
 // T-5.2.2's own actions (FR-OPS-02/03). `CloseOperationManager` mirrors
@@ -296,6 +298,7 @@ pub(crate) struct OperationManagerState {
     /// this is a plain, per-render-reclamped index rather than a tracked
     /// `JobId`.
     cursor: usize,
+    follow_cursor: FollowCursor,
     /// A one-line explanation of why the last key did nothing (a move on
     /// a job that has already started), cleared by the next key.
     hint: Option<&'static str>,
@@ -315,6 +318,7 @@ impl OperationManagerState {
             workspace,
             queue,
             cursor: 0,
+            follow_cursor: FollowCursor::default(),
             hint: None,
             focus_handle: cx.focus_handle(),
         }
@@ -506,8 +510,7 @@ impl Focusable for OperationManagerState {
 }
 
 impl Render for OperationManagerState {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = TokenPalette::current(cx);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let jobs = self.jobs();
         self.cursor = if jobs.is_empty() {
             0
@@ -515,6 +518,16 @@ impl Render for OperationManagerState {
             self.cursor.min(jobs.len() - 1)
         };
 
+        // A running job's row has more lines than another's.
+        let is_going =
+            |job: &&Job| !matches!(job.state, JobState::Queued | JobState::Terminal { .. });
+        let shape = jobs.len() * (jobs.len() + 1) + jobs.iter().filter(is_going).count();
+        let scroll = self
+            .follow_cursor
+            .follow(self.cursor, shape, window, cx)
+            .clone();
+
+        let tokens = TokenPalette::current(cx);
         let motion = Motion::from_reduce(
             self.workspace
                 .upgrade()
@@ -541,6 +554,7 @@ impl Render for OperationManagerState {
             .flex_col()
             .gap_2()
             .p_3()
+            .max_h(crate::workspace::dialog_height(window))
             .child(div().font_weight(FontWeight::BOLD).child("Operations"))
             .when_some(banner, |this, banner| {
                 this.child(
@@ -562,11 +576,15 @@ impl Render for OperationManagerState {
             })
             .child(
                 div()
+                    .id("operation-manager-list")
+                    .debug_selector(|| "operation-manager-list".into())
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .min_h(least_height(jobs.len()))
                     .max_h(px(320.))
-                    .overflow_hidden()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
                     .when(jobs.is_empty(), |this| {
                         this.child(
                             div()
@@ -1477,6 +1495,12 @@ fn render_job_row(
         .when(selected, |this| {
             this.bg(tokens.color.selection_bg)
                 .text_color(tokens.color.selection_fg)
+        })
+        .when(selected, |this| {
+            // The row has a selector of its own already.
+            let mark = div().debug_selector(|| "operation-manager-cursor".into());
+            this.relative()
+                .child(mark.absolute().top_0().left_0().size_full())
         })
         .child(
             div()
