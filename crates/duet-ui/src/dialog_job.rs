@@ -48,7 +48,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use duet_ops::{
     CancelToken, ConflictResolver, JobId, JobKind, JobOutcome, JobState, OtherDrive, Plan,
@@ -68,9 +68,9 @@ use tokio::sync::oneshot;
 
 use crate::as_shown::{AsShown, Replaced};
 use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
-use crate::delete_dialog::ENTER_HELD;
 use crate::flat_source::{FlatSource, check_flat};
 use crate::own_removals;
+use crate::pause::Pause;
 use crate::workspace::{NoticeLevel, Workspace};
 
 /// There is nowhere to keep an operation's journal, without which none runs.
@@ -301,11 +301,12 @@ pub(crate) struct Planning {
     running: Option<Running>,
     keys: Option<HeldKeys>,
     failed: Option<Failed>,
+    /// Until the user has seen that.
+    pause: Pause,
 }
 
 /// The last job could not be prepared.
 struct Failed {
-    at: Instant,
     /// Why, and what the user can do. It is in the dialog, and goes with it:
     /// "Press Enter" would mean something else afterwards.
     message: String,
@@ -337,11 +338,7 @@ impl Planning {
     /// and after a failure not the second half of a double Enter, nor one
     /// that is held down: the user has not read yet what was said.
     pub(crate) fn takes_enter(&self, cx: &App) -> bool {
-        let too_soon = self.failed.as_ref().is_some_and(|failed| {
-            cx.background_executor().now() < failed.at + ENTER_HELD
-                || duet_widgets::compat::key_is_held(cx)
-        });
-        !self.is_running() && !too_soon
+        !self.is_running() && (self.failed.is_none() || self.pause.takes_a_press(cx))
     }
 
     /// Ends it: gives the job up, unless there is an answer already.
@@ -351,18 +348,18 @@ impl Planning {
     }
 
     /// There is no job, and the dialog says why.
-    pub(crate) fn fail(&mut self, why: NotPrepared, cx: &App) {
+    pub(crate) fn fail(&mut self, why: NotPrepared) {
         self.end();
+        self.pause = Pause::begun();
         self.failed = Some(Failed {
-            at: cx.background_executor().now(),
             message: why.message,
         });
     }
 
     /// The same, where there is nothing to prepare yet: `why` is a whole
     /// sentence, and says what to do.
-    pub(crate) fn refuse(&mut self, why: impl Into<String>, cx: &App) {
-        self.fail(NotPrepared::new(why.into()), cx);
+    pub(crate) fn refuse(&mut self, why: impl Into<String>) {
+        self.fail(NotPrepared::new(why.into()));
     }
 
     /// The user is typing: what the dialog said was about the text before.
@@ -477,6 +474,11 @@ pub(crate) enum Enter {
     TheOneBefore,
 }
 
+/// `dialog` is being drawn, with why there is no job, if so.
+pub(crate) fn drawn<D: Plans>(dialog: &mut D, cx: &mut Context<D>) {
+    Pause::drawn(dialog, |dialog| &mut dialog.planning().pause, cx);
+}
+
 /// Marks `dialog`'s job as being prepared; `handover` is what the worker asks
 /// in the end. What is returned ends once the job is given up.
 pub(crate) fn begin_planning<D: Plans>(
@@ -579,7 +581,7 @@ pub(crate) fn start_job<D: Plans, E: Into<NotPrepared> + Send + 'static>(
                 Ok(_) => planning.end(),
                 Err(why) => {
                     let destination = why.destination.clone();
-                    planning.fail(why, cx);
+                    planning.fail(why);
                     planning.pass_the_keyboard_on(window);
                     if let Some(now) = destination {
                         this.destination_was_replaced(*now, cx);
