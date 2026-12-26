@@ -90,15 +90,43 @@ fn mount_of(there: &File) -> Option<Mount> {
     in_the_table(there)
 }
 
+/// What of the place `at` is on takes no changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReadOnly {
+    /// The mount: somebody wanted it so.
+    pub(super) mount: bool,
+    /// The drive, in all its places. The kernel does that to one that failed, too.
+    pub(super) drive: bool,
+}
+
+pub(super) fn read_only(at: &VPath) -> Option<ReadOnly> {
+    let there = open(&local_path(at).ok()?).ok()?;
+    Some(ReadOnly::of(&entry_of(&there)?))
+}
+
+impl ReadOnly {
+    fn of(entry: &MountEntry) -> ReadOnly {
+        let has = |options: &str| options.split(',').any(|option| option == "ro");
+        ReadOnly {
+            mount: has(&entry.mount_options),
+            drive: has(&entry.super_options),
+        }
+    }
+}
+
 /// From what the kernel says about a descriptor, and its table of mounts.
 fn in_the_table(there: &File) -> Option<Mount> {
+    by_entry(&entry_of(there)?)
+}
+
+fn entry_of(there: &File) -> Option<MountEntry> {
     let info = format!("/proc/self/fdinfo/{}", there.as_raw_fd());
     let info = std::fs::read_to_string(info).ok()?;
     let id = info.lines().find_map(|line| line.strip_prefix("mnt_id:"))?;
     let id: u32 = id.trim().parse().ok()?;
     let table = std::fs::read("/proc/self/mountinfo").ok()?;
     let table = mountinfo::parse_mountinfo(&table);
-    by_entry(table.iter().find(|entry| entry.mount_id == id)?)
+    table.into_iter().find(|entry| entry.mount_id == id)
 }
 
 /// Without an id, since the one in the table can be given out again: so the
@@ -169,6 +197,24 @@ mod tests {
         assert_eq!(nearest(around, stale), None);
         let busy = |_: &Path| Err(std::io::Error::from_raw_os_error(libc::EMFILE));
         assert_eq!(nearest("/proc/sys".into(), busy), None);
+    }
+
+    #[test]
+    fn a_mount_made_read_only_is_told_from_a_drive_that_was() {
+        let table = b"20 1 8:1 / /made rw - ext4 a rw\n\
+            21 1 8:2 / /asked ro,noatime - vfat b ro\n\
+            22 1 8:1 / /bind nosuid,ro - vfat a rw\n\
+            23 1 8:3 / /failed rw,nosuid - vfat c ro,errors=remount-ro\n";
+        let table = mountinfo::parse_mountinfo(table);
+        let read_only = |i: usize| {
+            let is = ReadOnly::of(&table[i]);
+            (is.mount, is.drive)
+        };
+        assert_eq!(
+            [0, 1, 2, 3].map(read_only),
+            [(false, false), (true, true), (true, false), (false, true)]
+        );
+        assert!(super::read_only(&path(Path::new("/proc/self"))).is_some());
     }
 
     #[test]

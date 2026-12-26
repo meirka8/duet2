@@ -94,6 +94,20 @@
 //! the same filesystem can therefore fail a window of Duet's: safe, but
 //! the error names Duet's files.
 //!
+//! # One flush of a drive at a time
+//!
+//! A job can have two windows ([`crate::groups`]), and several jobs run at once.
+//! Where the kernel tells of a failed write once, to whoever flushes next, two
+//! windows flushing one drive together hide it from each other: the one that
+//! hears of it fails, and the other's files are called done although their
+//! entries were what could not be written. So there
+//! ([`FileSystem::journal_is_certain`] is false) one window flushes a drive at a
+//! time in this process ([`drives::flush_turn`]), and a request is only answered
+//! "durable" if no write to the drive was noted as failed since its copy began
+//! ([`Participant::began`]), whatever its own flush said. Only a window's own
+//! thread takes the turn, for one drive at a time, and it waits for nothing but
+//! the drive while it has it.
+//!
 //! # Folders, links and moves
 //!
 //! The second model here is [`Folders`], with [`settle`] and
@@ -114,6 +128,7 @@ use duet_vfs::{FileSystem, SyncFsOutcome, SyncHandle};
 use tokio::sync::oneshot;
 
 use crate::disk_progress::DiskProgress;
+use crate::drives::{self, Moment};
 
 /// A window is flushed once it holds this many staged files ...
 ///
@@ -198,6 +213,9 @@ impl SyncTarget {
     }
 }
 
+/// See [`SyncWindow::spawn_beside`].
+pub(crate) type Begins = Box<dyn Fn() + Send + Sync>;
+
 enum Message {
     /// Participants `first .. first + count` exist and are running.
     Join { first: u64, count: u64 },
@@ -210,12 +228,16 @@ enum Message {
         /// A staged file that wanted a handle and got none (the backend's
         /// cap on open handles is reached).
         starved: bool,
+        /// When it began to be written.
+        since: Moment,
         reply: oneshot::Sender<Result<()>>,
     },
     /// Participant `id` is finished and will not park again.
     Leave { id: u64 },
     /// Flush what is waiting without waiting for more (the job paused).
     FlushSoon,
+    /// Flush once so many wait: more will not come before that.
+    FlushAt(usize),
 }
 
 /// Handle to one job's group-commit coordinator. Cheap to clone; the
@@ -238,12 +260,33 @@ impl SyncWindow {
         SyncWindow::spawn_with(fs, Limits::DEFAULT)
     }
 
+    /// A window of the same job with other limits, for entries only. `begins` is
+    /// called just before each of its flushes.
+    pub(crate) fn spawn_beside(
+        &self,
+        fs: Arc<dyn FileSystem>,
+        limits: Limits,
+        begins: Begins,
+    ) -> Option<SyncWindow> {
+        let (flushing, disk) = (Arc::clone(&self.flushing), Arc::default());
+        SyncWindow::start(fs, limits, flushing, disk, Some(begins))
+    }
+
     pub(crate) fn spawn_with(fs: Arc<dyn FileSystem>, limits: Limits) -> Option<SyncWindow> {
-        let handle = tokio::runtime::Handle::current();
-        let (tx, rx) = std_mpsc::channel();
-        let flushing = Arc::new(AtomicU64::new(0));
         let disk = Arc::new(DiskProgress::default());
         DiskProgress::spawn_sampler(&disk, Arc::clone(&fs));
+        SyncWindow::start(fs, limits, Arc::default(), disk, None)
+    }
+
+    fn start(
+        fs: Arc<dyn FileSystem>,
+        limits: Limits,
+        flushing: Arc<AtomicU64>,
+        disk: Arc<DiskProgress>,
+        begins: Option<Begins>,
+    ) -> Option<SyncWindow> {
+        let handle = tokio::runtime::Handle::current();
+        let (tx, rx) = std_mpsc::channel();
         // A thread of its own, not a task: the flush deadline must fire
         // even when every runtime worker is blocked -- a conflict prompt
         // is answered synchronously on a worker thread -- and the flush
@@ -265,6 +308,8 @@ impl SyncWindow {
             no_whole_flush: HashSet::new(),
             flushes: 0,
             flush_soon: false,
+            flush_at: None,
+            begins,
             starved: false,
             devices: HashMap::new(),
             flushing: Arc::clone(&flushing),
@@ -307,6 +352,12 @@ impl SyncWindow {
         let _ = self.tx.send(Message::FlushSoon);
     }
 
+    /// Nobody will park any more before those are answered that make it `count`
+    /// waiting.
+    pub(crate) fn flush_at(&self, count: usize) {
+        let _ = self.tx.send(Message::FlushAt(count));
+    }
+
     /// Registers `count` copy tasks that may park in this window. Done
     /// before the tasks start, so that a task still waiting for a slot to
     /// run in counts as "may still arrive" and the window does not flush
@@ -321,6 +372,7 @@ impl SyncWindow {
             .map(|id| Participant {
                 id,
                 tx: self.tx.clone(),
+                since: Mutex::new(drives::now()),
             })
             .collect()
     }
@@ -331,9 +383,18 @@ impl SyncWindow {
 pub(crate) struct Participant {
     id: u64,
     tx: std_mpsc::Sender<Message>,
+    /// See [`Self::began`].
+    since: Mutex<Moment>,
 }
 
 impl Participant {
+    /// What is parked from here on began to be written at `since`: a write to
+    /// its drive that failed after that may have been one of its own. (Without
+    /// this, when the task joined.)
+    pub(crate) fn began(&self, since: Moment) {
+        *self.since.lock().unwrap() = since;
+    }
+
     /// Puts `target` into the current window and returns what resolves
     /// once it is durable (`Ok`) or known not to be (`Err`). The request
     /// is queued before this returns, so a crash point right after it
@@ -373,6 +434,7 @@ impl Participant {
             bytes,
             handle,
             starved,
+            since: *self.since.lock().unwrap(),
             reply,
         });
         Durable(rx)
@@ -421,6 +483,7 @@ struct Waiter {
     handle: Option<Arc<dyn SyncHandle>>,
     /// Its key in the window's [`DiskProgress`], for a staged file.
     track: Option<u64>,
+    since: Moment,
     reply: oneshot::Sender<Result<()>>,
 }
 
@@ -466,6 +529,10 @@ struct Coordinator {
     flushes: u64,
     /// Flush the window now (the job paused).
     flush_soon: bool,
+    /// Flush it when it holds so many.
+    flush_at: Option<usize>,
+    /// Called just before each flush ([`SyncWindow::spawn_beside`]).
+    begins: Option<Begins>,
     /// The window holds a staged file that got no handle: flush now, so
     /// the handles held by the rest come free.
     starved: bool,
@@ -543,6 +610,7 @@ impl Coordinator {
                 bytes,
                 handle,
                 starved,
+                since,
                 reply,
             } => {
                 self.starved |= starved;
@@ -574,6 +642,7 @@ impl Coordinator {
                     bytes,
                     handle,
                     track,
+                    since,
                     reply,
                 });
             }
@@ -587,11 +656,17 @@ impl Coordinator {
             // Only something already waiting is flushed early; a request
             // that arrives later starts an ordinary window.
             Message::FlushSoon => self.flush_soon = !self.window.is_empty(),
+            Message::FlushAt(count) => self.flush_at = Some(count),
         }
     }
 
     fn full(&self) -> bool {
-        self.files >= self.limits.max_files || self.bytes >= self.limits.max_bytes || self.starved
+        self.files >= self.limits.max_files
+            || self.bytes >= self.limits.max_bytes
+            || self.starved
+            || self
+                .flush_at
+                .is_some_and(|count| self.window.len() >= count)
     }
 
     fn overdue(&self) -> bool {
@@ -606,6 +681,7 @@ impl Coordinator {
 
     fn flush(&mut self) {
         self.flush_soon = false;
+        self.flush_at = None;
         self.starved = false;
         if self.window.is_empty() {
             return;
@@ -616,7 +692,10 @@ impl Coordinator {
         self.opened = None;
         // T-10.2.1 point: a window is about to be made durable, keyed by
         // its number in the job (0 for the first).
-        duet_vfs::failpoint::hit("sync_window.before_flush", self.flushes);
+        match &self.begins {
+            Some(begins) => begins(),
+            None => duet_vfs::failpoint::hit("sync_window.before_flush", self.flushes),
+        }
         self.flushes += 1;
         self.flushing.fetch_add(1, Ordering::Relaxed);
         let results = self.make_durable(&waiters);
@@ -661,6 +740,17 @@ impl Coordinator {
         for (group, dir, indices) in groups {
             let bytes = indices.iter().map(|&i| waiters[i].bytes).sum();
             let members: Vec<&Waiter> = indices.iter().map(|&i| &waiters[i]).collect();
+            let dev = match &group {
+                Group::Device(dev) => Some(*dev),
+                Group::Dir(_) => None,
+            };
+            // Where a failed write is told of only once, to one of those that
+            // flush at the same time ("One flush of a drive at a time").
+            let turn = (!self.handle.block_on(self.fs.journal_is_certain(&dir)))
+                .then(|| drives::flush_turn(dev));
+            let _turn = turn
+                .as_ref()
+                .map(|turn| turn.lock().unwrap_or_else(|e| e.into_inner()));
             let mut flush = self.whole_flush(&group, &dir, bytes);
             // That folder was taken away since, or may not be read: any
             // other of the group leads to the same filesystem.
@@ -691,6 +781,14 @@ impl Coordinator {
             } else {
                 answers
             };
+            // Or somebody else heard of it.
+            let answers = answers.into_iter().zip(&members).map(|(answer, w)| {
+                if answer.is_ok() && turn.is_some() && drives::failed_since(dev, w.since) {
+                    let e = VfsError::new(ErrorKind::Fatal, drives::FAILED_MEANWHILE);
+                    return Err(failed(&w.target, &e));
+                }
+                answer
+            });
             for (i, answer) in indices.into_iter().zip(answers) {
                 results[i] = Some(answer);
             }
@@ -1190,13 +1288,7 @@ impl Folders {
     /// to one flush, and not to the next).
     async fn confirm(&self, fs: &dyn FileSystem, at: &VPath) -> Result<()> {
         let drive = fs.device_of(at).await?.dev;
-        let has_failed = {
-            let failed = self.failed.lock().unwrap();
-            failed.contains(&None)
-                || failed.contains(&drive)
-                || drive.is_none() && !failed.is_empty()
-        };
-        if has_failed {
+        if self.has_failed(drive) {
             return Err(Box::new(
                 VfsError::new(ErrorKind::Fatal, "an earlier write to this drive failed")
                     .with_path(at.clone()),
@@ -1211,6 +1303,55 @@ impl Folders {
             }
         }
         fs.confirm_flushed(at).await
+    }
+
+    fn has_failed(&self, drive: Option<u64>) -> bool {
+        let failed = self.failed.lock().unwrap();
+        failed.contains(&None) || failed.contains(&drive) || drive.is_none() && !failed.is_empty()
+    }
+
+    /// Whether something new at `at` would likely not be kept, because a flush
+    /// of this run has failed on that drive: what is there already must then
+    /// not be given up for it.
+    pub(crate) async fn is_in_vain(
+        &self,
+        fs: &dyn FileSystem,
+        plan: &crate::plan::Plan,
+        at: &VPath,
+    ) -> bool {
+        if self.failed.lock().unwrap().is_empty() {
+            return false;
+        }
+        let Some(dir) = at.parent() else {
+            return false;
+        };
+        let drive = fs.device_of(&dir).await.ok().and_then(|on| on.dev);
+        if !self.has_failed(drive) {
+            return false;
+        }
+        if !fs.entry_is_only_a_name(&dir).await {
+            return true;
+        }
+        // Another flush can succeed there, but not for this run where the name
+        // of a folder above is known not to be on disk ([`Folders::settle`]). One
+        // whose name no flush of its own has asked for says nothing: a flush of
+        // the whole drive has perhaps put it there, and if not, what is at `at`
+        // now is lost with the folder just as something new would be.
+        let Ok(folders) = folders_above(fs, plan, at).await else {
+            return true;
+        };
+        for folder in folders {
+            let known = folder
+                .parent()
+                .and_then(|parent| self.parents.lock().unwrap().get(&parent).map(Arc::clone));
+            if let Some(known) = known {
+                let known = known.lock().await;
+                if known.failure.is_some() && !known.named.contains(&folder) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// What the flushes of something this run published at `at` said. `on`:
@@ -1274,7 +1415,7 @@ impl Folders {
         self.entries.lock().unwrap().insert(at.clone(), kept);
     }
 
-    fn keep_answer(&self, at: &VPath, answer: &Result<()>) {
+    pub(crate) fn keep_answer(&self, at: &VPath, answer: &Result<()>) {
         self.keep(at, answer.as_ref().err().map(AsRef::as_ref));
     }
 }
@@ -1706,9 +1847,11 @@ mod tests {
 
     /// Counts flushes; `whole` decides whether it has a whole-filesystem
     /// flush, `fail` makes every flush fail with that kind. `/b/...` and
-    /// `.../mnt/...` are on device 2, everything else on device 1.
+    /// `.../mnt/...` are on device 2, everything else on device 1 -- of its own:
+    /// what is known of a drive is known to all tests of a process.
     #[derive(Default)]
     struct CountingFs {
+        own: Own,
         whole: bool,
         /// ... except for this device.
         not_whole_on: Option<u64>,
@@ -1740,6 +1883,21 @@ mod tests {
         /// Every path `sync`'d and every one asked to confirm.
         synced: Mutex<Vec<VPath>>,
         confirmed: Mutex<Vec<VPath>>,
+        /// A failed write only the next flush of device 1 is told of. With it each
+        /// takes a moment.
+        told_once: Option<AtomicBool>,
+        /// How many flushes run at once on each device, and the most there were.
+        at_once: [AtomicUsize; 2],
+        most: AtomicUsize,
+    }
+
+    struct Own(u64);
+
+    impl Default for Own {
+        fn default() -> Own {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            Own(NEXT.fetch_add(1, Ordering::Relaxed) * 1000)
+        }
     }
 
     struct CountingHandle {
@@ -1787,7 +1945,7 @@ mod tests {
         async fn stat(&self, p: &VPath, _: bool) -> Result<Metadata> {
             self.is_there(p)?;
             let mut meta = Metadata::minimal(duet_types::EntryKind::Directory);
-            meta.dev = Some(device(p));
+            meta.dev = Some(self.own.0 + device(p));
             Ok(meta)
         }
         async fn volume_stats(&self, _: &VPath) -> Result<VolumeStats> {
@@ -1832,6 +1990,7 @@ mod tests {
             self.sync_calls.fetch_add(1, Ordering::SeqCst);
             self.synced.lock().unwrap().push(p.clone());
             self.is_there(p)?;
+            self.tells(p)?;
             while self.slow.as_ref() == Some(p) && self.hold.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -1859,6 +2018,7 @@ mod tests {
             }
             self.sync_fs_calls.lock().unwrap().push(p.clone());
             self.is_there(p)?;
+            self.tells(p)?;
             while self.hold.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -1867,7 +2027,7 @@ mod tests {
                     VfsError::new(kind, "flush failed").with_path(p.clone()),
                 )),
                 None => Ok(SyncFsOutcome::Synced {
-                    device: Some(device(p) + u64::from(self.other_device) * 10),
+                    device: Some(self.own.0 + device(p) + u64::from(self.other_device) * 10),
                 }),
             }
         }
@@ -1886,6 +2046,20 @@ mod tests {
     }
 
     impl CountingFs {
+        /// See `told_once`.
+        fn tells(&self, p: &VPath) -> Result<()> {
+            let Some(failed) = &self.told_once else {
+                return Ok(());
+            };
+            let on = &self.at_once[device(p) as usize - 1];
+            let now = on.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            let is_told = device(p) == 1 && failed.swap(false, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(50));
+            on.fetch_sub(1, Ordering::SeqCst);
+            if is_told { unused() } else { Ok(()) }
+        }
+
         fn is_there(&self, p: &VPath) -> Result<()> {
             if self.gone.lock().unwrap().contains(p) {
                 return Err(Box::new(
@@ -1970,6 +2144,53 @@ mod tests {
         calls.sort();
         assert_eq!(calls, vec!["/a", "/b"]);
         assert_eq!(fs.sync_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Two windows on one drive (of one job or of two), and a failed write that
+    /// only one of them is told of: the other's files are not durable either. What
+    /// began later is, and so is what is on another drive.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn windows_on_one_drive_do_not_hide_a_failed_write_from_each_other() {
+        for whole in [true, false] {
+            let fs = Arc::new(CountingFs {
+                whole,
+                told_once: Some(AtomicBool::new(true)),
+                ..CountingFs::default()
+            });
+            let job = || -> Arc<dyn FileSystem> {
+                Arc::new(drives::Watched::new(
+                    Arc::clone(&fs),
+                    Box::new(|_| Box::pin(async { true })),
+                    Vec::new(),
+                ))
+            };
+            let windows: Vec<SyncWindow> = (0..4)
+                .map(|_| SyncWindow::spawn_with(job(), LONG).unwrap())
+                .collect();
+            let members: Vec<Participant> = windows
+                .iter()
+                .map(|window| window.join(1).pop().unwrap())
+                .collect();
+            let waits: Vec<Durable> = members
+                .iter()
+                .zip(["/a/1", "/a/2", "/a/3", "/b/4"])
+                .map(|(member, at)| member.park(entry(at), 0, None))
+                .collect();
+            let mut answers = Vec::new();
+            for wait in waits {
+                let answer = tokio::time::timeout(Duration::from_secs(20), wait);
+                answers.push(answer.await.expect("the turn is given on"));
+            }
+            let durable: Vec<bool> = answers.iter().map(|answer| answer.is_ok()).collect();
+            assert_eq!(durable, [false, false, false, true], "{answers:?}");
+            assert_eq!(fs.most.load(Ordering::SeqCst), 1, "one at a time");
+
+            // The task was there before, its next copy began after that.
+            let later = members[0].park(entry("/a/5"), 0, None);
+            assert!(later.await.is_err(), "still the same copy");
+            members[0].began(drives::now());
+            members[0].park(entry("/a/5"), 0, None).await.unwrap();
+        }
     }
 
     /// Flushes that succeeded on a filesystem that has given up its journal
@@ -2498,10 +2719,10 @@ mod tests {
         };
         let folders = Folders::default();
         folders
-            .published(&fs, &vp("/a/file"), Some(1), &Ok(()))
+            .published(&fs, &vp("/a/file"), Some(fs.own.0 + 1), &Ok(()))
             .await;
         folders
-            .published(&fs, &vp("/b/file"), Some(2), &Ok(()))
+            .published(&fs, &vp("/b/file"), Some(fs.own.0 + 2), &Ok(()))
             .await;
         folders.settle(&fs, &[vp("/a/new")]).await.unwrap();
         folders.settle(&fs, &[vp("/b/x/new")]).await.unwrap();
@@ -2528,7 +2749,7 @@ mod tests {
         let failed = error(ErrorKind::Fatal);
         let folders = Folders::default();
         folders
-            .published(&fs, &vp("/b/file"), Some(2), &failed)
+            .published(&fs, &vp("/b/file"), Some(fs.own.0 + 2), &failed)
             .await;
         folders.settle(&fs, &[vp("/c/new")]).await.unwrap();
         folders.settle(&fs, &[vp("/b/x/new")]).await.unwrap_err();
@@ -2539,7 +2760,7 @@ mod tests {
         };
         let folders = Folders::default();
         folders
-            .published(&fs, &vp("/b/file"), Some(2), &failed)
+            .published(&fs, &vp("/b/file"), Some(fs.own.0 + 2), &failed)
             .await;
         folders.settle(&fs, &[vp("/c/new")]).await.unwrap_err();
     }
@@ -2615,7 +2836,10 @@ mod tests {
                 assert!(answers.iter().all(|a| a.is_err()), "lying: {lying}");
             }
             assert_eq!(fs.sync_fs_calls.lock().unwrap().len(), 1);
-            let healthy = CountingFs::default();
+            let healthy = CountingFs {
+                own: Own(fs.own.0),
+                ..CountingFs::default()
+            };
             folders
                 .settle(&healthy, &[vp("/a/late")])
                 .await
@@ -2817,6 +3041,80 @@ mod tests {
         assert!(fs.synced.lock().unwrap().is_empty());
     }
 
+    /// Where an entry is only a name another flush can succeed after one has
+    /// failed, unless a folder the job made is not on disk itself.
+    #[tokio::test]
+    async fn what_is_in_vain_after_a_failed_flush() {
+        for only_a_name in [true, false] {
+            let fs = CountingFs {
+                like_fat: !only_a_name,
+                ..CountingFs::default()
+            };
+            let at = vp("/dst/made/x");
+            let made = crate::Step::CreateDir {
+                dest: vp("/dst/made"),
+                mode: None,
+            };
+            let to = vp("/dst/made");
+            let plan = crate::Plan::new(vec![made], crate::PlanOptions::default())
+                .with_roots(crate::plan::roots_of(&[], Some(&to)));
+            let folders = Folders::of(&plan);
+            assert!(!folders.is_in_vain(&fs, &plan, &at).await);
+            let e = Err(Box::new(VfsError::new(ErrorKind::Fatal, "failed")));
+            folders.published(&fs, &vp("/dst/made/y"), None, &e).await;
+            // Nobody has asked for the folder's name yet.
+            assert_eq!(folders.is_in_vain(&fs, &plan, &at).await, !only_a_name);
+            assert!(
+                folders
+                    .settle(&fs, std::slice::from_ref(&to))
+                    .await
+                    .is_err()
+            );
+            assert!(folders.is_in_vain(&fs, &plan, &at).await);
+            folders.is_named(vp("/dst/made")).await;
+            assert_eq!(folders.is_in_vain(&fs, &plan, &at).await, !only_a_name);
+            // What only concerns that entry says nothing of the drive.
+            let folders = Folders::of(&plan);
+            let gone = Err(Box::new(VfsError::new(ErrorKind::NotFound, "gone")));
+            folders
+                .published(&fs, &vp("/dst/made/y"), None, &gone)
+                .await;
+            assert!(!folders.is_in_vain(&fs, &plan, &at).await);
+        }
+    }
+
+    /// While a group is flushed nobody enters it, although it has places left:
+    /// what is given up then would be given up before the answer is known.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nobody_enters_a_group_that_is_being_flushed() {
+        let hold = Arc::new(AtomicBool::new(true));
+        let counting = Arc::new(CountingFs {
+            slow: Some(vp("/a")),
+            hold: Arc::clone(&hold),
+            ..CountingFs::default()
+        });
+        let fs: Arc<dyn FileSystem> = counting.clone();
+        let window = SyncWindow::spawn_with(Arc::clone(&fs), LONG).unwrap();
+        let groups = Arc::new(crate::groups::Groups::default());
+        let member = groups.enter(Some(1), 1).unwrap();
+        let waits = groups.join(&fs, &window).unwrap();
+        let answer = waits.park(entry("/a/x"), 0, None);
+        let started = Instant::now();
+        while !counting.synced.lock().unwrap().contains(&vp("/a")) {
+            assert!(started.elapsed() < Duration::from_secs(10), "no flush");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(groups.enter(Some(1), 1).is_none(), "during the flush");
+        hold.store(false, Ordering::SeqCst);
+        answer.await.unwrap();
+        assert!(
+            groups.enter(Some(1), 1).is_none(),
+            "before it is dealt with"
+        );
+        drop(member);
+        assert!(groups.enter(Some(1), 1).is_some());
+    }
+
     /// Files going to other folders do not wait for a slow flush of one; two
     /// that need the same folder wait for its one flush.
     #[tokio::test]
@@ -2859,21 +3157,36 @@ mod tests {
             let folders = Folders::default();
             folders.published(&fs, &vp("/a/empty"), None, &Ok(())).await;
             folders
-                .published(&fs, &vp("/a/file"), Some(1), &Ok(()))
+                .published(&fs, &vp("/a/file"), Some(fs.own.0 + 1), &Ok(()))
                 .await;
             folders.settle(&fs, &[vp("/a/new")]).await.unwrap();
             assert_eq!(*fs.confirmed.lock().unwrap(), [vp("/a/file")]);
             // Somebody took these away, or put theirs there: the drive is
             // as good as before.
             folders
-                .published(&fs, &vp("/a/other"), Some(1), &error(ErrorKind::NotFound))
+                .published(
+                    &fs,
+                    &vp("/a/other"),
+                    Some(fs.own.0 + 1),
+                    &error(ErrorKind::NotFound),
+                )
                 .await;
             folders
-                .published(&fs, &vp("/a/other"), Some(1), &error(ErrorKind::Conflict))
+                .published(
+                    &fs,
+                    &vp("/a/other"),
+                    Some(fs.own.0 + 1),
+                    &error(ErrorKind::Conflict),
+                )
                 .await;
             folders.settle(&fs, &[vp("/a/new/w")]).await.unwrap();
             folders
-                .published(&fs, &vp("/a/other"), Some(1), &error(ErrorKind::Fatal))
+                .published(
+                    &fs,
+                    &vp("/a/other"),
+                    Some(fs.own.0 + 1),
+                    &error(ErrorKind::Fatal),
+                )
                 .await;
             folders.settle(&fs, &[vp("/a/new/v/x")]).await.unwrap_err();
         }

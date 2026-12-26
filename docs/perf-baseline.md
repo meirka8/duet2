@@ -346,3 +346,42 @@ once per folder, and lets files that go to different folders wait for
 their own only. It includes everything the safety audit added: the
 destination folder's own name, the read-back on ext4 (one 4 KiB read per
 file) and, for empty folders, the folder itself.
+
+## Measured 2026-12-25: replacing files on a memory stick, eight at a time
+
+A plain copy (`batched`) that replaces files on FAT or exFAT flushes the names
+of those in groups of eight, so that a failed flush costs eight older files at
+most and not thousands (`docs/crash-safety.md`, defect 80). New files are not
+affected. Test build, virtual machine (Linux 6.18, 4 CPUs), in seconds, one run
+for each of one and four copies at once (the range; with 10 ms four runs, "one by
+one" excepted), on a machine in use.
+
+| 1,000 files of 10 kB | FAT32, before | groups | one by one | exFAT, before | groups | one by one |
+|---|---|---|---|---|---|---|
+| no delay | 2.7-3.1 | 2.8-4.1 | 4.0-4.7 | 1.2-1.5 | 1.5-1.9 | 1.8-2.4 |
+| 3 ms for each write | 2.7-3.3 | 4.4 | 20-21 | 1.5-1.6 | 2.7-3.0 | 19-20 |
+| 10 ms for each write | 3.0-4.1 | 7.0-9.1 | 53 | 1.8-2.3 | 4.6-6.5 | 51-52 |
+| 150 writes, 20 MB a second | 7.8 | 27-28 | - | 8.4-8.6 | 17-18 | - |
+
+20 files of 10 MB: at most 0.3 s more with one copy at once (0.7-0.8 s without
+groups), and with four no difference beyond the noise, but for one run in four of
+FAT32 with 10 ms (3.9 s; the others 1.5-2.4 s, without groups 1.3-2.0 s).
+
+The delay is `dm-delay`'s. It holds up each write, but any number of them at the
+same time, and it limits no throughput: it shows what waiting for one flush after
+another costs, and flatters whatever writes much at once. The last row limits the
+disk under the image instead, and counts what the ext4 the image is on writes for
+each flush too, which a stick would not have. Neither is a stick. "One by one" was
+measured in another round, and is why there are groups.
+
+2026-12-26, since one window at a time flushes such a drive (defect 81), both ways
+in turn in the same virtual machine, two rounds each for one and four copies at
+once: no difference beyond the noise.
+
+| 1,000 files of 10 kB | FAT32, before | after | exFAT, before | after |
+|---|---|---|---|---|
+| no delay | 2.4-3.6 | 2.5-4.8 | 1.6-1.8 | 1.4-1.7 |
+| 3 ms for each write | 4.0-4.6 | 4.0-4.7 | 2.7-3.1 | 2.6-3.1 |
+| 10 ms for each write | 6.4-7.9 | 6.8-7.8 | 4.7-6.6 | 4.9-5.9 |
+
+Not measured: NTFS, and two jobs that write to one such drive at once.

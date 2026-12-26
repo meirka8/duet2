@@ -1745,21 +1745,16 @@ fn failed_in_the_journal(world: &World, job: u64) -> Vec<duet_ops::Mount> {
 /// next ones, until it is mounted again.
 #[test]
 fn a_mark_that_fails_is_a_failure_of_its_drive_alone() {
-    let counted = std::thread::scope(|threads| {
-        let mut running = Vec::new();
-        for driver in BOTH {
-            for one_storage in [true, false] {
-                for fails_in in ['a', 'b'] {
-                    let run = move || marks_fail(driver, one_storage, fails_in);
-                    running.push(threads.spawn(run));
-                }
+    let mut counted = Vec::new();
+    // (One after the other: all are the same `st_dev`, and a write that fails
+    // counts for every copy to it that is under way.)
+    for driver in BOTH {
+        for one_storage in [true, false] {
+            for fails_in in ['a', 'b'] {
+                counted.push(marks_fail(driver, one_storage, fails_in));
             }
         }
-        running
-            .into_iter()
-            .map(|run| run.join().unwrap())
-            .collect::<Vec<_>>()
-    });
+    }
     let kept: usize = counted.iter().map(|(kept, _)| kept).sum();
     let moved: usize = counted.iter().map(|(_, moved)| moved).sum();
     assert!(kept >= 12 && moved >= 12, "{kept} {moved}");
