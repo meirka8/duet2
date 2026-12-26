@@ -79,9 +79,9 @@ layers! {
     Attributes: Dialog = attributes_dialog;
     OperationManager: List = operation_manager;
     JobReport: Dialog = job_report_dialog;
-    Conflict: Dialog = conflict_dialog;
     Recovery: Dialog = recovery_dialog;
     Trash: Dialog = trash_dialog;
+    Conflict: Dialog = conflict_dialog;
 }
 
 /// The key context entry that names a layer.

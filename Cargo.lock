@@ -1943,6 +1943,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "resvg",
+ "unicode-segmentation",
  "zeroize",
 ]
 

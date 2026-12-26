@@ -78,12 +78,12 @@ impl AsShown {
     }
 
     /// `work`, if these are still the same files when it has prepared the job.
-    pub(crate) async fn after<E: From<String> + From<Replaced>>(
+    pub(crate) async fn after<E: From<String> + From<Replaced>, P: Into<E>>(
         self,
-        work: impl Future<Output = Result<Prepared, String>>,
+        work: impl Future<Output = Result<Prepared, P>>,
         cancel: CancelToken,
     ) -> Result<Prepared, E> {
-        let prepared = work.await?;
+        let prepared = work.await.map_err(Into::into)?;
         self.check::<E>(cancel).await?;
         Ok(prepared)
     }

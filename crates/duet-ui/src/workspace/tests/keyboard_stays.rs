@@ -28,6 +28,48 @@ fn every_dialog_of_the_workspace_is_a_layer() {
     assert_eq!(found, layers, "add the new one to `layers!`");
 }
 
+/// The one drawn last lies on top and is the one with the keyboard: a
+/// conflict question, which comes by itself, under nothing else.
+#[test]
+fn the_layers_are_drawn_in_the_order_of_the_list() {
+    let source = include_str!("../../workspace.rs");
+    let drawn: Vec<&str> = source
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(".when_some(self."))
+        .filter_map(|line| line.split_once(".clone(), |this, state| {"))
+        .map(|(field, _)| field)
+        .filter(|field| Layer::ALL.iter().any(|layer| layer.field() == *field))
+        .collect();
+    let listed: Vec<&str> = Layer::ALL
+        .iter()
+        // Not part of the window's own overlays.
+        .filter(|layer| **layer != Layer::DriveMenu)
+        .map(|layer| layer.field())
+        .collect();
+    assert_eq!(drawn, listed);
+    assert_eq!(Layer::ALL.last(), Some(&Layer::Conflict));
+}
+
+/// The palette covers the panels while its command runs, and the command is
+/// still for them.
+#[gpui::test]
+fn the_palette_inserts_the_name_and_the_path(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "").unwrap();
+        focus_left_panel_at(&workspace, vcx, dir.path());
+        let left = workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+        wait_until(vcx, |vcx| {
+            left.read_with(vcx, |t, cx| t.cursor_entry_name(cx).as_deref() == Some("a"))
+        });
+        run_from_palette(&workspace, vcx, "cmdline.insert_name");
+        assert_eq!(command_line(&workspace, vcx), "a ");
+        run_from_palette(&workspace, vcx, "cmdline.insert_path");
+        let path = crate::command_line::shell_quote(&dir.path().join("a").to_string_lossy());
+        assert_eq!(command_line(&workspace, vcx), format!("a {path} "));
+    });
+}
+
 /// Opens `layer` as the user, a job or the start does. A new layer needs a
 /// line here.
 fn open(layer: Layer, workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) {

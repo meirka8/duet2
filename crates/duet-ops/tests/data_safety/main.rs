@@ -47,6 +47,10 @@
 //!   interrupted job is gone on with once.
 //! - [`linked_folder`] -- moves into and trashing from folders reached
 //!   through a symbolic link, to the same and to another drive.
+//! - [`destinations`] -- a folder that would go into itself, a destination
+//!   below a file, and a new name for a copy that is taken as well.
+//! - [`while_planned`] -- another folder, or no drive, at the destination by
+//!   the time the job is planned.
 //! - [`checklist`] -- keeps the table in `docs/crash-safety.md` and the
 //!   tests here from drifting apart.
 //!
@@ -55,6 +59,7 @@
 
 mod checklist;
 mod conflicts;
+mod destinations;
 mod drive_trash;
 mod drives;
 mod enospc;
@@ -64,6 +69,7 @@ mod harness;
 mod journal_lock;
 mod linked_folder;
 mod model;
+mod new_name;
 mod no_rename_flags;
 mod permissions;
 mod privileged;
@@ -75,6 +81,7 @@ mod sigkill_sweep;
 mod source_changed;
 mod swap;
 mod unmount;
+mod while_planned;
 
 /// The child half of every crash test: a no-op unless this process was
 /// spawned by [`harness::Child::spawn`], in which case it runs one job and

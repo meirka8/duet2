@@ -23,7 +23,7 @@ Preconditions are boolean predicates over UI-state context terms, evaluated by t
 
 ## Summary
 
-Total entries: **315**, across 23 categories. Every id named in `design.md` §9.4's default-keymap extract table (`focus.other_panel`, `panel.reread`, `view.open`, `edit.open`, `ops.copy`, `ops.move_or_rename`, `ops.mkdir`, `ops.delete`, `sel.toggle_and_advance`, `sel.toggle_and_size`, `sel.by_mask`, `unsel.by_mask`, `sel.invert`, `panel.swap`, `panel.transfer_left`, `panel.transfer_right`, `nav.parent`, `nav.root`, `hotlist.open`, `tab.new`, `tab.close`, `panel.branch_view`, `tool.multi_rename`, `panel.quick_view`, `tool.search`, `archive.pack`, `archive.unpack`, `drive.change_left`, `drive.change_right`, `file.properties`, `cmdline.insert_name`, `cmdline.insert_path`) is present below, as is `ops.rename_in_place` from the §9.4 keymap.toml worked example.
+Total entries: **316**, across 23 categories. Every id named in `design.md` §9.4's default-keymap extract table (`focus.other_panel`, `panel.reread`, `view.open`, `edit.open`, `ops.copy`, `ops.move_or_rename`, `ops.mkdir`, `ops.delete`, `sel.toggle_and_advance`, `sel.toggle_and_size`, `sel.by_mask`, `unsel.by_mask`, `sel.invert`, `panel.swap`, `panel.transfer_left`, `panel.transfer_right`, `nav.parent`, `nav.root`, `hotlist.open`, `tab.new`, `tab.close`, `panel.branch_view`, `tool.multi_rename`, `panel.quick_view`, `tool.search`, `archive.pack`, `archive.unpack`, `drive.change_left`, `drive.change_right`, `file.properties`, `cmdline.insert_name`, `cmdline.insert_path`) is present below, as is `ops.rename_in_place` from the §9.4 keymap.toml worked example.
 
 ---
 
@@ -139,6 +139,7 @@ Total entries: **315**, across 23 categories. Every id named in `design.md` §9.
 | sort.by_extension | Sort the panel by extension | Panel & view | `panel` | FR-NAV-06 |
 | sort.by_size | Sort the panel by size | Panel & view | `panel` | FR-NAV-06 |
 | sort.by_date | Sort the panel by modification date | Panel & view | `panel` | FR-NAV-06 |
+| sort.by_attributes | Sort the panel by attributes | Panel & view | `panel` | FR-NAV-06; no key |
 | sort.unsorted | Show the panel in listing order (unsorted) | Panel & view | `panel` | FR-NAV-06; TC Ctrl+F7 |
 | sort.by_column | Sort by the clicked column header | Panel & view | `panel` | FR-NAV-06 |
 | sort.toggle_direction | Toggle ascending/descending sort | Panel & view | `panel` | FR-NAV-06 |
@@ -193,7 +194,7 @@ Total entries: **315**, across 23 categories. Every id named in `design.md` §9.
 | ops.queue.retry_failed | Re-run the failed/skipped items of a job | Operations queue | `ops_manager && job.has_errors` | |
 | ops.queue.remove_completed | Clear completed jobs from the manager | Operations queue | `ops_manager` | |
 | ops.queue.show_errors | Show the error/skip report for a job | Operations queue | `ops_manager && job.has_errors` | |
-| ops.queue.toggle_tray | Toggle the status-bar operation tray | Operations queue | `app` | FR-OPS-02 |
+| ops.queue.toggle_tray | Toggle the operation tray | Operations queue | `app` | FR-OPS-02 |
 | ops.recovery_resume | Resume an interrupted operation found at startup | Operations queue | `startup.has_interrupted_jobs` | FR-OPS-07 |
 | ops.recovery_discard | Discard an interrupted operation's partial files | Operations queue | `startup.has_interrupted_jobs` | FR-OPS-07 |
 | ops.recovery_inspect | Inspect an interrupted operation's journal | Operations queue | `startup.has_interrupted_jobs` | FR-OPS-07 |

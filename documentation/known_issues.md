@@ -435,8 +435,8 @@ write off; a live check of the mouse-only palette path on GNOME and KDE.
 console window; Duet's Enter runs it in a capture pane above the line.
 Since the G3 UAT fix the pane answers prompts: the unterminated prompt
 is the pane's last line and a separate **answer field** takes the
-command field's place (prefix `input ›`, placeholder "Input for “…”
-(Enter sends it, Ctrl+C stops the command)"). Enter sends its text to
+command field's place (prefix `input ›`, placeholder "Enter sends
+input, Ctrl+C stops “…”"). Enter sends its text to
 the command's stdin (echoed after the prompt; `••••` and a masked field
 when the prompt asks for a password, passphrase, PIN or token), Ctrl+D
 ends its input, and Ctrl+C with no text selected stops the command
@@ -454,8 +454,8 @@ text (a fresh field), then hides the pane; if it hid the pane, the next
 Enter shows it again. What the pane still cannot do:
 
 - **Lines entered while a `cd` is on its way wait and then run one by
-  one**, and so do lines entered while others still wait ("Next: …" at
-  the end of the field). Once none waits, what is typed while a command
+  one**, and so do lines entered while others still wait ("Next: …"
+  above the field). Once none waits, what is typed while a command
   runs is that command's input again, as in a terminal: a line typed just
   after the last waiting one started goes to it, not into the queue. The
   waiting lines don't start by themselves once something was typed since
@@ -488,7 +488,7 @@ Enter shows it again. What the pane still cannot do:
 - **A line that can't run leaves the field** (its `cd` failed or was
   given up, Ctrl+C on a command before it, the panel shows another folder
   by then, or the panel is in an archive). It is shown above the field as
-  "Not run" and Up recalls it. It doesn't go back into the field: the next
+  "Not run" until Up has recalled it. It doesn't go back into the field: the next
   line typed would be joined to it.
 - An answer typed **before its prompt arrives** is not masked (the mask
   follows the prompt), and a prompt that ends in a newline, or that
@@ -868,22 +868,65 @@ and what is left:
   every copy or move within a drive without file numbers is refused if its
   destination has an entry of that name already, whatever is chosen for
   conflicts. Remove or rename that entry first.
-- **Duplicating a file in its own directory is refused.** F5 with both
+- **Duplicating a file in its own directory needs a new name.** F5 with both
   panels on one directory used to reach the conflict prompt, where
-  Auto-rename made a copy named `a (2).txt`; it is now an error. TC
-  duplicates in place by typing a new *file* name in the F5 field, which
-  Duet's destination (a directory only) cannot take yet.
+  Auto-rename made a copy named `a (2).txt`; it is an error unless a new
+  name is typed in the F5 field, as in TC. A folder cannot be duplicated this
+  way: the path typed for it is always the folder it goes into.
 - **Only top-level sources are checked.** Below them, an entry and its
   destination are the same inode only if their parents already were (and
   the plan was refused), or if a second hardlink of a file in the source
   tree already sits at exactly the matching destination path. That last
   case is not guarded.
-- **A directory copied or moved into its own subtree is not refused
-  here.** That is a separate guard (TC: "cannot copy a directory into
-  itself"), not yet built.
+- **A folder into itself or one of its own folders** is refused too
+  (2026-12-25, `crates/duet-ops/src/destination.rs`), and with it the whole
+  job, before anything is touched: also through a link, a bind mount or
+  another spelling of the path. What is left:
+  - On a drive that gives all its folders one number, two folders with the same
+    time count as one, so a copy can be refused that would have been possible.
+  - One storage mounted twice under two device numbers (sshfs or rclone twice)
+    is not recognised here, nor is a folder that comes to be inside the source
+    after the job was planned. A rename fails then ("Invalid argument"); a copy
+    ends, because its list of files is made first, but leaves a copy inside the
+    folder.
+  - The folders above the destination are looked at under every mount of its
+    drive. If one of those paths leads through a network mount that hangs, so
+    does the check, and a cancel takes effect only once the drive answers.
+- **A destination that is not there is made** (2026-12-25), without a question.
+  The folders stay if the job is cancelled. For a single file (or a link) the
+  last part of the path is the file's new name instead, unless there is a folder
+  of that name or the path ends in `/`; the folders above it are made. The
+  dialog says so under the field ("A new path is a file's new name. End it with
+  / to make a folder."; for a folder and for several items "A missing folder
+  will be created."); it does not look on the disk to say which of the two it
+  will be. Only what was typed is made: the folder the field starts with, and the
+  one of a paste, has to be there still and to be the one the panel shows, or
+  nothing is done and the message says so. `..` after a folder that is not there
+  is refused; spaces and line breaks around a typed path are left out, and `~` is
+  the home folder. What is left:
+  - A path typed instead of the one in the field is made whatever was there
+    before: `/run/media/me/stick/new`, typed when the stick is out, is made on
+    the system's drive if that can be written to. There is no warning, although
+    a panel, the hotlist or the drive list may know that a drive was there.
+  - If a network or cloud folder was mounted again since the panel listed it, it
+    counts as another one. Reload the panel (Ctrl+R) and open the dialog again.
+  - The top folder of a FAT32 stick has no number of its own and no time of
+    birth. If a stick is taken out and another one put in at the same path and
+    under the same device number after the panel listed the first, but before the
+    job is planned, the second counts as the first. (Later the job knows it by
+    its mount.)
+  - A path that ends in a link that leads nowhere is refused: the link can be to
+    a folder on a drive that is away.
+  - A new name that differs only in case changes nothing where case does not
+    count (FAT, exFAT, a case-ignoring folder on ext4 or tmpfs): Linux takes the
+    two for one name, for Shift+F6 as well. The job reports the file as skipped
+    and says to rename it to another name first.
+  - Between two mounts of one network or cloud storage a move to a new name in
+    the same folder is refused like any other move onto that folder. If the
+    folder there has the same file under its *old* name and "Overwrite" is
+    chosen, the move can be refused too, naming that file.
 
-**To close this out:** accept a file name in the F5/F6 destination for an
-in-place duplicate; add the into-its-own-subtree guard.
+**To close this out:** let a single folder take a new name in F5/F6 too.
 
 ## FR-OPS-04: items of the same name from a flat list are renamed, and the dialog does not say so yet
 
@@ -971,7 +1014,7 @@ keeps its source. What is left:
   (`RENAME_EXCHANGE`, above): the same re-copy is 3–13% faster than
   before #118 and 25–46% faster than with the folder turn.
 - **Overwrite by exchange: a file another program moves into the way.**
-  A copy that overwrites by `RENAME_EXCHANGE` leaves what it replaced
+  A copy or link that overwrites by `RENAME_EXCHANGE` leaves what it replaced
   under its `.duet-partial-*` name for the instant before that entry is
   identified. The job's own replaces cannot put one of its outputs there
   (they wait for each other's turn), but another program that moves a
@@ -1010,7 +1053,8 @@ keeps its source. What is left:
     Duet does not look at a drive's own id (volume ID) yet, which could tell.
   - A job in the journal of an older Duet has no mount recorded and is
     refused on such a drive, for good. (The same is said of one that was on
-    another kind of drive, if a FAT one is in its place now.)
+    another kind of drive, if a FAT one with that drive's device number is in
+    its place now.)
   - While the drive stays mounted, a folder in the job's place that is another
     one is taken for something to put right (the old one renamed, say), and
     the user is told that the job can be resumed later. If it is the right
@@ -1022,7 +1066,9 @@ keeps its source. What is left:
     resume), and a job in a drive's *top* folder does not notice another
     stick in its place, unless it had already started: a delete, a copy with
     "overwrite", "Re-run failed" and a resume then act on that other stick
-    (seen on 6.6). Only the drive's volume ID could tell.
+    (seen on 6.6). Only the drive's volume ID could tell. And a job whose
+    folder on FAT was renamed, with an empty one made in its place, is said to
+    be lost for good, although it can be resumed once the name is put right.
   - A folder without a known time of birth (dated 1980-01-01 by a camera, or
     `mount -t msdos`) is refused once it has another number at the start.
   - FAT and exFAT keep that time to 10 ms. Two folders made by one program
@@ -1046,14 +1092,14 @@ keeps its source. What is left:
   table compares the container's inode number, so reading from an archive
   whose file was loaded anew can fail with "the archive changed since it was
   opened". Nothing is lost; opening it again helps. Not reproduced.
-- **Replacing a link, symlink or folder removes first.** Overwriting with a
-  hard link, a symlink or a folder removes what is there and then creates
-  the new entry -- two calls, so another program can create something in
-  between (the create then fails and the step is reported failed), and a
-  crash in between leaves neither. A file copy's overwrite is a single
-  atomic rename. Making the other three atomic (create at a temporary
-  sibling, rename over) needs a journaled temporary name so recovery can
-  clean it up; not done.
+- **Replacing a file by a folder removes first.** Overwriting with a folder
+  removes what is there and then creates the new entry -- two calls, so
+  another program can create something in between (the create then fails and
+  the step is reported failed), and a crash or a failing drive in between
+  leaves neither. A copy, a hard link and a symlink replace in one atomic
+  rename. (An older Duet that resumes or discards a job killed while it
+  replaced something by a symlink does not remove the symlink's
+  `.duet-partial-*` name, nor does it name it.)
 - **A failed rename whose effect is unknown keeps its entry protected.** A
   rename (or hard link) that fails with an error that does not prove
   nothing happened -- an I/O error, a timeout, a retryable error, as from
@@ -1409,7 +1455,10 @@ not. A step that fails for good, or is skipped, tries twice, and if the
 file is still there after that the job's report names it. But when the
 device is gone, not merely slow, nobody can say whether it is there, and it
 stays on that device. So does one that an earlier attempt of a step left, if
-the step then succeeds and it still cannot be removed. It is marked (`.duet-partial-*`), never under a real
+the step then succeeds, or the job is cancelled, and it still cannot be
+removed: then nothing names it. After write errors on the drive
+a discard can say that nothing is left, and a partial file is there all the
+same (12 of 40 discards on FAT, Linux 6.18). It is marked (`.duet-partial-*`), never under a real
 name, and holds a copy of its source or the beginning of one; nothing is lost. But the
 job has finished (with an error), so its journal no longer lists the
 file as an orphan and no later recovery pass offers to discard it.
@@ -1820,7 +1869,7 @@ PR #101 (both merged 2026-12-18).
   adds "+N copying alongside"; files that finished copying and wait for
   a batched durability flush are shown as "writing N to disk", not as
   current. Only the source's name is shown, not its target directory.
-  The status-bar tray still shows aggregates only.
+  The operation tray still shows aggregates only.
 - **FR-OPS-03: a copy's progress was what was handed to the kernel, not
   what is on disk** (2026-12-20). Bytes count when
   `copy_file_range`/`write` return, so on a slow disk the bar reached
@@ -2196,6 +2245,35 @@ Duet follows the desktop's light or dark preference whatever
 At 640x600 with the panels one above the other, the command line and the
 F-key bar are pushed out of the window. A larger window, or panels side by
 side, shows them.
+
+## A narrow panel leaves columns out
+
+Name keeps 160 px. In a panel too narrow for that and the rest, Modified is
+drawn narrower, then columns are left out: Attr, Ext, Modified, Size. The
+columns and widths the user set are kept, and come back with the room. The
+header menu says "(no room)" beside a column left out. While the listing is
+sorted by such a column, the footer says so. A
+column can't be dragged so wide that another, or itself, would have to be
+left out.
+
+A name too long for its column keeps its extension and the end of its stem.
+In the Thumbnails view it does not yet. In the search dialog's list a long
+path is cut among its folders, and only then in its name.
+For a result in an archive the archive's name stays in sight beside it.
+Two such names can still look the same ("IMG_2025…_holid.jpeg"). While
+nothing is selected, the footer therefore shows the whole name under the
+cursor, in the place of the counts, when its row had no room for it (a name
+wider than the panel is cut in the middle there too). Not in the Thumbnails
+view.
+
+At the bottom of a narrow window the last function keys are left out; the
+keys work all the same. While a job runs, the operation tray stands at the
+end of the command line's row; in a window narrower than 800 px it leaves
+out the speed.
+
+A panel's footer that doesn't fit is shortened: "0/2 files, 0/1 dir · 0 B/1.4
+KB · 18.3 GB free", without the disk's size. If that doesn't fit either, the
+selected and total bytes go before the free space does.
 
 ## FR-SEL-03: what the mask dialog does differently from TC
 
@@ -3217,10 +3295,9 @@ break, `b` became `ab`.
 
 A field doesn't take a text (pasted, or completed with Tab) with a noncharacter
 (U+FDD0 to U+FDEF) that it uses for line breaks itself, and says so under it; a
-name with such characters can be edited. In the panels, lists
-and questions both are written out, as `[U+000A]` and `[U+FDD0]`; in the path at
-the top of a panel for a folder on disk a line break is a blank and such a
-character `↵`.
+name with such characters can be edited. In the panels, the path
+above them, lists and questions both are written out, as `[U+000A]` and
+`[U+FDD0]`.
 
 The search dialog doesn't look for a text over several lines and says so: files
 are searched line by line.
