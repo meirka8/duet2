@@ -108,6 +108,9 @@ const SYSTEM: [&str; 10] = [
 /// (`/run/media`).
 const SYSTEM_ITSELF: [&str; 2] = ["/run", "/tmp"];
 const NOT_SYSTEM: [&str; 2] = ["/var/mnt", "/var/media"];
+/// Here only the folders of the users are: what is mounted in one of those is
+/// somebody's stick or cloud folder.
+const HOMES: [&str; 2] = ["/home", "/var/home"];
 
 /// Of the drive `at` is on: whether the system runs from it or the user's own
 /// files are on it, by any of the places it is mounted at; and whether that is
@@ -139,7 +142,11 @@ fn standing(table: &[MountEntry], on: &MountEntry, home: Option<&Path>) -> (bool
     let is_system = |at: &Path| {
         let below = |parts: &[&str]| parts.iter().any(|part| at.starts_with(part));
         let is_users = home.is_some_and(|home| at.starts_with(home));
-        below(&SYSTEM) && !below(&NOT_SYSTEM) && !is_users
+        let is_in_a_home = HOMES.iter().any(|homes| {
+            let below = at.strip_prefix(homes);
+            below.is_ok_and(|below| below.components().count() > 1)
+        });
+        below(&SYSTEM) && !below(&NOT_SYSTEM) && !is_users && !is_in_a_home
     };
     let places: Vec<_> = table.iter().filter(|entry| is_it(entry)).collect();
     let system = holds(Path::new("/"))
@@ -176,7 +183,11 @@ const REMOTE: [&str; 17] = [
 
 pub(super) fn is_remote(at: &Path) -> bool {
     let on = open(at).ok().and_then(|there| entry_of(&there));
-    on.is_some_and(|on| REMOTE.contains(&on.fs_type.as_str()))
+    on.is_some_and(|on| is_another_computers(&on))
+}
+
+fn is_another_computers(on: &MountEntry) -> bool {
+    REMOTE.contains(&on.fs_type.as_str())
 }
 
 pub(super) fn read_only(at: &VPath) -> Option<ReadOnly> {
@@ -322,6 +333,8 @@ mod tests {
             29 20 8:65 / /var/mnt/usb rw - vfat /dev/sdf1 rw\n\
             30 20 0:31 /@log /mnt/log rw - btrfs /dev/mapper/root rw\n\
             31 20 8:81 / /home/other/x rw - ext4 /dev/sdg1 rw\n\
+            37 20 8:129 / /home/other rw - ext4 /dev/sdj1 rw\n\
+            38 20 0:60 / /var/home/me/vault rw - fuse.gocryptfs v rw\n\
             32 20 0:50 / /run rw - tmpfs run rw\n\
             33 32 8:97 / /run/media/me/usb rw - vfat /dev/sdh1 rw\n\
             34 20 0:51 / /tmp rw - tmpfs tmp rw\n\
@@ -344,7 +357,9 @@ mod tests {
             ("/opt/games", (true, false)),
             ("/mnt/btrfs", (false, false)),
             ("/var/mnt/usb", (false, false)),
-            ("/home/other/x", (true, false)),
+            ("/home/other/x", (false, false)),
+            ("/home/other", (true, false)),
+            ("/var/home/me/vault", (false, false)),
             ("/run", (true, false)),
             ("/run/media/me/usb", (false, false)),
             ("/tmp", (true, false)),
@@ -355,6 +370,25 @@ mod tests {
         }
         assert_eq!(of("/mnt/share", None), (false, true));
         assert_eq!(of("/home/other/x", Some("/home/other")), (false, false));
+    }
+
+    #[test]
+    fn a_home_folder_on_a_server_is_not_on_this_computers_disk() {
+        for (home, is_remote) in [
+            ("0:50 / /home rw - nfs4 nas:/home rw", true),
+            ("0:51 / /home rw - cifs //nas/home rw", true),
+            ("0:52 / /home rw - fuse.sshfs u@h: rw", true),
+            ("0:53 /@home /home rw - btrfs /dev/sda1 rw", false),
+            ("0:54 / /home rw - zfs tank/home rw", false),
+            ("8:2 / /home rw - fuseblk /dev/sda2 rw", false),
+        ] {
+            let table = format!("20 1 8:1 / / rw - ext4 a rw\n21 20 {home}\n");
+            let table = mountinfo::parse_mountinfo(table.as_bytes());
+            let on = mounted_at(&table, Path::new("/home")).unwrap();
+            assert_eq!(is_another_computers(on), is_remote, "{home}");
+            // (What helps when it is damaged is still that of the system's.)
+            assert!(standing(&table, on, Some(Path::new("/home/me"))).0);
+        }
     }
 
     #[test]

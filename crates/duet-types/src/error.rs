@@ -103,7 +103,8 @@ pub enum ErrorKind {
     /// A two-path operation (`rename`, `link`) whose paths are in different
     /// mounts -- the `EXDEV` of the virtual filesystem. The engine falls
     /// back to copy-then-remove, exactly as for a cross-device move.
-    /// (`LocalFs` still reports a real `EXDEV` as `Fatal`.)
+    /// (`LocalFs` still reports a real `EXDEV` as `Fatal`.) Also a folder that
+    /// is not removed because a drive is mounted in it.
     #[error("cross-mount operation")]
     CrossMount,
     /// It takes more memory than Duet has left for it now (its own limits,

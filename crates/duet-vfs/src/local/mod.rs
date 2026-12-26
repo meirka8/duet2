@@ -35,6 +35,7 @@ mod readdir;
 mod rw;
 mod settle;
 mod statx;
+mod submount;
 mod traverse;
 mod umask;
 mod writers;

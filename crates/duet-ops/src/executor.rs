@@ -444,6 +444,8 @@ const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 struct ExecutorContext {
     fs: Arc<dyn FileSystem>,
     job_id: JobId,
+    /// It deletes, and a rename is one into the trash.
+    into_trash: bool,
     journal: JournalHandle,
     control: ExecutionControl,
     counters: Arc<ProgressCounters>,
@@ -2799,6 +2801,7 @@ pub async fn execute(
     let ctx = ExecutorContext {
         fs,
         job_id,
+        into_trash: kind == JobKind::Delete { permanent: false },
         journal,
         control,
         counters: Arc::new(counters),
@@ -4048,7 +4051,12 @@ async fn dispatch_step(
             dest,
             conflict,
             ..
-        } => rename_step(ctx, step_index, *conflict, source, dest).await,
+        } => {
+            if ctx.into_trash {
+                refuse_mounted_since(&*ctx.fs, source).await?;
+            }
+            rename_step(ctx, step_index, *conflict, source, dest).await
+        }
         Step::SetMeta {
             target,
             patch,
@@ -5582,6 +5590,29 @@ async fn write_trash_info(fs: &dyn FileSystem, info_path: &VPath, content: &str)
     // T-10.2.1 crash point: the sidecar's bytes are staged, not published.
     duet_vfs::failpoint::hit("trashinfo.before_commit", 0);
     writer.commit().await.map(|_| ())
+}
+
+/// Refuses `source` for the trash if something was mounted in it since the plan
+/// was made: the rename would take the drive along.
+async fn refuse_mounted_since(fs: &dyn FileSystem, source: &VPath) -> Result<()> {
+    // (A file with something mounted on it cannot be renamed.)
+    if !matches!(fs.stat(source, false).await, Ok(meta) if meta.is_dir()) {
+        return Ok(());
+    }
+    let Some((_, mount)) = fs.mount_inside(std::slice::from_ref(source)).await? else {
+        return Ok(());
+    };
+    let is = match mount.as_str() {
+        "" => "This folder is a mounted drive".to_string(),
+        mount => format!("\u{201c}{mount}\u{201d} is a mounted drive inside this folder"),
+    };
+    let why = format!(
+        "{is}. The folder was not moved to the trash. Unmount the drive, then delete the folder \
+         again"
+    );
+    Err(Box::new(
+        VfsError::new(ErrorKind::CrossMount, why).with_path(source.clone()),
+    ))
 }
 
 /// After a move into the trash that came to nothing (another user's file in
@@ -10306,6 +10337,7 @@ mod tests {
         let ctx = ExecutorContext {
             fs,
             job_id: JobIdT(1),
+            into_trash: false,
             journal,
             control: control.clone(),
             counters: Arc::clone(&counters),
@@ -10859,6 +10891,7 @@ mod tests {
         let ctx = ExecutorContext {
             fs,
             job_id: JobIdT(1),
+            into_trash: false,
             journal,
             control: control.clone(),
             counters: Arc::new(ProgressCounters::default()),
@@ -11100,6 +11133,7 @@ mod tests {
         let ctx = ExecutorContext {
             fs: Arc::new(LocalFs),
             job_id,
+            into_trash: false,
             journal,
             control: ExecutionControl::new(),
             counters: Arc::new(ProgressCounters::default()),
@@ -12834,6 +12868,7 @@ mod tests {
         let ctx = ExecutorContext {
             fs,
             job_id: JobIdT(1),
+            into_trash: false,
             journal,
             control: ExecutionControl::new(),
             counters: Arc::clone(&counters),
