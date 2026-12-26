@@ -15,7 +15,7 @@ use duet_ops::{
 use duet_vfs::LocalFs;
 
 use crate::harness::{
-    Backend, World, block_on, pattern, run_job_cancelled_when_full, vp, write_file,
+    Backend, BufferedOnly, World, block_on, pattern, run_job_cancelled_when_full, vp, write_file,
 };
 use crate::model::is_partial;
 
@@ -44,7 +44,58 @@ fn data_safety_what_fails_only_at_the_close_is_not_published() {
     );
 }
 
-/// The same on the drive mounted at `DUET_TEST_DRIVE`, whose files are in
+/// What a copy writes itself is flushed by the job's window, or by nobody if so
+/// asked; its close is then the only one to hear of an error (the cases above).
+/// What a move writes is flushed at once: its source goes on the strength of that.
+#[test]
+fn data_safety_a_move_leaves_no_flush_for_later() {
+    let world = World::with_second_device();
+    let mut n = 0;
+    for durability in [Durability::None, Durability::Batched, Durability::PerFile] {
+        for kind in [JobKind::Copy, JobKind::Move] {
+            for is_there in [false, true] {
+                n += 1;
+                let from = world.root.join(format!("from{n}"));
+                let to = world.far().join(format!("to{n}"));
+                std::fs::create_dir(&to).unwrap();
+                let names = ["a", "b", "c"];
+                for name in names {
+                    write_file(&from.join(name), &pattern(1, 3000));
+                    if is_there {
+                        write_file(&to.join(name), b"old");
+                    }
+                }
+                let items = names.map(|name| vp(&from.join(name)));
+                let options = PlanOptions {
+                    default_conflict: ConflictPolicy::Overwrite,
+                    durability,
+                    ..PlanOptions::default()
+                };
+                let (dest, cancel) = (vp(&to), CancelToken::new());
+                let plan = block_on(async {
+                    match kind {
+                        JobKind::Move => plan_move(&LocalFs, &items, &dest, options, &cancel).await,
+                        _ => plan_copy(&LocalFs, &items, &dest, options, &cancel).await,
+                    }
+                })
+                .unwrap();
+                let fs = std::sync::Arc::new(BufferedOnly::default());
+                let state = World::new();
+                let report = run_job_cancelled_when_full(fs.clone(), &state.state, kind, plan);
+                assert!(report.errors.is_empty(), "{report:?}");
+                let later = kind == JobKind::Copy && durability != Durability::PerFile;
+                let what = format!("{durability:?} {kind:?} {is_there}");
+                assert_eq!(*fs.later.lock().unwrap(), [later; 3], "{what}");
+                for name in names {
+                    assert_eq!(std::fs::read(to.join(name)).unwrap(), pattern(1, 3000));
+                    assert_eq!(from.join(name).exists(), kind == JobKind::Copy, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// The cases above on the drive mounted at `DUET_TEST_DRIVE`, whose files are in
 /// `DUET_TEST_STORE`: what the kernel still has of a file is not what was kept.
 #[test]
 #[ignore = "needs a FUSE driver: scripts/data-safety-fuse.sh"]

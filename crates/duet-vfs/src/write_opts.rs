@@ -62,6 +62,14 @@ pub struct WriteOpts {
     /// to avoid buffering the whole body or to pre-allocate; a `None` here
     /// just means the backend falls back to streaming/chunked writes.
     pub expected_size: Option<u64>,
+    /// `commit` need not wait until the content is on disk: the caller sees
+    /// to that before it counts on it ([`FileSystem::sync_handle`],
+    /// [`FileSystem::sync`]), for many files at once. A backend that cannot
+    /// leave it out flushes all the same.
+    ///
+    /// [`FileSystem::sync_handle`]: crate::FileSystem::sync_handle
+    /// [`FileSystem::sync`]: crate::FileSystem::sync
+    pub flushed_later: bool,
 }
 
 impl WriteOpts {
@@ -75,6 +83,7 @@ impl WriteOpts {
             append: false,
             mode: None,
             expected_size: None,
+            flushed_later: false,
         }
     }
 
@@ -88,6 +97,7 @@ impl WriteOpts {
             append: false,
             mode: None,
             expected_size: None,
+            flushed_later: false,
         }
     }
 
@@ -101,6 +111,7 @@ impl WriteOpts {
             append: true,
             mode: None,
             expected_size: None,
+            flushed_later: false,
         }
     }
 
@@ -111,6 +122,11 @@ impl WriteOpts {
 
     pub fn with_expected_size(mut self, size: u64) -> Self {
         self.expected_size = Some(size);
+        self
+    }
+
+    pub fn with_flushed_later(mut self, later: bool) -> Self {
+        self.flushed_later = later;
         self
     }
 }

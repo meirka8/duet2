@@ -88,6 +88,12 @@ and neither when that is closed nor to a later flush of the file, is not heard
 either; none is known. What a driver says when the file is closed (sshfs, NFS) is
 heard: that file is not published and no source removed.
 
+Duet's own journal of a job stays open while the job runs, and is flushed at every
+entry. With the state folder (`~/.local/state/duet`) on a drive that says nothing
+to a flush and tells a failed write only at the close, an entry can be missing
+although Duet believes it is written; a recovery after a crash then knows less than
+happened.
+
 **Filesystems that cannot answer.** On FUSE (so NTFS through `ntfs-3g`)
 and network filesystems a read past the page cache is answered by the
 driver or the server from a cache of its own. Everything is flushed there
@@ -2838,6 +2844,14 @@ that does not do yet is the next section.
 - **Hard links in a tar or rpm** become files of their own, each with the full
   size.
 - **Nothing is moved out of an archive.** Copy instead.
+- **An archive that is written over with the same size, and gets its old times
+  back, is not noticed** where the drive keeps no change time (FAT, exFAT, some
+  network drives). Elsewhere it is. The other way round, a `chmod`, a rename or a
+  new hard link of the archive ends a copy that is running, since it looks like
+  that. The files copied until then stay.
+- **Files of one archive are read one at a time,** in the order they lie in it. A
+  copy of many small ones is limited by that on a very fast drive
+  (`docs/perf-baseline.md`).
 
 ## FR-NAV-10 / T-6.1.13: what the branch view does not do yet
 

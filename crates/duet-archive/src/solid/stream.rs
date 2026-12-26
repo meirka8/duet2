@@ -152,9 +152,14 @@ impl<U: Unpack> Job<U> {
         {
             self.slot = Slot::None;
         }
-        let data = match self.slot.clone() {
+        let spilled = match self.slot.clone() {
             Slot::Some(sp) => self.through_spill(&sp)?,
-            _ => {
+            _ => None,
+        };
+        let data = match spilled {
+            Some(data) => data,
+            None => {
+                self.slot = Slot::None;
                 if self.stepping_back {
                     let behind = self.pos.min(BEHIND as u64);
                     self.pos -= behind;
@@ -196,14 +201,16 @@ impl<U: Unpack> Job<U> {
     }
 
     /// Serves the fetch from the member's spill, unpacking into it from
-    /// where it ends if need be.
-    fn through_spill(&mut self, sp: &MemberSpill) -> io::Result<Vec<u8>> {
+    /// where it ends if need be. `None`: it cannot be read back.
+    fn through_spill(&mut self, sp: &MemberSpill) -> io::Result<Option<Vec<u8>>> {
         let (pos, end) = (self.pos, self.pos + self.n as u64);
         let mut data = vec![0u8; self.n];
         let mut filled = sp.filled();
         if pos < filled {
             let n = (filled.min(end) - pos) as usize;
-            sp.read(pos, &mut data[..n])?;
+            if !sp.read(pos, &mut data[..n]) {
+                return Ok(None);
+            }
         }
         while filled < end {
             let n = (end - filled).min(CHUNK as u64) as usize;
@@ -216,7 +223,7 @@ impl<U: Unpack> Job<U> {
             }
             filled = hi;
         }
-        Ok(data)
+        Ok(Some(data))
     }
 }
 
