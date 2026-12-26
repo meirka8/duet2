@@ -901,6 +901,7 @@ fn the_write_protected_question_leaves_another_delete_dialog_as_it_is(cx: &mut T
                     permanent: false,
                     permanent_forced: false,
                     flat: None,
+                    panel: None,
                     full_unsaid: false,
                 },
                 vec![],

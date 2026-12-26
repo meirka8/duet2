@@ -116,7 +116,7 @@ use crate::dialog_job::{
 use crate::file_table::TargetFile;
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, scope_lines, single_name};
 use crate::location::{escape_to_tell_apart, name_for_title, title_line};
-use crate::workspace::{NoticeLevel, Workspace};
+use crate::workspace::Workspace;
 
 // This dialog's own three actions. Enter/Escape are the same
 // confirm/cancel keys every dialog in this app already uses. `Ctrl+T` for
@@ -203,7 +203,7 @@ pub(crate) struct DeleteDialogState {
     /// `duet_config::paths::duet_state_dir()`'s result, captured at open
     /// time -- `None` under the same rare XDG-resolution failure
     /// `Workspace`'s other config paths already tolerate. [`Self::confirm`]
-    /// refuses to enqueue (with a toast, dialog left open) rather than
+    /// refuses to enqueue (and the dialog says why) rather than
     /// guessing a location for a job's crash-safety journal.
     state_dir: Option<PathBuf>,
     /// Set once planning found write-protected files: the dialog then
@@ -212,6 +212,8 @@ pub(crate) struct DeleteDialogState {
     write_protected: Option<WriteProtectedPrompt>,
     /// T-6.1.13: the flat listing the targets come from, if any.
     flat: Option<FlatSource>,
+    /// See [`crate::own_removals::started_from`].
+    panel: Option<gpui::EntityId>,
     /// See [`crate::file_table::FileTargets::why`].
     why: Vec<String>,
     /// What the user knows about the targets.
@@ -348,6 +350,7 @@ impl DeleteDialogState {
             state_dir,
             write_protected: None,
             flat: None,
+            panel: None,
             why: Vec::new(),
             known,
             replaced: Vec::new(),
@@ -361,6 +364,11 @@ impl DeleteDialogState {
     /// path, and lists where several come from.
     pub(crate) fn set_flat_source(&mut self, flat: Option<FlatSource>) {
         self.flat = flat;
+    }
+
+    /// The panel the files are in.
+    pub(crate) fn set_panel(&mut self, panel: Option<gpui::EntityId>) {
+        self.panel = panel;
     }
 
     /// What the panel showed of the targets. `full_unsaid`: a folder with
@@ -539,6 +547,12 @@ impl DeleteDialogState {
         self.planning.is_running()
     }
 
+    /// What is known of the targets, for a request that cannot check them.
+    #[cfg(test)]
+    pub(crate) fn exchange_seen(&mut self, seen: Option<Seen>) -> Option<Seen> {
+        std::mem::replace(&mut self.known.seen, seen)
+    }
+
     #[cfg(test)]
     pub(crate) fn permanent(&self) -> bool {
         self.permanent
@@ -632,10 +646,10 @@ impl DeleteDialogState {
     /// and bridges the result back with `cx.spawn`. On success the dialog
     /// closes immediately without waiting for the job itself (TC's own
     /// "dialog closes, operation proceeds in background" convention); on
-    /// failure it stays open with the error surfaced as a toast. With the
+    /// failure it stays open and says why. With the
     /// write-protected prompt showing, Enter takes its focused answer.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning.is_running() {
+        if !self.planning.takes_enter(cx) {
             return;
         }
         let too_soon = self
@@ -653,18 +667,12 @@ impl DeleteDialogState {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
-            let workspace = self.workspace.clone();
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.push_pending_notice(
-                    NoticeLevel::Error,
-                    crate::dialog_job::NO_STATE_DIR.to_string(),
-                    cx,
-                );
-            });
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            cx.notify();
             return;
         };
 
-        let handover = Handover::new();
+        let handover = Handover::new().of_panel(self.panel);
         let rx = spawn_delete_job(
             &self.tokio_handle,
             self.request(self.permanent),
@@ -737,7 +745,12 @@ impl DeleteDialogState {
             let covered = this.update_in(cx, |this, window, cx| {
                 match outcome {
                     Ok(_) => this.planning.end(),
-                    Err(why) => this.planning.fail(why, cx),
+                    Err(why) => {
+                        this.planning.fail(why, cx);
+                        // Its plan is spent: Enter plans the delete again,
+                        // and asks again.
+                        this.write_protected = None;
+                    }
                 }
                 cx.notify();
                 !this.focus_handle.is_focused(window)
@@ -784,6 +797,8 @@ impl DeleteDialogState {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            cx.notify();
             return;
         };
         let Some(prompt) = &mut self.write_protected else {
@@ -799,7 +814,7 @@ impl DeleteDialogState {
         } else {
             WriteProtectedAnswer::DeleteToo(asked)
         };
-        let handover = Handover::new();
+        let handover = Handover::new().of_panel(self.panel);
         let request = self.request(permanent);
         let rx = spawn_answer(
             &self.tokio_handle,
@@ -889,9 +904,8 @@ pub(crate) fn check_and_enqueue(
     if !handover.hand_over() {
         return Ok(DeleteStart::Cancelled);
     }
-    Ok(DeleteStart::Enqueued(enqueue_delete(
-        queue, permanent, plan, state_dir, checked,
-    )))
+    let job = handover.queue(|| enqueue_delete(queue, permanent, plan, state_dir, checked));
+    Ok(DeleteStart::Enqueued(job))
 }
 
 /// Acts on an answer to the write-protected prompt on the core runtime:
@@ -1585,7 +1599,7 @@ pub(crate) fn spawn_delete_job(
 /// `duet_platform::trash` once per target to resolve (and create, as
 /// needed) each one's actual trash destination, since different targets in
 /// one job may live on different filesystems. Any failure here becomes the
-/// same user-facing "couldn't plan the operation" toast a planner error
+/// same "couldn't plan the operation" a planner error
 /// would.
 async fn resolve_delete_mode(permanent: bool) -> Result<DeleteMode, String> {
     if permanent {

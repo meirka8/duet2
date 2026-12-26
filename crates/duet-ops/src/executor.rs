@@ -321,6 +321,7 @@ use crate::anchor::{DeviceGuard, Freshness};
 use crate::conflict::{
     ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ConflictScope,
 };
+use crate::destination::{a_link_in_the_way, file_in_the_way, not_a_folder};
 use crate::drives::{self, Watched};
 use crate::durability::{
     Durable, Folders, Participant, Published, SyncTarget, SyncWindow, folders_above,
@@ -329,7 +330,7 @@ use crate::durability::{
 use crate::event::{JobEvent, ProgressSnapshot};
 use crate::job::{JobId, JobKind, JobOutcome, JobReport, StepFailure};
 use crate::journal::{Journal, JournalRecord, StepOutcome};
-use crate::plan::{Durability, Plan};
+use crate::plan::{Durability, Plan, is_within};
 use crate::step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 
 pub(crate) mod one_folder;
@@ -591,6 +592,11 @@ enum FolderKey {
 /// conflict that needs it.
 #[derive(Default)]
 struct OwnOutputs {
+    /// The destination folder could not be made ([`Plan::makes_first`]): that is
+    /// reported, and not each step that is not tried for it.
+    no_destination: std::sync::atomic::AtomicBool,
+    /// Files where a folder of the job was to go, which the user chose to keep.
+    kept: Mutex<HashSet<VPath>>,
     /// Links and folders that were made and then could not be confirmed to
     /// be on disk ([`made_but_not_on_disk`]), for the job's report.
     unconfirmed: Mutex<Vec<StepFailure>>,
@@ -942,8 +948,7 @@ fn did_nothing(e: &VfsError) -> bool {
 }
 
 /// Runs `replace` -- a call that removes whatever is at `dest` and creates
-/// this step's entry there (the overwrite path of a `CreateDir`, `Link` or
-/// `Symlink`) -- holding `dest`'s replace turn ([`replace_turn`]), after
+/// this step's entry there (the overwrite path of a `CreateDir`) -- holding `dest`'s replace turn ([`replace_turn`]), after
 /// checking again under it that what is at `dest` is not the job's own.
 /// Two items that a filesystem folds onto one name and that both meet a
 /// file that was already there are serialised here: the first replaces it
@@ -2611,6 +2616,7 @@ pub async fn execute(
             finished_at: Some(finished_at),
             renamed: Vec::new(),
             landed: Vec::new(),
+            no_destination: false,
         };
         let _ = events.send(JobEvent::Finished {
             job_id,
@@ -2712,6 +2718,7 @@ pub async fn execute(
         finished_at: None,
         renamed: Vec::new(),
         landed: Vec::new(),
+        no_destination: false,
     };
     let mut cancelled = false;
 
@@ -2736,8 +2743,9 @@ pub async fn execute(
                 // A step held back by a *skipped* prerequisite is that
                 // skip's consequence, not news (`StepRun::FollowsSkip`):
                 // recorded so its own dependents follow it, not reported.
-                let follows_skip =
-                    dependency_block_reason(&ctx, step).is_some_and(|blocked| blocked.follows_skip);
+                let follows_skip = ctx.own.no_destination.load(Ordering::Relaxed)
+                    || dependency_block_reason(&ctx, step)
+                        .is_some_and(|blocked| blocked.follows_skip);
                 let outcome = if follows_skip {
                     StepOutcome::Skipped {
                         reason: format!("not attempted: {reason}"),
@@ -2890,6 +2898,7 @@ pub async fn execute(
     ctx.control.published().settle();
     report.renamed = renamed_items(&plan, &ctx.outcomes.lock().unwrap());
     report.landed = ctx.own.landings();
+    report.no_destination = ctx.own.no_destination.load(Ordering::Relaxed);
 
     // Awaited: this is also what makes every fire-and-forget `Completion`
     // before it durable (the writer is FIFO). A failure here is the one
@@ -3175,8 +3184,8 @@ async fn run_step_with_retry(
             ctx.counters.abandon(step);
             // As in `execute`'s own stop handling: a step that only
             // follows a skipped prerequisite is recorded, not reported.
-            let follows_skip =
-                dependency_block_reason(ctx, step).is_some_and(|blocked| blocked.follows_skip);
+            let follows_skip = ctx.own.no_destination.load(Ordering::Relaxed)
+                || dependency_block_reason(ctx, step).is_some_and(|blocked| blocked.follows_skip);
             let outcome = if follows_skip {
                 StepOutcome::Skipped {
                     reason: format!("not attempted: {reason}"),
@@ -3309,12 +3318,11 @@ async fn run_step_with_retry(
                         // freed helps.
                         let mut free = String::new();
                         duet_types::write_byte_count(&mut free, room.bytes);
-                        let mut message = format!(
+                        let message = format!(
                             "{e}. But the drive shows {free} free, and a write to it failed \
                              before: it can no longer tell what is free. Unmount it and mount it \
                              again (unplug a USB drive), then try again"
                         );
-                        message.push_str(&say_staged().await);
                         StepOutcome::Failed(StepFailure {
                             step_index,
                             path: step_primary_path(step),
@@ -3362,16 +3370,27 @@ async fn run_step_with_retry(
                     continue;
                 }
                 Err(e) => {
-                    let mut message = permission_hint(e.kind(), &e.to_string());
-                    message.push_str(&say_staged().await);
-                    StepOutcome::Failed(StepFailure {
-                        step_index,
-                        path: step_primary_path(step),
-                        kind: e.kind(),
-                        message,
-                    })
+                    let mut outcome = below_a_file(ctx, step_index, step, e).await;
+                    if let StepOutcome::Failed(StepFailure { message: said, .. })
+                    | StepOutcome::Skipped { reason: said } = &mut outcome
+                    {
+                        said.push_str(&say_staged().await);
+                    }
+                    outcome
                 }
             }
+        };
+        let mut outcome = match outcome {
+            StepOutcome::Failed(mut failure) if ctx.plan.makes_destination(step) => {
+                failure.message = format!(
+                    "the destination folder could not be made, so nothing was done: {}",
+                    failure.message
+                );
+                ctx.own.no_destination.store(true, Ordering::Relaxed);
+                ctx.guard.stop(failure.message.clone());
+                StepOutcome::Failed(failure)
+            }
+            outcome => outcome,
         };
         // Progress only: a copy decided any way but `Succeeded` is never
         // handed over, so the estimate stops waiting for it.
@@ -3379,6 +3398,13 @@ async fn run_step_with_retry(
             ctx.counters.abandon(step);
         }
         remove_abandoned_partials(ctx, step, &mut abandoned_partials).await;
+        if let StepOutcome::Skipped { reason: said }
+        | StepOutcome::Failed(StepFailure { message: said, .. }) = &mut outcome
+        {
+            for name in &abandoned_partials {
+                said.push_str(&say_if_still_staged(ctx, step, name).await);
+            }
+        }
         remove_sidecar_of_nothing(ctx, step, &outcome).await;
         // T-10.2.1 crash point: the step's side effect is finished (or was
         // skipped/failed) and its `Completion` has not been handed to the
@@ -3435,6 +3461,38 @@ async fn run_step_with_retry(
     }
 }
 
+/// The outcome of a `step` that ended with `e`. If its destination turned out to
+/// be below a file, that is the reason to give; and if the user chose to keep
+/// that file where a folder of the job was to go, nothing failed.
+async fn below_a_file(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    step: &Step,
+    e: Box<VfsError>,
+) -> StepOutcome {
+    let folder = step.written_path().and_then(VPath::parent);
+    let e = match folder {
+        // (`Fatal`: the backend looks at the folders on the way itself.)
+        Some(folder) if matches!(e.kind(), ErrorKind::Conflict | ErrorKind::Fatal) => {
+            match file_in_the_way(&*ctx.fs, &folder).await {
+                Some(file) if ctx.own.kept.lock().unwrap().contains(&file) => {
+                    let reason = format!("{file} is a file and was kept, so nothing can go in it");
+                    return StepOutcome::Skipped { reason };
+                }
+                Some(file) => not_a_folder(&file),
+                None => e,
+            }
+        }
+        _ => e,
+    };
+    StepOutcome::Failed(StepFailure {
+        step_index,
+        path: step_primary_path(step),
+        kind: e.kind(),
+        message: permission_hint(e.kind(), &e.to_string()),
+    })
+}
+
 /// Tries once more to remove what the last attempt of `step` staged as `name`,
 /// for an attempt that has published nothing: its own removal is one more call
 /// to a backend that may just have failed. What to add to the report if the
@@ -3454,12 +3512,7 @@ async fn say_if_still_staged(ctx: &ExecutorContext, step: &Step, name: &str) -> 
 
 /// Where an attempt of `step` stages its copy as `name`.
 fn staged_at(step: &Step, name: &str) -> Option<VPath> {
-    match step {
-        Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } | Step::Link { dest, .. } => {
-            dest.parent()?.join(name).ok()
-        }
-        _ => None,
-    }
+    step.staged_beside()?.parent()?.join(name).ok()
 }
 
 /// Best-effort removal of the staging files `step`'s earlier attempts
@@ -3470,13 +3523,7 @@ async fn remove_abandoned_partials(ctx: &ExecutorContext, step: &Step, names: &m
     if names.is_empty() {
         return;
     }
-    // (A link that had to copy: `sources::copy_instead`.)
-    let (Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } | Step::Link { dest, .. }) = step
-    else {
-        names.clear();
-        return;
-    };
-    let Some(parent) = dest.parent() else {
+    let Some(parent) = step.staged_beside().and_then(VPath::parent) else {
         names.clear();
         return;
     };
@@ -3725,19 +3772,15 @@ fn permission_hint(kind: ErrorKind, message: &str) -> String {
     }
 }
 
-/// The `.duet-partial-<rand>-<name>` sibling path a `CopyFile`/`Reflink`
-/// step (or a `Link` that has to copy) stages through, chosen once and
+/// The `.duet-partial-<rand>-<name>` sibling path a step stages through
+/// ([`Step::staged_beside`]), chosen once and
 /// recorded in the step's `Intent` record before any side effect -- `None`
 /// for step kinds that don't stage through a partial at all.
 fn copy_partial_name(step: &Step) -> Option<String> {
-    match step {
-        // (A link copies the file itself if it turns out to be another one:
-        // `sources::copy_instead`.)
-        Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } | Step::Link { dest, .. } => {
-            dest.inner().file_name().map(partial_file_name)
-        }
-        _ => None,
-    }
+    step.staged_beside()?
+        .inner()
+        .file_name()
+        .map(partial_file_name)
 }
 
 static PARTIAL_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3756,6 +3799,10 @@ fn partial_file_name(original: &str) -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let counter = PARTIAL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    // A name of 255 bytes, the most there is, has to fit with this before it,
+    // and with what a buffered write puts before that. Cut, it only reads less
+    // well: nothing goes by it.
+    let original = &original[..original.floor_char_boundary(150)];
     format!(".duet-partial-{pid}-{nanos}-{counter}-{original}")
 }
 
@@ -3907,11 +3954,11 @@ async fn dispatch_step(
             {
                 return Ok(copied);
             }
-            link_step(ctx, step_index, &source, dest).await
+            link_step(ctx, step_index, &source, dest, partial_name).await
         }
         Step::Symlink {
             target, link_path, ..
-        } => symlink_step(ctx, step_index, target, link_path).await,
+        } => symlink_step(ctx, step_index, target, link_path, partial_name).await,
         Step::Verify {
             source,
             dest,
@@ -3967,13 +4014,31 @@ async fn create_dir_step(
             if existing.is_dir() {
                 return Ok(StepAttempt::Done(StepOutcome::Succeeded));
             }
+            // Whatever the policy: nothing can go below a file, nor elsewhere.
+            if ctx
+                .plan
+                .makes_first
+                .as_ref()
+                .is_some_and(|made| is_within(made, dest))
+            {
+                return Err(if existing.is_symlink() {
+                    a_link_in_the_way(dest)
+                } else {
+                    not_a_folder(dest)
+                });
+            }
             // A non-directory occupies `dest` -- a genuine conflict.
             // `Step::CreateDir` carries no source path (see `mover.rs`'s
             // own doc comment on that gap), so `dest` stands in for both
             // sides of the prompt; a live resolver still gets a real
             // `dest_meta`, just an uninformative `source_meta`.
             let resolution = resolve_conflict(ctx, step_index, None, dest, dest).await?;
-            apply_create_dir_conflict_resolution(ctx, step_index, resolution, dest, mode).await
+            let attempt =
+                apply_create_dir_conflict_resolution(ctx, step_index, resolution, dest, mode).await;
+            if let Ok(StepAttempt::Done(StepOutcome::Skipped { .. })) = &attempt {
+                ctx.own.kept.lock().unwrap().insert(dest.clone());
+            }
+            attempt
         }
         Err(e) => Err(e),
     }
@@ -4102,8 +4167,33 @@ async fn rename_with_conflict_resolution(
         Err(e) if e.kind() != ErrorKind::Conflict => return Err(e),
         Err(_) => {}
     }
-    let resolution = resolve_conflict(ctx, step_index, pre_resolved, source, dest).await?;
-    apply_rename_conflict_resolution(ctx, step_index, resolution, source, from, dest).await
+    let mut at = dest.clone();
+    loop {
+        let resolution = resolve_conflict(ctx, step_index, pre_resolved, source, &at).await?;
+        if &at != dest && resolution.policy != ConflictPolicy::RenameTarget {
+            land(ctx, step_index, &at).await?;
+        }
+        let chosen = resolution.alternate.clone().filter(|name| {
+            // (An answer for all, or the same name once more: nobody may be
+            // there to give another.)
+            resolution.policy == ConflictPolicy::RenameTarget
+                && resolution.scope == ConflictScope::ThisOnly
+                && name != &at
+        });
+        let applied =
+            apply_rename_conflict_resolution(ctx, step_index, resolution, source, from, &at).await;
+        match (applied, chosen) {
+            // The name the user chose is taken as well: ask about that one.
+            (Err(e), Some(name))
+                if e.kind() == ErrorKind::Conflict && ctx.fs.stat(&name, false).await.is_ok() =>
+            {
+                // (Until the answer nothing goes there.)
+                ctx.own.forget_alternate(step_index);
+                at = name;
+            }
+            (applied, _) => return applied,
+        }
+    }
 }
 
 async fn apply_rename_conflict_resolution(
@@ -4258,6 +4348,13 @@ async fn replace_rename(
             }
             Ok(()) => return Ok(StepAttempt::Done(StepOutcome::Succeeded)),
             Err(e) if flags == RenameFlags::NO_REPLACE && e.kind() == ErrorKind::Conflict => {}
+            // (The kernel's words name the staged copy.)
+            Err(e) if e.kind() == ErrorKind::Conflict => {
+                return Err(match ctx.fs.stat(dest, false).await {
+                    Ok(there) if there.is_dir() => folder_in_the_way(ctx, from, dest).await,
+                    _ => e,
+                });
+            }
             Err(e) => return Err(e),
         }
     }
@@ -4268,6 +4365,17 @@ async fn replace_rename(
         )
         .with_path(dest.clone()),
     ))
+}
+
+/// Why `from` was not renamed over the folder `dest`.
+async fn folder_in_the_way(ctx: &ExecutorContext, from: &VPath, dest: &VPath) -> Box<VfsError> {
+    let is_dir = matches!(ctx.fs.stat(from, false).await, Ok(meta) if meta.is_dir());
+    let why = match is_dir {
+        true => "a folder that is not empty",
+        false => "a folder, and a file does not replace one",
+    };
+    let message = format!("{dest} is {why}; it was left as it is");
+    Box::new(VfsError::new(ErrorKind::Conflict, message).with_path(dest.clone()))
 }
 
 /// Replaces the entry at `dest` (`occupant`: a file, checked not to be
@@ -4501,8 +4609,8 @@ fn planned_at(ctx: &ExecutorContext, step_index: u32, at: &VPath) -> bool {
 /// Renames `from` onto `alt` (an alternate, expected-to-be-free
 /// destination chosen by `RenameTarget`'s resolver answer or
 /// [`auto_rename_target`]) with `NO_REPLACE` -- a second conflict here
-/// (the alternate name itself collided, an extremely unlikely race) is
-/// reported as a failure rather than looped on indefinitely.
+/// (the alternate name itself is taken) is an error, so that what was
+/// staged is removed; [`rename_with_conflict_resolution`] asks again.
 async fn rename_to_alternate(
     ctx: &ExecutorContext,
     step_index: u32,
@@ -4519,7 +4627,12 @@ async fn rename_to_alternate(
     .await
     {
         Ok(()) => Ok(StepAttempt::Done(StepOutcome::Succeeded)),
-        Err(e) if e.kind() == ErrorKind::Conflict => Ok(alternate_is_taken(alt)),
+        Err(e) if e.kind() == ErrorKind::Conflict => {
+            let message = format!("{alt} also already exists; refusing to guess another name");
+            Err(Box::new(
+                VfsError::new(ErrorKind::Conflict, message).with_path(alt.clone()),
+            ))
+        }
         Err(e) => Err(e),
     }
 }
@@ -4833,6 +4946,7 @@ async fn link_step(
     step_index: u32,
     source: &VPath,
     dest: &VPath,
+    partial_name: Option<&str>,
 ) -> Result<StepAttempt> {
     let attempt = match publishing(
         ctx,
@@ -4848,7 +4962,8 @@ async fn link_step(
         Ok(()) => StepAttempt::Done(StepOutcome::Succeeded),
         Err(e) if e.kind() == ErrorKind::Conflict => {
             let resolution = resolve_conflict(ctx, step_index, None, source, dest).await?;
-            apply_link_conflict_resolution(ctx, step_index, resolution, source, dest).await?
+            apply_link_conflict_resolution(ctx, step_index, resolution, source, dest, partial_name)
+                .await?
         }
         Err(e) => return Err(e),
     };
@@ -4862,6 +4977,7 @@ async fn apply_link_conflict_resolution(
     resolution: ConflictResolution,
     source: &VPath,
     dest: &VPath,
+    partial_name: Option<&str>,
 ) -> Result<StepAttempt> {
     match resolution.policy {
         ConflictPolicy::Skip => Ok(skip_attempt(dest, "skip")),
@@ -4872,12 +4988,16 @@ async fn apply_link_conflict_resolution(
                 "abort -- user chose to stop the job at this conflict",
             ))
         }
-        ConflictPolicy::Overwrite => replace_link(ctx, step_index, source, dest).await,
+        ConflictPolicy::Overwrite => {
+            replace_link(ctx, step_index, source, dest, partial_name).await
+        }
         ConflictPolicy::OverwriteIfOlder => {
             let source_meta = ctx.fs.stat(source, false).await?;
             let dest_meta = ctx.fs.stat(dest, false).await?;
             match (dest_meta.modified, source_meta.modified) {
-                (Some(d), Some(s)) if d < s => replace_link(ctx, step_index, source, dest).await,
+                (Some(d), Some(s)) if d < s => {
+                    replace_link(ctx, step_index, source, dest, partial_name).await
+                }
                 _ => Ok(skip_attempt(
                     dest,
                     "destination is not older than the source",
@@ -4888,7 +5008,7 @@ async fn apply_link_conflict_resolution(
             let source_meta = ctx.fs.stat(source, false).await?;
             let dest_meta = ctx.fs.stat(dest, false).await?;
             if dest_meta.size != source_meta.size {
-                replace_link(ctx, step_index, source, dest).await
+                replace_link(ctx, step_index, source, dest, partial_name).await
             } else {
                 Ok(skip_attempt(
                     dest,
@@ -4929,38 +5049,74 @@ async fn not_its_own_source(
     Ok(None)
 }
 
-/// Forces `dest` to be replaced with a hardlink to `source` -- there is no
-/// atomic "link-over-destination" primitive (unlike `rename`'s
-/// `RENAME_EXCHANGE`/plain-replace semantics), so this necessarily removes
-/// `dest` first, non-atomically, before linking.
+/// Replaces what is at `dest` with a link of either kind, which `make` makes at
+/// the path it is given: under the step's scratch name first, as nothing links
+/// over an entry, and from there it is published like a copy
+/// ([`replace_rename`]). `dest` leads to the old entry or to the link at every
+/// moment, and to the old one if anything fails.
 ///
-/// Not if that can be the link's source itself ([`not_its_own_source`]).
+/// After an error the caller removes what has the scratch name, as for a copy.
+///
+/// Not if what is at `dest` can be the link's source itself
+/// ([`not_its_own_source`]).
+async fn replace_with_link<F, Fut>(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    dest: &VPath,
+    partial_name: Option<&str>,
+    make: F,
+) -> Result<StepAttempt>
+where
+    F: FnOnce(VPath) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    if let Some(ended) = not_its_own_source(ctx, step_index, dest).await? {
+        return Ok(ended);
+    }
+    let name = partial_name.map(|name| dest.parent()?.join(name).ok());
+    let Some(partial) = name.flatten() else {
+        return Err(Box::new(
+            VfsError::new(ErrorKind::Fatal, format!("no scratch name beside {dest}"))
+                .with_path(dest.clone()),
+        ));
+    };
+    make(partial.clone()).await?;
+    // Crash point: the link has the scratch name, `dest` is as it was.
+    duet_vfs::failpoint::hit("link.replace.staged", u64::from(step_index));
+    let attempt = replace_rename(ctx, step_index, &partial, dest, true).await?;
+    if !matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
+        return Ok(attempt);
+    }
+    // A rename of one name of a file over another one of it succeeds and does
+    // nothing (`rename(2)`): the scratch name is still there then. Where files
+    // have numbers such a `dest` was refused before.
+    match ctx.fs.remove(&partial, RemoveKind::File).await {
+        Err(e) if e.kind() != ErrorKind::NotFound && ctx.fs.stat(&partial, false).await.is_ok() => {
+            Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {
+                step_index,
+                path: Some(dest.clone()),
+                kind: e.kind(),
+                message: format!(
+                    "{dest} is the link it should be, but its scratch name is still there too \
+                     and can be deleted: {partial} ({e})"
+                ),
+            })))
+        }
+        _ => Ok(attempt),
+    }
+}
+
+/// Forces `dest` to be replaced with a hardlink to `source`
+/// ([`replace_with_link`]).
 async fn replace_link(
     ctx: &ExecutorContext,
     step_index: u32,
     source: &VPath,
     dest: &VPath,
+    partial_name: Option<&str>,
 ) -> Result<StepAttempt> {
-    if let Some(ended) = not_its_own_source(ctx, step_index, dest).await? {
-        return Ok(ended);
-    }
-    replacing(ctx, dest, |occupied| async move {
-        if occupied {
-            ctx.fs.remove(dest, RemoveKind::File).await?;
-        }
-        publishing(
-            ctx,
-            step_index,
-            Identity::Before {
-                from: source,
-                at: dest,
-            },
-            ctx.fs.link(source, dest),
-        )
-        .await?;
-        Ok(StepAttempt::Done(StepOutcome::Succeeded))
-    })
-    .await
+    let make = |partial: VPath| async move { ctx.fs.link(source, &partial).await };
+    replace_with_link(ctx, step_index, dest, partial_name, make).await
 }
 
 /// Links `source` to `alt` (an alternate, expected-to-be-free destination
@@ -5037,6 +5193,7 @@ async fn symlink_step(
     step_index: u32,
     target: &str,
     link_path: &VPath,
+    partial_name: Option<&str>,
 ) -> Result<StepAttempt> {
     let attempt = match publishing(
         ctx,
@@ -5052,8 +5209,15 @@ async fn symlink_step(
         Ok(()) => StepAttempt::Done(StepOutcome::Succeeded),
         Err(e) if e.kind() == ErrorKind::Conflict => {
             let resolution = resolve_conflict(ctx, step_index, None, link_path, link_path).await?;
-            apply_symlink_conflict_resolution(ctx, step_index, resolution, target, link_path)
-                .await?
+            apply_symlink_conflict_resolution(
+                ctx,
+                step_index,
+                resolution,
+                target,
+                link_path,
+                partial_name,
+            )
+            .await?
         }
         Err(e) => return Err(e),
     };
@@ -5075,6 +5239,7 @@ async fn apply_symlink_conflict_resolution(
     resolution: ConflictResolution,
     target: &str,
     link_path: &VPath,
+    partial_name: Option<&str>,
 ) -> Result<StepAttempt> {
     match resolution.policy {
         ConflictPolicy::Skip => Ok(skip_attempt(link_path, "skip")),
@@ -5085,7 +5250,9 @@ async fn apply_symlink_conflict_resolution(
                 "abort -- user chose to stop the job at this conflict",
             ))
         }
-        ConflictPolicy::Overwrite => replace_symlink(ctx, step_index, target, link_path).await,
+        ConflictPolicy::Overwrite => {
+            replace_symlink(ctx, step_index, target, link_path, partial_name).await
+        }
         // See this function's caller's doc comment for why these two
         // degrade instead of comparing.
         ConflictPolicy::OverwriteIfOlder | ConflictPolicy::OverwriteIfDifferentSize => {
@@ -5105,16 +5272,13 @@ async fn apply_symlink_conflict_resolution(
     }
 }
 
-/// Forces `link_path` to be replaced with a symlink to `target`. Like
-/// [`replace_link`], there is no atomic "symlink-over-destination"
-/// primitive, so the existing entry is necessarily removed first,
-/// non-atomically.
+/// Forces `link_path` to be replaced with a symlink to `target`
+/// ([`replace_with_link`]).
 ///
-/// `RemoveKind::File` covers the realistic cases -- a regular file, or an
-/// existing symlink (which `unlinkat` removes as the link itself, never
-/// following it, per `duet_vfs::local`'s own `unlinkat` contract). A
-/// *directory* occupying `link_path` fails with `ErrorKind::Conflict` from
-/// `remove`, which is the honest answer: silently recursing into and
+/// That covers the realistic cases -- a regular file, or an existing symlink
+/// (replaced as the link itself, never followed). A *directory* occupying
+/// `link_path` fails the step, as no rename replaces one with something else,
+/// which is the honest answer: silently recursing into and
 /// deleting a directory tree to make room for a symlink is not something
 /// an `Overwrite` answer to a symlink-creation prompt can reasonably be
 /// read as authorising.
@@ -5123,27 +5287,10 @@ async fn replace_symlink(
     step_index: u32,
     target: &str,
     link_path: &VPath,
+    partial_name: Option<&str>,
 ) -> Result<StepAttempt> {
-    if let Some(ended) = not_its_own_source(ctx, step_index, link_path).await? {
-        return Ok(ended);
-    }
-    replacing(ctx, link_path, |occupied| async move {
-        if occupied {
-            ctx.fs.remove(link_path, RemoveKind::File).await?;
-        }
-        publishing(
-            ctx,
-            step_index,
-            Identity::After {
-                at: link_path,
-                kind: EntryKind::Symlink,
-            },
-            ctx.fs.symlink(target, link_path),
-        )
-        .await?;
-        Ok(StepAttempt::Done(StepOutcome::Succeeded))
-    })
-    .await
+    let make = |partial: VPath| async move { ctx.fs.symlink(target, &partial).await };
+    replace_with_link(ctx, step_index, link_path, partial_name, make).await
 }
 
 /// Creates the symlink at `alt` (an alternate, expected-to-be-free path
@@ -5735,7 +5882,8 @@ async fn copy_file_step(
             }
             return Ok(StepAttempt::Interrupted);
         }
-        Err(e) if e.kind() == ErrorKind::Conflict => {
+        // (Below a file, nothing is there.)
+        Err(e) if e.kind() == ErrorKind::Conflict && ctx.fs.stat(&partial, false).await.is_ok() => {
             return Ok(StepAttempt::Done(partial_collision(&partial)));
         }
         Err(e) => {
@@ -12864,6 +13012,129 @@ mod tests {
         let run = run.await.unwrap();
         assert!(matches!(run, StepRun::Cancelled), "{run:?}");
         assert_eq!(std::fs::read(dst.path().join("big.bin")).unwrap(), b"old");
+    }
+
+    /// What an earlier attempt staged is named as well if the step fails in the
+    /// end and it cannot be removed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_step_names_what_each_of_its_attempts_left() {
+        let (src, dst, state) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        let step = large_copy_step(src.path(), dst.path());
+        let mut fs = FaultFs::new(dst.path());
+        fs.fail_first_sync = Arc::new(true.into());
+        fs.fail_partial_sync = true;
+        fs.fail_partial_remove = true;
+        let (ctx, _) = step_context(Arc::new(fs), state.path(), ConflictPolicy::Skip, true);
+        let run = run_step_with_retry(&ctx, 0, &step, None, None).await;
+        let StepRun::Done(StepOutcome::Failed(failure)) = run else {
+            panic!("{run:?}");
+        };
+        let names = names_in(dst.path());
+        assert_eq!(names.len(), 2, "{names:?}");
+        for name in names {
+            let named = format!("can be deleted: {}", vpath_for(&dst.path().join(name)));
+            assert_eq!(failure.message.matches(&named).count(), 1, "{failure:?}");
+        }
+    }
+
+    /// The name to be replaced leads to the linked file already. Where files
+    /// have numbers that is refused as the job's own. Elsewhere the scratch
+    /// name is renamed over it, which does nothing for two names of one file
+    /// and says it went well: the scratch name must go all the same.
+    #[tokio::test]
+    async fn a_link_over_another_name_of_the_file_leaves_no_scratch_name() {
+        use std::os::unix::fs::MetadataExt as _;
+        for numbers in [false, true] {
+            for stuck in [false, true] {
+                let (dst, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+                let at = |name: &str| dst.path().join(name);
+                std::fs::write(at("file"), b"content").unwrap();
+                std::fs::hard_link(at("file"), at("other")).unwrap();
+                let step = Step::Link {
+                    source: vpath_for(&at("file")),
+                    dest: vpath_for(&at("other")),
+                    original: None,
+                    depends_on: None,
+                };
+                let mut fs = FaultFs::new(dst.path());
+                fs.own_numbers = numbers;
+                fs.without_number = (!numbers).then(|| vpath_for(&at("file")));
+                fs.fail_partial_remove = stuck;
+                let (ctx, _) =
+                    step_context(Arc::new(fs), state.path(), ConflictPolicy::Overwrite, false);
+                let run = run_step_with_retry(&ctx, 0, &step, None, None).await;
+                let names = names_in(dst.path());
+                let links = std::fs::metadata(at("file")).unwrap().nlink();
+                let what = format!("{numbers} {stuck}: {run:?} {names:?}");
+                let left = if stuck && !numbers { 3 } else { 2 };
+                assert_eq!((names.len(), links), (left, left as u64), "{what}");
+                match run {
+                    StepRun::Done(StepOutcome::Succeeded) => assert!(!numbers && !stuck, "{what}"),
+                    StepRun::Done(StepOutcome::Failed(failure)) => {
+                        assert!(numbers || stuck, "{what}");
+                        let named = names
+                            .iter()
+                            .filter(|name| name.starts_with(".duet"))
+                            .all(|name| failure.message.contains(&**name));
+                        assert!(named, "{what}");
+                    }
+                    _ => panic!("{what}"),
+                }
+            }
+        }
+    }
+
+    /// The longest name there is, with the one of the scratch file before it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_entry_with_the_longest_name_is_replaced() {
+        for name in ["n".repeat(255), "\u{e4}".repeat(127)] {
+            for kind in 0..4 {
+                let (src, dst, state) = (
+                    TempDir::new().unwrap(),
+                    TempDir::new().unwrap(),
+                    TempDir::new().unwrap(),
+                );
+                let source = vpath_for(&src.path().join("file"));
+                let linked = vpath_for(&dst.path().join("file"));
+                std::fs::write(src.path().join("file"), b"content").unwrap();
+                std::fs::write(dst.path().join("file"), b"content").unwrap();
+                std::fs::write(dst.path().join(&name), b"theirs").unwrap();
+                let dest = vpath_for(&dst.path().join(&name));
+                let step = match kind {
+                    0 | 1 => Step::CopyFile {
+                        source,
+                        dest,
+                        size: 7,
+                        conflict: None,
+                    },
+                    2 => Step::Link {
+                        source: linked,
+                        dest,
+                        original: None,
+                        depends_on: None,
+                    },
+                    _ => Step::Symlink {
+                        target: "file".to_string(),
+                        link_path: dest,
+                        depends_on: None,
+                    },
+                };
+                let mut fs = FaultFs::new(dst.path());
+                fs.buffered = kind == 1;
+                let (ctx, _) =
+                    step_context(Arc::new(fs), state.path(), ConflictPolicy::Overwrite, false);
+                let run = run_step_with_retry(&ctx, 0, &step, None, None).await;
+                let done = matches!(run, StepRun::Done(StepOutcome::Succeeded));
+                assert!(done, "{kind}: {run:?}");
+                let now = std::fs::read(dst.path().join(&name)).unwrap();
+                assert_eq!(now, b"content", "{kind}");
+                assert_eq!(names_in(dst.path()).len(), 2, "{kind}");
+            }
+        }
     }
 
     /// The buffered path's commit fails: same.
