@@ -648,6 +648,9 @@ mod tests {
         fn caps(&self) -> Caps {
             self.inner.caps()
         }
+        fn caps_for(&self, p: &VPath) -> Caps {
+            self.inner.caps_for(p)
+        }
         fn read_dir(
             &self,
             p: &VPath,

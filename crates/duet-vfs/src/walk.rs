@@ -581,6 +581,9 @@ mod tests {
         fn caps(&self) -> duet_types::Caps {
             self.inner.caps()
         }
+        fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+            self.inner.caps_for(p)
+        }
         fn read_dir(
             &self,
             p: &VPath,
