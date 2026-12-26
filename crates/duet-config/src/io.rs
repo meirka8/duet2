@@ -382,7 +382,11 @@ fn exchange(
     // Written into Duet's file: whoever did saw nothing of the one that came out
     // first, which had been put there by somebody else.
     if (now.st_dev, now.st_ino) == (ours.st_dev, ours.st_ino) {
-        return Ok(Exchanged::NoAndKept);
+        return Ok(match pin(dir, new) {
+            // It was removed before it could come out again.
+            Err(err) if is_missing(&err) => Exchanged::No,
+            _ => Exchanged::NoAndKept,
+        });
     }
     // The older one of theirs is done with. Not if a third one came.
     match (&came_out, pin(dir, new)) {
@@ -793,9 +797,15 @@ pub(crate) fn links_from(path: &Path) -> Vec<PathBuf> {
     all
 }
 
+/// How old a temp file is before it can be taken for one that was left.
+const LEFT_AFTER: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 /// Removes `<file_name>.tmp-<pid>-*` siblings whose process no longer
-/// runs (a crash between creating and renaming the temp file). Best
-/// effort: anything unexpected is left alone.
+/// runs (a crash between creating and renaming the temp file), once they are
+/// [`LEFT_AFTER`] old: the process of another Duet can't be seen from here if
+/// one of the two runs in a container (as a Flatpak does) or on another
+/// computer with the same home folder. Best effort: anything unexpected is left
+/// alone.
 fn remove_stale_temp_files(
     parent: &Path,
     dir_fd: &rustix::fd::OwnedFd,
@@ -816,7 +826,12 @@ fn remove_stale_temp_files(
         let Some(pid) = rest.split('-').next().and_then(|p| p.parse::<u32>().ok()) else {
             continue;
         };
-        if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
+        let is_old = || {
+            let changed = entry.metadata().and_then(|meta| meta.modified()).ok();
+            // (None for one of the future: some clock is wrong.)
+            changed.is_some_and(|at| at.elapsed().is_ok_and(|age| age > LEFT_AFTER))
+        };
+        if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() && is_old() {
             let _ = rustix::fs::unlinkat(dir_fd, name.as_os_str(), rustix::fs::AtFlags::empty());
         }
     }
@@ -1154,8 +1169,16 @@ pub(crate) mod tests {
         assert_eq!(mode, 0o640);
     }
 
+    /// The file at `path` was last written `ago`.
+    fn written_ago(path: &Path, ago: std::time::Duration) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - ago)
+            .unwrap();
+    }
+
     /// A temp file left by a process that is gone is cleaned up by the
-    /// next successful write; one of a live process is not.
+    /// next successful write an hour later; one of a live process is not, nor one
+    /// that is newer: its process may only be out of sight.
     #[test]
     fn stale_temp_files_of_dead_processes_are_removed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1168,12 +1191,16 @@ pub(crate) mod tests {
         for live in [today, older] {
             assert!(live.contains(&pid));
             let dead = dir.path().join(live.replacen(&pid, "4194304999", 1));
+            let unseen = dir.path().join(live.replacen(&pid, "4194304998", 1));
             let live = dir.path().join(live);
-            std::fs::write(&dead, "x").unwrap();
-            std::fs::write(&live, "x").unwrap();
+            let minute = std::time::Duration::from_secs(60);
+            for (file, ago) in [(&dead, 61), (&unseen, 59), (&live, 61)] {
+                std::fs::write(file, "x").unwrap();
+                written_ago(file, minute * ago);
+            }
             atomic_write(&path, "new\n").unwrap();
             assert!(!dead.exists());
-            assert!(live.exists());
+            assert!(live.exists() && unseen.exists());
         }
     }
 
@@ -1451,6 +1478,29 @@ pub(crate) mod tests {
         });
         assert_eq!((how, text.as_str()), (Exchanged::No, "theirs\n"));
         assert_eq!(beside, Vec::<String>::new());
+    }
+
+    /// Somebody writes into Duet's file, so that it goes back once more, and the
+    /// file that would come out for it is removed: nothing is left to tell of.
+    #[test]
+    fn nothing_is_told_of_a_file_that_was_removed() {
+        for removed in [true, false] {
+            let (how, text, beside) = while_it_goes_back(before::Point::SwapBack, move |at| {
+                std::fs::write(at, "mine\n").unwrap();
+                let at = at.to_path_buf();
+                before::and_then(before::Point::Back, move || {
+                    if removed {
+                        std::fs::remove_file(&at).unwrap();
+                    }
+                });
+            });
+            let (expected, left): (_, &[&str]) = match removed {
+                true => (Exchanged::No, &[]),
+                false => (Exchanged::NoAndKept, &["tmp"]),
+            };
+            assert_eq!((how, text.as_str()), (expected, "mine\n"));
+            assert_eq!(beside, left);
+        }
     }
 
     /// Whatever can't be told of the file under the other name, the user is
@@ -1799,6 +1849,7 @@ pub(crate) mod tests {
             // A pid that is no more, so that a later save cleans up after it.
             let tmp = at.with_file_name("settings.toml.tmp-4294967294-0");
             std::fs::write(&tmp, "new\n").unwrap();
+            written_ago(&tmp, LEFT_AFTER * 2);
             let (tmp, name) = (tmp.file_name().unwrap(), at.file_name().unwrap());
             let kept = rename_to_keep(&dir_fd, tmp, name).unwrap().unwrap();
             std::fs::write(&own, "theirs\n").unwrap();

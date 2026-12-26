@@ -51,6 +51,86 @@ fn a_click_on_a_notice_leaves_the_dialog_under_it_open(cx: &mut TestAppContext) 
     });
 }
 
+/// Nor does a click on the line that there are more.
+#[gpui::test]
+fn a_click_on_the_more_notices_line_leaves_the_dialog_open(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        focus_left_panel_at(&workspace, vcx, dir.path());
+        vcx.simulate_keystrokes("f7");
+        for _ in 0..4 {
+            push_notice(vcx);
+        }
+        let at = vcx.debug_bounds("more-notices").expect("drawn").center();
+        vcx.simulate_click(at, gpui::Modifiers::default());
+        assert!(workspace.read_with(vcx, |ws, _| ws.mkdir_dialog.is_some()));
+    });
+}
+
+const LONG: &str = "settings.toml, line 3, column 16: invalid boolean, expected `true`. \
+    Duet is using its default settings and leaves the file as it is. Fix it, then restart \
+    Duet. The file is in /home/somebody/with/a/long/name/config/duet.";
+
+/// One that waits for room keeps its five seconds, also if it was drawn before
+/// for a part of them.
+#[gpui::test]
+fn a_notice_goes_only_after_it_was_drawn_for_its_time(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        focus_left_panel_at(&workspace, vcx, dir.path());
+        vcx.simulate_resize(gpui::size(px(640.), px(300.)));
+        let push = |vcx: &mut VisualTestContext, notes: Vec<toast::Notification>| {
+            vcx.update(|window, cx| {
+                for note in notes {
+                    window.push_notification(note, cx);
+                }
+            });
+            draw(vcx);
+        };
+        // (Taking one down takes 0.15 s of the real clock.)
+        let after = |vcx: &mut VisualTestContext, seconds: f32| {
+            vcx.executor()
+                .advance_clock(Duration::from_secs_f32(seconds));
+            for _ in 0..20 {
+                vcx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            draw(vcx);
+            vcx.update(|window, cx| window.notifications(cx).len())
+        };
+        push(vcx, vec![toast::warning(LONG), toast::error(LONG)]);
+        assert_eq!(after(vcx, 10.), 2);
+        vcx.simulate_keystrokes("escape");
+        draw(vcx);
+        assert_eq!(after(vcx, 3.), 1);
+        // Another takes its place.
+        push(vcx, vec![toast::error(LONG)]);
+        assert_eq!(after(vcx, 10.), 2);
+        vcx.simulate_keystrokes("escape");
+        draw(vcx);
+        assert_eq!(after(vcx, 4.9), 1);
+        assert_eq!(after(vcx, 0.2), 0);
+    });
+}
+
+/// The line that there are more covers none of the only notice there is room for.
+#[gpui::test]
+fn a_notice_as_high_as_the_window_is_not_covered(cx: &mut TestAppContext) {
+    with_workspace(cx, |_, vcx| {
+        vcx.simulate_resize(gpui::size(px(640.), px(300.)));
+        vcx.update(|window, cx| {
+            for _ in 0..2 {
+                window.push_notification(toast::error(LONG), cx);
+            }
+        });
+        draw(vcx);
+        assert!(vcx.debug_bounds("more-notices").is_none());
+        vcx.simulate_resize(gpui::size(px(640.), px(480.)));
+        draw(vcx);
+        assert!(vcx.debug_bounds("more-notices").is_some());
+    });
+}
+
 /// At most three are drawn, the newest; an error stays after the others
 /// are gone, until it is clicked or Esc takes all down.
 #[gpui::test]
@@ -97,9 +177,6 @@ fn few_notices_at_once_and_errors_until_dismissed(cx: &mut TestAppContext) {
 /// takes down no other than the ones that are.
 #[gpui::test]
 fn notices_without_room_wait_for_it(cx: &mut TestAppContext) {
-    const LONG: &str = "settings.toml, line 3, column 16: invalid boolean, expected `true`. \
-        Duet is using its default settings and leaves the file as it is. Fix it, then restart \
-        Duet. The file is in /home/somebody/with/a/long/name/config/duet.";
     type Place = (usize, gpui::Bounds<Pixels>);
     with_workspace(cx, |workspace, vcx| {
         let dir = tempfile::tempdir().unwrap();

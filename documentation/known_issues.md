@@ -2002,8 +2002,9 @@ PR #101 (both merged 2026-12-18).
   in that moment, or the file can't be put back, it is beside `settings.toml`
   as `settings.toml.kept-<time>` (where the file really is, if that is a link).
   So is one of two edits if both are made within that moment, the later one
-  written into the file.
-  A notice names it, then and at each start until it is deleted, which Duet
+  written into the file. An access list (`setfacl`) that the file is given in the
+  microseconds after Duet's last look at it is lost, and nothing is said.
+  A notice names the kept file, then and at each start until it is deleted, which Duet
   never does. After a kill it is often only what Duet was saving.
   **An editor that writes the file in two steps** (empties it, then writes
   through the same handle): Duet waits up to 0.3 s before it saves a setting in
@@ -2017,7 +2018,8 @@ PR #101 (both merged 2026-12-18).
   app does not reload `settings.toml` when it changes, so an edit made while
   Duet runs takes effect at the next start.
 - **A setting changed in Duet while `settings.toml` has a mistake in it is
-  not saved, also not later.** The file is left as it is and a notice says so;
+  not saved, also not later.** The file is left as it is and a notice says so,
+  again with the next such change if it was dismissed;
   once it is fixed, the next change is saved. If the mistake was there when Duet
   started, Duet runs with its default settings (also for the question before a
   delete) until it is restarted, and says so when the file is fixed.

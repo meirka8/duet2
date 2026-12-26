@@ -1326,6 +1326,8 @@ pub struct Workspace {
     pending_theme_notice: Option<Option<String>>,
     /// The same for [`SettingsNotice`].
     pending_settings_notice: Option<Option<String>>,
+    /// What it said last, unless it was taken away.
+    settings_notice_said: Option<String>,
     /// The same for [`Self::set_hotlist_notice`].
     pending_hotlist_notice: Option<Option<String>>,
     /// The same for [`Self::set_session_notice`].
@@ -1866,8 +1868,8 @@ impl Workspace {
             .clamp(SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO);
         // The app-wide writers (one per app, not per window, so windows
         // never race each other on the same file); a failed settings save
-        // is surfaced once as a notice (the loop below), which for a broken
-        // file is the one that is there until it is fixed. The change is
+        // is surfaced once as a notice (the loop below), and every one for a
+        // broken file, by the one that is there until it is fixed. The change is
         // then dropped, and the next one is written once the file is
         // fixed.
         let (settings_writer, state_writer, mut errors_rx) =
@@ -2334,6 +2336,7 @@ impl Workspace {
             crumbs: Default::default(),
             pending_theme_notice: None,
             pending_settings_notice: SettingsNotice::text(cx).map(Some),
+            settings_notice_said: None,
             pending_hotlist_notice: hotlist_notice.map(Some),
             pending_session_notice: None,
             hotlist_file,
@@ -7113,12 +7116,22 @@ impl Render for Workspace {
         }
         match self.pending_settings_notice.take() {
             Some(Some(message)) => {
-                #[cfg(test)]
-                self.told.push(message.clone());
-                let note = toast::warning(message).id::<SettingsFileNotice>();
-                window.push_notification(note.autohide(false), cx);
+                // (Every change that isn't saved says so: once if it is still
+                // there, again if it was dismissed.)
+                if self.settings_notice_said.as_ref() != Some(&message)
+                    || !window.has_notification::<SettingsFileNotice>(cx)
+                {
+                    #[cfg(test)]
+                    self.told.push(message.clone());
+                    self.settings_notice_said = Some(message.clone());
+                    let note = toast::warning_that_stays(message).id::<SettingsFileNotice>();
+                    window.push_notification(note, cx);
+                }
             }
-            Some(None) => window.remove_notification::<SettingsFileNotice>(cx),
+            Some(None) => {
+                self.settings_notice_said = None;
+                window.remove_notification::<SettingsFileNotice>(cx);
+            }
             None => {}
         }
         match self.pending_hotlist_notice.take() {
@@ -9462,6 +9475,23 @@ mod tests {
         }
     }
 
+    /// Ends the saving of the session: quitting saves it once more, when the
+    /// test's folders are gone, and would make one of them again.
+    fn no_more_saves(cx: &mut TestAppContext) {
+        let writers = cx.update(|cx| {
+            let saving = cx.try_global::<Persistence>()?;
+            let (settings, state) = (saving.settings.clone(), saving.state.clone());
+            for workspace in saving.workspaces.clone() {
+                let _ = workspace.update(cx, |ws, _| ws.session_path = None);
+            }
+            Some((settings, state))
+        });
+        if let Some((settings, state)) = writers {
+            let within = Duration::from_secs(10);
+            duet_config::writer::flush_all(settings.as_ref(), state.as_ref(), within);
+        }
+    }
+
     fn with_configured_workspace_inner(
         cx: &mut TestAppContext,
         settings_toml: Option<&str>,
@@ -9533,6 +9563,7 @@ mod tests {
         });
 
         f(workspace, vcx, data_dir.path());
+        no_more_saves(cx);
 
         // SAFETY: still serialized by ENV_LOCK.
         unsafe {

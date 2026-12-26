@@ -107,6 +107,44 @@ fn a_change_is_not_saved_over_a_mistake(cx: &mut TestAppContext) {
     });
 }
 
+/// Each change that is dropped says so: with the notice that is there, or with
+/// a new one if that was dismissed.
+#[gpui::test]
+fn a_change_after_the_notice_was_dismissed_is_not_dropped_silently(cx: &mut TestAppContext) {
+    with_configured_workspace(cx, Some(WRONG), |workspace, vcx, _| {
+        let change = |vcx: &mut VisualTestContext| {
+            workspace.update(vcx, |ws, cx| {
+                ws.toggle_panel_orientation(cx);
+                ws.settings_writer.as_ref().unwrap().flush();
+            });
+        };
+        let shown = |vcx: &mut VisualTestContext| {
+            let ids = |note: &Entity<_>| note.entity_id();
+            vcx.update(|window, cx| window.notifications(cx).iter().map(ids).collect::<Vec<_>>())
+        };
+        change(vcx);
+        let said = wait_to_be_told(&workspace, vcx);
+        assert!(said.starts_with("Change not saved: "), "{said}");
+        let first = shown(vcx);
+        assert_eq!(first.len(), 1);
+        // It is still there.
+        change(vcx);
+        for _ in 0..10 {
+            vcx.run_until_parked();
+            draw(vcx);
+        }
+        assert_eq!(shown(vcx), first);
+        vcx.update(|window, cx| window.clear_drawn_notifications(cx));
+        vcx.run_until_parked();
+        draw(vcx);
+        assert_eq!(notices(vcx), 0);
+        told(&workspace, vcx);
+        change(vcx);
+        assert_eq!(wait_to_be_told(&workspace, vcx), said);
+        assert_eq!(notices(vcx), 1);
+    });
+}
+
 /// A width dragged in Duet does not take back one the user has typed into the
 /// file since it was read, nor their comments.
 #[gpui::test]
