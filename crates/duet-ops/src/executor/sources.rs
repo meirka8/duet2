@@ -53,7 +53,8 @@ use super::{
     one_folder::real_path, verify_step,
 };
 use crate::anchor::AnchorRole;
-use crate::chosen::{Again, Compare, Differs, NOTE_OF_ANOTHER, Numbers, TakenFrom, differs};
+use crate::chosen::{Again, Compare, Differs, Left, NOTE_OF_ANOTHER, Numbers, TakenFrom, differs};
+use crate::deleter::Inside;
 use crate::drives::{self, Mount};
 use crate::durability::settle;
 use crate::job::{JobKind, StepFailure};
@@ -157,6 +158,8 @@ impl Asked {
     }
 }
 
+type LeftIn = Mutex<(HashSet<VPath>, HashSet<PathBuf>)>;
+
 /// What the running job knows of its sources.
 #[derive(Default)]
 pub(super) struct Sources {
@@ -175,7 +178,9 @@ pub(super) struct Sources {
     taken_from: Mutex<HashMap<VPath, TakenFrom>>,
     /// The folders above what was left alone because it is not what the user chose, as
     /// they are written and without links: to take one would take that.
-    left_in: Mutex<(HashSet<VPath>, HashSet<PathBuf>)>,
+    left_in: LeftIn,
+    /// The same for what could not be taken away.
+    failed_in: LeftIn,
     /// [`crate::chosen::Chosen::has_waited`], when the job began.
     has_waited: bool,
     /// By device.
@@ -210,29 +215,60 @@ impl Sources {
         numbers
     }
 
-    /// `path` is left alone.
-    async fn leave(&self, path: &VPath) {
-        let above = |path: &VPath| std::iter::successors(path.parent(), VPath::parent);
-        let real = match path.parent() {
-            Some(folder) => real_path(&folder).await,
-            None => None,
-        };
-        let mut left_in = self.left_in.lock().unwrap();
-        left_in.0.extend(above(path));
+    /// The folders of `path` are to stay, since it does: those above it by its path, or
+    /// really, and those the plan knows it is in, as a link can lead elsewhere by now.
+    async fn leave(&self, path: &VPath, inside: &Inside, left: Left) {
+        let mut folders: Vec<VPath> = path.parent().into_iter().collect();
+        folders.extend(
+            inside
+                .get(path)
+                .into_iter()
+                .flat_map(|is| is.folders.clone()),
+        );
+        for folder in folders {
+            self.leave_folder(folder, left).await;
+        }
+    }
+
+    /// `folder` is to stay, and those above it.
+    async fn leave_folder(&self, folder: VPath, left: Left) {
+        let real = real_path(&folder).await;
+        let mut left_in = self.left_in(left).lock().unwrap();
+        let above = std::iter::successors(Some(folder), VPath::parent);
+        left_in.0.extend(above);
         let real = real.iter().flat_map(|folder| folder.ancestors());
         left_in.1.extend(real.map(Path::to_path_buf));
     }
 
-    /// Whether something in the folder `path`, by whatever way, was left alone.
-    async fn holds_one(&self, path: &VPath) -> bool {
-        {
-            let left_in = self.left_in.lock().unwrap();
-            if left_in.0.is_empty() || left_in.0.contains(path) {
-                return left_in.0.contains(path);
+    fn left_in(&self, left: Left) -> &LeftIn {
+        match left {
+            Left::Alone => &self.left_in,
+            Left::Failed => &self.failed_in,
+        }
+    }
+
+    /// Whether something in the folder `path`, by whatever way, stays.
+    async fn holds_one(&self, path: &VPath) -> Option<Left> {
+        let mut real = None;
+        for left in [Left::Alone, Left::Failed] {
+            {
+                let left_in = self.left_in(left).lock().unwrap();
+                if left_in.0.contains(path) {
+                    return Some(left);
+                }
+                if left_in.0.is_empty() {
+                    continue;
+                }
+            }
+            if real.is_none() {
+                real = real_path(path).await;
+            }
+            let in_there = |real| self.left_in(left).lock().unwrap().1.contains(real);
+            if real.as_ref().is_some_and(in_there) {
+                return Some(left);
             }
         }
-        let real = real_path(path).await;
-        real.is_some_and(|real| self.left_in.lock().unwrap().1.contains(&real))
+        None
     }
 
     fn look(&self, step: u32) -> Option<Look> {
@@ -716,7 +752,7 @@ pub(super) async fn not_the_chosen(
 ) -> Result<Chosen> {
     let checked = is_the_chosen(ctx, step_index, path).await?;
     if matches!(checked, Chosen::Not(_)) {
-        ctx.sources.leave(path).await;
+        ctx.sources.leave(path, &ctx.plan.inside, Left::Alone).await;
     }
     Ok(checked)
 }
@@ -752,8 +788,10 @@ async fn is_the_chosen(ctx: &ExecutorContext, step_index: u32, path: &VPath) -> 
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Chosen::Is(Taking::default())),
         Err(e) => return Err(e),
     };
-    if meta.is_dir() && ctx.sources.holds_one(path).await {
-        return not(again.holds_one());
+    if meta.is_dir()
+        && let Some(left) = ctx.sources.holds_one(path).await
+    {
+        return not(again.holds_one(left));
     }
     let drive = ctx.sources.numbers_at(&*ctx.fs, path, &meta).await;
     let takes_along = ctx.sources.is_move || restores;
@@ -810,6 +848,45 @@ pub(super) async fn has_taken(ctx: &ExecutorContext, taking: Taking, attempt: &S
 
 async fn written(fs: &dyn FileSystem, folder: &VPath) -> Option<Timestamp> {
     fs.stat(folder, true).await.ok()?.modified
+}
+
+/// `step` ended with `outcome`: if it could not take a chosen item away, the chosen
+/// folders that is in are to stay. They would go with it in them.
+///
+/// One that is not there needs nothing. But it may only not be found by its path any
+/// more, which led through a link.
+pub(super) async fn has_ended(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    step: &Step,
+    outcome: &StepOutcome,
+) {
+    let (Step::Remove { target: path, .. } | Step::Rename { source: path, .. }) = step else {
+        return;
+    };
+    let StepOutcome::Failed(failure) = outcome else {
+        return;
+    };
+    // (Once the job was stopped, nothing goes any more.)
+    if ctx.plan.chosen.get(step_index).is_none() || ctx.guard.halted().is_some() {
+        return;
+    }
+    let inside = &ctx.plan.inside;
+    if failure.kind != ErrorKind::NotFound || !is_gone(&*ctx.fs, path).await {
+        return ctx.sources.leave(path, inside, Left::Failed).await;
+    }
+    if let Some(is_in) = inside.get(path)
+        && let Some(real) = &is_in.real
+        && !is_gone(&*ctx.fs, real).await
+    {
+        for folder in &is_in.folders {
+            ctx.sources.leave_folder(folder.clone(), Left::Failed).await;
+        }
+    }
+}
+
+async fn is_gone(fs: &dyn FileSystem, path: &VPath) -> bool {
+    matches!(fs.stat(path, false).await, Err(e) if e.kind() == ErrorKind::NotFound)
 }
 
 /// Whether the `.trashinfo` of what `step_index` restores is not the one that was there

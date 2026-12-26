@@ -360,6 +360,92 @@ fn data_safety_what_is_left_alone_is_not_taken_with_its_folder() {
     }
 }
 
+const HOLDS_A_FAILED_ONE: &str = "Something in it failed, so the folder stays too";
+
+/// Found by the audit: the folder went with a file in it that the job had just failed to
+/// remove. Once that is solved, both are run again.
+#[test]
+fn data_safety_what_failed_is_not_taken_with_its_folder() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let world = World::new();
+    let folder = world.root.join("folder");
+    let locked = folder.join("locked");
+    let file = locked.join("f");
+    let more = folder.join("more");
+    let beside = world.root.join("beside");
+    for at in [&file, &more, &beside.join("x")] {
+        write_file(at, b"old");
+    }
+    let mode = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&locked, mode).unwrap();
+    };
+    mode(0o555);
+    let plan = delete(&[folder.clone(), beside.clone(), file.clone()]);
+    let report = run(&world, PERMANENT, &plan);
+    mode(0o755);
+    let failed: Vec<_> = report.errors.iter().map(|e| e.path.clone()).collect();
+    assert_eq!(failed, [Some(vp(&file))]);
+    let named: Vec<_> = report.skipped.iter().map(|s| real(&s.path)).collect();
+    assert_eq!(named, std::slice::from_ref(&folder));
+    assert!(report.skipped[0].reason.starts_with(HOLDS_A_FAILED_ONE));
+    assert!(file.exists() && more.exists() && !beside.exists());
+
+    let again = plan_from_report(&plan, &report);
+    assert_eq!(again.steps.len(), 2, "{again:?}");
+    assert_eq!(skipped(&run(&world, PERMANENT, &again)), []);
+    assert!(!folder.exists());
+}
+
+/// The file was chosen through a link that leads elsewhere by the time its turn comes,
+/// or nowhere: it is not looked at any more, and so stays with its folder. If it is gone
+/// itself, nothing keeps the folder.
+#[test]
+fn data_safety_a_folder_stays_with_what_was_not_found_in_it() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Now {
+        LeadsElsewhere,
+        LeadsNowhere,
+        FileIsGone,
+    }
+    for now in [Now::LeadsElsewhere, Now::LeadsNowhere, Now::FileIsGone] {
+        let world = World::new();
+        let folder = world.root.join("folder");
+        let other = world.root.join("other");
+        let link = world.root.join("link");
+        write_file(&folder.join("f"), b"old");
+        write_file(&other.join("f"), b"other");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        let plan = delete(&[folder.clone(), link.join("f")]);
+        match now {
+            Now::FileIsGone => std::fs::remove_file(folder.join("f")).unwrap(),
+            _ => std::fs::remove_file(&link).unwrap(),
+        }
+        if now == Now::LeadsElsewhere {
+            std::os::unix::fs::symlink(&other, &link).unwrap();
+        }
+        // (A re-run knows it as well.)
+        let mut plan = plan;
+        for nth in 0..2 {
+            let report = run(&world, PERMANENT, &plan);
+            assert_eq!(report.errors.len(), 1, "{now:?} {nth}: {report:?}");
+            assert_eq!(std::fs::read(other.join("f")).unwrap(), b"other", "{now:?}");
+            if now == Now::FileIsGone {
+                assert!(report.skipped.is_empty() && !folder.exists());
+                break;
+            }
+            let [kept] = &report.skipped[..] else {
+                panic!("{now:?} {nth}: {report:?}");
+            };
+            assert_eq!(real(&kept.path), folder, "{now:?} {nth}");
+            assert!(kept.reason.starts_with(HOLDS_A_FAILED_ONE), "{now:?} {nth}");
+            assert!(folder.join("f").exists(), "{now:?} {nth}");
+            plan = plan_from_report(&plan, &report);
+            assert_eq!(plan.steps.len(), 2, "{now:?} {nth}");
+        }
+    }
+}
+
 /// The same, and nothing was replaced: all goes, each by its own step, in the trash too.
 #[test]
 fn a_file_chosen_through_a_link_goes_before_the_folder_it_is_in() {

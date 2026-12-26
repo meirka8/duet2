@@ -546,6 +546,7 @@ pub(crate) fn rebuild_subset(
     plan.claimed = claimed;
     plan.drives = crate::drives::Drives::of_the_rest(original);
     plan.containers = original.containers.clone();
+    plan.inside = original.inside.clone();
     *plan.chosen = original.chosen.of_the_rest(&new_index_of);
     plan
 }

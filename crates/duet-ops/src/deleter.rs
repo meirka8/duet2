@@ -375,19 +375,30 @@ async fn inner_first(targets: &[VPath]) -> (Vec<&VPath>, Inside) {
     let mut ordered: Vec<(usize, &VPath)> = targets.iter().enumerate().collect();
     ordered.sort_by_key(|(index, _)| std::cmp::Reverse(depth[*index]));
     let ordered = ordered.into_iter().map(|(_, target)| target).collect();
-    let inside = targets
-        .iter()
-        .zip(&is_in)
-        .filter(|(_, above)| !above.is_empty());
-    let inside = inside.map(|(target, above)| {
-        let above = above.iter().map(|&above| targets[above].clone());
-        (target.clone(), above.collect())
+    let inside = targets.iter().zip(real.iter().zip(&is_in));
+    let inside = inside.filter(|(_, (_, above))| !above.is_empty());
+    let inside = inside.map(|(target, (real, above))| {
+        let real = real.as_ref().and_then(|real| real.to_str());
+        let real = real.and_then(|real| UnixPathBuf::new(real).ok());
+        let is_in = IsIn {
+            real: real.map(VPath::local),
+            folders: above.iter().map(|&above| targets[above].clone()).collect(),
+        };
+        (target.clone(), is_in)
     });
     (ordered, Arc::new(inside.collect()))
 }
 
-/// The chosen items that each chosen one is in, by its path or really (`Plan::inside`).
-pub(crate) type Inside = Arc<HashMap<VPath, Vec<VPath>>>;
+/// Of each chosen item that is in others, which those are (`Plan::inside`).
+pub(crate) type Inside = Arc<HashMap<VPath, IsIn>>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct IsIn {
+    /// Where the item is, without links on the way.
+    pub(crate) real: Option<VPath>,
+    /// By its path, or really.
+    pub(crate) folders: Vec<VPath>,
+}
 
 fn depth_of(index: usize, is_in: &[Vec<usize>], depth: &mut [Option<usize>]) -> usize {
     if let Some(known) = depth[index] {
@@ -532,7 +543,7 @@ impl Plan {
     pub fn folders_that_stay_with(&self, kept: &[VPath]) -> HashSet<VPath> {
         let mut above = folders_above(kept);
         let really = kept.iter().filter_map(|path| self.inside.get(path));
-        above.extend(really.flatten().cloned());
+        above.extend(really.flat_map(|is_in| is_in.folders.iter().cloned()));
         above
     }
 }

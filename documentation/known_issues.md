@@ -1674,7 +1674,15 @@ compares that.)
   FAT and exFAT keep no time of the last change, so there a write that keeps a file's size
   and time is not noticed.
 - **A folder stays if something chosen in it stays.** If a file and the folder it is in
-  were both selected, and the file was replaced since, both are left alone and named.
+  were both selected, and the file was replaced since, both are left alone and named. The
+  same if the file could not be deleted, or was not found by its path although it is still
+  there; “Re-run failed” does both again. **Not covered:** a folder that is mounted at two
+  places (a bind mount), if the file was selected at the one and the folder at the other,
+  as search results over both can show them. Duet can't see that they belong together, and
+  the file goes with the folder.
+- **Times in steps of a second.** On ext2, and to 2 s on FAT, a folder that is replaced
+  in the very step in which the job took something out of it is not told from the chosen
+  one, if the drive keeps no times of birth. It is deleted.
 - **A write between two names of one file can be missed.** If a job deletes several names
   of a file, and another program writes to that file in between, keeping its size and
   setting its time back (`touch -r`, `rsync --inplace -t`), the other names go too.

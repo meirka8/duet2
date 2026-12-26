@@ -193,8 +193,10 @@ An item that differs is a `Completion { Skipped }`; “Re-run failed” leaves i
 since the user has to choose it again. A change time that comes from the job's own
 removal of another hard link does not count. Of a folder it took something out of, the
 write time after that is what counts from then on, if nobody wrote to it in between.
-Whatever is left alone keeps the chosen folders above it as well, each named: they are
-removed as a whole, and what is in a folder, by its path or really, goes first. The list of the trash can be older than the plan: both planners read
+Whatever is left alone keeps the chosen folders above it as well, each named. So does what
+could not be removed, and what is not found by its path although it is still there (a link
+on the way has changed; `Plan::inside`, not in the journal); those folders are run again
+with it. For folders are removed as a whole, and what is in a folder, by its path or really, goes first. The list of the trash can be older than the plan: both planners read
 the `.trashinfo` again, and an entry that says another path or time than the one in the
 list is a `Step::Skip` (`duet_platform::trash::entry_now`). The `.trashinfo` waits for its
 content (`depends_on`), so what stays in the trash can be restored. No crash point
@@ -830,6 +832,7 @@ was first run, and each is now pinned by the test named:
 | 97 | The trash dialog planned each entry when its turn came, from a list that could be minutes old. | What had got the entry's name since was deleted for good, or restored to the wrong place. | `chosen_items::data_safety_an_entry_that_was_replaced_since_it_was_listed_stays` |
 | 98 | Where a drive keeps no times of birth, a file or folder in the place of the chosen one passed for it: always for folders, for files within 10 s and in a re-run. | **Data loss when it was replaced meanwhile.** Now all that is known has to be as it was. | `chosen_items::data_safety_without_births_what_is_not_as_it_was_stays`, `chosen_items::data_safety_a_birth_on_one_side_only_is_another_item` |
 | 99 | A chosen file in a chosen folder was replaced: it was reported as left alone, and then went with the folder. | **Data loss, and a report that said otherwise.** | `chosen_items::data_safety_what_is_left_alone_is_not_taken_with_its_folder` |
+| 100 | A chosen file in a chosen folder could not be compared or removed, or was not found by its path any more: the folder then went with it in it. | A file that the job had just reported as failed was deleted, whatever it was by then. | `chosen_items::data_safety_what_failed_is_not_taken_with_its_folder`, `chosen_items::data_safety_a_folder_stays_with_what_was_not_found_in_it` |
 
 ### What recovery does with a row's journal state
 

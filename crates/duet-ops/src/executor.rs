@@ -3710,6 +3710,7 @@ async fn run_step_with_retry(
             }
         }
         remove_sidecar_of_nothing(ctx, step, &outcome).await;
+        sources::has_ended(ctx, step_index, step, &outcome).await;
         // T-10.2.1 crash point: the step's side effect is finished (or was
         // skipped/failed) and its `Completion` has not been handed to the
         // journal yet.

@@ -26,6 +26,9 @@ const ANOTHER: &str = "Another one is there now than the one you chose, so it wa
 const CHANGED: &str = "It was changed since you chose it, so it was left alone.";
 /// Of a folder with one of those in it.
 const HOLDS_ONE: &str = "Something in it was left alone, so the folder stays too.";
+/// Of a folder with something in it whose step failed: both can be run again.
+const HOLDS_A_FAILED_ONE: &str = "Something in it failed, so the folder stays too. Solve that, \
+                                  then re-run both.";
 const DELETE_AGAIN: &str = "Select it and delete it again if you don't need it.";
 const MOVE_AGAIN: &str = "Select it and move it again if you still want to.";
 const RESTORE_AGAIN: &str = "Select it in the trash and restore it again if you still want to.";
@@ -134,6 +137,14 @@ pub(crate) enum Again {
     Restore,
 }
 
+/// Why an item is still there after its step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Left {
+    /// It is not what the user chose.
+    Alone,
+    Failed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Differs {
     Another,
@@ -152,9 +163,12 @@ impl Differs {
 }
 
 impl Again {
-    /// Why a folder stays in which something was left alone.
-    pub(crate) fn holds_one(self) -> String {
-        self.after(HOLDS_ONE)
+    /// Why a folder stays in which something was.
+    pub(crate) fn holds_one(self, left: Left) -> String {
+        match left {
+            Left::Alone => self.after(HOLDS_ONE),
+            Left::Failed => HOLDS_A_FAILED_ONE.to_string(),
+        }
     }
 
     fn after(self, why: &str) -> String {

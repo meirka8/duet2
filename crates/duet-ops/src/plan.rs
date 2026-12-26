@@ -217,8 +217,9 @@ pub struct Plan {
     #[serde(default, skip_serializing_if = "crate::chosen::Chosen::is_empty")]
     pub(crate) chosen: Box<crate::chosen::Chosen>,
     /// Of a delete: which of the chosen items each is in
-    /// ([`Plan::folders_that_stay_with`]). Only for the question about write-protected
-    /// files, before the job is queued: not in a journal.
+    /// ([`Plan::folders_that_stay_with`]): for the question about write-protected files,
+    /// and for the job, which keeps a folder with what it could not take away in it.
+    /// Not in a journal: an interrupted delete for good goes no further.
     #[serde(skip)]
     pub(crate) inside: crate::deleter::Inside,
     /// The interrupted job this one goes on with, which it therefore takes the
