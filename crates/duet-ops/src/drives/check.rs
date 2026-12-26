@@ -69,6 +69,9 @@ enum Kind {
     /// Any other, or not there now: what the path leads to can then be the
     /// folder the drive was mounted in.
     Unknown,
+    /// It did not answer in time: as [`Kind::Unknown`], and it can be the one the
+    /// system runs from.
+    Silent,
 }
 
 /// What a drive of the computer's own can be.
@@ -217,7 +220,7 @@ impl DriveCheck {
     /// Of the drive `folder` is on, where a write failed: as
     /// [`of_a_failed_one`](Self::of_a_failed_one), and wherever links lead. For that
     /// the drive is asked, but not waited for long: [`ANSWERS_WITHIN`] for where the
-    /// links lead and as much for what is there, of which nothing is known then.
+    /// links lead and as much for what is there.
     pub async fn of_a_failing(folder: &VPath) -> DriveCheck {
         let Ok(at) = local_path(folder) else {
             return DriveCheck::UNKNOWN;
@@ -245,7 +248,7 @@ impl DriveCheck {
         check
             .ok()
             .and_then(Result::ok)
-            .unwrap_or(DriveCheck::UNKNOWN)
+            .unwrap_or(DriveCheck::SILENT)
     }
 
     /// Of the drive `folder` is on, if the kernel has found errors in its filesystem.
@@ -279,6 +282,12 @@ impl DriveCheck {
         device: None,
         marks: None,
         is_the_systems: false,
+    };
+
+    /// Of a drive that did not answer.
+    const SILENT: DriveCheck = DriveCheck {
+        kind: Kind::Silent,
+        ..DriveCheck::UNKNOWN
     };
 
     /// Of a FAT drive with `device`, whatever is there.
@@ -323,7 +332,7 @@ impl DriveCheck {
     #[must_use]
     pub fn of_one_not_seen(self) -> DriveCheck {
         match self.kind {
-            Kind::Own(_) | Kind::PluggedIn(_) | Kind::Memory => DriveCheck::UNKNOWN,
+            Kind::Own(_) | Kind::PluggedIn(_) | Kind::Memory | Kind::Silent => DriveCheck::UNKNOWN,
             kind => DriveCheck {
                 kind,
                 device: None,
@@ -444,7 +453,9 @@ impl DriveCheck {
             Kind::Fat => &[FAT],
             Kind::Exfat => &[EXFAT],
             Kind::Unknown if self.is_the_systems => &[],
-            Kind::FatOrExfat | Kind::Unknown | Kind::PluggedIn(_) | Kind::Shown => &[FAT, EXFAT],
+            Kind::FatOrExfat | Kind::Unknown | Kind::Silent | Kind::PluggedIn(_) | Kind::Shown => {
+                &[FAT, EXFAT]
+            }
             Kind::Of(fs, _) => &[fs.tool()],
             Kind::Ntfs | Kind::Remote | Kind::Own(_) | Kind::Memory => &[],
         };
@@ -523,7 +534,10 @@ impl DriveCheck {
             (Kind::Fat, None) => pick("vfat", one) + UNTIL_CLEAN,
             (Kind::Exfat, None) => pick("exfat", one) + UNTIL_CLEAN,
             (Kind::Of(fs, _), _) => pick(fs.tool().kinds(), one) + fs.more(),
-            (Kind::FatOrExfat | Kind::Unknown | Kind::PluggedIn(_) | Kind::Shown, _) => {
+            (
+                Kind::FatOrExfat | Kind::Unknown | Kind::Silent | Kind::PluggedIn(_) | Kind::Shown,
+                _,
+            ) => {
                 let which = "the first line below for vfat, the second for exfat";
                 pick("vfat or exfat", which) + UNTIL_CLEAN
             }
@@ -537,7 +551,7 @@ impl DriveCheck {
             (Kind::Memory, _) => return vec![NOTHING_LEFT.to_string()],
         };
         let mut unmount = UNMOUNT.to_string();
-        if matches!(self.kind, Kind::Of(_, true)) {
+        if matches!(self.kind, Kind::Of(_, true) | Kind::Silent) {
             unmount.push_str(
                 " If the computer runs from it, start the computer from a live system for this.",
             );
@@ -560,7 +574,10 @@ impl DriveCheck {
     /// What to do instead of the commands if the drive is of no kind they are for;
     /// nothing if it cannot be.
     pub fn otherwise(&self) -> Option<&'static str> {
-        let can_be_any = matches!(self.kind, Kind::Unknown | Kind::PluggedIn(_) | Kind::Shown);
+        let can_be_any = matches!(
+            self.kind,
+            Kind::Unknown | Kind::Silent | Kind::PluggedIn(_) | Kind::Shown
+        );
         (can_be_any && !self.is_checked_at_the_start())
             .then_some("NTFS: run “chkdsk X: /f” in Windows instead. Other kinds: their own fsck.")
     }
@@ -940,6 +957,18 @@ mod tests {
         assert_eq!(failed("/srv/a").of_one_not_seen(), DriveCheck::UNKNOWN);
     }
 
+    /// One that did not answer can be the one the system runs from, or any other.
+    #[test]
+    fn a_drive_that_did_not_answer_is_checked_from_a_live_system_if_it_has_to_be() {
+        let live = " If the computer runs from it, start the computer from a live system for this.";
+        let (silent, any) = (DriveCheck::SILENT.of_a_failed_one(), DriveCheck::UNKNOWN);
+        let how = silent.how_after_a_failure();
+        assert!(how.contains(live), "{how}");
+        assert_eq!(how.replace(live, ""), any.how_after_a_failure());
+        assert_eq!(silent.commands(), any.commands());
+        assert_eq!(silent.of_one_not_seen(), any);
+    }
+
     /// Neither look at a drive that doesn't answer is waited for.
     #[tokio::test]
     async fn a_drive_that_does_not_answer_holds_up_nothing() {
@@ -967,7 +996,7 @@ mod tests {
             let check = look.await;
             // (With no time at all the second look may be in time or not.)
             assert!(second || within == 0 || check == sound());
-            assert!(!second || check == DriveCheck::UNKNOWN);
+            assert!(!second || check == DriveCheck::SILENT);
         }
     }
 

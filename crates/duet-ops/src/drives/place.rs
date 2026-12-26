@@ -6,7 +6,8 @@ use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Once, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use duet_platform::mounts::mountinfo::{self, MountEntry};
 use duet_types::{UnixPathBuf, VPath};
@@ -113,23 +114,105 @@ const NOT_SYSTEM: [&str; 2] = ["/var/mnt", "/var/media"];
 /// somebody's stick or cloud folder.
 const HOMES: [&str; 2] = ["/home", "/var/home"];
 
-/// The folder of the user, without links. It can be on a drive of another computer
-/// that does not answer: so it is looked at once, by a thread of its own, and until
-/// that has answered it is what `HOME` says. Never waits.
-pub(crate) fn home() -> Option<PathBuf> {
-    static REAL: OnceLock<PathBuf> = OnceLock::new();
-    static ASKED: Once = Once::new();
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    ASKED.call_once(|| {
-        let at = home.clone();
-        let look = move || {
-            if let Ok(real) = std::fs::canonicalize(at) {
-                let _ = REAL.set(real);
-            }
+/// Where the links in the path of the user's folder lead. It can be on a drive of
+/// another computer that does not answer: so a thread of its own looks.
+static HOME: Leads = Leads::new();
+
+/// How long the user's folder is waited for ([`known_home`]).
+const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
+
+struct Leads {
+    to: Mutex<Looked>,
+    answered: Condvar,
+}
+
+enum Looked {
+    /// Not yet, or in vain: it may not be mounted yet.
+    Not,
+    Since(Instant),
+    To(PathBuf),
+}
+
+impl Leads {
+    const fn new() -> Leads {
+        Leads {
+            to: Mutex::new(Looked::Not),
+            answered: Condvar::new(),
+        }
+    }
+
+    fn to(&self) -> MutexGuard<'_, Looked> {
+        self.to.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has a thread `look` where `at` leads, unless that is known or one is at it.
+    /// Does not wait.
+    fn ask(
+        &'static self,
+        at: &Path,
+        look: impl FnOnce(&Path) -> std::io::Result<PathBuf> + Send + 'static,
+    ) {
+        let mut to = self.to();
+        if !matches!(*to, Looked::Not) {
+            return;
+        }
+        let at = at.to_path_buf();
+        let looks = move || {
+            *self.to() = look(&at).map_or(Looked::Not, Looked::To);
+            self.answered.notify_all();
         };
-        let _ = std::thread::Builder::new().name("home".into()).spawn(look);
-    });
-    Some(REAL.get().cloned().unwrap_or(home))
+        // (It has to wait for `to`.)
+        if std::thread::Builder::new()
+            .name("home".into())
+            .spawn(looks)
+            .is_ok()
+        {
+            *to = Looked::Since(Instant::now());
+        }
+    }
+
+    /// `None` if it is not known, after `within` from when it was asked.
+    fn answer(&self, within: Duration) -> Option<PathBuf> {
+        let mut to = self.to();
+        loop {
+            let left = match &*to {
+                Looked::Not => return None,
+                Looked::To(real) => return Some(real.clone()),
+                Looked::Since(asked) => within.checked_sub(asked.elapsed())?,
+            };
+            let woken = self.answered.wait_timeout(to, left);
+            to = woken.unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+}
+
+/// The folder of the user as `HOME` says it; where that leads is being looked for
+/// then. Does not wait.
+pub(super) fn look_for_home() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    HOME.ask(&home, |home| std::fs::canonicalize(home));
+    Some(home)
+}
+
+/// The folder of the user, without links once that is known. Does not wait.
+pub(super) fn home() -> Option<PathBuf> {
+    let home = look_for_home()?;
+    Some(HOME.answer(Duration::ZERO).unwrap_or(home))
+}
+
+/// The folder of the user, without links, or that there is none; `None` if it cannot
+/// be told now. Waits for it, but not for long.
+pub(super) fn known_home() -> Option<Option<PathBuf>> {
+    match look_for_home() {
+        Some(_) => HOME.answer(ANSWERS_WITHIN).map(Some),
+        None => Some(None),
+    }
+}
+
+/// Whether `at` is on a drive of this computer that the system runs from or that has
+/// the user's own files, by [`known_home`]. One that can be it is taken for it.
+pub(super) fn is_on_own_disk(at: &Path, home: Option<Option<PathBuf>>) -> bool {
+    home.is_none_or(|home| is_the_systems(at, home.as_deref())) && !is_remote(at)
 }
 
 /// Whether the system runs from the drive `at` is on, or the user's own files are on
@@ -411,6 +494,52 @@ mod tests {
         ));
         assert!(is_the_systems(Path::new("/"), None));
         assert!(!is_the_systems(Path::new("/proc"), None));
+    }
+
+    /// Longer than any test: for a look that answers.
+    const LONG: Duration = Duration::from_secs(3600);
+
+    #[test]
+    fn the_links_to_the_home_folder_are_followed_once_it_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("real");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let home: &'static Leads = Box::leak(Box::new(Leads::new()));
+        assert_eq!(home.answer(LONG), None);
+        // Not mounted yet: that is not the last word.
+        home.ask(&link, |at| std::fs::canonicalize(at));
+        assert_eq!(home.answer(LONG), None);
+        std::fs::create_dir(&real).unwrap();
+        home.ask(&link, |at| std::fs::canonicalize(at));
+        assert_eq!(home.answer(LONG).as_ref(), Some(&real));
+        // Known now.
+        home.ask(&link, |_| panic!("asked again"));
+        assert_eq!(home.answer(Duration::ZERO), Some(real));
+    }
+
+    #[test]
+    fn a_home_folder_that_does_not_answer_holds_up_nothing() {
+        let (answers, answer) = std::sync::mpsc::channel();
+        let home: &'static Leads = Box::leak(Box::new(Leads::new()));
+        home.ask(Path::new("/home/me"), move |_| {
+            Ok(answer.recv().expect("it answers in the end"))
+        });
+        assert_eq!(home.answer(Duration::ZERO), None);
+        home.ask(Path::new("/home/me"), |_| panic!("one is at it"));
+        assert_eq!(home.answer(Duration::from_millis(1)), None);
+        answers.send(PathBuf::from("/real")).unwrap();
+        assert_eq!(home.answer(LONG), Some(PathBuf::from("/real")));
+    }
+
+    /// (`/proc` is a mount of its own.)
+    #[test]
+    fn a_drive_can_be_the_systems_until_the_home_folder_is_known() {
+        let at = Path::new("/proc");
+        assert!(is_on_own_disk(at, None));
+        assert!(!is_on_own_disk(at, Some(None)));
+        assert!(!is_on_own_disk(at, Some(Some("/".into()))));
+        assert!(is_on_own_disk(at, Some(Some("/proc".into()))));
     }
 
     #[test]

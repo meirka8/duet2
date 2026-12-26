@@ -567,19 +567,17 @@ pub(crate) struct ShowsRoom {
 
 /// So that it is known, without links, when it is asked for.
 pub(crate) fn look_for_home() {
-    let _ = place::home();
+    let _ = place::look_for_home();
 }
 
 /// Whether `folder` is on a drive of this computer that the system runs from or the
-/// user's own files are on.
+/// user's own files are on; also if it can be, as long as the user's folder does not
+/// answer.
 pub(crate) async fn is_on_own_disk(folder: &VPath) -> bool {
     let Ok(folder) = duet_vfs::local::local_path(folder) else {
         return false;
     };
-    let ask = move || {
-        let home = place::home();
-        place::is_the_systems(&folder, home.as_deref()) && !place::is_remote(&folder)
-    };
+    let ask = move || place::is_on_own_disk(&folder, place::known_home());
     tokio::task::spawn_blocking(ask).await.unwrap_or(false)
 }
 
