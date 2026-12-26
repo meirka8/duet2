@@ -1320,6 +1320,8 @@ fn a_wider_window_unfolds_the_form(cx: &mut TestAppContext) {
         wait_until(vcx, |vcx| list_has_focus(vcx, &dialog));
         let folded = |vcx: &mut VisualTestContext, width: f32, height: f32| {
             vcx.simulate_resize(gpui::size(px(width), px(height)));
+            vcx.executor().advance_clock(Duration::from_millis(160));
+            vcx.run_until_parked();
             dialog.read_with(vcx, |d, _| d.is_folded())
         };
         // The lowest one with room for it, at the greater width.
@@ -1332,6 +1334,20 @@ fn a_wider_window_unfolds_the_form(cx: &mut TestAppContext) {
         assert!(folded(vcx, 640., height));
         // Not wide enough: still, or again, folded.
         assert!(folded(vcx, 660., height));
+        // While the edge is dragged the form does not come and go; it is drawn
+        // once when the window stands still.
+        let frames = |vcx: &mut VisualTestContext| dialog.read_with(vcx, |d, _| d.unfolded_frames);
+        let before = frames(vcx);
+        for width in 661..760 {
+            vcx.simulate_resize(gpui::size(px(width as f32), px(height)));
+            vcx.executor().advance_clock(Duration::from_millis(16));
+            vcx.run_until_parked();
+        }
+        assert_eq!(frames(vcx), before);
+        vcx.executor().advance_clock(Duration::from_millis(160));
+        vcx.run_until_parked();
+        assert!(frames(vcx) <= before + 2, "{} {before}", frames(vcx));
+        assert!(!folded(vcx, 1000., height));
     });
 }
 

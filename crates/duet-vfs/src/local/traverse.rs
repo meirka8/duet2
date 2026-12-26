@@ -31,10 +31,22 @@
 //! between our `getdents64` scan seeing it as a directory and our `openat`
 //! call, `O_NOFOLLOW` makes that `openat` fail (`ELOOP`) rather than
 //! silently open the symlink's target — refuse, don't follow.
+//!
+//! # It stops at another mount
+//!
+//! A drive mounted somewhere in the folder is no part of it: deleting the
+//! folder must not empty the drive. [`remove_recursive`] looks for one before
+//! it removes anything, and the walk compares the mount of every folder it
+//! opened with the first one's ([`super::submount`]), so that one mounted
+//! meanwhile is not touched either. A folder that is open stays the one that
+//! was opened, whatever is mounted over it.
 
+use std::ffi::OsStr;
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
-use duet_types::{ErrorKind, Result, VPath};
+use duet_types::{ErrorKind, Result, VPath, VfsError};
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RawDir};
 use rustix::io::Errno;
 use std::mem::MaybeUninit;
@@ -42,6 +54,7 @@ use std::mem::MaybeUninit;
 use super::beneath::Loc;
 use super::guard;
 use super::pathutil::rustix_err;
+use super::submount::{Table, mount_id};
 
 const SCAN_BUF_BYTES: usize = 64 * 1024;
 
@@ -109,14 +122,29 @@ fn open_child_dir(parent_fd: &OwnedFd, name: &std::ffi::CStr) -> rustix::io::Res
     )
 }
 
+/// Why a walk did not empty its folder.
+enum Stop {
+    /// What went wrong first; everything else is gone.
+    Failed(Errno),
+    /// At another mount, by its path from the walk's folder: at once.
+    Mounted(PathBuf),
+}
+
+impl From<Errno> for Stop {
+    fn from(e: Errno) -> Stop {
+        Stop::Failed(e)
+    }
+}
+
 /// Recursively empties (does not remove) `dir_fd`'s own entry — only its
 /// contents. Every descent is `openat(dir_fd, name, ...)`; every removal is
 /// `unlinkat(dir_fd, name, ...)`. Best-effort continuation on a per
 /// -descendant error (per `RemoveKind::Recursive`'s own doc comment:
 /// "implementations should still remove everything they can before
 /// returning the first error"), returning the first error encountered, if
-/// any.
-fn empty_dir_contents(dir_fd: &OwnedFd) -> std::result::Result<(), Errno> {
+/// any. Only a folder on another mount than `mount` ends the walk there and
+/// then. `below`: `dir_fd`'s path from the walk's folder.
+fn empty_dir_contents(dir_fd: &OwnedFd, mount: u64, below: &Path) -> std::result::Result<(), Stop> {
     let children = list_children(dir_fd)?;
     let mut first_err = None;
 
@@ -139,9 +167,17 @@ fn empty_dir_contents(dir_fd: &OwnedFd) -> std::result::Result<(), Errno> {
         if is_dir {
             match open_child_dir(dir_fd, child.name.as_c_str()) {
                 Ok(child_fd) => {
-                    if let Err(e) = empty_dir_contents(&child_fd) {
-                        first_err.get_or_insert(e);
-                        continue;
+                    let at = below.join(OsStr::from_bytes(child.name.to_bytes()));
+                    if mount_id(&child_fd) != Some(mount) {
+                        return Err(Stop::Mounted(at));
+                    }
+                    match empty_dir_contents(&child_fd, mount, &at) {
+                        Ok(()) => {}
+                        Err(Stop::Failed(e)) => {
+                            first_err.get_or_insert(e);
+                            continue;
+                        }
+                        Err(mounted) => return Err(mounted),
                     }
                     guard::assert_not_ui_thread();
                     if let Err(e) = fs::unlinkat(dir_fd, child.name.as_c_str(), AtFlags::REMOVEDIR)
@@ -180,7 +216,7 @@ fn empty_dir_contents(dir_fd: &OwnedFd) -> std::result::Result<(), Errno> {
     }
 
     match first_err {
-        Some(e) => Err(e),
+        Some(e) => Err(e.into()),
         None => Ok(()),
     }
 }
@@ -189,6 +225,10 @@ fn empty_dir_contents(dir_fd: &OwnedFd) -> std::result::Result<(), Errno> {
 /// `p` and everything under it. The *only* path resolution in this whole
 /// call is the single `openat` below, against `p`'s real path — every
 /// subsequent step is fd-relative (see module doc comment).
+///
+/// # Errors
+/// `CrossMount` if something is mounted in the folder or on it: nothing of
+/// that is removed, and nothing at all unless it was mounted meanwhile.
 pub fn remove_recursive(at: &Loc, p: &VPath) -> Result<()> {
     guard::assert_not_ui_thread();
 
@@ -212,20 +252,64 @@ pub fn remove_recursive(at: &Loc, p: &VPath) -> Result<()> {
         Err(e) => return Err(rustix_err("openat(O_DIRECTORY|O_NOFOLLOW)", p, e)),
     };
 
-    if let Err(e) = empty_dir_contents(&dir_fd) {
-        return Err(rustix_err("remove_recursive (descendant)", p, e));
-    }
-    drop(dir_fd);
-
     // Directories can't be removed via their own fd (AT_REMOVEDIR needs a
     // parent fd + name) -- the folder `at` is in: the one already opened
     // beneath a job's root, or one more, final, resolution of the parent.
+    // Before anything is removed: `/` has none, and the mount it is on says
+    // whether the folder is itself where something is mounted.
     let Some((parent_fd, name)) = at.split(p)? else {
         return Err(Box::new(
-            duet_types::VfsError::new(ErrorKind::Fatal, "remove_recursive: path has no parent")
+            VfsError::new(ErrorKind::Fatal, "remove_recursive: path has no parent")
                 .with_path(p.clone()),
         ));
     };
+    let refused = |why: String| -> Result<()> {
+        Err(Box::new(
+            VfsError::new(ErrorKind::CrossMount, why).with_path(p.clone()),
+        ))
+    };
+    // (Other things the user chose can be gone by now, and before a resume a
+    // part of this folder.)
+    let cannot_tell = "It can't be told whether a drive is mounted inside this folder, so nothing \
+                       more was deleted from it";
+    let Some(mount) = mount_id(&dir_fd) else {
+        return refused(cannot_tell.to_string());
+    };
+    if mount_id(&*parent_fd) != Some(mount) {
+        return refused(
+            "This folder is a mounted drive; nothing on it was deleted. To empty it, open it and \
+             delete what is inside"
+                .to_string(),
+        );
+    }
+    match Table::read().and_then(|table| table.inside(&dir_fd)) {
+        Ok(None) => {}
+        Err(_) => return refused(cannot_tell.to_string()),
+        Ok(Some(at)) => {
+            return refused(format!(
+                "\u{201c}{}\u{201d} is a mounted drive inside this folder. Nothing on it was \
+                 deleted, and nothing more from the folder. Unmount it, then delete the folder \
+                 again",
+                at.display()
+            ));
+        }
+    }
+    match empty_dir_contents(&dir_fd, mount, Path::new("")) {
+        Ok(()) => {}
+        Err(Stop::Failed(e)) => {
+            return Err(rustix_err("remove_recursive (descendant)", p, e));
+        }
+        Err(Stop::Mounted(at)) => {
+            return refused(format!(
+                "\u{201c}{}\u{201d} is a drive that was mounted inside this folder while it was \
+                 being deleted. Nothing on it was deleted, but part of the folder may be gone. \
+                 Unmount it, then delete the folder again",
+                at.display()
+            ));
+        }
+    }
+    drop(dir_fd);
+
     match fs::unlinkat(&*parent_fd, &name, AtFlags::REMOVEDIR) {
         Ok(()) | Err(Errno::NOENT) => Ok(()),
         Err(e) => Err(rustix_err("unlinkat(REMOVEDIR)", p, e)),

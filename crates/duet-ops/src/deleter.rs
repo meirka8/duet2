@@ -24,6 +24,15 @@
 //! "already gone" is success, not failure, matching `remove_recursive`'s
 //! own `NOENT`-is-not-an-error convention one layer down.
 //!
+//! # A drive mounted in the folder is not emptied
+//!
+//! Neither mode takes a folder with something mounted in it, or one that is
+//! itself where something is mounted ([`PlannerError::MountedInside`]):
+//! nothing of the whole selection is deleted then. A rename into the trash
+//! would do the drive no harm, but it takes it along, and whatever program
+//! empties the trash next may empty the drive. What is mounted after the
+//! planning is left alone by the walk itself.
+//!
 //! # Write-protected files ask first (T-5.1.8)
 //!
 //! A file the user cannot write is removed like any other (deleting needs
@@ -92,7 +101,7 @@ use duet_vfs::local::local_path;
 
 use crate::conflict::ConflictPolicy;
 use crate::plan::{Plan, PlanOptions};
-use crate::planner::{CancelToken, PlannerError};
+use crate::planner::{CancelToken, PlannerError, refuse_mounted};
 use crate::step::{RemoveMode, Step};
 
 /// Which of `JobKind::Delete`'s two behaviours (`permanent: bool`) a
@@ -122,6 +131,7 @@ pub async fn plan_delete(
     options: PlanOptions,
     cancel: &CancelToken,
 ) -> Result<Plan, PlannerError> {
+    refuse_mounted(fs, targets, false, cancel).await?;
     match mode {
         DeleteMode::Permanent => plan_permanent_delete(fs, targets, options, cancel).await,
         DeleteMode::Trash { data_home } => {
