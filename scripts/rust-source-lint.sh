@@ -1,54 +1,94 @@
 # shellcheck shell=bash
 # What the checks that read the Rust sources share: sourced by
 # check-local-path.sh, whose --self-test covers it, and
-# check-ops-backend-agnostic.sh. Needs perl. Textual: rustfmt's layout is
-# relied on.
+# check-ops-backend-agnostic.sh. Needs perl. Textual: no more of the language
+# is known than strings, comments and brackets.
 
-# The source files under the given folders, NUL-terminated. Not those in a
-# `tests` folder under `src`: they are the bodies of `#[cfg(test)] mod`s.
+# The source files under the given folders, NUL-terminated. Not `tests.rs`, nor
+# those in a `tests` folder under `src`: by convention these are the bodies of
+# `#[cfg(test)] mod`s.
 sources() {
     find "$@" -path '*/src/*' -name '*.rs' ! -path '*/src/*/tests/*' ! -path '*/src/tests/*' \
-        -print0 2>/dev/null || true
+        ! -name tests.rs -print0 2>/dev/null || true
 }
+
+# Fails without any argument: a check that looks at no file finds nothing.
+some_files() {
+    if [[ $# == 0 ]]; then
+        echo "NO SOURCE FILES FOUND: were the folders moved? Nothing was checked."
+        exit 1
+    fi
+}
+
+# Perl functions on Rust source text.
+# shellcheck disable=SC2016
+RUST_PERL='
+    use strict; use warnings;
+    my $string = qr{ \br(\#*)".*?"\g{-1} | "(?:[^"\\]|\\.)*"
+                   | \x27(?:[^\x27\\\n]|\\[^\n]{1,9}?)\x27 }xs;
+    # As many lines, with nothing on them.
+    sub blank { my $t = shift; $t =~ s/[^\n]//g; $t }
+    sub without_comments {
+        my $s = shift;
+        $s =~ s{ ($string) | //[^\n]* | /\*.*?\*/ }{ defined $1 ? $1 : blank($&) }gsex;
+        $s
+    }
+    # "" for every string.
+    sub without_strings {
+        my $s = shift;
+        $s =~ s{$string}{ "\"" . blank($&) . "\"" }gsex;
+        $s
+    }
+    # Where the item, statement, field, argument or match arm at $at ends
+    # (attributes may come first): after the ";", the "," or the block that
+    # closes it, or before the bracket of what it is in. If in doubt it ends
+    # early, so that too much is looked at rather than too little.
+    sub end_of {
+        my ($s, $at) = @_;
+        pos($s) = $at;
+        while ($s =~ /\G\s*\#\[/gc) {
+            my $depth = 1;
+            while ($depth && $s =~ /\G(?:$string|([\[\]])|.)/gcs) {
+                $depth += $2 eq "[" ? 1 : -1 if defined $2;
+            }
+        }
+        # In a declaration a "," is one of its generics or bounds.
+        my $declares = $s =~ /\G\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async|const|enum|extern|fn|impl|let|macro_rules|mod|static|struct|trait|type|union|unsafe|use)\b/gc;
+        my $depth = 0;
+        while ($s =~ /\G(?:$string|([(\[{])|([)\]}])|([;,])|.)/gcs) {
+            if (defined $2) {
+                $depth++;
+            } elsif (defined $3) {
+                return pos($s) - 1 if --$depth < 0;
+                return pos($s) if !$depth && $3 eq "}" && $s !~ /\G\s*(?:[;,.?)\]]|else\b)/;
+            } elsif (defined $4 && !$depth) {
+                return pos($s) if $4 eq ";" || !$declares;
+            }
+        }
+        length $s
+    }
+'
 
 # Prints "<file> | <function> | <line> | <text>" for every match of $PATTERN (a
 # Perl regex, spaces in it ignored) in the given files, but for comments and
-# test items.
+# what is only there in tests; with $STRINGS_ARE_TEXT, not in strings either.
 scan() {
-    PATTERN="${PATTERN:?}" perl -e '
-        use strict; use warnings;
+    PATTERN="${PATTERN:?}" STRINGS_ARE_TEXT="${STRINGS_ARE_TEXT:-}" perl -e "$RUST_PERL"'
         for my $file (@ARGV) {
             open my $fh, "<", $file or die "$file: $!";
             local $/; my $s = <$fh>; close $fh;
-            my $blank = sub { my $t = shift; $t =~ s/[^\n]//g; $t };
-            # Comments, also at the end of a line; not those in a string.
-            $s =~ s{
-                    ( \br(\#*)".*?"\2 | "(?:[^"\\]|\\.)*"
-                    | \x27(?:[^\x27\\\n]|\\[^\n]{1,9}?)\x27 )
-                  | //[^\n]* | /\*.*?\*/
-                }{ defined $1 ? $1 : $blank->($&) }gsex;
-            my @lines = split /\n/, $s, -1;
-            # Test items: `#[cfg(test)]`, or `all(...)` with a bare `test` in
-            # it, to the end of the item: a line at the indentation of the
-            # attribute (rustfmt puts it there) that closes a brace, or ends
-            # in a semicolon before any brace.
-            for (my $i = 0; $i < @lines; $i++) {
-                next unless $lines[$i] =~ /^([ \t]*)\#\[cfg\((?:test|all\((?:[^()]*,)?\s*test\s*(?:,.*)?\))\)\]\s*$/;
-                my $in = $1;
-                my ($open, $end) = (0, $i + 1);
-                for (; $end < $#lines; $end++) {
-                    my $l = $lines[$end];
-                    next if !$open && $l =~ /^\s*(?:\#\[.*)?$/;
-                    if ($l =~ /^\Q$in\E\S/) {
-                        last if $open && $l =~ /^\s*\}/;
-                        last if $l =~ /;\s*$/ || $l =~ /\{.*\}\s*,?\s*$/;
-                    }
-                    $open = 1 if $l =~ /\{\s*$/;
-                }
-                $lines[$_] = "" for $i .. $end;
-                $i = $end;
+            $s = without_comments($s);
+            # `#[cfg(test)]`, or `all(...)` with a bare `test` in it, and what
+            # it is on.
+            my ($out, $from) = ("", 0);
+            while ($s =~ /\#\[cfg\((?:test|all\((?:[^()\n]*,)?\s*test\s*(?:,[^\n]*)?\))\)\]/g) {
+                my ($at, $end) = ($-[0], end_of($s, $+[0]));
+                $out .= substr($s, $from, $at - $from) . blank(substr($s, $at, $end - $at));
+                pos($s) = $from = $end;
             }
-            $s = join "\n", @lines;
+            $s = $out . substr($s, $from);
+            my @lines = split /\n/, $s, -1;
+            $s = without_strings($s) if $ENV{STRINGS_ARE_TEXT};
             while ($s =~ /$ENV{PATTERN}/gx) {
                 my $n = substr($s, 0, $-[0]) =~ tr/\n//;
                 my $text = $lines[$n]; $text =~ s/^\s+|\s+$//g;

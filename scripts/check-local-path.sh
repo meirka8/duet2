@@ -7,7 +7,7 @@
 # hands `p.inner().as_str()` to a system call acts on that real file; code
 # that goes through `local_path` gets an error.
 #
-# So, outside test code (`#[cfg(test)]` items, `src/**/tests/`) and comments,
+# So, outside test code (`#[cfg(test)]`, `src/**/tests/`, `tests.rs`) and comments,
 # this forbids:
 #   1. `.inner()` and `VPath::inner` (called or passed as a function), unless
 #      `.file_name()` follows: one name, never a path. What is done with it
@@ -152,6 +152,71 @@ fn v(p: &VPath) {
         .components();
 }
 RS
+    # What a `cfg(test)` is on ends where it does, so that nothing after it is
+    # hidden.
+    cat >"$dir/ends.rs" <<'RS'
+struct S {
+    #[cfg(test)]
+    full: bool,
+    a: fn(&VPath) = VPath::inner, // BAD
+    #[cfg(test)]
+    map: HashMap<A, B>,
+}
+fn a(p: &VPath) { p.inner(); } // BAD
+fn b(p: &VPath) -> S {
+    let s = S {
+        #[cfg(test)]
+        full: { p.inner(); false },
+        a: p.inner(), // BAD
+        #[cfg(test)]
+        last: S { p: p.inner(), q: ')' }
+    };
+    p.inner(); // BAD
+    #[cfg(test)]
+    if x {
+        p.inner();
+    } else {
+        p.inner();
+    }
+    p.inner(); // BAD
+    #[cfg(test)]
+    let gate = {
+        p.inner()
+    };
+    #[cfg(test)]
+    let y = f(p.inner())
+        .g(";}", '}', r#"}"#, p.inner());
+    p.inner(); // BAD
+    match s {
+        #[cfg(test)]
+        A => p.inner(),
+        #[cfg(test)]
+        B => {
+            p.inner();
+        }
+        C => p.inner(), // BAD
+    }
+}
+#[cfg(test)]
+thread_local! {
+    static X: fn(&VPath) = VPath::inner;
+}
+fn c(p: &VPath) { p.inner(); } // BAD
+#[cfg(test)]
+#[path = "a;b.rs"]
+mod tests;
+fn d(p: &VPath) { p.inner(); } // BAD
+#[cfg(test)]
+impl<A, B> X for S
+where
+    A: C,
+    B: D,
+{
+    fn t(p: &VPath) { p.inner(); }
+}
+fn e(p: &VPath) { p.inner(); } // BAD
+#[cfg(test)] fn f(p: &VPath) { p.inner(); }
+RS
     cat >"$dir/good.rs" <<'RS'
 /// `p.inner().as_str()` in a comment.
 fn a(p: &VPath) { local_path(p); p.inner().file_name(); m.into_inner(); }
@@ -203,13 +268,15 @@ pub fn only_in_tests(p: &VPath) {
     p.inner().as_str();
 }
 RS
-    local got want
-    got=$(scan "$dir/bad.rs" | awk -F' [|] ' '{ print $3 }' | tr '\n' ' ')
-    want=$(grep -n '// BAD' "$dir/bad.rs" | cut -d: -f1 | tr '\n' ' ')
-    if [[ "$got" != "$want" ]]; then
-        echo "SELF-TEST FAILED: found lines '$got' in bad.rs, expected '$want'."
-        exit 1
-    fi
+    local got want name
+    for name in bad.rs ends.rs; do
+        got=$(scan "$dir/$name" | awk -F' [|] ' '{ print $3 }' | tr '\n' ' ')
+        want=$(grep -n '// BAD' "$dir/$name" | cut -d: -f1 | tr '\n' ' ')
+        if [[ "$got" != "$want" ]]; then
+            echo "SELF-TEST FAILED: found lines '$got' in $name, expected '$want'."
+            exit 1
+        fi
+    done
     got=$(scan "$dir/good.rs")
     if [[ -n "$got" ]]; then
         echo "SELF-TEST FAILED: good.rs flagged: $got"
@@ -222,9 +289,13 @@ RS
     touch "$tree/src/"{lib,tests}.rs "$tree/src/a/tests/"{t,deep/u}.rs "$tree/src/tests/v.rs" \
         "$tree/src/contests/w.rs" "$tree/tests/x.rs"
     got=$(sources "$tree" | tr '\0' '\n' | sed "s|^$tree/||" | LC_ALL=C sort | tr '\n' ' ')
-    want='src/contests/w.rs src/lib.rs src/tests.rs '
+    want='src/contests/w.rs src/lib.rs '
     if [[ "$got" != "$want" ]]; then
         echo "SELF-TEST FAILED: looks at '$got', expected '$want'."
+        exit 1
+    fi
+    if (some_files >/dev/null); then
+        echo "SELF-TEST FAILED: no file at all passes."
         exit 1
     fi
 
@@ -264,6 +335,7 @@ fi
 
 mapfile -d '' files < <(sources crates helpers plugins-sdk |
     grep -zvxF "$(awk -F' [|] ' 'NF { print $1 }' <<<"$EXEMPT")" | sort -z)
+some_files "${files[@]}"
 found=$(scan "${files[@]}")
 
 if [[ "${1:-}" == "--list" ]]; then

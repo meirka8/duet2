@@ -3,10 +3,10 @@
 # T-6.1.10): what it does with a path depends on what the backend serving
 # that path can do, not on which one it is.
 #
-# 1. Outside test code and comments, `duet-ops` does not
+# 1. Outside test code, comments and strings, `duet-ops` does not
 #      - ask for `.caps()`: the router (`duet_vfs::mount::Vfs`) spans backends
 #        that differ and answers with none; `.caps_for(path)` is the question;
-#      - look at a `.scheme()`, a `Scheme` or `.is_local()`;
+#      - look at a `.scheme()`, a `Scheme`, `.is_local()` or `MountId::local()`;
 #      - name a backend (`LocalFs`, `ArchiveFs`, `duet_archive`, ...).
 #    A use that decides nothing by it is listed in ALLOWED with the function it
 #    is in, as in check-local-path.sh. (`local_path`, which refuses what is no
@@ -15,7 +15,8 @@
 #    another one hands `caps_for` on too, and, unless that one is `LocalFs` or
 #    `MemFs` (where the provided answers are the right ones),
 #    `content_traits` and `read_locality`: else it hides from the engine what
-#    the backend inside it can do.
+#    the backend inside it can do. (An answer made from its own `caps` does not
+#    count: over the router that is none.)
 #
 # Textual, so it can be fooled: by a type alias, or by a struct that is not in
 # the file of its `impl`, which is then asked for all three.
@@ -36,10 +37,10 @@ crates/duet-ops/src/drives/place.rs | - | 1 | imported for mount_of
 crates/duet-ops/src/drives/place.rs | mount_of | 1 | asks for the device of /proc/self/fd/N
 crates/duet-ops/src/drives/watched.rs | scheme | 1 | a wrapper: handed on
 crates/duet-ops/src/drives/watched.rs | caps | 1 | a wrapper: handed on
-crates/duet-ops/src/durability.rs | whole_flush | 1 | a key: device numbers of two backends do not compare
-crates/duet-ops/src/durability.rs | whole_flush_budget | 1 | a key: device numbers of two backends do not compare
-crates/duet-ops/src/durability.rs | flush_drive | 1 | a key: device numbers of two backends do not compare
-crates/duet-ops/src/recovery.rs | out_of_reach | 2 | a job of the local backend alone left nothing in another mount
+crates/duet-ops/src/durability.rs | whole_flush | 1 | a key: device numbers of two backends do not compare (the router is always vfs: T-6.1.10, step 4)
+crates/duet-ops/src/durability.rs | whole_flush_budget | 1 | a key: device numbers of two backends do not compare (the router is always vfs: T-6.1.10, step 4)
+crates/duet-ops/src/durability.rs | flush_drive | 1 | a key: device numbers of two backends do not compare (the router is always vfs: T-6.1.10, step 4)
+crates/duet-ops/src/recovery.rs | out_of_reach | 2 | until recovery uses the router (T-6.1.10): the local backend alone left nothing in another mount
 '
 
 # What is looked for (see `scan`).
@@ -49,10 +50,13 @@ PATTERN='
   | \.\s*scheme\b
   | \.\s*is_local\s*\(\s*\)
   | \b(?:FileSystem|VPath|MountId)\s*>?\s*::\s*(?:caps|scheme|is_local)\b
+  | \bMountId\s*::\s*(?:local|Root|Nested)\b
   | \bScheme\b
   | \b(?:Local|Mem|Null|Archive|Spill)Fs\b
   | \bduet_archive\b
 '
+# shellcheck disable=SC2034
+STRINGS_ARE_TEXT=1
 
 # shellcheck source=scripts/rust-source-lint.sh
 source scripts/rust-source-lint.sh
@@ -60,26 +64,54 @@ source scripts/rust-source-lint.sh
 # Prints "<file>:<line>: <type> hands caps on, but not: <methods>" for each
 # wrapper in the given files that breaks rule 2.
 wrappers() {
-    perl -e '
-        use strict; use warnings;
+    perl -e "$RUST_PERL"'
+        # The text of the method in an impl, if it is there.
+        sub method {
+            my ($impl, $name) = @_;
+            $impl =~ /\bfn\s+$name\s*\(/ ? substr($impl, $-[0], end_of($impl, $-[0]) - $-[0]) : undef
+        }
+        my $plain = qr/\b(?:Local|Mem)Fs\b/;
+        my $path = qr/(?:\w+\s*::\s*)*/;
+        # One of them, or a pointer to it.
+        my $is_plain = qr/^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:&(?:\s*\x27\w+)?\s*|$path(?:Arc|Box|Rc)\s*<\s*)*$path$plain[\s>]*$/;
         for my $file (@ARGV) {
             open my $fh, "<", $file or die "$file: $!";
             local $/; my $s = <$fh>; close $fh;
-            while ($s =~ /^([ \t]*)impl\b[^\n{;]*?\bFileSystem\s+for\s+(\w+)(.*?)^\1\}/gsm) {
-                my ($name, $body, $at) = ($2, $3, $-[0]);
-                next unless $body =~ /^([ \t]*)fn\s+caps\s*\(\s*&self\s*\)(.*?)^\1\}/sm;
-                my $caps = $2;
+            $s = without_strings(without_comments($s));
+            while ($s =~ /^[ \t]*impl\b[^{;]*?\bFileSystem\s+for\s+(?:&\s*)?$path(\w+)/gm) {
+                my ($name, $at, $from) = ($1, $-[0], $+[0]);
+                $at += $& =~ /\S/ ? $-[0] : 0;
+                my $impl = substr($s, $from, end_of($s, $at) - $from);
+                my $caps = method($impl, "caps") // next;
                 # `self.caps()`-like calls are its own answer.
                 next unless $caps =~ /(\w+)\s*(?:\(\s*\)\s*)?\.\s*caps\s*\(\s*\)/ && $1 ne "self";
                 my $inner = $1;
                 my @wanted = "caps_for";
+                my $type = "";
+                if ($s =~ /\bstruct\s+\Q$name\E\b[^;{(]*([{(])/) {
+                    my ($named, $begin) = ($1 eq "{", $+[0]);
+                    # Its fields, split at the commas (of generics too: then
+                    # it is no plain one).
+                    my $end = end_of($s, $begin);
+                    my @fields;
+                    while (substr($s, $begin, $end - $begin) =~ /\S/) {
+                        push @fields, substr($s, $begin, $end - $begin);
+                        last if substr($s, $end - 1, 1) ne ",";
+                        ($begin, $end) = ($end, end_of($s, $end));
+                    }
+                    s/,\s*$// for @fields;
+                    if ($named) {
+                        /\b\Q$inner\E\s*:(?!:)(.*)/s and $type = $1 for @fields;
+                    } elsif ($inner =~ /^\d+$/) {
+                        $type = $fields[$inner] // "";
+                    }
+                }
                 # (`LocalFs` is itself the unconfined view.)
-                my $plain = qr/\b(?:(?:Local|Mem)Fs|UNCONFINED)\b/;
-                my $struct = $s =~ /\bstruct\s+\Q$name\E\b[^;{]*\{(.*?)\}/s ? $1 : "";
                 push @wanted, "content_traits", "read_locality"
-                    unless $inner =~ $plain
-                        || $struct =~ /\b\Q$inner\E\s*:\s*(?:\w+::)*(?:Local|Mem)Fs\s*[,\n]/;
-                my @missing = grep { $body !~ /\bfn\s+$_\s*\(/ } @wanted;
+                    unless $inner =~ /^(?:$plain|UNCONFINED)$/ || $type =~ $is_plain;
+                my @missing = grep {
+                    (method($impl, $_) // "") !~ /(?:\.|::)\s*$_\s*\(/
+                } @wanted;
                 next unless @missing;
                 my $line = 1 + (substr($s, 0, $at) =~ tr/\n//);
                 print "$file:$line: $name hands caps on, but not: @missing\n";
@@ -113,6 +145,15 @@ fn g() { <dyn FileSystem>::caps(fs); } // BAD
 fn h() { duet_archive::open(); } // BAD
 fn i(m: &Mount) { is_local(m); local_path(p); fs.content_traits(p); let caps = 1; }
 fn j(scheme: &'static str) { map.insert((scheme, on)); }
+fn k(p: &VPath) -> bool { *p.mount() == MountId::local() } // BAD
+fn l(m: &MountId) { let MountId::Root { authority, .. } = m else { return }; } // BAD
+fn n(m: &MountId) { matches!(m, MountId :: Nested { .. }) } // BAD
+fn o() { warn!("LocalFs, not duet_archive: {}", r#"a "Scheme""#); }
+struct P {
+    #[cfg(test)]
+    on: LocalFs,
+    scheme: Scheme, // BAD
+}
 #[cfg(test)]
 mod tests {
     use duet_vfs::LocalFs;
@@ -175,10 +216,42 @@ where
     fn content_traits(&self, p: &VPath) -> ContentTraits { self.fs().content_traits(p) }
     fn read_locality(&self, p: &VPath) -> Option<u64> { self.fs().read_locality(p) }
 }
+struct Newtype(u8, Arc<LocalFs>);
+impl FileSystem for Newtype {
+    fn caps(&self) -> Caps { self.1.caps() }
+    fn caps_for(&self, p: &VPath) -> Caps { self.1.caps_for(p) }
+}
+struct Shared(Arc<dyn FileSystem>);
+impl FileSystem for Shared {
+    fn caps(&self) -> Caps { self.0.caps() }
+    fn caps_for(&self, p: &VPath) -> Caps { self.0.caps_for(p) }
+}
+struct Pointer { n: u8, inner: std::sync::Arc<duet_vfs::MemFs> }
+impl<A, B>
+    FileSystem
+    for Pointer
+{
+    fn caps(&self) -> Caps { self.inner.caps() }
+    // fn caps_for(&self, p: &VPath) -> Caps { self.inner.caps_for(p) }
+}
+struct Guess { inner: LocalFs }
+impl FileSystem for Guess {
+    fn caps(&self) -> Caps { self.inner.caps() }
+    fn caps_for(&self, _: &VPath) -> Caps { self.caps() }
+}
+struct Around { inner: Confined<LocalFs> }
+impl FileSystem for Around {
+    fn caps(&self) -> Caps { self.inner.caps() }
+    fn caps_for(&self, p: &VPath) -> Caps { self.inner.caps_for(p) }
+}
 RS
     got=$(wrappers "$dir/wrap.rs" | sed "s|^$dir/||")
     want='wrap.rs:2: Plain hands caps on, but not: caps_for
-wrap.rs:22: Any hands caps on, but not: content_traits'
+wrap.rs:22: Any hands caps on, but not: content_traits
+wrap.rs:56: Shared hands caps on, but not: content_traits read_locality
+wrap.rs:61: Pointer hands caps on, but not: caps_for
+wrap.rs:69: Guess hands caps on, but not: caps_for
+wrap.rs:74: Around hands caps on, but not: content_traits read_locality'
     if [[ "$got" != "$want" ]]; then
         printf 'SELF-TEST FAILED: wrappers: found\n%s\nexpected\n%s\n' "$got" "$want"
         exit 1
@@ -192,6 +265,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
 fi
 
 mapfile -d '' files < <(sources crates/duet-ops | sort -z)
+some_files "${files[@]}"
 found=$(scan "${files[@]}")
 
 if [[ "${1:-}" == "--list" ]]; then
@@ -209,6 +283,7 @@ if ! compare "$ALLOWED" <<<"$found"; then
 fi
 
 mapfile -d '' files < <(find crates benches helpers plugins-sdk -name '*.rs' -print0 | sort -z)
+some_files "${files[@]}"
 hiding=$(wrappers "${files[@]}")
 if [[ -n "$hiding" ]]; then
     status=1
