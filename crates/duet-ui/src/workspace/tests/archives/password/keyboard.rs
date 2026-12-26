@@ -110,7 +110,7 @@ fn typed_path(key: &str, path: &str, typed_on: bool, cx: &mut TestAppContext) {
         wait_asked(&workspace, vcx);
         assert!(field_has_the_keyboard(&workspace, vcx));
         vcx.simulate_keystrokes("escape");
-        vcx.run_until_parked();
+        run_until_idle(vcx);
         assert!(!is_asked(&workspace, vcx));
         assert!(
             !panel_has_the_keyboard(&workspace, vcx),
@@ -685,6 +685,7 @@ fn encrypted_names_are_not_in_the_session(cx: &mut TestAppContext) {
         wait_asked(&workspace, vcx);
         give(vcx, "right");
         wait_at(vcx, &table, &dir.join("out.7z"));
+        questions_take_keys(vcx);
         table.update(vcx, |t, cx| t.select_file_by_name("In-Zq5.zip", cx));
         saved(vcx);
         wait_until_no_draw(vcx, |_| is_written("out.7z/\u{2026}"));
@@ -780,6 +781,7 @@ fn a_locked_tab_keeps_encrypted_names_to_itself(cx: &mut TestAppContext) {
         wait_asked(&workspace, vcx);
         give(vcx, "right");
         wait_at(vcx, &table, &dir.join("out.7z"));
+        questions_take_keys(vcx);
         press_on(vcx, &table, "Zq5-dir", "enter");
         wait_at(vcx, &table, &dir.join("out.7z/Zq5-dir"));
         left.update(vcx, |panel, cx| panel.toggle_lock_dir_change(cx));
@@ -972,7 +974,7 @@ fn a_click_beside_the_dialog_does_nothing(cx: &mut TestAppContext) {
         draw(vcx);
         let cancel = vcx.debug_bounds("cancel-password").unwrap().center();
         vcx.simulate_click(cancel, gpui::Modifiers::none());
-        vcx.run_until_parked();
+        run_until_idle(vcx);
         assert!(!is_asked(&workspace, vcx));
         assert!(panel_has_the_keyboard(&workspace, vcx));
     });
