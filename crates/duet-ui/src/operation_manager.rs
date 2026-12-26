@@ -368,6 +368,10 @@ impl OperationManagerState {
         cx: &mut Context<Self>,
     ) {
         self.hint = None;
+        // The next job may be under the cursor now: one press, one job.
+        if duet_widgets::compat::key_is_held(cx) {
+            return;
+        }
         let jobs = self.jobs();
         if let Some(job) = jobs.get(self.cursor) {
             let _ = op(&self.queue, job.id);

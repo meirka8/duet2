@@ -1493,8 +1493,9 @@ impl SearchDialogState {
         let folds = self.may_fold && has_rows;
         let was_folded = self.folded;
         self.folded = folds && size.height < self.whole_from;
-        if was_folded && !self.folded {
-            // The list gets lower in this frame, from below.
+        if was_folded && !self.folded && self.cursor_in_sight().0 {
+            // The list gets lower in this frame, from below. (Out of sight
+            // the user scrolled the row away.)
             self.scroll_to_cursor();
         }
         if folds && !self.folded {
@@ -1516,13 +1517,22 @@ impl SearchDialogState {
 
     /// Whether the last frame showed the whole row of the cursor, and that
     /// row's number.
-    #[cfg(test)]
     pub(crate) fn cursor_in_sight(&self) -> (bool, usize) {
-        let list = self.scroll.0.borrow().base_handle.clone();
-        let top = px(ROW_HEIGHT) * self.cursor as f32 + list.offset().y;
+        let (cursor, scroll) = if self.lists_skipped {
+            (self.skipped_cursor, &self.skipped_scroll)
+        } else {
+            (self.cursor, &self.scroll)
+        };
+        let list = scroll.0.borrow().base_handle.clone();
+        let top = px(ROW_HEIGHT) * cursor as f32 + list.offset().y;
         let bottom = top + px(ROW_HEIGHT);
         let is_seen = top > px(-1.) && bottom < list.bounds().size.height + px(1.);
-        (is_seen, self.cursor)
+        (is_seen, cursor)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_to_top(&self) {
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 
     pub(crate) fn status_text(&self) -> String {

@@ -309,7 +309,10 @@ fn a_question_that_comes_while_a_command_is_typed(cx: &mut TestAppContext) {
         assert!(workspace.read_with(vcx, |ws, _| ws.conflict_dialog.is_some()));
         vcx.executor().advance_clock(Duration::from_millis(310));
         vcx.simulate_keystrokes("escape");
-        draw(vcx);
+        // Not at once: that would be for the question too.
+        vcx.simulate_input("OF");
+        assert_eq!(command_line(&workspace, vcx), "touch PRO");
+        questions_take_keys(vcx);
         vcx.simulate_input("OF");
         assert_eq!(command_line(&workspace, vcx), "touch PROOF");
         give_it_time(vcx, Duration::from_millis(50));
@@ -483,6 +486,7 @@ fn the_palette_opens_over_the_viewer(cx: &mut TestAppContext) {
 /// drawn; the next question of the queue the same.
 #[gpui::test]
 fn a_question_takes_no_key_before_it_can_be_read(cx: &mut TestAppContext) {
+    count_no_draws();
     with_workspace(cx, |workspace, vcx| {
         let path = |path| crate::file_table::local_vpath(Path::new(path)).unwrap();
         let mut answers = Vec::new();
@@ -530,6 +534,7 @@ fn a_question_takes_no_key_before_it_can_be_read(cx: &mut TestAppContext) {
 /// double-click, on the question before this one or on what was there.
 #[gpui::test]
 fn a_question_takes_no_click_before_it_can_be_read(cx: &mut TestAppContext) {
+    count_no_draws();
     with_workspace(cx, |workspace, vcx| {
         let path = |path| crate::file_table::local_vpath(Path::new(path)).unwrap();
         let mut answers = Vec::new();

@@ -63,7 +63,7 @@ use crate::conflict_dialog::{
 };
 use crate::copy_move_dialog::{ConflictChoice, CopyMoveDialogState, bind_copy_move_dialog_keys};
 use crate::delete_dialog::{
-    DeleteDialogState, DeleteStart, ENTER_HELD, Known, Listed, bind_delete_dialog_keys,
+    DeleteDialogState, DeleteStart, Known, Listed, bind_delete_dialog_keys,
 };
 use crate::dialog_job::Plans;
 use crate::drive_menu::{
@@ -1399,6 +1399,12 @@ pub struct Workspace {
     /// See [`Self::see_what_closed`].
     layers_seen: Vec<Layer>,
     came_back: Option<layers::CameBack>,
+    pause: crate::pause::Pause,
+    /// See [`Self::repeats_one_from_before`].
+    repeats_are_from_before: bool,
+    /// Whether the last key was an Enter.
+    enter_was_last: bool,
+    palette_closed: Option<Instant>,
     was_drawn: bool,
     /// See [`Self::drop_stray_keys`].
     stray_keys_until: Option<Instant>,
@@ -1411,9 +1417,6 @@ pub struct Workspace {
     _activation_watch: gpui::Subscription,
     /// See [`GoingFiles`].
     files_going: Vec<GoingFiles>,
-    /// F8 opened no dialog and said why. The Enter for that dialog may be on
-    /// its way: until then it is not for the file under the cursor.
-    enter_held_until: Option<Instant>,
     /// How many were prepared: tells one [`PreparingDialog`] from the next.
     dialogs_prepared: u64,
     /// Saved by `open_delete_dialog`, restored and cleared by
@@ -2242,6 +2245,10 @@ impl Workspace {
             layer_focus: None,
             layers_seen: Vec::new(),
             came_back: None,
+            pause: Default::default(),
+            repeats_are_from_before: false,
+            enter_was_last: false,
+            palette_closed: None,
             was_drawn: false,
             stray_keys_until: None,
             _keys_go_to_the_layer: layers::keys_go_to_the_layer(window, cx),
@@ -2250,7 +2257,6 @@ impl Workspace {
             _activation_watch: cx
                 .observe_window_activation(window, Self::take_pasted_cuts_off_the_clipboard),
             files_going: Vec::new(),
-            enter_held_until: None,
             dialogs_prepared: 0,
             delete_dialog_previous_focus: None,
             mkdir_dialog: None,
@@ -3955,6 +3961,10 @@ impl Workspace {
     /// persists the change immediately. A no-op if nothing is selected
     /// (an empty hotlist).
     fn remove_selected_hotlist_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Held down it would empty the list.
+        if duet_widgets::compat::key_is_held(cx) {
+            return;
+        }
         let Some(state) = self.hotlist.clone() else {
             return;
         };
@@ -4325,7 +4335,8 @@ impl Workspace {
                         .to_string()
                 };
                 self.push_pending_notice(NoticeLevel::Warning, message, cx);
-                self.enter_held_until = Some(cx.background_executor().now() + ENTER_HELD);
+                // The Enter for the dialog that did not open may be on its way.
+                self.wait_for_the_user(None, true, cx);
             } else {
                 window.push_notification(toast::warning(NOT_UTF8), cx);
             }
@@ -6838,6 +6849,10 @@ impl Render for Workspace {
         {
             RENDERS.set(RENDERS.get() + 1);
             std::thread::sleep(SLOW_DRAWS.get());
+            // For what goes by the time of the tests as well.
+            if !SLOW_DRAWS.get().is_zero() {
+                cx.background_executor().let_time_pass(SLOW_DRAWS.get());
+            }
         }
         self.sync_window_title(window, cx);
 
@@ -9020,6 +9035,7 @@ mod tests {
     mod marks_behind_a_filter;
     mod path_bar_leaves;
     mod prefilled_fields;
+    mod second_press;
     mod stale_rows;
     mod the_same_file;
     mod while_planning;
@@ -13815,6 +13831,30 @@ mod tests {
         wait_until_inner(vcx, false, std::panic::Location::caller(), condition);
     }
 
+    /// Runs what there is to run, all of it: before a test says that something
+    /// did not happen. (`run_until_parked` leaves something for later after a
+    /// while.)
+    #[track_caller]
+    fn run_until_idle(vcx: &mut VisualTestContext) {
+        let deadline = std::time::Instant::now() + WAIT_UNTIL_DEADLINE;
+        loop {
+            vcx.run_until_parked();
+            if !vcx.executor().drain_was_cut() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "there is always something left to run"
+            );
+        }
+    }
+
+    /// Draws take none of the test's time from here on, for a test that counts
+    /// the milliseconds itself (each test has a thread of its own).
+    fn count_no_draws() {
+        SLOW_DRAWS.set(Duration::ZERO);
+    }
+
     const WAIT_UNTIL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
     fn wait_until_inner(
@@ -14674,7 +14714,7 @@ mod tests {
     #[gpui::test]
     fn operation_manager_reorders_waiting_jobs_and_refuses_a_started_one(cx: &mut TestAppContext) {
         with_workspace(cx, |workspace, vcx| {
-            let dirs: Vec<_> = (0..4)
+            let dirs: Vec<_> = (0..6)
                 .map(|i| {
                     let source = tempfile::tempdir().unwrap();
                     std::fs::write(source.path().join(format!("f{i}.bin")), vec![0u8; 64]).unwrap();
@@ -14755,6 +14795,25 @@ mod tests {
             vcx.dispatch_action(OperationManagerMoveLater);
             assert_eq!(order(vcx), vec![started, second, first, extra]);
             assert!(state.read_with(vcx, |s, _| s.hint_for_test()).is_some());
+
+            // Held down it is for one job, not for the next under the cursor.
+            let more = [enqueue(4), enqueue(5)];
+            let queued = |id| matches!(queue.job(id).unwrap().state, JobState::Queued);
+            assert_eq!(order(vcx)[3..5], more);
+            for _ in 0..3 {
+                vcx.dispatch_action(OperationManagerCursorDown);
+            }
+            vcx.simulate_keystrokes("c");
+            for _ in 0..3 {
+                vcx.simulate_event(gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("c").unwrap(),
+                    is_held: true,
+                });
+            }
+            assert!(!queued(more[0]) && queued(more[1]));
+            vcx.simulate_keystrokes("c");
+            assert!(!queued(more[1]));
+            assert_eq!(order(vcx)[..3], [started, second, first]);
 
             // Release the queue. Two slots: the resumed job holds one, so
             // the job moved to the front takes the other and the one moved
@@ -15349,9 +15408,9 @@ mod tests {
 
     /// Past the time in which a question that just came takes no key.
     fn questions_take_keys(vcx: &mut VisualTestContext) {
-        vcx.run_until_parked();
+        run_until_idle(vcx);
         let _ = vcx.update(|window, cx| window.draw(cx));
-        vcx.run_until_parked();
+        run_until_idle(vcx);
         vcx.executor().advance_clock(Duration::from_millis(310));
     }
 
@@ -16449,6 +16508,7 @@ mod tests {
         vcx: &mut VisualTestContext,
     ) -> Entity<DeleteDialogState> {
         let state = open_delete_dialog_state(workspace, vcx);
+        let slow = SLOW_DRAWS.replace(Duration::ZERO);
         wait_until(vcx, |vcx| {
             state.read_with(vcx, |s, _| s.write_protected_paths().is_some())
         });
@@ -16456,6 +16516,7 @@ mod tests {
         state.update_in(vcx, |s, window, cx| {
             assert!(s.confirm_for_test(window, cx).is_none(), "taken at once");
         });
+        SLOW_DRAWS.set(slow);
         vcx.executor().advance_clock(Duration::from_millis(310));
         state
     }
@@ -18441,6 +18502,7 @@ mod tests {
             // R: make the directory writable again.
             unlock_dir(&locked);
 
+            questions_take_keys(vcx);
             vcx.dispatch_action(RerunFailedItems);
             wait_until(vcx, |vcx| {
                 files.iter().all(|f| !f.exists())
@@ -19119,6 +19181,7 @@ mod tests {
                     .is_some_and(|dialog| !dialog.read(cx).is_loading())
             })
         });
+        questions_take_keys(vcx);
         workspace
             .read_with(vcx, |ws, _| ws.trash_dialog.clone())
             .expect("the trash dialog must be open by now")
@@ -19368,6 +19431,7 @@ mod tests {
                     assert_eq!(s.entries().len(), 1, "arming must not delete anything");
                 });
 
+                questions_take_keys(vcx);
                 vcx.dispatch_action(TrashDialogEmpty);
                 wait_until(vcx, |vcx| {
                     state.read_with(vcx, |s, _| s.entries().is_empty())
@@ -19401,6 +19465,7 @@ mod tests {
                     assert_eq!(s.entries().len(), 2, "arming must not delete anything");
                 });
 
+                questions_take_keys(vcx);
                 vcx.dispatch_action(TrashDialogDeleteSelected);
                 wait_until(vcx, |vcx| {
                     state.read_with(vcx, |s, _| s.entries().len() == 1)

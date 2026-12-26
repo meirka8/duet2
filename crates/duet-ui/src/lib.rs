@@ -46,6 +46,7 @@ mod own_removals;
 pub mod panel;
 mod password_dialog;
 mod path_bar;
+mod pause;
 mod plain_errors;
 mod recovery_dialog;
 mod rename_dialog;

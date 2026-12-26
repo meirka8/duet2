@@ -105,8 +105,7 @@ fn enter_tries_again_once_the_folder_is_back(cx: &mut TestAppContext) {
         std::fs::rename(&photos, &away).unwrap();
         refused(&workspace, vcx);
         std::fs::rename(&away, &photos).unwrap();
-        vcx.executor()
-            .advance_clock(crate::delete_dialog::ENTER_HELD);
+        vcx.executor().advance_clock(crate::pause::ENTER_HELD);
         vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
         wait_until(vcx, |_| photos.join("a").exists());
         wait_until(vcx, |vcx| {
