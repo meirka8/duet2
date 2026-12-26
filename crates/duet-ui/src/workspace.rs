@@ -6584,6 +6584,8 @@ impl Render for Workspace {
         let bg = theme.background;
         let fg = theme.foreground;
         let viewport_height = window.viewport_size().height;
+        #[cfg(test)]
+        RENDERS.set(RENDERS.get() + 1);
         self.sync_window_title(window, cx);
 
         // T-5.2.1: the one deferred close path with no live `Window` --
@@ -6930,13 +6932,15 @@ impl Render for Workspace {
                 this.child(Layer::Viewer.over_all(viewer_overlay(&state, cx)))
             })
             .when_some(self.command_palette.clone(), |this, state| {
-                this.child(Layer::CommandPalette.over_all(command_palette_overlay(&state, cx)))
+                this.child(
+                    Layer::CommandPalette.over_all(command_palette_overlay(&state, window, cx)),
+                )
             })
             .when_some(self.hotlist.clone(), |this, state| {
-                this.child(Layer::Hotlist.over_all(hotlist_overlay(&state, cx)))
+                this.child(Layer::Hotlist.over_all(hotlist_overlay(&state, window, cx)))
             })
             .when_some(self.open_with.clone(), |this, state| {
-                this.child(Layer::OpenWith.over_all(open_with_overlay(&state, cx)))
+                this.child(Layer::OpenWith.over_all(open_with_overlay(&state, window, cx)))
             })
             .when_some(self.copy_move_dialog.clone(), |this, state| {
                 this.child(Layer::CopyMove.over_all(copy_move_dialog_overlay(&state, cx)))
@@ -7043,6 +7047,13 @@ fn search_dialog_overlay(
         )
 }
 
+/// The most a list may have in a card 96 px below the window's top, which has
+/// `beside` px more than the list: `most`, or what ends within the window.
+pub(crate) fn list_height(window: &Window, most: f32, beside: f32) -> Pixels {
+    let room = window.viewport_size().height - px(96. + 8. + beside);
+    room.min(px(most)).max(px(60.))
+}
+
 /// T-4.3.6: the palette's overlay chrome -- a full-window backdrop behind
 /// a centered card wrapping the real `duet_widgets::list::List` widget,
 /// which already owns the query input, the virtualised results list, and
@@ -7078,6 +7089,7 @@ fn search_dialog_overlay(
 /// closes the palette the same way Escape does.
 fn command_palette_overlay(
     state: &Entity<ListState<CommandPaletteDelegate>>,
+    window: &Window,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
     let tokens = TokenPalette::current(cx);
@@ -7094,13 +7106,14 @@ fn command_palette_overlay(
         .child(
             gpui::div()
                 .id("command-palette-card")
+                .debug_selector(|| "command-palette-card".into())
                 .occlude()
                 .w(px(560.))
                 .bg(tokens.color.panel_bg_active)
                 .border_1()
                 .border_color(tokens.color.border_focus)
                 .rounded_md()
-                .child(List::new(state).max_h(px(420.)))
+                .child(List::new(state).max_h(list_height(window, 420., 44.)))
                 .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_command_palette(window, cx);
                 })),
@@ -7115,6 +7128,7 @@ fn command_palette_overlay(
 /// T-5.3.4's "Open With" chooser, the hotlist overlay's twin.
 fn open_with_overlay(
     state: &Entity<ListState<OpenWithDelegate>>,
+    window: &Window,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
     let tokens = TokenPalette::current(cx);
@@ -7156,7 +7170,7 @@ fn open_with_overlay(
                         .bg(tokens.color.header_bg)
                         .child(title),
                 )
-                .child(List::new(state).max_h(px(360.)))
+                .child(List::new(state).max_h(list_height(window, 360., 36.)))
                 .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_open_with(window, cx);
                 })),
@@ -7165,6 +7179,7 @@ fn open_with_overlay(
 
 fn hotlist_overlay(
     state: &Entity<ListState<HotlistDelegate>>,
+    window: &Window,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
     let tokens = TokenPalette::current(cx);
@@ -7188,7 +7203,7 @@ fn hotlist_overlay(
                 .border_1()
                 .border_color(tokens.color.border_focus)
                 .rounded_md()
-                .child(List::new(state).max_h(px(360.)))
+                .child(List::new(state).max_h(list_height(window, 360., 2.)))
                 .on_action(cx.listener(|this, _: &HotlistRemoveEntry, window, cx| {
                     this.remove_selected_hotlist_entry(window, cx);
                 }))
@@ -8016,6 +8031,8 @@ fn panel_chrome(
 
 #[cfg(test)]
 thread_local! {
+    /// How often a [`Workspace`] was drawn.
+    static RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// What the footer of each table said when it was last drawn.
     static DRAWN_FOOTER: std::cell::RefCell<std::collections::HashMap<gpui::EntityId, SharedString>> =
         std::cell::RefCell::default();
@@ -8082,19 +8099,30 @@ fn footer_text(
         if line_width(&named, window) <= width {
             return (named, true);
         }
+        // That the listing may be out of date has to be seen all the same.
+        let marker = table
+            .live_refresh_marker()
+            .map(|marker| SharedString::from(format!(" \u{b7} {marker}")));
+        let beside = marker.as_ref().map(|marker| line_width(marker, window));
+        let room = width - beside.unwrap_or_default();
         let style = window.text_style();
         let size = style.font_size.to_pixels(window.rem_size());
         let keep = duet_widgets::cut::Keep::Ends;
-        let cut = duet_widgets::cut::fit(&name, keep, width, style.font(), size, window);
-        return (cut.map_or(name, |cut| cut.text), true);
+        let cut = duet_widgets::cut::fit(&name, keep, room, style.font(), size, window);
+        let name = cut.map_or(name, |cut| cut.text);
+        let Some(marker) = marker else {
+            return (name, true);
+        };
+        let text = SharedString::from(format!("{name}{marker}"));
+        let fits = line_width(&text, window) <= width;
+        return (text, fits);
     }
     let shorter = |form| panel_footer_text_as(form, table, cx);
     let (text, fits) = footer_that_fits(width, long, shorter, window);
     // What is typed comes before all the rest.
-    if !fits && let Some(typed) = table.quick_search_indicator_text(cx) {
-        let typed = SharedString::from(typed);
-        let fits = line_width(&typed, window) <= width;
-        return (typed, fits);
+    if !fits {
+        let typed = table.quick_search_text_that(|text| line_width(text, window) <= width, cx);
+        return typed.unwrap_or((text, fits));
     }
     (text, fits)
 }
@@ -9221,9 +9249,12 @@ mod tests {
             focus_left_panel_at(&workspace, vcx, &deep);
             let table = left_active_table(&workspace, vcx);
             for (width, columns) in [(1200., 3), (640., 2), (900., 3), (700., 2)] {
+                let before = RENDERS.get();
                 vcx.simulate_resize(gpui::size(px(width), px(420.)));
-                // Read without `run_until_parked`, which would draw again
-                // for anything that waits.
+                // It ends when no frame asks for another: one to measure, and
+                // one that fits.
+                let drawn = RENDERS.get() - before;
+                assert!((2..=3).contains(&drawn), "{width}: {drawn} frames");
                 let drawn = table.read_with(vcx, |t, cx| t.drawn_columns(cx));
                 assert_eq!(drawn.len(), columns, "{width}: {drawn:?}");
                 let panel = vcx.debug_bounds("workspace-left-panel").unwrap();
@@ -9236,6 +9267,73 @@ mod tests {
                 assert!(last.right() <= pencil.left(), "{width}: {last:?}");
                 assert!(pencil.right() <= panel.right(), "{pencil:?} {panel:?}");
             }
+        });
+    }
+
+    /// A filesystem that says 0 of 0 has no figure to show.
+    #[gpui::test]
+    fn free_space_that_is_not_known_is_left_out(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            for (total_bytes, shown) in [(0, false), (4096, true)] {
+                table.update(vcx, |table, _| {
+                    table.set_volume_stats(duet_vfs::VolumeStats {
+                        total_bytes,
+                        available_bytes: 0,
+                        free_inodes: None,
+                    });
+                });
+                for form in [FooterForm::Long, FooterForm::Short, FooterForm::Shortest] {
+                    let text =
+                        table.read_with(vcx, |table, cx| panel_footer_text_as(form, table, cx));
+                    assert_eq!(text.contains("free"), shown, "{text}");
+                }
+            }
+        });
+    }
+
+    /// In every view: a window made lower keeps the footers, the command line
+    /// and the function keys in sight, and a footer is as wide as its panel.
+    #[gpui::test]
+    fn a_lower_window_keeps_its_bottom_lines_in_every_view(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            for ix in 0..60 {
+                std::fs::write(dir.path().join(format!("f{ix:02}.txt")), "x").unwrap();
+            }
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            for keys in ["ctrl-1", "ctrl-3", "ctrl-f10", "ctrl-2"] {
+                vcx.simulate_resize(gpui::size(px(1024.), px(700.)));
+                vcx.simulate_keystrokes(keys);
+                for (width, height) in [(1024., 700.), (1000., 480.), (640., 420.), (1024., 700.)] {
+                    let at = format!("{keys} {width}x{height}");
+                    vcx.simulate_resize(gpui::size(px(width), px(height)));
+                    let bounds = |vcx: &mut VisualTestContext, what: &'static str| {
+                        vcx.debug_bounds(what).expect("drawn")
+                    };
+                    let last = bounds(vcx, "function-key-F1");
+                    assert!(last.bottom() <= px(height), "{at}: {last:?}");
+                    assert!(last.bottom() > px(height - 8.), "{at}: {last:?}");
+                    let line = bounds(vcx, "cmdline-field");
+                    assert!(line.bottom() <= last.top(), "{at}: {line:?}");
+                    for (panel, footer) in [
+                        ("workspace-left-panel", "panel-footer-left"),
+                        ("workspace-right-panel", "panel-footer-right"),
+                    ] {
+                        let (panel, footer) = (bounds(vcx, panel), bounds(vcx, footer));
+                        assert!(panel.bottom() <= line.top(), "{at}: {panel:?}");
+                        assert!(footer.bottom() <= panel.bottom(), "{at}: {footer:?}");
+                        let narrower = panel.size.width - footer.size.width;
+                        assert!(narrower < px(4.), "{at}: {footer:?} {panel:?}");
+                    }
+                }
+            }
+            // The list of commands ends within the window.
+            vcx.simulate_resize(gpui::size(px(640.), px(420.)));
+            vcx.simulate_keystrokes("ctrl-shift-p");
+            let card = vcx.debug_bounds("command-palette-card").expect("drawn");
+            assert!(card.bottom() <= px(420.), "{card:?}");
         });
     }
 
@@ -10226,6 +10324,25 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_empty_hotlist_says_how_to_add_to_it(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            focus_left_panel(&workspace, vcx);
+            vcx.simulate_keystrokes("ctrl-d");
+            assert!(workspace.read_with(vcx, |ws, _| ws.hotlist.is_some()));
+            let line = vcx.debug_bounds("hotlist-empty").expect("drawn");
+            assert!(line.size.height < px(60.), "one line: {line:?}");
+            vcx.simulate_keystrokes("escape");
+            assert!(workspace.read_with(vcx, |ws, _| ws.hotlist.is_none()));
+            // The key it names.
+            vcx.simulate_keystrokes("ctrl-shift-d ctrl-d");
+            assert_eq!(
+                workspace.read_with(vcx, |ws, _| ws.hotlist_entries.len()),
+                1
+            );
+        });
+    }
+
+    #[gpui::test]
     fn close_hotlist_restores_previous_focus(cx: &mut TestAppContext) {
         with_workspace(cx, |workspace, vcx| {
             let left_handle =
@@ -11024,7 +11141,7 @@ mod tests {
 
         let mut layout = ColumnLayout::default();
         layout.toggle(ColumnKind::Extension);
-        layout.set_width(ColumnKind::Extension, 64.0);
+        layout.set_width(ColumnKind::Extension, 84.0);
         layout.set_width(ColumnKind::Size, 120.0);
         layout.set_width(ColumnKind::Modified, 180.0);
         save_now(&path, column_layout_patch(FULL_VIEW, &layout.to_config()));
@@ -21560,6 +21677,16 @@ mod tests {
                     "{text}"
                 );
             }
+            // That nothing is refreshed is said beside the name alone, too.
+            on(vcx, names[0]);
+            table.update(vcx, |table, cx| table.set_auto_refresh_for_test(false, cx));
+            let whole = "IMG_20251224_183012_holid.jpeg \u{b7} auto-refresh off";
+            let room = vcx.update(|window, _| f32::from(line_width(&whole.into(), window)));
+            assert_eq!(footer(vcx, room + 1.), whole);
+            let text = footer(vcx, room - 20.);
+            assert!(text.contains('\u{2026}'), "{text}");
+            assert!(text.ends_with(" \u{b7} auto-refresh off"), "{text}");
+            table.update(vcx, |table, cx| table.set_auto_refresh_for_test(true, cx));
             // What is typed is seen in the place of the name, where all the
             // rest has no room too.
             on(vcx, names[0]);
@@ -21569,7 +21696,8 @@ mod tests {
                 ("z", "find: 2015z (no match)"),
             ] {
                 vcx.simulate_keystrokes(keys);
-                for width in [2000., 180.] {
+                let just = vcx.update(|window, _| line_width(&typed.into(), window));
+                for width in [2000., f32::from(just) + 1.] {
                     let text = footer(vcx, width);
                     assert!(text.ends_with(typed), "{width}: {text}");
                 }
@@ -21577,6 +21705,11 @@ mod tests {
                 let drawn = DRAWN_FOOTER.with_borrow(|drawn| drawn[&table.entity_id()].clone());
                 assert!(drawn.contains(typed), "{drawn}");
             }
+            // The latest letters are the ones to see.
+            vcx.simulate_keystrokes("a b c d e f g h i j k l m n o p q r");
+            let end = "find: \u{2026}opqr (no match)";
+            let just = vcx.update(|window, _| line_width(&end.into(), window));
+            assert_eq!(footer(vcx, f32::from(just) + 1.), end);
             vcx.simulate_keystrokes("escape");
             // One that is whole in its row leaves the counts.
             on(vcx, "a.txt");

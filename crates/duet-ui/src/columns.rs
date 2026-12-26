@@ -66,10 +66,9 @@ const LEAVE_FIRST: [ColumnKind; 4] = [
 /// (a first frame before the panel has been measured).
 pub(crate) const NAME_IDEAL: f32 = 360.0;
 
-/// The narrowest Ext can be drag-resized to: the widget's own 10 px floor
-/// would let a user lose a column by accident. The others: see
-/// [`ColumnKind::min_width`].
-const EXTENSION_MIN: f32 = 40.0;
+/// The narrowest Ext can be drag-resized to: "jpeg" or "docx" whole, in a
+/// wide font too. The others: see [`ColumnKind::min_width`].
+const EXTENSION_MIN: f32 = 66.0;
 
 /// The narrowest Size: "1023.9 MB" whole, in a wide font such as DejaVu Sans
 /// too. Cut, a size loses its unit.
@@ -143,7 +142,7 @@ impl ColumnKind {
     }
 
     /// The narrowest a column can be made, by the user or by the file: its
-    /// usual values are whole. (Extensions have no usual width.)
+    /// usual values are whole.
     pub(crate) fn min_width(self) -> f32 {
         match self {
             ColumnKind::Name => NAME_MIN,
@@ -586,14 +585,14 @@ mod tests {
     fn to_config_omits_the_elastic_name_width_and_round_trips() {
         let mut layout = ColumnLayout::default();
         layout.toggle(ColumnKind::Extension);
-        layout.set_width(ColumnKind::Extension, 55.0);
+        layout.set_width(ColumnKind::Extension, 85.0);
         layout.set_width(ColumnKind::Size, 123.0);
         layout.set_width(ColumnKind::Modified, 171.0);
         let config = layout.to_config();
         assert_eq!(config.columns[0].key, "name");
         assert_eq!(config.columns[0].width, None);
         assert_eq!(config.columns[1].key, "ext");
-        assert_eq!(config.columns[1].width, Some(55.0));
+        assert_eq!(config.columns[1].width, Some(85.0));
         assert_eq!(ColumnLayout::from_config(&config), Some(layout));
     }
 

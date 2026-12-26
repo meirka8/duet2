@@ -2318,10 +2318,14 @@ A name too long for its column keeps its extension and the end of its stem.
 In the Thumbnails view it does not yet. In the search dialog's list a long
 path is cut among its folders, and only then in its name.
 For a result in an archive the archive's name stays in sight beside it.
+A search dialog too low for its whole form shows one line in its place while
+the keyboard is in the results; Tab, Shift+Tab or a switch's key brings it back.
 Two such names can still look the same ("IMG_2025…_holid.jpeg"). While
 nothing is selected, the footer therefore shows the whole name under the
 cursor, in the place of the counts, when its row had no room for it (a name
-wider than the panel is cut in the middle there too). Not in the Thumbnails
+wider than the panel is cut in the middle there too). Where the two don't fit
+together, the free space and "sorted by ..." give way to the name; "polling for
+changes" and "auto-refresh off" stay. Not in the Thumbnails
 view.
 
 At the bottom of a narrow window the last function keys are left out; the

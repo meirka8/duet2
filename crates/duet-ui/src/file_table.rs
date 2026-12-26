@@ -40,6 +40,7 @@
 //! Caching an owned `SharedString` per name once, alongside size/date,
 //! avoids both the leak and any unsafe lifetime extension.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -1637,16 +1638,27 @@ impl FileTableDelegate {
     /// visible for the entire time the filtered view sits there, not just
     /// the moment a keystroke lands.
     pub(crate) fn quick_search_indicator_text(&self) -> Option<String> {
+        self.quick_search_text(0)
+    }
+
+    /// [`Self::quick_search_indicator_text`] without the first `left_out`
+    /// characters typed; `None` if that leaves nothing of them.
+    fn quick_search_text(&self, left_out: usize) -> Option<String> {
         let session = self.quick_search.as_ref()?;
+        let mut query = Cow::Borrowed(session.query.as_str());
+        if left_out > 0 {
+            let (from, _) = query.char_indices().nth(left_out)?;
+            query = Cow::Owned(format!("\u{2026}{}", &query[from..]));
+        }
         Some(match session.mode {
             QuickSearchMode::Jump => match &session.jump_match {
-                Some(m) => format!("find: {} ({}/{})", session.query, m.ordinal, m.total),
-                None => format!("find: {} (no match)", session.query),
+                Some(m) => format!("find: {query} ({}/{})", m.ordinal, m.total),
+                None => format!("find: {query} (no match)"),
             },
             QuickSearchMode::Filter => {
                 let count = session.filter_match_count.unwrap_or(0);
                 let noun = if count == 1 { "match" } else { "matches" };
-                format!("filter: {} ({count} {noun}) (Esc to exit)", session.query)
+                format!("filter: {query} ({count} {noun}) (Esc to exit)")
             }
         })
     }
@@ -5145,7 +5157,7 @@ impl FileTable {
     /// `gpui_component`'s right-click `ContextMenu` does), anchored by
     /// [`keyboard_menu_anchor`] and kept inside the window. The anchor
     /// uses the cursor row's bounds from the last paint; when this
-    /// frame's paint finds them different, [`Self::recheck_menu_anchor`]
+    /// frame's paint finds them different, [`Self::menu_anchor_moved`]
     /// asks for one more frame.
     fn render_keyboard_menu(&mut self, window: &Window, cx: &App) -> Option<AnyElement> {
         // The focus went elsewhere (a click into another surface, a
@@ -5748,6 +5760,25 @@ impl FileTable {
         self.state.read(cx).delegate().quick_search_indicator_text()
     }
 
+    /// What is typed in the quick search as `fits` allows: its end, where
+    /// there is no room for all.
+    pub(crate) fn quick_search_text_that(
+        &self,
+        fits: impl Fn(&SharedString) -> bool,
+        cx: &App,
+    ) -> Option<(SharedString, bool)> {
+        let delegate = self.state.read(cx).delegate();
+        let mut forms = (0..).map_while(|n| delegate.quick_search_text(n).map(SharedString::from));
+        let mut last = forms.next()?;
+        while !fits(&last) {
+            let Some(next) = forms.next() else {
+                return Some((last, false));
+            };
+            last = next;
+        }
+        Some((last, true))
+    }
+
     /// The tab's current sort column + direction -- T-4.3.7's
     /// `Panel::snapshot`/`ClosedTab`/`new_tab` (inherit the active tab's
     /// sort into a freshly created sibling) all read this.
@@ -5814,12 +5845,19 @@ impl FileTable {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_volume_stats(&mut self, stats: duet_vfs::VolumeStats) {
+        self.volume_stats = Some(stats);
+    }
+
     /// The volume's free/total space as of the last successful query, or
     /// `None` before the first one completes. See the field's doc comment.
     /// `None` inside an archive, where the figure of the folder shown
-    /// before says nothing.
+    /// before says nothing, and where the filesystem has no figure (it says
+    /// 0 of 0 then).
     pub fn volume_stats(&self) -> Option<duet_vfs::VolumeStats> {
-        self.volume_stats.filter(|_| !self.location.is_virtual())
+        self.volume_stats
+            .filter(|stats| stats.total_bytes > 0 && !self.location.is_virtual())
     }
 
     /// Moves the cursor by `delta` rows and scrolls it into view if (and
@@ -6739,6 +6777,13 @@ impl FileTable {
             Some((_, Some(true))) => Some("polling for changes"),
             _ => None,
         }
+    }
+
+    /// As if the setting were `on`, for [`Self::live_refresh_marker`].
+    #[cfg(test)]
+    pub(crate) fn set_auto_refresh_for_test(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.live.enabled = on;
+        cx.notify();
     }
 
     /// Live rereads this tab has started (T-3.2.5).
@@ -8132,6 +8177,7 @@ impl Render for FileTable {
                 .size_0()
         };
         div()
+            .relative()
             .size_full()
             .key_context("FileTable")
             .track_focus(&self.focus_handle)
@@ -8440,7 +8486,10 @@ impl Render for FileTable {
             // this codebase's own tests, the exact coupling this task's
             // click-handling tests (`panel.rs`) were deliberately built
             // to avoid.
-            .child(body)
+            // Not in the flow: whatever the size of what a view draws -- the
+            // Brief view's rows are as many as last had room -- it never
+            // makes the panel larger, which that size is measured by.
+            .child(div().absolute().inset_0().overflow_hidden().child(body))
             .child(
                 // Measures the panel's real width every frame (the same
                 // canvas-based idiom `gpui-component`'s own
