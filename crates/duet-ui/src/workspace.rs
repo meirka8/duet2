@@ -948,9 +948,9 @@ struct Saved {
 #[derive(Clone)]
 enum Told {
     Settings(Saved),
-    /// `session.json` could not be written: what to say. (Once for as long as
-    /// that goes on.)
-    SessionNotSaved(String),
+    /// `session.json` could not be written: what to say, once for as long as
+    /// that goes on. `None`: it could be again.
+    SessionNotSaved(Option<String>),
 }
 
 impl Persistence {
@@ -1044,11 +1044,13 @@ impl Persistence {
         let of = duet_config::paths::session_path().ok();
         let state = duet_config::SerialWriter::spawn(
             "state",
-            move |file: &str, err: &duet_config::ConfigError| {
+            move |file: &str, how: Result<(), &duet_config::ConfigError>| {
                 // (Who changes the hotlist is told there.)
                 if file == SESSION_FILE {
                     let path = of.as_deref().unwrap_or(Path::new(file));
-                    let text = crate::settings_notice::session_not_saved_text(path, err);
+                    let text = how
+                        .err()
+                        .map(|err| crate::settings_notice::session_not_saved_text(path, err));
                     tell(&subscribers, Told::SessionNotSaved(text));
                 }
             },
@@ -1300,6 +1302,8 @@ pub struct Workspace {
     pending_settings_notice: Option<Option<String>>,
     /// The same for [`Self::set_hotlist_notice`].
     pending_hotlist_notice: Option<Option<String>>,
+    /// The same for [`Self::set_session_notice`].
+    pending_session_notice: Option<Option<String>>,
     /// The left and the right header's breadcrumb as last drawn.
     crumbs: std::cell::RefCell<[KeptCrumbs; 2]>,
     /// What the notices said, for the tests.
@@ -1838,9 +1842,7 @@ impl Workspace {
                 let Saved { path, how } = match told {
                     Told::Settings(saved) => saved,
                     Told::SessionNotSaved(message) => {
-                        let level = NoticeLevel::WarningThatStays;
-                        let alive =
-                            this.update(cx, |ws, cx| ws.push_pending_notice(level, message, cx));
+                        let alive = this.update(cx, |ws, cx| ws.set_session_notice(message, cx));
                         match alive {
                             Ok(()) => continue,
                             Err(_) => break,
@@ -2283,6 +2285,7 @@ impl Workspace {
             pending_theme_notice: None,
             pending_settings_notice: SettingsNotice::text(cx).map(Some),
             pending_hotlist_notice: hotlist_notice.map(Some),
+            pending_session_notice: None,
             hotlist_file,
             hotlist_is_newer,
             pending_focus_restore: None,
@@ -4044,21 +4047,23 @@ impl Workspace {
         writer.send("hotlist.toml", move || {
             let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
             let how = duet_config::hotlist::save(&mut file, &entries);
-            let told = how
+            use duet_config::ConfigError;
+            let saved = matches!(how, Ok(()) | Err(ConfigError::NotSynced { .. }));
+            let notice = how
                 .as_ref()
-                .map_err(|err| crate::settings_notice::hotlist_not_saved_text(file.path(), err));
-            let _ = tx.send(told.copied());
+                .err()
+                .map(|err| crate::settings_notice::hotlist_not_saved_text(file.path(), err));
+            let _ = tx.send((saved, notice));
             how
         });
         cx.spawn(async move |this, cx| {
             // (Without an answer this one went into a later change, which says
             // how that went.)
-            let Ok(how) = saved.await else {
+            let Ok((saved, notice)) = saved.await else {
                 return;
             };
             let _ = this.update(cx, |ws, cx| {
-                let saved = how.is_ok();
-                ws.set_hotlist_notice(how.err(), cx);
+                ws.set_hotlist_notice(notice, cx);
                 if let (true, Some(added)) = (saved, added) {
                     let message = format!("Bookmarked {added}");
                     ws.push_pending_notice(NoticeLevel::Success, message, cx);
@@ -4106,6 +4111,15 @@ impl Workspace {
         #[cfg(test)]
         self.told.extend(message.clone());
         self.pending_hotlist_notice = Some(message);
+        cx.notify();
+    }
+
+    /// The one notice that `session.json` can't be written, which stays until
+    /// it can be. `None` takes it away.
+    fn set_session_notice(&mut self, message: Option<String>, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        self.told.extend(message.clone());
+        self.pending_session_notice = Some(message);
         cx.notify();
     }
 
@@ -6937,6 +6951,14 @@ impl Render for Workspace {
             Some(None) => window.remove_notification::<HotlistFileNotice>(cx),
             None => {}
         }
+        match self.pending_session_notice.take() {
+            Some(Some(message)) => {
+                let note = toast::warning_that_stays(message).id::<SessionFileNotice>();
+                window.push_notification(note, cx);
+            }
+            Some(None) => window.remove_notification::<SessionFileNotice>(cx),
+            None => {}
+        }
         let manager_open = self.operation_manager.is_some();
         self.space_pause.sync_notice(manager_open, window, cx);
 
@@ -8231,6 +8253,9 @@ struct SettingsFileNotice;
 
 /// Marks the notice of [`Workspace::set_hotlist_notice`].
 struct HotlistFileNotice;
+
+/// Marks the notice of [`Workspace::set_session_notice`].
+struct SessionFileNotice;
 
 /// T-4.2.7's per-panel footer text: `FR-SEL-05`'s "n of m files selected,
 /// x of y bytes" (T-4.2.3's stats, relocated here from a one-off slot in

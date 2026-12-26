@@ -1918,15 +1918,18 @@ PR #101 (both merged 2026-12-18).
 - **A setting changed by another program at the same moment can be lost.**
   The settings writer loads `settings.toml`, sets its keys and saves it. If
   the file changes meanwhile, also while the new text is put on the disk, it
-  loads it again. A file that another program puts in its place in the last moment
-  is noticed and put back, except on filesystems that can't exchange two files:
-  there it is overwritten.
+  loads it again. A file that another program puts in its place in the last
+  moment is noticed and put back, except on filesystems that can't exchange two
+  files (exFAT, for one; FAT can): there it is overwritten. If Duet is killed
+  in that moment, or the file can't be put back, it is beside `settings.toml`
+  as `settings.toml.kept-<time>`. Duet never removes such a file later.
   **An editor that writes the file in two steps** (empties it, then writes
-  through the same handle): Duet waits 0.1 s before it saves a setting in an
-  empty file. If the editor takes longer, or Duet saves when only a part is
-  written and that part has no mistake, the edit is lost, and with an emptied file
-  the older settings too: the editor goes on writing to the old file. Reading alone never writes since 2026-12-26 (an old file was migrated as
-  soon as it was read). Of the columns only
+  through the same handle): Duet waits up to 0.3 s before it saves a setting in
+  an empty file. If the editor takes longer, or Duet saves when only a part is
+  written and that part has no mistake, the edit is lost, and with an emptied
+  file the older settings too: the editor goes on writing to the old file.
+  Reading alone never writes since 2026-12-26 (an old file was migrated as soon
+  as it was read). Of the columns only
   what was changed in Duet is written; widths, order and comments edited in
   the file stay. Apart from the three sort settings (FR-NAV-06), the running
   app does not reload `settings.toml` when it changes, so an edit made while

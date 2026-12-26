@@ -215,7 +215,9 @@ fn apply(
 }
 
 /// How long an editor may take between emptying a file and writing it.
+/// It is looked at this often: quitting does not wait for longer.
 const EDITOR_WRITES: Duration = Duration::from_millis(100);
+const READS_OF_EMPTY: usize = 3;
 
 /// [`apply`]; `None` if the file was changed meanwhile.
 fn try_apply(
@@ -223,18 +225,19 @@ fn try_apply(
     patches: &BTreeMap<Vec<String>, Value>,
     known: &mut BTreeMap<Vec<String>, Value>,
 ) -> Option<Vec<ConfigError>> {
-    let loaded = settings::load(path).and_then(|file| match file.was_empty() {
-        // Some editors empty the file and then write it: with only this change
-        // in it by then, theirs would find another file, or all they had in it
-        // be gone.
-        true => {
-            std::thread::sleep(EDITOR_WRITES);
-            #[cfg(test)]
-            crate::io::before::run(crate::io::before::Point::ReadAgain);
-            settings::load(path)
+    // Some editors empty the file and then write it: with only this change in
+    // it by then, theirs would find another file, or all they had in it be
+    // gone.
+    let mut loaded = settings::load(path);
+    for _ in 0..READS_OF_EMPTY {
+        if !loaded.as_ref().is_ok_and(SettingsFile::was_empty) {
+            break;
         }
-        false => Ok(file),
-    });
+        std::thread::sleep(EDITOR_WRITES);
+        #[cfg(test)]
+        crate::io::before::run(crate::io::before::Point::ReadAgain);
+        loaded = settings::load(path);
+    }
     let mut file = match loaded {
         Ok(file) => file,
         Err(err) if err.is_missing() => {
@@ -282,11 +285,14 @@ fn try_apply(
     }
     match file.save() {
         Err(ConfigError::Changed { .. }) => return None,
-        Ok(()) => {
+        how @ (Ok(()) | Err(ConfigError::NotSynced { .. })) => {
             for (key_path, value) in set {
                 if let Some(known) = known.get_mut(key_path) {
                     *known = value.clone();
                 }
+            }
+            if let Err(err) = how {
+                errors.insert(0, err);
             }
         }
         Err(err) => errors.insert(0, err),
@@ -305,8 +311,8 @@ enum SerialMessage {
 /// only the latest job queued per key -- for files the app rewrites
 /// whole (`hotlist.toml`, `session.json`), where the newest content is
 /// the only one worth writing and an older save must never land after a
-/// newer one. Errors are logged and passed to `on_error` once per key
-/// per failure streak.
+/// newer one. Errors are logged and passed to `on_change` once per key
+/// per failure streak, and so is the success that ends it.
 #[derive(Clone)]
 pub struct SerialWriter {
     tx: mpsc::Sender<SerialMessage>,
@@ -316,7 +322,7 @@ impl SerialWriter {
     /// Starts the worker, named `name` for diagnostics.
     pub fn spawn(
         name: &str,
-        on_error: impl Fn(&str, &ConfigError) + Send + 'static,
+        on_change: impl Fn(&str, std::result::Result<(), &ConfigError>) + Send + 'static,
     ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel::<SerialMessage>();
         std::thread::Builder::new()
@@ -340,7 +346,9 @@ impl SerialWriter {
                     for (key, job) in jobs {
                         match job() {
                             Ok(()) => {
-                                failing.remove(&key);
+                                if failing.remove(&key) {
+                                    on_change(&key, Ok(()));
+                                }
                             }
                             Err(err) => {
                                 tracing::warn!(
@@ -348,7 +356,7 @@ impl SerialWriter {
                                     "{key} not saved: {err}"
                                 );
                                 if failing.insert(key.clone()) {
-                                    on_error(&key, &err);
+                                    on_change(&key, Err(&err));
                                 }
                             }
                         }
@@ -622,9 +630,12 @@ mod tests {
             vec!["panels".to_string(), "splitter_ratio".to_string()],
             Value::from(0.3),
         )]);
-        let at = path.clone();
+        let (at, mut looks) = (path.clone(), 0);
         crate::io::before::set(crate::io::before::Point::ReadAgain, move || {
-            std::fs::write(&at, "schema_version = 1\n# mine\n").unwrap();
+            looks += 1;
+            if looks == 2 {
+                std::fs::write(&at, "schema_version = 1\n# mine\n").unwrap();
+            }
         });
         let errors = apply(&path, &patches, &mut BTreeMap::new());
         crate::io::before::clear();
@@ -729,6 +740,29 @@ mod tests {
         assert_eq!(text, mine("80").replace("200", "140.0"));
     }
 
+    /// It is in the file, if perhaps not for good: to take it back is a change.
+    #[test]
+    fn what_was_saved_without_the_folder_can_be_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "schema_version = 1\n").unwrap();
+        let key = vec!["columns".to_string()];
+        let columns = |size: u32| -> Value {
+            let text = format!("[{{ key = \"size\", width = {size}.0 }}]");
+            text.parse().unwrap()
+        };
+        let mut known = BTreeMap::from([(key.clone(), columns(90))]);
+        for (size, is_synced) in [(90, true), (100, false), (90, true)] {
+            crate::io::tests::NO_SYNC.set(!is_synced);
+            let patches = BTreeMap::from([(key.clone(), columns(size))]);
+            let errors = apply(&path, &patches, &mut known);
+            crate::io::tests::NO_SYNC.set(false);
+            assert_eq!(errors.is_empty(), is_synced, "{errors:?}");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(&format!("width = {size}.0")), "{text}");
+        }
+    }
+
     /// One key that cannot be written (its parent is not a table) is
     /// dropped and reported; the others in the batch are still saved.
     #[test]
@@ -829,7 +863,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hotlist = dir.path().join("hotlist.toml");
         let session = dir.path().join("session.json");
-        let writer = SerialWriter::spawn("test", |_: &str, _: &ConfigError| {}).unwrap();
+        let writer = SerialWriter::spawn("test", |_: &str, _| {}).unwrap();
         for round in 0..5 {
             for n in 0..10 {
                 let (h, s) = (hotlist.clone(), session.clone());
@@ -854,7 +888,7 @@ mod tests {
     fn the_serial_writer_keeps_the_latest_job_per_key() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.json");
-        let writer = SerialWriter::spawn("test", |_: &str, _: &ConfigError| {}).unwrap();
+        let writer = SerialWriter::spawn("test", |_: &str, _| {}).unwrap();
         for n in 0..50 {
             let path = path.clone();
             writer.send("session", move || {
@@ -880,5 +914,27 @@ mod tests {
         assert_eq!(errors.lock().unwrap().len(), 1);
         // The worker is still alive.
         writer.flush();
+    }
+
+    #[test]
+    fn a_failing_key_is_told_of_and_so_is_its_end() {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let sink = told.clone();
+        let writer = SerialWriter::spawn("test", move |key: &str, how| {
+            sink.lock().unwrap().push((key.to_string(), how.is_ok()));
+        })
+        .unwrap();
+        for fails in [false, true, true, false, false] {
+            writer.send("session", move || match fails {
+                true => Err(ConfigError::NoStateDir),
+                false => Ok(()),
+            });
+            assert!(writer.flush_timeout(Duration::from_secs(10)));
+        }
+        let expected = [
+            ("session".to_string(), false),
+            ("session".to_string(), true),
+        ];
+        assert_eq!(*told.lock().unwrap(), expected);
     }
 }

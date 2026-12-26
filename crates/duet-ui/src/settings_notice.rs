@@ -54,7 +54,7 @@ impl SettingsNotice {
                 folder(path)
             )),
             (Some(err), false) => Some(format!(
-                "{}. The settings stay as they were. The file is in {}.",
+                "{}. The settings stay as they were. Fix the file, then restart Duet. It is in {}.",
                 what(path, err),
                 folder(path)
             )),
@@ -87,8 +87,8 @@ impl SettingsNotice {
         let (what, folder) = (what(path, err), folder(path));
         let text = if started_without {
             format!(
-                "Change not saved: {what}. After fixing the file, make the change again. Duet is \
-                 still using its default settings. The file is in {folder}."
+                "Change not saved: {what}. Fix the file, restart Duet, then make the change \
+                 again. Duet is still using its default settings. The file is in {folder}."
             )
         } else {
             format!(
@@ -134,8 +134,22 @@ fn what(path: &Path, err: &ConfigError) -> String {
 
 /// The same for what is not a mistake in the file.
 pub(crate) fn not_saved_text(path: &Path, err: &ConfigError) -> String {
+    if let Some(text) = not_synced_text(path, err) {
+        return text;
+    }
     let (name, why) = reason(path, err);
     format!("The change couldn\u{2019}t be saved in {name}: {why}")
+}
+
+/// The word on a file that is saved, if perhaps not for good.
+fn not_synced_text(path: &Path, err: &ConfigError) -> Option<String> {
+    let ConfigError::NotSynced { .. } = err else {
+        return None;
+    };
+    let (name, why) = reason(path, err);
+    Some(format!(
+        "{name} is saved, but a crash may still undo that: {why}."
+    ))
 }
 
 /// The word on a `hotlist.toml` of a newer Duet.
@@ -171,6 +185,9 @@ pub(crate) fn hotlist_not_saved_text(path: &Path, err: &ConfigError) -> String {
             "{name} was changed outside this Duet, so your change isn\u{2019}t saved. Restart \
              Duet to load the file, then make the change again."
         ),
+        ConfigError::NotSynced { .. } => {
+            format!("{name} is saved, but a crash may still undo that: {why}.")
+        }
         _ => format!("The change to the hotlist couldn\u{2019}t be saved in {name}: {why}"),
     }
 }
@@ -204,6 +221,9 @@ pub(crate) fn session_text(path: &Path, err: &ConfigError, kept: Option<&Path>) 
 
 /// The word on a `session.json` that can't be written.
 pub(crate) fn session_not_saved_text(path: &Path, err: &ConfigError) -> String {
+    if let Some(text) = not_synced_text(path, err) {
+        return text;
+    }
     let ((name, why), folder) = (reason(path, err), folder(path));
     format!(
         "Your tabs and folders can\u{2019}t be saved for the next start: {name} in {folder} \
@@ -236,7 +256,8 @@ mod tests {
             assert_eq!(
                 SettingsNotice::text(cx).unwrap(),
                 "settings.toml, line 3, column 15: true or false is expected here, not the \
-                 number 3. The settings stay as they were. The file is in /c."
+                 number 3. The settings stay as they were. Fix the file, then restart Duet. It is \
+                 in /c."
             );
             SettingsNotice::was_read(path, false, None, cx);
             assert_eq!(SettingsNotice::text(cx), None);
@@ -288,6 +309,28 @@ mod tests {
             "Your tabs and folders can\u{2019}t be saved for the next start: session.json in /s \
              couldn\u{2019}t be written (No space left on device)."
         );
+    }
+
+    #[test]
+    fn a_file_that_is_saved_is_not_said_to_be_unsaved() {
+        for (name, text) in [
+            (
+                "settings.toml",
+                not_saved_text as fn(&Path, &ConfigError) -> String,
+            ),
+            ("hotlist.toml", hotlist_not_saved_text),
+            ("session.json", session_not_saved_text),
+        ] {
+            let path = Path::new("/c").join(name);
+            let err = ConfigError::NotSynced {
+                path: path.clone(),
+                source: std::io::Error::from_raw_os_error(5),
+            };
+            assert_eq!(
+                text(&path, &err),
+                format!("{name} is saved, but a crash may still undo that: Input/output error.")
+            );
+        }
     }
 
     #[gpui::test]

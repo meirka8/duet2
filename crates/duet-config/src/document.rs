@@ -512,7 +512,10 @@ some_new_key = 42
         io::tests::NO_SYNC.set(true);
         let saved = file.save();
         io::tests::NO_SYNC.set(false);
-        assert!(matches!(saved, Err(ConfigError::Write { .. })), "{saved:?}");
+        assert!(
+            matches!(saved, Err(ConfigError::NotSynced { .. })),
+            "{saved:?}"
+        );
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("schema_version = 1"), "{text}");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);

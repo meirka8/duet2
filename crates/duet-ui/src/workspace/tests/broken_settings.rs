@@ -342,5 +342,14 @@ fn a_session_that_cannot_be_saved_is_said_once(cx: &mut TestAppContext) {
             told[0].starts_with("Your tabs and folders can\u{2019}t be saved for the next start"),
             "{told:?}"
         );
+        workspace.update(vcx, |_, cx| cx.notify());
+        assert_eq!(notices(vcx), 1);
+        // It goes once the file can be written.
+        std::fs::remove_dir(&path).unwrap();
+        workspace.update(vcx, |ws, cx| ws.persist_session(cx));
+        wait_until(vcx, |vcx| {
+            workspace.update(vcx, |_, cx| cx.notify());
+            notices(vcx) == 0
+        });
     });
 }

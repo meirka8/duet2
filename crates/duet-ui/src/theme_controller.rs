@@ -205,7 +205,9 @@ fn is_missing(err: &ConfigError) -> bool {
 pub(crate) fn reason(path: &Path, err: &ConfigError) -> (String, String) {
     let name = path.file_name().unwrap_or(path.as_os_str());
     let why = match err {
-        ConfigError::Read { source, .. } | ConfigError::Write { source, .. } => source.to_string(),
+        ConfigError::Read { source, .. }
+        | ConfigError::Write { source, .. }
+        | ConfigError::NotSynced { source, .. } => source.to_string(),
         ConfigError::NewerSchema { .. } => "a newer Duet wrote the file".to_string(),
         ConfigError::Parse {
             line,

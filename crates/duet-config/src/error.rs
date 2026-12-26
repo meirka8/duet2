@@ -165,6 +165,17 @@ pub enum ConfigError {
         supported: u32,
     },
 
+    /// The file is written, but the folder could not be synced: a crash (of the
+    /// system) may bring the old one back.
+    #[error("{path} is written, but a crash may still undo that: {source}")]
+    NotSynced {
+        /// The file that was written.
+        path: PathBuf,
+        /// Why the folder was not synced.
+        #[source]
+        source: std::io::Error,
+    },
+
     /// The file is not the one that was read any more (or is there by now, and
     /// was not), so what was made of the older text was not written.
     #[error("{path} was changed since it was read; not written")]
