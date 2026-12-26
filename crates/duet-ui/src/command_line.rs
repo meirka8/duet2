@@ -81,7 +81,7 @@ use duet_widgets::input::{
     Redo, Undo,
 };
 use duet_widgets::layout::{h_flex, v_flex};
-use duet_widgets::theme::TokenPalette;
+use duet_widgets::theme::{ActiveTheme as _, TokenPalette};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _, FocusHandle,
@@ -616,6 +616,8 @@ pub(crate) struct RunInfo {
 pub(crate) struct CommandLineState {
     input: Entity<InputState>,
     workspace: WeakEntity<Workspace>,
+    /// See [`Self::set_covered`].
+    covered: bool,
     tokio_handle: tokio::runtime::Handle,
     shell: String,
     history_path: Option<PathBuf>,
@@ -777,6 +779,7 @@ impl CommandLineState {
         let this = Self {
             input,
             workspace,
+            covered: false,
             tokio_handle,
             shell,
             history_path: history_path.clone(),
@@ -927,6 +930,26 @@ impl CommandLineState {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
+    /// Whether something lies over the panels: the field takes no keys then,
+    /// though the focus may be in it.
+    pub(crate) fn set_covered(&mut self, covered: bool, cx: &mut Context<Self>) {
+        if self.covered != covered {
+            self.covered = covered;
+            cx.notify();
+        }
+    }
+
+    /// The same for a key that came before that was drawn.
+    fn is_covered(&self, cx: &App) -> bool {
+        self.covered
+            || (self.workspace.upgrade()).is_some_and(|workspace| workspace.read(cx).is_covered())
+    }
+
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         match self.answer.as_ref() {
             Some(answer) => answer.input.update(cx, |state, cx| state.focus(window, cx)),
@@ -1017,6 +1040,7 @@ impl CommandLineState {
             return;
         }
         match event {
+            InputEvent::PressEnter { .. } if self.is_covered(cx) => {}
             InputEvent::PressEnter { secondary: false } => self.answer_enter(window, cx),
             InputEvent::Change => {
                 if let Some(answer) = self.answer.as_mut() {
@@ -1180,6 +1204,7 @@ impl CommandLineState {
         cx: &mut Context<Self>,
     ) {
         match event {
+            InputEvent::PressEnter { .. } if self.is_covered(cx) => {}
             InputEvent::PressEnter { secondary: false } => self.execute(false, window, cx),
             // Ctrl+Enter inside the field: TC's "insert the name under the
             // cursor" works while typing, not only from the panel.
@@ -2365,6 +2390,10 @@ impl Render for CommandLineState {
             Some(a) => (SharedString::new_static("input ›"), &a.input),
             None => (SharedString::new_static("$"), &self.input),
         };
+        let field = Input::new(field)
+            .disabled(self.covered)
+            // Not greyed: what lies over it dims it.
+            .bg(cx.theme().background);
         v_flex()
             .w_full()
             .key_context(if answer.is_some() {
@@ -2379,54 +2408,56 @@ impl Render for CommandLineState {
                 this.capture_action(|_: &Copy, _, cx| cx.stop_propagation())
                     .capture_action(|_: &Cut, _, cx| cx.stop_propagation())
             })
-            // Before the widget's own handlers: see the module doc.
-            .capture_action(cx.listener(|this, _: &Paste, window, cx| {
-                cx.stop_propagation();
-                this.paste(window, cx);
-            }))
-            .capture_action(cx.listener(|this, _: &Undo, window, cx| {
-                if this.undo(true, window, cx) {
+            .when(!self.covered, |this| {
+                // Before the widget's own handlers: see the module doc.
+                this.capture_action(cx.listener(|this, _: &Paste, window, cx| {
                     cx.stop_propagation();
-                }
-            }))
-            .capture_action(cx.listener(|this, _: &Redo, window, cx| {
-                if this.undo(false, window, cx) {
-                    cx.stop_propagation();
-                }
-            }))
-            .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
-            .on_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                this.complete(false, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &OutdentInline, window, cx| {
-                this.complete(true, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &HistoryPrev, window, cx| {
-                this.history_prev(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &HistoryNext, window, cx| {
-                this.history_next(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &InterruptCommand, window, cx| {
-                // Not running: propagate to the widget's own Copy.
-                if !this.copy_selection_during_run(window, cx)
-                    && !this.interrupt(cx)
-                    && !this.interrupt_waiting(window, cx)
-                {
-                    cx.propagate();
-                }
-            }))
-            .on_action(cx.listener(|this, _: &EndInput, _, cx| {
-                if !this.end_input(cx) {
-                    cx.propagate();
-                }
-            }))
-            .on_action(cx.listener(|this, _: &RunInTerminal, window, cx| {
-                this.execute(true, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &InsertPath, window, cx| {
-                this.insert_cursor_name(true, window, cx);
-            }))
+                    this.paste(window, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &Undo, window, cx| {
+                    if this.undo(true, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(|this, _: &Redo, window, cx| {
+                    if this.undo(false, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
+                .on_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                    this.complete(false, window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &OutdentInline, window, cx| {
+                    this.complete(true, window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &HistoryPrev, window, cx| {
+                    this.history_prev(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &HistoryNext, window, cx| {
+                    this.history_next(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &InterruptCommand, window, cx| {
+                    // Not running: propagate to the widget's own Copy.
+                    if !this.copy_selection_during_run(window, cx)
+                        && !this.interrupt(cx)
+                        && !this.interrupt_waiting(window, cx)
+                    {
+                        cx.propagate();
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &EndInput, _, cx| {
+                    if !this.end_input(cx) {
+                        cx.propagate();
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &RunInTerminal, window, cx| {
+                    this.execute(true, window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &InsertPath, window, cx| {
+                    this.insert_cursor_name(true, window, cx);
+                }))
+            })
             .when_some(output, |this, output| this.child(output))
             .when_some(self.not_run_text.clone(), |this, text| {
                 this.child(told_row(
@@ -2467,7 +2498,7 @@ impl Render for CommandLineState {
                             .debug_selector(|| "cmdline-field".into())
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(field)),
+                            .child(field),
                     )
                     .children(tray)
                     .when(self.run.is_some() && !self.output_visible, |this| {

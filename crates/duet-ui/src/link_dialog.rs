@@ -75,7 +75,7 @@ use crate::dialog_job::{
 };
 use crate::file_table::local_vpath;
 use crate::flat_source::FlatSource;
-use crate::workspace::{NoticeLevel, Workspace};
+use crate::workspace::Workspace;
 
 /// Which of the two link commands opened this dialog. Fixed at open time
 /// -- there is deliberately no in-dialog toggle between the two: a symlink
@@ -227,8 +227,10 @@ impl LinkDialogState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let InputEvent::PressEnter { .. } = event {
-            self.confirm(window, cx);
+        match event {
+            InputEvent::PressEnter { .. } => self.confirm(window, cx),
+            InputEvent::Change if self.planning.forget_failure() => cx.notify(),
+            _ => {}
         }
     }
 
@@ -253,25 +255,16 @@ impl LinkDialogState {
 
         let text = self.link_path.value(cx);
         let Ok(link_path) = local_vpath(Path::new(text.as_str())) else {
-            let workspace = self.workspace.clone();
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.push_pending_notice(
-                    NoticeLevel::Error,
-                    format!("\u{201c}{text}\u{201d} isn't a valid path for the new link."),
-                    cx,
-                );
-            });
+            self.planning.refuse(
+                format!("\u{201c}{text}\u{201d} isn't a valid path for the new link."),
+                cx,
+            );
+            cx.notify();
             return;
         };
         let Some(state_dir) = self.state_dir.clone() else {
-            let workspace = self.workspace.clone();
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.push_pending_notice(
-                    NoticeLevel::Error,
-                    crate::dialog_job::NO_STATE_DIR.to_string(),
-                    cx,
-                );
-            });
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            cx.notify();
             return;
         };
 

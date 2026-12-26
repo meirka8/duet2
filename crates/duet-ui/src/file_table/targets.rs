@@ -281,6 +281,16 @@ pub(super) struct Expected {
     before: Vec<Near>,
 }
 
+/// Where the cursor was before a quick filter moved it, and what the user had
+/// not chosen about that.
+#[derive(Debug, Clone)]
+pub(super) struct Before {
+    /// `None` on `..`, or without a cursor.
+    name: Option<String>,
+    pub(super) on_parent: bool,
+    unchosen: Unchosen,
+}
+
 impl Unchosen {
     /// For a listing that is left with marks in it.
     pub(super) fn without_the_marks(self) -> Self {
@@ -477,6 +487,60 @@ impl FileTableDelegate {
         self.user_moved_cursor = true;
         self.expected = None;
         self.accept_cursor();
+        if let Some(session) = &mut self.quick_search {
+            session.before = None;
+        }
+    }
+
+    /// The cursor, for [`Self::go_back_to`].
+    pub(super) fn where_it_is(&self) -> Before {
+        Before {
+            name: self.cursor_key(),
+            on_parent: self.cursor_on_parent,
+            unchosen: self.unchosen(),
+        }
+    }
+
+    /// Whether a filter for `query` shows what the cursor was on.
+    pub(super) fn can_go_back_to(&self, before: &Before, query: &str) -> bool {
+        match &before.name {
+            Some(name) => self.model_row_of(name).is_some(),
+            None => before.on_parent && query.is_empty(),
+        }
+    }
+
+    /// The filter that had moved the cursor is gone, or shows that entry
+    /// again. If it is not there any more, the cursor stays on what the user
+    /// typed for, or goes to the top without that being their choice.
+    pub(super) fn go_back_to(&mut self, before: Before) {
+        let Before {
+            name,
+            on_parent,
+            unchosen,
+        } = before;
+        let id = unchosen.at;
+        let back = match &name {
+            Some(name) => self.put_cursor_on(name),
+            None => {
+                if on_parent {
+                    self.put_cursor_at(0);
+                }
+                on_parent
+            }
+        };
+        if back {
+            self.unchosen.moved = unchosen.moved;
+            self.unchosen.lost = unchosen.lost;
+            self.check_cursor(id);
+        } else if self.display_row().is_none() {
+            self.put_cursor_at(0);
+            self.unchosen.lost = unchosen.lost;
+            self.unchosen.moved = unchosen.moved.or(name.map(|from| Moved {
+                from,
+                how: How::Gone,
+                id,
+            }));
+        }
     }
 
     /// The user marked or unmarked something: the cursor stays where it is
@@ -1002,6 +1066,7 @@ mod tests {
             generation: 0,
             jump_match: None,
             filter_match_count: None,
+            before: None,
         });
         delegate.apply_quick_search_filter(query);
     }
