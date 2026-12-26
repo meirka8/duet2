@@ -3258,7 +3258,7 @@ async fn run_step_with_retry(
 
         let blocked = dependency_block_reason(ctx, step);
         let follows_skip = blocked.as_ref().is_some_and(|blocked| blocked.follows_skip);
-        let mut outcome = if let Some(blocked) = blocked {
+        let outcome = if let Some(blocked) = blocked {
             // Short-circuit before ever calling `dispatch` -- a
             // dependency-blocked step performs no side effect at all, so
             // there's nothing to attempt.
@@ -3380,7 +3380,7 @@ async fn run_step_with_retry(
                 }
             }
         };
-        let outcome = match outcome {
+        let mut outcome = match outcome {
             StepOutcome::Failed(mut failure) if ctx.plan.makes_destination(step) => {
                 failure.message = format!(
                     "the destination folder could not be made, so nothing was done: {}",
