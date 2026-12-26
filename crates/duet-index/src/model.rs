@@ -1,5 +1,6 @@
 //! [`DirectoryModel`]: the per-tab panel model (design.md §9.2).
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use duet_types::{EntryId, EntryKind, Metadata};
@@ -130,6 +131,8 @@ pub struct DirectoryModel {
     /// virtualized table renders through; row `r` on screen is
     /// `entries.name(EntryId::new(order[r]))`.
     order: Vec<u32>,
+    /// How many of `order` the filter is about ([`FilterSpec::is_about`]).
+    found: usize,
     /// Selected entries, keyed by stable `EntryId` rather than display
     /// position, so a re-sort or a filter change doesn't perturb the
     /// selected set (T-3.2.4's AC). `RoaringBitmap` over `EntryId::index()`
@@ -159,6 +162,9 @@ pub struct DirectoryModel {
     /// Bumped whenever the selection changes -- what lets a caller tell
     /// that someone else (the user) changed it since it last looked.
     selection_revision: u64,
+    /// [`Self::selected_out_of_view`]'s last answer, with the `generation`
+    /// and `selection_revision` it was for.
+    out_of_view: Cell<Option<(u64, u64, u64)>>,
     /// Bumped on every mutation (population, sort, filter, watch-driven
     /// update). Cheap diffing and stale-batch detection (see
     /// `DirDiffBatch`) both hinge on this monotonically increasing.
@@ -177,12 +183,14 @@ impl DirectoryModel {
             full_order: Vec::new(),
             filter: None,
             order: Vec::new(),
+            found: 0,
             selection: RoaringBitmap::new(),
             selected_bytes: 0,
             selected_dirs: 0,
             dir_sizes: HashMap::new(),
             cursor: None,
             selection_revision: 0,
+            out_of_view: Cell::new(None),
             generation: 0,
         }
     }
@@ -232,6 +240,24 @@ impl DirectoryModel {
             dirs: self.selected_dirs,
             total_bytes: self.selected_bytes,
         }
+    }
+
+    /// How many selected entries the filter hides. `O(1)` without a filter
+    /// and as long as nothing changes, so that every frame may ask.
+    pub fn selected_out_of_view(&self) -> u64 {
+        if self.selection.is_empty() || self.order.len() == self.full_order.len() {
+            return 0;
+        }
+        let now = (self.generation, self.selection_revision);
+        if let Some((generation, revision, hidden)) = self.out_of_view.get()
+            && (generation, revision) == now
+        {
+            return hidden;
+        }
+        let shown = self.order.iter().filter(|&&ix| self.selection.contains(ix));
+        let hidden = self.selection.len() - shown.count() as u64;
+        self.out_of_view.set(Some((now.0, now.1, hidden)));
+        hidden
     }
 
     /// Changes whenever the selection does (any select, deselect or
@@ -498,7 +524,7 @@ impl DirectoryModel {
     /// current `sort_options`. `O(n)` key generation (parallelized across
     /// the name column, see `Sorter::build_keys`) plus an `O(n log n)`
     /// stable sort over the precomputed keys, then one `O(n)` filter scan
-    /// (`filtered_order`) to derive `order` -- the expensive parts (key
+    /// (`apply_filter`) to derive `order` -- the expensive parts (key
     /// generation, sorting) never re-run just because the filter changes;
     /// see [`Self::set_filter`].
     fn resort(&mut self) {
@@ -525,7 +551,7 @@ impl DirectoryModel {
 
         self.full_order = full_order;
         self.sort_keys = Some(keys);
-        self.order = self.filtered_order();
+        self.apply_filter();
         self.prune_selection_to_live();
         self.generation += 1;
     }
@@ -562,24 +588,17 @@ impl DirectoryModel {
         sort::sort_order(&mut fresh, &keys, &self.entries, options);
         let cmp = |a: u32, b: u32| sort::compare(a, b, &keys, &self.entries, options);
         self.full_order = merge_sorted(&self.full_order, &fresh, cmp);
-        self.order = match &self.filter {
-            None => self.full_order.clone(),
-            Some(spec) => {
-                let visible: Vec<u32> = fresh
-                    .iter()
-                    .copied()
-                    .filter(|&ix| {
-                        let id = EntryId::new(ix);
-                        spec.matches(
-                            self.entries.name(id),
-                            self.entries.flags(id).hidden(),
-                            self.entries.kind(id),
-                        )
-                    })
-                    .collect();
-                merge_sorted(&self.order, &visible, cmp)
+        match &self.filter {
+            None => {
+                self.order = self.full_order.clone();
+                self.found = self.order.len();
             }
-        };
+            Some(spec) => {
+                let (visible, found) = shown_by(spec, &self.entries, &fresh);
+                self.order = merge_sorted(&self.order, &visible, cmp);
+                self.found += found;
+            }
+        }
         self.sort_keys = Some(keys);
         self.generation += 1;
         start
@@ -610,7 +629,7 @@ impl DirectoryModel {
     /// changing the filter must not force a re-sort.
     pub fn set_filter(&mut self, filter: Option<FilterSpec>) {
         self.filter = filter;
-        self.order = self.filtered_order();
+        self.apply_filter();
         self.generation += 1;
     }
 
@@ -619,23 +638,18 @@ impl DirectoryModel {
     /// so both `resort` (sort changed, filter reapplied) and `set_filter`
     /// (filter changed, sort reused) share one implementation of "what does
     /// visible mean right now" rather than two copies that could drift.
-    fn filtered_order(&self) -> Vec<u32> {
-        match &self.filter {
-            None => self.full_order.clone(),
-            Some(spec) => self
-                .full_order
-                .iter()
-                .copied()
-                .filter(|&ix| {
-                    let id = EntryId::new(ix);
-                    spec.matches(
-                        self.entries.name(id),
-                        self.entries.flags(id).hidden(),
-                        self.entries.kind(id),
-                    )
-                })
-                .collect(),
-        }
+    fn apply_filter(&mut self) {
+        (self.order, self.found) = match &self.filter {
+            None => (self.full_order.clone(), self.full_order.len()),
+            Some(spec) => shown_by(spec, &self.entries, &self.full_order),
+        };
+    }
+
+    /// How many of the entries shown the filter found: a folder is shown
+    /// whatever its name, and counts only if that matches. Counted in the
+    /// pass that filters.
+    pub fn found_by_filter(&self) -> usize {
+        self.found
     }
 
     /// Applies a diff batch produced elsewhere (e.g. by the T-3.2.7
@@ -669,6 +683,24 @@ impl Default for DirectoryModel {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Those of `entries`' `order` that `spec` shows, and how many of them it is
+/// about.
+fn shown_by(spec: &FilterSpec, entries: &EntryStore, order: &[u32]) -> (Vec<u32>, usize) {
+    let mut found = 0;
+    let shows = |ix: &u32| {
+        let id = EntryId::new(*ix);
+        let name = entries.name(id);
+        let (hidden, kind) = (entries.flags(id).hidden(), entries.kind(id));
+        let shown = spec.matches(name, hidden, kind);
+        if shown && (!kind.is_dir() || spec.is_about(name)) {
+            found += 1;
+        }
+        shown
+    };
+    let shown = order.iter().copied().filter(shows).collect();
+    (shown, found)
 }
 
 /// Merges two runs sorted by `cmp` into one; on ties `old`'s entries come
@@ -1093,6 +1125,39 @@ mod tests {
     }
 
     #[test]
+    fn selected_out_of_view_follows_the_filter_and_the_selection() {
+        let mut model = DirectoryModel::new();
+        let meta = Metadata::minimal(EntryKind::File);
+        let ids: Vec<EntryId> = ["a.txt", "b.txt", "c.log"]
+            .iter()
+            .map(|name| model.entries_mut().push(name, &meta))
+            .collect();
+        model.sort_by(SortColumn::Name, true);
+        let only = |text: &str| {
+            Some(FilterSpec {
+                show_hidden: true,
+                quick_filter: Some(text.into()),
+                mask: None,
+            })
+        };
+        model.set_filter(only("log"));
+        assert_eq!(model.selected_out_of_view(), 0);
+        model.select(ids[0]);
+        assert_eq!(model.selected_out_of_view(), 1);
+        model.select_many([ids[1], ids[2]]);
+        assert_eq!(model.selected_out_of_view(), 2);
+        model.set_filter(only("a"));
+        assert_eq!(model.selected_out_of_view(), 2);
+        model.deselect(ids[1]);
+        assert_eq!(model.selected_out_of_view(), 1);
+        model.set_filter(None);
+        assert_eq!(model.selected_out_of_view(), 0);
+        model.set_filter(only("a"));
+        model.clear_selection();
+        assert_eq!(model.selected_out_of_view(), 0);
+    }
+
+    #[test]
     fn selection_stats_track_count_and_bytes_incrementally() {
         let mut model = DirectoryModel::new();
         let mut meta = Metadata::minimal(EntryKind::File);
@@ -1417,5 +1482,40 @@ mod tests {
         model.sort_by(SortColumn::Name, false);
         assert!(!model.sort_options().natural);
         assert_eq!(names(&model), ["file2", "file10"]);
+    }
+
+    /// A folder is shown whatever its name, and found only by it.
+    #[test]
+    fn the_filter_counts_what_it_found() {
+        let push = |model: &mut DirectoryModel, name: &str, kind| {
+            model.entries_mut().push(name, &Metadata::minimal(kind));
+        };
+        let quick = |text: &str| FilterSpec {
+            show_hidden: true,
+            quick_filter: Some(text.into()),
+            mask: None,
+        };
+        let mut model = DirectoryModel::new();
+        push(&mut model, "logs", EntryKind::Directory);
+        push(&mut model, "photos", EntryKind::Directory);
+        push(&mut model, "a.LOG", EntryKind::File);
+        push(&mut model, "b.txt", EntryKind::File);
+        model.sort_by(SortColumn::Name, true);
+        assert_eq!(model.found_by_filter(), 4);
+        model.set_filter(Some(quick("log")));
+        assert_eq!((model.order().len(), model.found_by_filter()), (3, 2));
+        let more = [
+            ("music", Metadata::minimal(EntryKind::Directory)),
+            ("c.log", Metadata::minimal(EntryKind::File)),
+            ("d.txt", Metadata::minimal(EntryKind::File)),
+        ];
+        model.extend_sorted(more.iter().map(|(name, meta)| (*name, meta)));
+        assert_eq!((model.order().len(), model.found_by_filter()), (5, 3));
+        model.sort_by(SortColumn::Size, false);
+        assert_eq!(model.found_by_filter(), 3);
+        model.set_filter(Some(quick("")));
+        assert_eq!(model.found_by_filter(), 7);
+        model.set_filter(None);
+        assert_eq!(model.found_by_filter(), 7);
     }
 }

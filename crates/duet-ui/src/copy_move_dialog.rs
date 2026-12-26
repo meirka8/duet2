@@ -857,7 +857,7 @@ pub(crate) fn complete_against_model(
 pub(crate) fn describe_planner_error(err: &PlannerError) -> String {
     match err {
         PlannerError::Cancelled => "cancelled".to_string(),
-        PlannerError::Vfs(e) => e.to_string(),
+        PlannerError::Vfs(e) => crate::plain_errors::in_plain_words(&e.to_string(), None),
         PlannerError::NoFileName(path) => format!("{path} has no file name"),
         PlannerError::Trash { target, message } => format!("{target}: {message}"),
         PlannerError::SameFile { source, dest } => format!(

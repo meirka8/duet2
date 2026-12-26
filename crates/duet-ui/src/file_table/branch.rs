@@ -322,7 +322,7 @@ impl FileTable {
             HashSet::new()
         };
         // What the jobs removed is looked up when the walk is over.
-        let renames = jobs.map(|jobs| jobs.renames()).unwrap_or_default();
+        let renames = jobs.as_ref().map(OwnJobs::renames).unwrap_or_default();
         let mut place = delegate.keep_place(&renames);
         let mut shown_since = Some(since);
         if let Some((pending_selected, pending_place, pending_since)) = pending {
@@ -339,6 +339,35 @@ impl FileTable {
             shown_since,
         };
         self.start_branch_view(restore, cx);
+        self.do_not_wait_for_own_removals(jobs, cx);
+    }
+
+    /// Marked files that the user's jobs took away do not come back in the
+    /// view being read: no command waits for them.
+    fn do_not_wait_for_own_removals(&mut self, jobs: Option<OwnJobs>, cx: &mut Context<Self>) {
+        let waits = self.marks_to_come() > 0;
+        let Some(jobs) = jobs.filter(|_| waits) else {
+            return;
+        };
+        let generation = self.state.read(cx).delegate().nav_generation();
+        let tokio = self.tokio_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let own = jobs.removals(&tokio).await;
+            let _ = this.update(cx, |this, cx| {
+                let same = this.state.read(cx).delegate().nav_generation() == generation;
+                if same && let Some(branch) = this.branch.as_mut() {
+                    branch.restore_selected.retain(|name| !own.has(name));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// How many marked files a branch view that is being read again has not
+    /// come to yet.
+    pub(super) fn marks_to_come(&self) -> usize {
+        let reading = self.branch.as_ref().filter(|b| b.end.is_none());
+        reading.map_or(0, |b| b.restore_selected.len())
     }
 
     pub(super) fn start_branch_view(&mut self, restore: Restore, cx: &mut Context<Self>) {

@@ -302,11 +302,15 @@ impl AsyncWriteCommit for LocalWriteHandle {
         guard::assert_not_ui_thread();
         let this = *self;
         let flushed = this.file.sync_all();
-        drop(this.file);
-        if let Err(e) = flushed {
+        let closed = super::close::close_staged(this.file, &this.dest_vpath);
+        // (A flush can say that all is well, and the close that it is not.)
+        let kept = flushed
+            .map_err(|e| io_err("fsync(temp)", &this.dest_vpath, e))
+            .and(closed);
+        if let Err(e) = kept {
             // As below: nothing names it.
             let _ = fs::unlinkat(&*this.dir, &this.temp_name, AtFlags::empty());
-            return Err(io_err("fsync(temp)", &this.dest_vpath, e));
+            return Err(e);
         }
         // T-10.2.1 crash point: the staged sibling is complete and durable
         // but not yet published under the destination name.
