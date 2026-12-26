@@ -218,10 +218,115 @@ fn a_destination_in_an_archive_is_said_to_be_one(cx: &mut TestAppContext) {
     });
 }
 
-/// All files have the same password: wrong first, given up, and then right,
+/// An archive itself is a file like others: that is the reason then, and not that
+/// the folder is in it.
+#[gpui::test]
+fn the_path_of_an_archive_is_not_a_place_in_it(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let bytes = zip(&[("a.txt", b"a")]);
+        let (_dir, dir) = folder(&[("a.zip", bytes.clone()), ("gone.txt", b"g".to_vec())]);
+        let (_into, into) = folder(&[]);
+        let archive = dir.join("a.zip");
+        let table = in_archive(&workspace, vcx, &archive, &into);
+        for (name, why) in [
+            ("a.txt", "is the archive that is copied from"),
+            ("gone.txt", "is a file, not a folder"),
+        ] {
+            if name == "gone.txt" {
+                navigate_panel_to(vcx, &table, dir.clone());
+            }
+            questions_take_keys(vcx);
+            press_on(vcx, &table, name, "f5");
+            if name == "gone.txt" {
+                std::fs::remove_file(dir.join(name)).unwrap();
+            }
+            workspace.update_in(vcx, |ws, window, cx| {
+                let dialog = ws.copy_move_dialog.as_ref().unwrap();
+                dialog.update(cx, |dialog, cx| {
+                    dialog.set_destination(archive.to_str().unwrap(), window, cx);
+                });
+            });
+            press_enter(vcx);
+            let said = wait_said(&workspace, vcx);
+            assert!(!said.contains("in an archive"), "{said}");
+            assert!(said.contains(why), "{said}");
+            press_escape(vcx);
+        }
+        assert_eq!(std::fs::read(&archive).unwrap(), bytes);
+        assert_eq!(jobs(&workspace, vcx), 0);
+    });
+}
+
+/// The archive that took the place of the shown one is opened: that takes a while,
+/// and Esc ends it.
+#[gpui::test]
+fn esc_while_the_archive_is_read_again(cx: &mut TestAppContext) {
+    let settings = "schema_version = 1\n\n[panels]\nauto_refresh = false\n";
+    with_configured_workspace(cx, Some(settings), |workspace, vcx, _| {
+        let (_dir, dir) = folder(&[("a.zip", zip(&[("a.txt", b"old")]))]);
+        let (_into, into) = folder(&[]);
+        let archive = dir.join("a.zip");
+        let table = in_archive(&workspace, vcx, &archive, &into);
+        press_on(vcx, &table, "a.txt", "f5");
+        std::fs::write(dir.join("new"), zip(&[("a.txt", b"newer")])).unwrap();
+        std::fs::rename(dir.join("new"), &archive).unwrap();
+        press_enter(vcx);
+        assert_eq!(wait_said(&workspace, vcx), ARCHIVE_CHANGED);
+        questions_take_keys(vcx);
+        let held = hold_file(&crate::archives::job_gate(&archive));
+        press_enter(vcx);
+        vcx.executor().advance_clock(crate::dialog_job::SAID_AFTER);
+        draw(vcx);
+        let says = "Reading the archive\u{2026} (Esc cancels)";
+        assert!(vcx.debug_bounds(says).is_some());
+        press_escape(vcx);
+        drop(held);
+        assert!(!is_open(&workspace, vcx));
+        navigate_panel_to(vcx, &table, dir.clone());
+        wait_all_closed(&workspace, vcx);
+        assert_eq!(jobs(&workspace, vcx), 0);
+        assert!(is_empty(&into));
+    });
+}
+
+/// An encrypted archive in an encrypted one: the panel asked for the password of the
+/// outer one, and the dialog asks for that of the files in the inner one.
+#[gpui::test]
+fn alt_p_in_an_archive_within_an_encrypted_one(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let _cache = use_cache(&workspace, vcx);
+        let inner = weak_zip(&[
+            ("a.txt", b"one", "inner", None),
+            ("b.txt", b"two", "", None),
+        ]);
+        let (_dir, dir) = folder(&[("a.zip", weak_zip(&[("in.zip", &inner, "outer", None)]))]);
+        let (_into, into) = folder(&[]);
+        let table = in_archive(&workspace, vcx, &dir.join("a.zip"), &into);
+        press_on(vcx, &table, "in.zip", "enter");
+        wait_asked(&workspace, vcx);
+        give(vcx, "outer");
+        wait_at(vcx, &table, &dir.join("a.zip/in.zip"));
+        questions_take_keys(vcx);
+        choose_all(vcx, &table);
+        vcx.simulate_keystrokes("f5");
+        press_enter(vcx);
+        assert!(wait_said(&workspace, vcx).starts_with("1 file is"));
+        vcx.simulate_keystrokes("alt-p");
+        assert!(wait_asked(&workspace, vcx).ends_with("a.zip/in.zip/a.txt"));
+        // That of the other archive is no help.
+        assert_eq!(refused(&workspace, vcx, "outer"), "Wrong password.");
+        give(vcx, "inner");
+        wait_until(vcx, |vcx| !is_open(&workspace, vcx));
+        jobs_end(&workspace, vcx);
+        assert_eq!(read(into.join("a.txt")), "one");
+        assert_eq!(read(into.join("b.txt")), "two");
+    });
+}
+
+/// All files have the same password, which Enter asks for too: wrong first, given up, and then right,
 /// after which the copy goes on by itself. It is in no file Duet keeps.
 #[gpui::test]
-fn alt_p_gives_the_password(cx: &mut TestAppContext) {
+fn enter_or_alt_p_gives_the_password(cx: &mut TestAppContext) {
     with_workspace(cx, |workspace, vcx| {
         let locked: &[(&str, &[u8], &str, Option<&str>)] = &[
             ("a.txt", b"one", "Quokka-5519", None),
@@ -235,14 +340,15 @@ fn alt_p_gives_the_password(cx: &mut TestAppContext) {
         press_enter(vcx);
         let said = wait_said(&workspace, vcx);
         assert!(said.starts_with("All 2 files are"), "{said}");
-        // There is nothing it could go on with.
-        questions_take_keys(vcx);
         press_enter(vcx);
         run_until_idle(vcx);
-        assert_eq!(wait_said(&workspace, vcx), said);
-        assert_eq!(jobs(&workspace, vcx), 0);
-
-        vcx.simulate_keystrokes("alt-p");
+        assert!(
+            !is_asked(&workspace, vcx),
+            "the other half of a double Enter"
+        );
+        // There is nothing it could go on with but the password.
+        questions_take_keys(vcx);
+        press_enter(vcx);
         assert!(wait_asked(&workspace, vcx).ends_with("a.zip/a.txt"));
         vcx.simulate_keystrokes("escape");
         wait_until(vcx, |vcx| !is_asked(&workspace, vcx));
@@ -323,7 +429,7 @@ fn too_little_room_is_a_warning(cx: &mut TestAppContext) {
         press_enter(vcx);
         assert_eq!(
             wait_said(&workspace, vcx),
-            "This needs 4 B, and 3 B is free there.\nPress Enter to copy anyway, Esc to cancel."
+            "This needs 4 B, but only 3 B is free there.\nPress Enter to copy anyway, Esc to cancel."
         );
         assert!(is_empty(&into));
         questions_take_keys(vcx);
@@ -539,6 +645,56 @@ fn a_re_run_reads_the_same_archive(cx: &mut TestAppContext) {
         wait_until(vcx, |_| queue.snapshot().len() == 2);
         wait_until(vcx, |_| queue.snapshot().iter().all(ended));
         assert_eq!(read(into.join("a.txt")), "one");
+    });
+}
+
+/// "Re-run" for a copy that a mistake in Duet stopped: the first job is gone on
+/// with, out of its archive, and closed.
+#[gpui::test]
+fn a_re_run_goes_on_with_a_copy_that_was_left_open(cx: &mut TestAppContext) {
+    use duet_ops::{Interrupted, Journal, JournalRecord, NotTaken};
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = folder(&[("a.zip", zip(&[("a.txt", b"one")]))]);
+        let (_into, into) = folder(&[]);
+        let table = in_archive(&workspace, vcx, &dir.join("a.zip"), &into);
+        press_on(vcx, &table, "a.txt", "f5");
+        enter_copies(&workspace, vcx);
+        std::fs::remove_file(into.join("a.txt")).unwrap();
+        // As if it had stopped before its first step.
+        let (queue, state_dir, _) = queue_state_dir_and_handle(&workspace, vcx);
+        let mut job = queue.snapshot().pop().unwrap();
+        let first = duet_ops::JobId(job.id.0 + 1_000);
+        let mut journal = Journal::create(first, &state_dir).unwrap();
+        let started = JournalRecord::JobStarted {
+            job_id: first,
+            started_at: duet_types::Timestamp::new(1, 0),
+            plan: (*job.plan).clone(),
+            kind: job.kind,
+        };
+        journal.append(&started).unwrap();
+        drop(journal);
+        let JobState::Terminal { report, .. } = &mut job.state else {
+            unreachable!();
+        };
+        report.left_open = Some(first);
+        report.errors.push(duet_ops::StepFailure {
+            step_index: u32::MAX,
+            path: None,
+            kind: duet_types::ErrorKind::Fatal,
+            message: "a mistake".into(),
+        });
+        questions_take_keys(vcx);
+        workspace.update_in(vcx, |ws, window, cx| {
+            ws.open_job_report_dialog(job, window, cx)
+        });
+        questions_take_keys(vcx);
+        vcx.simulate_keystrokes("r");
+        wait_until(vcx, |_| queue.snapshot().len() == 2);
+        jobs_end(&workspace, vcx);
+        assert_eq!(read(into.join("a.txt")), "one");
+        wait_until_no_draw(vcx, |_| {
+            matches!(Interrupted::take(first, &state_dir), Err(NotTaken::Closed))
+        });
     });
 }
 

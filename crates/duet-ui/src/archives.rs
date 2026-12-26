@@ -775,6 +775,10 @@ impl Archives {
     /// The archive `id` as it is now, held open for a job.
     pub(crate) async fn pin(&self, id: &MountId, ticket: &OpenTicket) -> Result<Vfs, OpenError> {
         let options = ticket.for_a_job()?;
+        #[cfg(test)]
+        if let Some(file) = crate::location::container_on_disk(&root_of(id.clone())) {
+            crate::file_table::listing_gate::pass(&job_gate(&file)).await;
+        }
         let pinned = self.vfs.pin([id], "job", options).await;
         match ticket.end() {
             true => Ok(pinned?),
@@ -1034,6 +1038,12 @@ pub(crate) async fn list_nearest(
 #[cfg(test)]
 pub(crate) fn trying_gate(file: &Path) -> PathBuf {
     file.join("\0password")
+}
+
+/// The same for opening it as it is now for a job.
+#[cfg(test)]
+pub(crate) fn job_gate(file: &Path) -> PathBuf {
+    file.join("\0job")
 }
 
 /// Has a search hang at a file, as on a drive that does not answer: its

@@ -243,7 +243,7 @@ fn byte_count(bytes: u64) -> String {
     text
 }
 
-fn makes_a_file(step: &Step) -> bool {
+pub(crate) fn makes_a_file(step: &Step) -> bool {
     matches!(
         step,
         Step::CopyFile { .. } | Step::Reflink { .. } | Step::Link { .. } | Step::Symlink { .. }
@@ -268,13 +268,13 @@ async fn free_at(fs: &dyn FileSystem, folder: &VPath) -> Option<u64> {
 }
 
 /// Whether `folder`, a path on disk where no folder can be, goes on inside an
-/// archive.
+/// archive. (The path of an archive itself does not: that is a file to replace.)
 pub(crate) async fn is_in_an_archive(archives: &Archives, folder: &VPath) -> bool {
     let mut at = Some(folder.clone());
     while let Some(place) = at {
         match archives.vfs().stat(&place, true).await {
             Ok(meta) if meta.is_dir() => return false,
-            Ok(_) => return archives.is_archive(&place).await,
+            Ok(_) => return place != *folder && archives.is_archive(&place).await,
             Err(_) => at = place.parent(),
         }
     }
@@ -302,12 +302,12 @@ impl Findings {
     fn message(self) -> Option<String> {
         if self.nothing_else() {
             return Some(match self.locked {
-                1 => "The file is password-protected. Nothing was copied.\nPress Alt+P to give \
+                1 => "The file is password-protected. Nothing was copied.\nPress Enter to enter \
                       the password, Esc to cancel."
                     .to_string(),
                 n => format!(
-                    "All {n} files are password-protected. Nothing was copied.\nPress Alt+P to \
-                     give the password, Esc to cancel."
+                    "All {n} files are password-protected. Nothing was copied.\nPress Enter to \
+                     enter the password, Esc to cancel."
                 ),
             });
         }
@@ -320,7 +320,7 @@ impl Findings {
         };
         let room = self.free.filter(|free| *free < self.needed).map(|free| {
             format!(
-                "This needs {}, and {} is free there.",
+                "This needs {}, but only {} is free there.",
                 byte_count(self.needed),
                 byte_count(free)
             )
@@ -328,11 +328,11 @@ impl Findings {
         let keys = match (&locked, &room) {
             (None, None) => return None,
             (Some(_), None) => {
-                "Press Enter to copy the others, Alt+P to give the password, Esc to cancel."
+                "Press Enter to copy the others, Alt+P to enter the password, Esc to cancel."
             }
             (None, Some(_)) => "Press Enter to copy anyway, Esc to cancel.",
             (Some(_), Some(_)) => {
-                "Press Enter to copy the others anyway, Alt+P to give the password, Esc to cancel."
+                "Press Enter to copy the others anyway, Alt+P to enter the password, Esc to cancel."
             }
         };
         let lines = locked.into_iter().chain(room).chain([keys.to_string()]);
@@ -377,13 +377,13 @@ mod tests {
         assert_eq!(said(0, 0, 0, Some(0)), None);
         assert_eq!(
             said(0, 3, 4_509_715_661, Some(1_181_116_007)).unwrap(),
-            "This needs 4.2 GB, and 1.1 GB is free there.\nPress Enter to copy anyway, Esc to \
+            "This needs 4.2 GB, but only 1.1 GB is free there.\nPress Enter to copy anyway, Esc to \
              cancel."
         );
         assert_eq!(
             said(3, 1, 0, None).unwrap(),
             "3 files are password-protected and won\u{2019}t be copied.\nPress Enter to copy the \
-             others, Alt+P to give the password, Esc to cancel."
+             others, Alt+P to enter the password, Esc to cancel."
         );
         let both = said(1, 1, 2, Some(1)).unwrap();
         assert_eq!(both.lines().count(), 3, "{both}");
@@ -391,13 +391,13 @@ mod tests {
         assert!(both.contains("copy the others anyway"), "{both}");
     }
 
-    /// There is nothing Enter could go on with.
+    /// There is nothing Enter could go on with: it asks for the password.
     #[test]
     fn nothing_but_locked_files_wants_the_password() {
         for (locked, begins) in [(1, "The file is"), (3, "All 3 files are")] {
             let said = said(locked, 0, 5, Some(1)).unwrap();
             assert!(said.starts_with(begins), "{said}");
-            assert!(!said.contains("Enter"), "{said}");
+            assert!(said.contains("Press Enter to enter the password"), "{said}");
         }
     }
 }

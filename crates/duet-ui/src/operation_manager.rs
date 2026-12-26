@@ -938,7 +938,8 @@ impl LineTotals {
         LineTotals {
             files: job.plan.totals.files,
             bytes: job.plan.totals.bytes,
-            unpacks: !job.plan.containers.is_empty(),
+            unpacks: matches!(job.state, JobState::Running { .. })
+                && !job.plan.containers.is_empty(),
         }
     }
 }
@@ -1036,7 +1037,11 @@ fn live_progress_parts(totals: LineTotals, sample: &ProgressSnapshot) -> (String
     let nothing_reported = sample.bytes_done == 0 && copied == 0;
     let nothing_yet = nothing_reported && sample.throughput_bytes_per_sec == 0;
     let tail = match (sample.stalled_ms, sample.eta_secs) {
-        _ if nothing_yet && totals.unpacks => "unpacking the archive\u{2026}".to_string(),
+        (Some(ms), _) if nothing_yet && totals.unpacks => format!(
+            "unpacking the archive\u{2026} \u{2022} {}",
+            format_quiet_secs(ms / 1000)
+        ),
+        (None, _) if nothing_yet && totals.unpacks => "unpacking the archive\u{2026}".to_string(),
         (Some(ms), _) => format!(
             "\u{2014} \u{2022} no progress for {}",
             format_quiet_secs(ms / 1000)
@@ -1944,11 +1949,13 @@ mod tests {
             ..totals
         };
         let mut quiet = snapshot(0, 0, 0, None);
-        for stalled_ms in [None, Some(40_000)] {
+        for (stalled_ms, since) in [(None, ""), (Some(40_000), " \u{2022} 40 s")] {
             quiet.stalled_ms = stalled_ms;
             assert_eq!(
                 live_progress_line(unpacks, &quiet),
-                "0/10 files \u{2022} 0 B of 1.0 KB \u{2022} unpacking the archive\u{2026}"
+                format!(
+                    "0/10 files \u{2022} 0 B of 1.0 KB \u{2022} unpacking the archive\u{2026}{since}"
+                )
             );
         }
         let one = LineTotals {

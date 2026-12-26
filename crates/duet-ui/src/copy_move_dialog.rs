@@ -700,6 +700,11 @@ impl CopyMoveDialogState {
         if !self.planning.takes_enter(cx) {
             return;
         }
+        // Nothing could be copied without it.
+        if self.held.as_ref().is_some_and(|held| held.nothing_else) {
+            self.give_password(window, cx);
+            return;
+        }
         self.prepare_the_job(true, window, cx);
     }
 
@@ -1187,13 +1192,15 @@ pub(crate) fn describe_planner_error(err: &PlannerError) -> String {
             }
         }
         PlannerError::OverItsArchive { archive, dest } if archive == dest => format!(
-            "{dest} is the archive that is copied from; it can\u{2019}t be replaced by something \
-             in it. Choose another folder. Nothing was changed"
+            "{} is the archive that is copied from; it can\u{2019}t be replaced by something \
+             in it. Choose another folder. Nothing was changed",
+            crate::location::shown_path(dest)
         ),
         PlannerError::OverItsArchive { archive, dest } => format!(
-            "{dest} is the same file as {archive}, the archive that is copied from; it \
-             can\u{2019}t be replaced by something in it. Choose another folder. Nothing was \
-             changed"
+            "{} is the same file as {}, the archive that is copied from; it can\u{2019}t be \
+             replaced by something in it. Choose another folder. Nothing was changed",
+            crate::location::shown_path(dest),
+            crate::location::shown_path(archive)
         ),
     }
 }
@@ -1379,7 +1386,7 @@ mod tests {
         assert!(said.contains("Nothing was changed"), "{said}");
         let said = say("/d/a.zip", "/d/A.ZIP");
         assert!(
-            said.contains("/d/A.ZIP is the same file as file:///d/a.zip"),
+            said.contains("/d/A.ZIP is the same file as /d/a.zip"),
             "{said}"
         );
     }
