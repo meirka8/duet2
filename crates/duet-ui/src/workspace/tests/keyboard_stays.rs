@@ -147,7 +147,8 @@ fn open(layer: Layer, workspace: &Entity<Workspace>, vcx: &mut VisualTestContext
         workspace.read_with(vcx, |ws, _| layer.is_open(ws))
     });
     draw(vcx);
-    // A job's question takes no key at first.
+    // A job's question takes no key at first, nor does the list of those that
+    // were interrupted.
     vcx.executor().advance_clock(Duration::from_millis(310));
 }
 

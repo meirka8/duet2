@@ -36,21 +36,49 @@ pub(crate) fn register(queue: &Arc<QueueManager>, cx: &mut App) {
     queues.push(Arc::downgrade(queue));
 }
 
-/// Which panel's files a job takes away, by the panel's table.
-static STARTED_FROM: Mutex<BTreeMap<JobId, EntityId>> = Mutex::new(BTreeMap::new());
+/// Where a job was started.
+struct Start {
+    /// The table of the panel whose files it takes away.
+    panel: EntityId,
+    /// Where the job is.
+    queue: Weak<QueueManager>,
+}
 
-fn started() -> MutexGuard<'static, BTreeMap<JobId, EntityId>> {
+impl Start {
+    fn is_of_a_job_in_a_queue(&self, job: JobId) -> bool {
+        let queue = self.queue.upgrade();
+        queue.is_some_and(|queue| queue.with_job(job, |_| ()).is_some())
+    }
+}
+
+/// Of the jobs in the queues; one that is in none any more goes with the next
+/// that starts.
+static STARTED_FROM: Mutex<BTreeMap<JobId, Start>> = Mutex::new(BTreeMap::new());
+
+fn started() -> MutexGuard<'static, BTreeMap<JobId, Start>> {
     STARTED_FROM.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Runs `enqueue`, which queues a job for the files of `panel`. The job may be
-/// over before this returns: whoever asks meanwhile waits. Not on the UI
-/// thread, as queueing a job is not.
-pub(crate) fn started_from(panel: EntityId, enqueue: impl FnOnce() -> JobId) -> JobId {
+/// Runs `enqueue`, which puts a job for the files of `panel` into `queue`. The
+/// job may be over before this returns: whoever asks meanwhile waits. Not on
+/// the UI thread, as queueing a job is not.
+pub(crate) fn started_from(
+    panel: EntityId,
+    queue: &Arc<QueueManager>,
+    enqueue: impl FnOnce() -> JobId,
+) -> JobId {
     let mut started = started();
+    started.retain(|job, start| start.is_of_a_job_in_a_queue(*job));
     let job = enqueue();
-    started.insert(job, panel);
+    let queue = Arc::downgrade(queue);
+    started.insert(job, Start { panel, queue });
     job
+}
+
+/// The panel whose files `job` takes away, if it was started from one. Not on
+/// the UI thread ([`started_from`]).
+pub(crate) fn panel_of(job: JobId) -> Option<EntityId> {
+    started().get(&job).map(|start| start.panel)
 }
 
 /// The user's jobs that may have removed something from a folder since some
@@ -107,8 +135,9 @@ impl OwnJobs {
         let mut own = self.renames();
         for (job, published) in &self.jobs {
             // What another panel's F8 or F6 took is a surprise in this one.
-            let panel = started().get(&job.id).copied();
-            if panel.is_none_or(|panel| panel == self.panel) {
+            // So is what a job of no panel took: a paste of what another
+            // program cut, say.
+            if panel_of(job.id) == Some(self.panel) {
                 removed_by(job, self.since, &self.dir, &mut own.gone);
             }
             written_by(job, published, &self.dir, &mut own.written);
@@ -527,5 +556,48 @@ mod tests {
             now(vec![job(over(JobOutcome::Completed, 10, &[]))], "sub"),
             None
         );
+    }
+
+    /// Nothing is kept about the jobs of a window that was closed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_in_no_queue_is_forgotten() {
+        let state = tempfile::tempdir().unwrap();
+        let start = || {
+            let queue = Arc::new(QueueManager::new(
+                1,
+                tokio::sync::mpsc::unbounded_channel().0,
+            ));
+            let job = started_from(EntityId::from(1), &queue, || {
+                queue.enqueue(
+                    JobKind::Copy,
+                    Plan::new(vec![], PlanOptions::default()),
+                    0,
+                    Arc::new(duet_vfs::LocalFs),
+                    state.path().to_path_buf(),
+                    1,
+                    None,
+                )
+            });
+            (queue, job)
+        };
+        let (closed, first) = start();
+        let (open, second) = start();
+        assert!(panel_of(first).is_some() && panel_of(second).is_some());
+        // Its job may still be ending.
+        while closed
+            .job(first)
+            .is_some_and(|job| !matches!(job.state, JobState::Terminal { .. }))
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let gone = Arc::downgrade(&closed);
+        drop(closed);
+        while gone.strong_count() > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (_open_too, third) = start();
+        assert_eq!(panel_of(first), None);
+        assert!(panel_of(second).is_some() && panel_of(third).is_some());
+        drop(open);
     }
 }

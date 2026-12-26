@@ -64,11 +64,9 @@
 //! - **A subtree is assumed to stay on one device throughout its own
 //!   walk** — the same-device-vs-cross-device decision is made once per
 //!   top-level source (from its own `stat`), not re-checked per descendant.
-//!   A submount appearing partway down a source tree (rare) would be
-//!   walked as if it were still on the top-level source's own device;
-//!   `duet-vfs`'s own `FsProps`/`probe` module documents this same class of
-//!   rare-edge-case simplification elsewhere (per-mount caching, not
-//!   per-path).
+//!   A folder with another drive mounted in it is refused across devices
+//!   ([`PlannerError::MountedInside`]), or the drive would be emptied; on the
+//!   same device the rename takes the mount along.
 
 //!
 //! # Symlinks and special files (FR-OPS-01)
@@ -102,7 +100,7 @@ use crate::job::JobKind;
 use crate::plan::{Plan, PlanOptions};
 use crate::planner::{
     CancelToken, Carry, HardlinkGraph, PlannerError, TopLevel, metadata_to_patch, non_regular_step,
-    refuse_move_out, top_level_destinations,
+    refuse_mounted, refuse_move_out, top_level_destinations,
 };
 use crate::step::{RemoveMode, Step, VerifyAlgorithm};
 
@@ -225,6 +223,14 @@ pub async fn plan_move(
             });
         }
     }
+
+    // Their sources are removed one by one at the end. (A rename takes what is
+    // mounted in a folder along.)
+    let removed: Vec<VPath> = cross_device
+        .iter()
+        .map(|entry| entry.source.clone())
+        .collect();
+    refuse_mounted(fs, &removed, true, cancel).await?;
 
     // Phase 2: walk every cross-device entry's subtree (BFS, mirroring
     // `plan_copy`), collecting each file entry's own source/dest/producing-
@@ -390,6 +396,9 @@ pub async fn plan_move(
         }
     }
 
+    // Again: what was mounted during the walk was listed.
+    refuse_mounted(fs, &removed, true, cancel).await?;
+
     // Phase 2.5 (T-5.1.7): emit every deferred hardlink now, before phase
     // 3 -- phase 3 needs each one's own step index to gate its entry's
     // Remove(source) on, which doesn't exist until the Link step is
@@ -499,7 +508,7 @@ pub async fn plan_move(
         .with_renamed(renamed)
         .with_recorded_roots(fs)
         .await;
-    destination.confirm(plan)
+    destination.confirm(plan).await
 }
 
 #[cfg(test)]

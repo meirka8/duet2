@@ -6,7 +6,8 @@
 # 1. Outside test code, comments and strings, `duet-ops` does not
 #      - ask for `.caps()`: the router (`duet_vfs::mount::Vfs`) spans backends
 #        that differ and answers with none; `.caps_for(path)` is the question;
-#      - look at a `.scheme()`, a `Scheme`, `.is_local()` or `MountId::local()`;
+#      - look at a `.scheme()`, a `Scheme`, `.is_local()`, `.is_nested()` or
+#        `MountId::local()`;
 #      - name a backend (`LocalFs`, `ArchiveFs`, `duet_archive`, ...).
 #    A use that decides nothing by it is listed in ALLOWED with the function it
 #    is in, as in check-local-path.sh. (`local_path`, which refuses what is no
@@ -18,8 +19,10 @@
 #    the backend inside it can do. (An answer made from its own `caps` does not
 #    count: over the router that is none.)
 #
-# Textual, so it can be fooled: by a type alias, or by a struct that is not in
-# the file of its `impl`, which is then asked for all three.
+# Textual, so it can be fooled: by a type alias or an import under another name
+# (the import itself is found), by a call on a type parameter (`F::caps(fs)`),
+# or by a struct that is not in the file of its `impl`, which is then asked for
+# all three.
 #
 # Usage: ./scripts/check-ops-backend-agnostic.sh              check
 #        ./scripts/check-ops-backend-agnostic.sh --self-test  check this script
@@ -46,7 +49,8 @@ PATTERN='
     \.\s*caps\s*\(\s*\)
   | \.\s*scheme\b
   | \.\s*is_local\s*\(\s*\)
-  | \b(?:FileSystem|VPath|MountId)\s*>?\s*::\s*(?:caps|scheme|is_local)\b
+  | \.\s*is_nested\s*\(
+  | \b(?:FileSystem|VPath|MountId)\s*>?\s*::\s*(?:caps|scheme|is_local|is_nested)\b
   | \bMountId\s*::\s*(?:local|Root|Nested)\b
   | \bScheme\b
   | \b(?:Local|Mem|Null|Archive|Spill)Fs\b
@@ -136,6 +140,8 @@ fn b(fs: &dyn FileSystem) {
 }
 fn c(fs: &dyn FileSystem) { if fs.scheme() == "zip" {} } // BAD
 fn d(p: &VPath) { if p.mount().is_local() {} } // BAD
+fn da(p: &VPath) { if p.mount().is_nested() {} } // BAD
+fn db(all: &[MountId]) { all.iter().filter(|m| MountId::is_nested(m)); } // BAD
 fn e(p: &VPath) { match &p.mount().scheme {} } // BAD
 fn f(all: &[Arc<dyn FileSystem>]) { all.iter().map(FileSystem::caps); } // BAD
 fn g() { <dyn FileSystem>::caps(fs); } // BAD
