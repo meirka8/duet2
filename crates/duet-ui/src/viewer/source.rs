@@ -15,8 +15,10 @@ use std::io::SeekFrom;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use crate::archives::PasswordNeed;
+use crate::archives::{Archives, PasswordNeed};
 use duet_types::{ErrorKind, VPath, VfsError};
 use duet_vfs::{AsyncReadSeek, MountLease};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
@@ -93,6 +95,7 @@ impl ViewFile {
 /// dropped, however slow the archive behind it is.
 pub(crate) type StopSignal = watch::Receiver<()>;
 
+#[allow(clippy::large_enum_variant)] // one or two per viewer
 enum Reader {
     File(File),
     Member {
@@ -102,59 +105,188 @@ enum Reader {
         pos: u64,
         runtime: tokio::runtime::Handle,
         stop: StopSignal,
+        /// Which password it was opened with, if that is certain.
+        password: Option<u64>,
         /// Dropped last: closes the archive when nothing else uses it.
         _lease: MountLease,
     },
 }
 
+/// The file behind a view, opened when something is read that is not in the
+/// cache.
 pub(crate) struct FileSource {
-    reader: Reader,
+    file: ViewFile,
+    stop: StopSignal,
+    /// The app's, for the passwords.
+    archives: Option<Archives>,
+    reader: Option<Reader>,
     len: u64,
     /// Most recently used last.
     cache: Vec<(u64, Arc<Vec<u8>>)>,
+    /// Who reads the rest of the file meanwhile ([`Self::for_the_rest`]).
+    rest: Option<Rest>,
+}
+
+/// After this long a read of the view has the one of the rest end if a decoder
+/// waits for memory or a program by then: a file packed with a large dictionary
+/// can only be unpacked once at a time, few programs unpack RAR archives at a
+/// time, and the view would wait for that until it gave up. A
+/// read that only takes long doesn't: the other one would begin anew for nothing.
+const GIVE_WAY_AFTER: Duration = Duration::from_secs(1);
+/// And so often it looks again.
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
+
+/// A thread that reads a file to its end, seen from the view of it. Dropped,
+/// it ends that.
+struct Rest {
+    state: Arc<RestState>,
+    /// Dropping it ends a read under way.
+    reading: Option<watch::Sender<()>>,
+}
+
+#[derive(Default)]
+pub(crate) struct RestState {
+    /// It is to end: no word of it any more.
+    pub(crate) stopped: AtomicBool,
+    pub(crate) ended: AtomicBool,
+}
+
+impl Rest {
+    fn is_running(&self) -> bool {
+        self.reading.is_some() && !self.state.ended.load(Ordering::Relaxed)
+    }
+
+    fn end(&mut self) {
+        self.state.stopped.store(true, Ordering::Relaxed);
+        self.reading = None;
+    }
+}
+
+impl Drop for Rest {
+    fn drop(&mut self) {
+        self.end();
+    }
 }
 
 impl FileSource {
     /// Opens `file`. Blocking: from the viewer's own threads only.
-    pub(crate) fn open(file: &ViewFile, stop: &StopSignal) -> std::io::Result<Self> {
-        let is_a_directory =
-            || std::io::Error::new(std::io::ErrorKind::IsADirectory, "is a directory");
-        let (reader, len) = match file {
-            ViewFile::Local(path) => {
-                let file = File::open(path)?;
-                let meta = file.metadata()?;
-                if meta.is_dir() {
-                    return Err(is_a_directory());
-                }
-                (Reader::File(file), meta.len())
-            }
-            ViewFile::Archived { at, lease, runtime } => {
-                let open = async {
-                    let meta = lease.fs().stat(at, true).await?;
-                    if meta.kind == duet_types::EntryKind::Directory {
-                        return Ok(None);
-                    }
-                    let reader = lease.fs().open_read(at).await?;
-                    Ok::<_, Box<VfsError>>(Some((reader, meta.size)))
-                };
-                let (reader, len) = until_stopped(runtime, stop, open)?
-                    .map_err(|e| std::io::Error::other(*e))?
-                    .ok_or_else(is_a_directory)?;
-                let reader = Reader::Member {
-                    reader,
-                    pos: 0,
-                    runtime: runtime.clone(),
-                    stop: stop.clone(),
-                    _lease: lease.clone(),
-                };
-                (reader, len)
-            }
-        };
+    pub(crate) fn open(
+        file: &ViewFile,
+        stop: &StopSignal,
+        archives: Option<Archives>,
+    ) -> std::io::Result<Self> {
+        let (reader, len) = Reader::open(file, stop, archives.as_ref(), &mut None)?;
         Ok(Self {
-            reader,
+            file: file.clone(),
+            stop: stop.clone(),
+            archives,
+            reader: Some(reader),
             len,
             cache: Vec::new(),
+            rest: None,
         })
+    }
+
+    /// The same file for a thread that reads it to its end, which has to end
+    /// when the second part says so. In an archive it gets the stream opened
+    /// here: this view opens another one only when it needs it, and has the
+    /// other thread give way if there is no memory for both. After that the
+    /// next one begins anew: by then the view may have been elsewhere in the
+    /// file, or read it with another password.
+    pub(crate) fn for_the_rest(&mut self) -> (Self, Arc<RestState>) {
+        let (reading, stop) = watch::channel(());
+        let state = Arc::new(RestState::default());
+        let mut reader = match &self.file {
+            ViewFile::Local(_) => None,
+            ViewFile::Archived { .. } => self.reader.take(),
+        };
+        let mut cache = self.cache.clone();
+        if self.rest.is_some() {
+            (reader, cache) = (None, Vec::new());
+        }
+        if let Some(reader) = &mut reader {
+            reader.stop_at(&stop);
+        }
+        self.rest = Some(Rest {
+            state: state.clone(),
+            reading: Some(reading),
+        });
+        let rest = Self {
+            file: self.file.clone(),
+            stop,
+            archives: self.archives.clone(),
+            reader,
+            len: self.len,
+            cache,
+            rest: None,
+        };
+        (rest, state)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn name(&self) -> String {
+        self.file.name()
+    }
+
+    /// Waits while a test holds `gate`, or until it is to stop.
+    #[cfg(test)]
+    pub(crate) fn wait_for(&self, gate: &std::path::Path) {
+        if let ViewFile::Archived { runtime, .. } = &self.file {
+            let pass = crate::file_table::listing_gate::pass(gate);
+            let _ = until_stopped(runtime, &self.stop, &mut None, pass);
+        }
+    }
+
+    /// The password fits: it was read to its end.
+    pub(crate) fn confirm(&self) {
+        if let (Some(archives), Some(password), ViewFile::Archived { at, lease, .. }) =
+            (&self.archives, self.password(), &self.file)
+        {
+            archives.confirm(lease, at, password);
+        }
+    }
+
+    /// Whether that is known of the password it was opened with.
+    pub(crate) fn is_confirmed(&self) -> bool {
+        match (&self.archives, self.password(), &self.file) {
+            (Some(archives), Some(password), ViewFile::Archived { at, lease, .. }) => {
+                archives.is_confirmed(lease, at, password)
+            }
+            _ => false,
+        }
+    }
+
+    fn password(&self) -> Option<u64> {
+        match &self.reader {
+            Some(Reader::Member { password, .. }) => *password,
+            _ => None,
+        }
+    }
+
+    /// The thread that read the rest gave way to this view, and is gone.
+    pub(crate) fn rest_gave_way(&self) -> bool {
+        self.rest
+            .as_ref()
+            .is_some_and(|rest| rest.reading.is_none() && rest.state.ended.load(Ordering::Relaxed))
+    }
+
+    /// It gave way, or is about to end for that.
+    pub(crate) fn rest_is_due(&self) -> bool {
+        self.rest
+            .as_ref()
+            .is_some_and(|rest| rest.reading.is_none())
+    }
+
+    fn read_at(&mut self, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
+        let reader = match &mut self.reader {
+            Some(reader) => reader,
+            none => {
+                let archives = self.archives.as_ref();
+                let (reader, _) = Reader::open(&self.file, &self.stop, archives, &mut self.rest)?;
+                none.insert(reader)
+            }
+        };
+        reader.read_at(buf, at, &mut self.rest)
     }
 
     fn chunk(&mut self, index: u64) -> std::io::Result<Arc<Vec<u8>>> {
@@ -169,10 +301,7 @@ impl FileSource {
         let mut buf = vec![0u8; want];
         let mut filled = 0;
         while filled < want {
-            match self
-                .reader
-                .read_at(&mut buf[filled..], start + filled as u64)
-            {
+            match self.read_at(&mut buf[filled..], start + filled as u64) {
                 Ok(0) => break,
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -190,7 +319,69 @@ impl FileSource {
 }
 
 impl Reader {
-    fn read_at(&mut self, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
+    /// `file`, and how long it is. (`rest`: see [`until_stopped`].)
+    fn open(
+        file: &ViewFile,
+        stop: &StopSignal,
+        archives: Option<&Archives>,
+        rest: &mut Option<Rest>,
+    ) -> std::io::Result<(Self, u64)> {
+        let is_a_directory =
+            || std::io::Error::new(std::io::ErrorKind::IsADirectory, "is a directory");
+        match file {
+            ViewFile::Local(path) => {
+                let file = File::open(path)?;
+                let meta = file.metadata()?;
+                if meta.is_dir() {
+                    return Err(is_a_directory());
+                }
+                Ok((Reader::File(file), meta.len()))
+            }
+            ViewFile::Archived { at, lease, runtime } => {
+                let password = async || match archives {
+                    Some(archives) => archives.password_serial(at.mount()).await,
+                    None => None,
+                };
+                let open = async {
+                    let before = password().await;
+                    let meta = lease.fs().stat(at, true).await?;
+                    if meta.kind == duet_types::EntryKind::Directory {
+                        return Ok(None);
+                    }
+                    let reader = lease.fs().open_read(at).await?;
+                    // The same one all the time, or it isn't known which.
+                    let after = password().await;
+                    let password = before.filter(|before| after == Some(*before));
+                    Ok::<_, Box<VfsError>>(Some((reader, meta.size, password)))
+                };
+                let (reader, len, password) = until_stopped(runtime, stop, rest, open)?
+                    .map_err(|e| std::io::Error::other(*e))?
+                    .ok_or_else(is_a_directory)?;
+                let reader = Reader::Member {
+                    reader,
+                    pos: 0,
+                    runtime: runtime.clone(),
+                    stop: stop.clone(),
+                    password,
+                    _lease: lease.clone(),
+                };
+                Ok((reader, len))
+            }
+        }
+    }
+
+    fn stop_at(&mut self, signal: &StopSignal) {
+        if let Reader::Member { stop, .. } = self {
+            *stop = signal.clone();
+        }
+    }
+
+    fn read_at(
+        &mut self,
+        buf: &mut [u8],
+        at: u64,
+        rest: &mut Option<Rest>,
+    ) -> std::io::Result<usize> {
         match self {
             Reader::File(file) => file.read_at(buf, at),
             Reader::Member {
@@ -210,7 +401,7 @@ impl Reader {
                 // Where a failed read left the stream is anyone's guess:
                 // the next one seeks.
                 *pos = u64::MAX;
-                let n = until_stopped(runtime, stop, read)??;
+                let n = until_stopped(runtime, stop, rest, read)??;
                 *pos = at + n as u64;
                 Ok(n)
             }
@@ -219,18 +410,42 @@ impl Reader {
 }
 
 /// Runs `work` to its end on `runtime`, or gives up when the viewer closes.
+/// If that waits for memory or a program, `rest` has to give way ([`GIVE_WAY_AFTER`]).
 fn until_stopped<T>(
     runtime: &tokio::runtime::Handle,
     stop: &StopSignal,
+    rest: &mut Option<Rest>,
     work: impl Future<Output = T>,
 ) -> std::io::Result<T> {
     let mut stop = stop.clone();
+    let mut rest = rest.as_mut().filter(|rest| rest.is_running());
     runtime.block_on(async {
-        tokio::select! {
-            done = work => Ok(done),
-            _ = stop.changed() => Err(std::io::Error::other("the viewer was closed")),
+        let mut work = std::pin::pin!(work);
+        let mut patience = std::pin::pin!(tokio::time::sleep(GIVE_WAY_AFTER));
+        loop {
+            tokio::select! {
+                done = &mut work => return Ok(done),
+                _ = stop.changed() => {
+                    return Err(std::io::Error::other("the viewer was closed"));
+                }
+                () = &mut patience, if rest.is_some() => {
+                    if !duet_archive::a_decoder_waits() {
+                        let next = tokio::time::Instant::now() + LOOK_AGAIN;
+                        patience.as_mut().reset(next);
+                    } else if let Some(rest) = rest.take() {
+                        rest.end();
+                    }
+                }
+            }
         }
     })
+}
+
+/// Whether `err` says that there is no memory for it at the moment.
+pub(crate) fn is_out_of_memory(err: &std::io::Error) -> bool {
+    let vfs = err.get_ref().and_then(|e| e.downcast_ref::<VfsError>());
+    err.kind() == std::io::ErrorKind::OutOfMemory
+        || vfs.is_some_and(|e| e.kind() == ErrorKind::Memory)
 }
 
 /// The password `file` cannot be read without, if that is why it failed.
@@ -256,6 +471,23 @@ pub(crate) fn read_error_text(err: &std::io::Error) -> String {
         }
         Some((_, e)) => format!("Can\u{2019}t read this file: {}", e.message()),
         None => format!("Can\u{2019}t read this file: {err}"),
+    }
+}
+
+/// The same where a part of the file is shown, and only the rest can't be read.
+pub(crate) fn unread_text(err: &std::io::Error) -> String {
+    use std::io::ErrorKind::{InvalidData, UnexpectedEof};
+    if is_out_of_memory(err) {
+        return "Lines not counted: not enough memory now.".to_string();
+    }
+    if matches!(err.kind(), InvalidData | UnexpectedEof) {
+        return "The file can\u{2019}t be read to its end: it is damaged or cut short.".to_string();
+    }
+    let vfs = err.get_ref().and_then(|e| e.downcast_ref::<VfsError>());
+    match vfs {
+        Some(e) if e.kind() == ErrorKind::Retryable => read_error_text(err),
+        Some(e) => format!("The file can\u{2019}t be read to its end: {}", e.message()),
+        None => format!("The file can\u{2019}t be read to its end: {err}"),
     }
 }
 
@@ -300,7 +532,7 @@ mod tests {
             .collect();
         std::fs::write(&path, &data).unwrap();
         let (_keep, stop) = watch::channel(());
-        let mut src = FileSource::open(&ViewFile::Local(path), &stop).unwrap();
+        let mut src = FileSource::open(&ViewFile::Local(path), &stop, None).unwrap();
         assert_eq!(src.len(), data.len() as u64);
         let span = src.read(CHUNK - 10, 20).unwrap();
         assert_eq!(span, &data[(CHUNK as usize - 10)..(CHUNK as usize + 10)]);
@@ -320,7 +552,7 @@ mod tests {
         let (done, ended) = std::sync::mpsc::channel();
         let handle = runtime.handle().clone();
         std::thread::spawn(move || {
-            let read = until_stopped(&handle, &stop, std::future::pending::<()>());
+            let read = until_stopped(&handle, &stop, &mut None, std::future::pending::<()>());
             let _ = done.send(read.is_err());
         });
         let wait = std::time::Duration::from_millis(100);
@@ -329,6 +561,22 @@ mod tests {
         let soon = std::time::Duration::from_secs(5);
         assert_eq!(ended.recv_timeout(soon), Ok(true));
         runtime.shutdown_background();
+    }
+
+    /// A read that takes long, but not for want of memory, costs the other one
+    /// nothing.
+    #[test]
+    fn a_slow_read_does_not_end_the_one_of_the_rest() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (_viewer, stop) = watch::channel(());
+        let mut rest = Some(Rest {
+            state: Arc::default(),
+            reading: Some(watch::channel(()).0),
+        });
+        // (Made on the runtime, where there is a clock.)
+        let slow = async { tokio::time::sleep(GIVE_WAY_AFTER + 3 * LOOK_AGAIN).await };
+        until_stopped(runtime.handle(), &stop, &mut rest, slow).unwrap();
+        assert!(rest.unwrap().is_running());
     }
 
     #[test]
@@ -343,10 +591,30 @@ mod tests {
     }
 
     #[test]
+    fn why_the_rest_is_not_read_is_said_as_it_is() {
+        use std::io::{Error, ErrorKind as Io};
+        let vfs = |kind, why| Error::other(VfsError::new(kind, why));
+        for (err, says) in [
+            (Io::InvalidData.into(), "it is damaged or cut short."),
+            (Io::UnexpectedEof.into(), "it is damaged or cut short."),
+            (Io::OutOfMemory.into(), "not enough memory now."),
+            (vfs(ErrorKind::Memory, "in use"), "not enough memory now."),
+            (vfs(ErrorKind::Retryable, "other"), "The archive changed."),
+            (
+                vfs(ErrorKind::Fatal, "the drive is gone"),
+                "its end: the drive is gone",
+            ),
+        ] {
+            let text = unread_text(&err);
+            assert!(text.contains(says), "{text}");
+        }
+    }
+
+    #[test]
     fn opening_a_directory_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let folder = ViewFile::Local(dir.path().to_path_buf());
         let (_running, stop) = watch::channel(());
-        assert!(FileSource::open(&folder, &stop).is_err());
+        assert!(FileSource::open(&folder, &stop, None).is_err());
     }
 }

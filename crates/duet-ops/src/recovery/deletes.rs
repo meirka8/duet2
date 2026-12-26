@@ -103,9 +103,10 @@ fn plainly(why: &VfsError) -> String {
     }
 }
 
-/// [`super::decide`] for such a job: a plan of nothing but [`Step::Skip`]s. It
-/// needs none of its folders, so neither a drive that is away nor another folder in
-/// the place of one keeps it from being closed.
+/// [`super::decide`] for such a job: a plan of nothing but [`Step::Skip`]s.
+///
+/// [`super::roots_are_there`] has let it pass. A folder that is missing can still be
+/// one the user deleted, or only one of several: what was in it is named.
 ///
 /// `report`'s plan has the roots as they are numbered now, and `only` is that of
 /// [`super::decide`].

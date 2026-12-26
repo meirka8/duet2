@@ -1148,6 +1148,85 @@ fn viewed(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Vec<Str
     })
 }
 
+/// `zip` of a file `name` with `text`, packed.
+fn deflated(name: &str, text: &[u8]) -> Vec<u8> {
+    let level = flate2::Compression::fast();
+    let mut packer = flate2::write::DeflateEncoder::new(Vec::new(), level);
+    packer.write_all(text).unwrap();
+    let packed = packer.finish().unwrap();
+    let mut crc = flate2::Crc::new();
+    crc.update(text);
+    let mut out = zip(&[(name, &packed)]);
+    let directory = 30 + name.len() + packed.len();
+    // The method, the checksum and the size of the text, twice.
+    for at in [8, directory + 10] {
+        out[at..at + 2].copy_from_slice(&8u16.to_le_bytes());
+        out[at + 6..at + 10].copy_from_slice(&crc.sum().to_le_bytes());
+        out[at + 14..at + 18].copy_from_slice(&(text.len() as u32).to_le_bytes());
+    }
+    out
+}
+
+/// A text that is damaged further on shows its first page, and says for as long
+/// as it is shown that the rest can't be read, beside the keys.
+#[gpui::test]
+fn a_text_that_is_damaged_further_on_says_so(cx: &mut TestAppContext) {
+    use crate::viewer::worker::{Reply, Unproven};
+    const SAYS: &str = "The file can\u{2019}t be read to its end: it is damaged or cut short.";
+    let text: String = (0..400_000).map(|n| format!("line {n}\n")).collect();
+    let whole = deflated("a.txt", text.as_bytes());
+    let damaged = |mut archive: Vec<u8>| {
+        let at = archive.len() * 9 / 10;
+        archive[at] ^= 0xff;
+        archive
+    };
+    let (_dir, dir) = folder(&[
+        ("packed.zip", damaged(whole.clone())),
+        ("stored.zip", damaged(zip(&[("a.txt", text.as_bytes())]))),
+        ("whole.zip", whole),
+    ]);
+    with_workspace(cx, |workspace, vcx| {
+        let table = left_at(&workspace, vcx, &dir);
+        let viewer = |vcx: &mut VisualTestContext| {
+            workspace.read_with(vcx, |ws, _| ws.viewer.clone().unwrap())
+        };
+        let position = |vcx: &mut VisualTestContext| {
+            let viewer = viewer(vcx);
+            viewer.read_with(vcx, |viewer, _| viewer.position_text())
+        };
+        for name in ["packed.zip", "stored.zip", "whole.zip"] {
+            press_on(vcx, &table, name, "enter");
+            wait_at(vcx, &table, &dir.join(name));
+            press_on(vcx, &table, "a.txt", "f3");
+            wait_until(vcx, |vcx| !viewed(&workspace, vcx).is_empty());
+            wait_until(vcx, |vcx| !position(vcx).contains("indexing"));
+            draw(vcx);
+            assert_eq!(viewed(&workspace, vcx)[0], "line 0", "{name}");
+            let (notice, keys) = viewer(vcx).read_with(vcx, |viewer, _| viewer.drawn_status());
+            assert!(keys.starts_with("Esc close"), "{name}: {keys}");
+            if name == "whole.zip" {
+                assert_eq!(notice, "");
+                wait_until(vcx, |vcx| position(vcx) == "Line 1 of 400,000 \u{b7} 0%");
+                // Nor is it counted on when a password can't be checked.
+                viewer(vcx).update(vcx, |viewer, cx| {
+                    let (fraction, complete) = (0.5, false);
+                    viewer.on_reply(Reply::IndexProgress { fraction, complete }, cx);
+                    viewer.on_reply(Reply::Unproven(Some(Unproven::Checking)), cx);
+                    assert!(viewer.is_counting());
+                    viewer.on_reply(Reply::Unproven(Some(Unproven::Unread)), cx);
+                    assert!(!viewer.is_counting());
+                });
+            } else {
+                assert_eq!(notice, SAYS, "{name}");
+                assert_eq!(position(vcx), "Line 1 \u{b7} 0%", "{name}");
+            }
+            vcx.simulate_keystrokes("escape");
+            vcx.simulate_keystrokes("backspace");
+            wait_at(vcx, &table, &dir);
+        }
+    });
+}
+
 #[gpui::test]
 fn f3_and_ctrl_q_show_files_inside_an_archive(cx: &mut TestAppContext) {
     with_workspace(cx, |workspace, vcx| {

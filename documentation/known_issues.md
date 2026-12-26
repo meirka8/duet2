@@ -1649,9 +1649,49 @@ compares that.)
   deletes nothing more, whether it is resumed or run again, nor does an interrupted
   emptying of the trash: what has the old names by then can be new. “Resume” deletes
   nothing; the job's report then lists what is left, and the user has to select it and
-  delete it again. That list is gone once Duet closes. A folder that is named may be half empty. After an
+  delete it again. That list is gone once Duet closes. If one of the drives it deleted
+  from is not connected, "Resume" is refused until it is; a FAT or exFAT stick is never
+  recognised again, so such a job can only be discarded, or lists that part as unknown.
+  A drive that keeps no times of birth (NTFS through ntfs-3g, ext4 made with small
+  inodes) can't be told from another one in its place that has the same folders. Nor can
+  a card written from the same image. So a move to the trash that was interrupted on such
+  a drive can only be resumed as long as the drive was not unmounted since, nor the
+  computer restarted. After that, discard the job and choose the files again.
+  A disk that is mounted outside `/run/media`, `/media` and `/mnt` is given up if, after a
+  restart, another one is at its place that was formatted since: that is what an
+  encrypted `/tmp` looks like. Nothing on the other one is touched.
+  A folder that is named may be half empty. After an
   emptying of the trash the `.trashinfo` of an item that had just been removed can be
   left there, and is named too.
+- **An interrupted delete from an older version of Duet goes by names.** Its record does
+  not say what its folders were mounted at. It waits for a missing folder below
+  `/run/media`, `/media` or `/mnt`, but its list is shown, and the job closed, if another
+  drive is mounted at that place, if the drive was mounted elsewhere (`/data`, through a
+  link or a bind mount) or at `/mnt` itself, or was mounted inside another drive.
+  An interrupted move to the trash could take a file from another drive, so it is only
+  continued as follows:
+  - Records from 24 December 2026 on have the time the file's folder was made. If the
+    folder that is there now was made at that time, the job goes on; if at another, or if
+    the drive there keeps no such times, it is refused until the right one is connected.
+  - If the record has no such time (an earlier one, or of a drive that keeps none), it is
+    refused on a drive that can be taken out, also if it is the right one:
+    below those three folders, on USB, a card in a reader, one that the kernel calls
+    removable, and an image or encrypted drive on one of these.
+  - **Not covered:** without those times, a drive that is mounted elsewhere and that the
+    kernel does not call removable goes by its numbers, and another one can have the same:
+    SATA or NVMe disks changed while the computer runs, network folders, and some FUSE
+    drives. Discard such a job if another disk is there now.
+
+  A job that is refused stays in the list until you discard it.
+  Discarding and choosing the files again is always right.
+- **A copy or move that is resumed can take another drive for its own.** If Duet was
+  interrupted, and another stick is plugged in at the same place, it usually has the
+  device number of the first, and a folder in the same position the same inode number.
+  Duet then goes on there: the rest of the files is written to that stick, or read from
+  it. A move compares each file with its copy before it removes it. Before resuming, make
+  sure that the right drive is connected. (Not on FAT and exFAT, where a drive that was
+  unplugged is always refused; an interrupted delete looks at when the drive was
+  formatted as well.)
 - **A delete that waits does not compare the files with those chosen.** The dialog
   does, right before the job is queued, but the job's `Remove` steps have only paths.
   A file that another program puts under the same name while the job waits in the
@@ -3301,13 +3341,30 @@ second half; writing 7z is B13.
   third one waits, and the dialog says that it is being checked.
 - **A password for a file over 16 MiB may turn out wrong later.** Duet reads
   up to 16 MiB before it says that a password fits, and before the viewer
-  shows an encrypted file, so F3 on one takes a moment longer each time. A wrong ZipCrypto one
-  that passes the quick check (1 in 256), or a 7z one with no small file to
-  try it on, shows garbage at first. The viewer says in its bottom line that
-  the password is not confirmed yet, and reads on to the end of the file by
-  itself; a wrong one is then found out, the garbage goes, and it asks again.
-  A file over 1 GiB is read to its end only if it is text (whose lines are
-  counted), and the quick view reads no file further: the line stays there.
+  shows an encrypted file, so the first F3 on one takes a moment longer. A
+  wrong ZipCrypto one that passes the quick check (1 in 256), or a 7z one with
+  no small file to try it on, shows garbage at first. The viewer says in its
+  bottom line that the password is not confirmed yet, and reads on to the end
+  of the file by itself; a wrong one is then found out, the garbage goes, and
+  it asks again. A file over 1 GiB is read to its end only if it is text (whose
+  lines are counted), and the quick view reads no file further: there the line
+  stays, beside the keys. A file read to its end is remembered for as long as
+  its archive stays open; opened again, the file is checked again. On a network
+  mount that reads up to 1 GiB over the network for one F3, until the viewer is
+  closed. Moving about in the file does not interrupt that, except as below. If
+  other work has the memory it takes to unpack the file, the line says so and
+  the file is not checked before the next F3. With a very large dictionary
+  (7-Zip's highest levels) there is memory for one reader at a time: moving to
+  another place in the file interrupts the check, which begins again 2 seconds
+  later at the earliest, and a jump in the file takes a second longer
+  meanwhile.
+- **Damage further on in a file is found only when that part is read.** F3 on a
+  text in an archive shows the first page before the rest is read. While its
+  lines are counted the whole file is read, and the viewer then says in its
+  bottom line that it is damaged or cut short. The quick view counts no lines,
+  and of a file that is no text, without a password, only the part shown is
+  read: there nothing is said until you get there, and of a file that is stored
+  without compression in a zip not even then, if you jump to its end.
 - **Files compressed with Deflate, Deflate64, Brotli or LZ4 do not open.**
   They are listed, and opening one names the method. 7-Zip uses these in a
   7z only when told to (Brotli and LZ4 come from modified versions). The

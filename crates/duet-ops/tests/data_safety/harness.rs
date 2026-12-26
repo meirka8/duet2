@@ -693,6 +693,12 @@ pub struct BufferedOnly {
     pub stick: bool,
     /// `WriteOpts::flushed_later` of each file written.
     pub later: Arc<std::sync::Mutex<Vec<bool>>>,
+    /// The drive keeps no times of birth.
+    pub no_births: bool,
+    /// The kernel copies after all.
+    pub by_kernel: bool,
+    /// Called before each file is copied; may block.
+    pub before_copy: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for BufferedOnly {
@@ -701,6 +707,9 @@ impl Default for BufferedOnly {
             fs: Arc::new(LocalFs),
             stick: false,
             later: Arc::default(),
+            no_births: false,
+            by_kernel: false,
+            before_copy: None,
         }
     }
 }
@@ -720,7 +729,11 @@ impl FileSystem for BufferedOnly {
         self.fs.read_dir(p, opts)
     }
     async fn stat(&self, p: &VPath, follow: bool) -> VfsResult<Metadata> {
-        self.fs.stat(p, follow).await
+        let mut meta = self.fs.stat(p, follow).await?;
+        if self.no_births {
+            meta.created = None;
+        }
+        Ok(meta)
     }
     async fn volume_stats(&self, p: &VPath) -> VfsResult<VolumeStats> {
         self.fs.volume_stats(p).await
@@ -755,10 +768,16 @@ impl FileSystem for BufferedOnly {
     }
     async fn server_side_copy(
         &self,
-        _from: &VPath,
-        _to: &VPath,
-        _on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
+        from: &VPath,
+        to: &VPath,
+        on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
     ) -> VfsResult<CopyOutcome> {
+        if let Some(before_copy) = &self.before_copy {
+            before_copy();
+        }
+        if self.by_kernel {
+            return self.fs.server_side_copy(from, to, on_progress).await;
+        }
         Ok(CopyOutcome::Unsupported)
     }
     async fn sync(&self, p: &VPath) -> VfsResult<()> {
@@ -774,7 +793,11 @@ impl FileSystem for BufferedOnly {
         }
         self.fs.sync(p).await
     }
-    async fn entry_is_only_a_name(&self, _: &VPath) -> bool {
+    async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
+        if self.before_copy.is_some() {
+            // (On whatever drive the test made.)
+            return self.fs.entry_is_only_a_name(dir).await;
+        }
         !self.stick
     }
     async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
@@ -850,6 +873,9 @@ impl FileSystem for BufferedOnly {
     }
     async fn numbers_are_lent(&self, p: &VPath) -> bool {
         self.fs.numbers_are_lent(p).await
+    }
+    async fn is_in_memory(&self, p: &VPath) -> bool {
+        self.fs.is_in_memory(p).await
     }
     async fn may_miss_new_names(&self, p: &VPath) -> bool {
         self.fs.may_miss_new_names(p).await
