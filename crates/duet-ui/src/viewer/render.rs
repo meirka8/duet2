@@ -183,6 +183,46 @@ impl ViewerState {
     }
 }
 
+/// What there was room for in the status line when it was last drawn: that is
+/// measured again only for another width or text.
+pub(super) type Fitted = std::rc::Rc<std::cell::RefCell<Option<Fit>>>;
+
+#[derive(PartialEq)]
+struct FitFor {
+    notice: Option<SharedString>,
+    hints: &'static [&'static str],
+    room: gpui::Pixels,
+    size: gpui::Pixels,
+    font: gpui::Font,
+}
+
+pub(super) struct Fit {
+    of: FitFor,
+    notice: Option<SharedString>,
+    hints: SharedString,
+}
+
+impl Fit {
+    fn new(of: FitFor, window: &Window) -> Self {
+        let FitFor { room, size, .. } = of;
+        let width = |text: &SharedString| cut::width(text, &of.font, size, window);
+        let notice = of.notice.clone().map(|text| {
+            cut::fit(&text, cut::Keep::Start, room, of.font.clone(), size, window)
+                .map_or(text, |cut| cut.text)
+        });
+        let left = match &notice {
+            Some(notice) => room - width(notice) - NOTICE_GAP,
+            None => room,
+        };
+        let hints = (0..=of.hints.len())
+            .rev()
+            .map(|n| SharedString::from(of.hints[..n].join(" · ")))
+            .find(|hints| width(hints) <= left)
+            .unwrap_or_default();
+        Fit { of, notice, hints }
+    }
+}
+
 /// The right part of the status line: `notice`, shortened if it has to be, and
 /// as many of the `hints` as there is room for beside it. That is known once
 /// their place is.
@@ -190,6 +230,7 @@ fn notice_and_hints(
     notice: Option<SharedString>,
     warning: gpui::Hsla,
     hints: &'static [&'static str],
+    fitted: Fitted,
     #[cfg(test)] viewer: gpui::Entity<ViewerState>,
 ) -> impl IntoElement {
     div()
@@ -203,22 +244,20 @@ fn notice_and_hints(
                 move |bounds, window, _cx| {
                     let style = window.text_style();
                     let size = style.font_size.to_pixels(window.rem_size());
-                    let font = style.font();
-                    let room = bounds.size.width;
-                    let width = |text: &SharedString| cut::width(text, &font, size, window);
-                    let notice = notice.map(|text| {
-                        cut::fit(&text, cut::Keep::Start, room, font.clone(), size, window)
-                            .map_or(text, |cut| cut.text)
-                    });
-                    let left = match &notice {
-                        Some(notice) => room - width(notice) - NOTICE_GAP,
-                        None => room,
+                    let of = FitFor {
+                        notice,
+                        hints,
+                        room: bounds.size.width,
+                        size,
+                        font: style.font(),
                     };
-                    let shown = (0..=hints.len())
-                        .rev()
-                        .map(|n| SharedString::from(hints[..n].join(" · ")))
-                        .find(|hints| width(hints) <= left)
-                        .unwrap_or_default();
+                    let mut fitted = fitted.borrow_mut();
+                    let fit = match fitted.take() {
+                        Some(fit) if fit.of == of => fit,
+                        _ => Fit::new(of, window),
+                    };
+                    let (notice, shown) = (fit.notice.clone(), fit.hints.clone());
+                    *fitted = Some(fit);
                     #[cfg(test)]
                     viewer.update(_cx, |viewer, _| {
                         let notice = notice.clone().unwrap_or_default();
@@ -607,6 +646,7 @@ impl Render for ViewerState {
                         notice,
                         colors.warning,
                         hints,
+                        self.fitted.clone(),
                         #[cfg(test)]
                         cx.entity().clone(),
                     )),

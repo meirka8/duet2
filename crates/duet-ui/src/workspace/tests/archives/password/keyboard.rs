@@ -396,7 +396,8 @@ fn a_remembered_password_shows_no_noise(cx: &mut TestAppContext) {
 fn noise_found_out_late_goes_and_the_password_is_asked_for(cx: &mut TestAppContext) {
     with_workspace(cx, |workspace, vcx| {
         const LINE: &[u8] = b"The quick brown fox says 12345.\n";
-        let big = LINE.repeat((17 << 20) / LINE.len());
+        // (More than a chunk over what is read before anything is shown.)
+        let big = LINE.repeat((20 << 20) / LINE.len());
         let archive = weak_zip(&[
             ("a.txt", b"first file\n", "one", None),
             ("late.txt", &big, "two", Some("one")),
@@ -415,13 +416,32 @@ fn noise_found_out_late_goes_and_the_password_is_asked_for(cx: &mut TestAppConte
         wait_until(vcx, |vcx| {
             !is_asked(&workspace, vcx) && !viewer(vcx).read_with(vcx, |v, _| v.is_locked())
         });
-        // To the end of it.
+        // Its beginning is there without the end being looked at.
         wait_until(vcx, |vcx| {
-            vcx.simulate_keystrokes("ctrl-end");
-            is_asked(&workspace, vcx)
+            assert!(!is_asked(&workspace, vcx));
+            !viewed(&workspace, vcx).is_empty()
         });
+        vcx.simulate_keystrokes("ctrl-end");
+        wait_asked(&workspace, vcx);
         draw(vcx);
         assert!(viewed(&workspace, vcx).is_empty());
+        // The file was on screen: giving the password up leaves the viewer.
+        questions_take_keys(vcx);
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(!is_asked(&workspace, vcx));
+        let status = view_status(&workspace, vcx).expect("the viewer is open");
+        assert!(status.contains("Enter asks for the password"), "{status}");
+        vcx.simulate_keystrokes("enter");
+        wait_asked(&workspace, vcx);
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(view_status(&workspace, vcx).is_some());
+        // The next one is for the viewer.
+        vcx.simulate_keystrokes("escape");
+        assert!(workspace.read_with(vcx, |ws, _| ws.viewer.is_none()));
+        press_on(vcx, &table, "late.txt", "f3");
+        wait_asked(&workspace, vcx);
         give(vcx, "two");
         wait_until(vcx, |vcx| !viewed(&workspace, vcx).is_empty());
         assert!(viewed(&workspace, vcx)[0].starts_with("The quick brown fox"));

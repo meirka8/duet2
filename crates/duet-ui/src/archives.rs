@@ -1371,6 +1371,40 @@ mod tests {
         drop(open);
     }
 
+    /// What is known of a password is known of that password, that file, and the
+    /// archive as it is open now.
+    #[test]
+    fn a_confirmed_password_is_one_for_one_file_of_one_opening() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (_dir, file, archives) = fixture(&runtime);
+        let open = || {
+            let to = Destination::Container(file.clone());
+            opened(runtime.block_on(archives.open(to, &OpenTicket::default())))
+        };
+        let first = open();
+        let (at, other) = (first.at.join("a").unwrap(), first.at.join("b").unwrap());
+        assert!(!archives.is_confirmed(&first.lease, &at, 1));
+        archives.confirm(&first.lease, &at, 1);
+        assert!(archives.is_confirmed(&first.lease, &at, 1));
+        assert!(!archives.is_confirmed(&first.lease, &at, 2));
+        assert!(!archives.is_confirmed(&first.lease, &other, 1));
+        // Another tab in it.
+        let same = open();
+        assert!(archives.is_confirmed(&same.lease, &at, 1));
+        drop((first, same));
+        let limit = Duration::from_secs(10);
+        runtime.block_on(archives.wait_closed(&[_dir.path().to_path_buf()], limit));
+        let again = open();
+        assert!(!archives.is_confirmed(&again.lease, &at, 1));
+        // The one that is gone is forgotten, and there is a limit.
+        for serial in 0..2 * Confirmed::MOST as u64 {
+            archives.confirm(&again.lease, &at, serial);
+        }
+        assert_eq!(archives.confirmed.lock().len(), Confirmed::MOST);
+        assert!(!archives.is_confirmed(&again.lease, &at, 0));
+        assert!(archives.is_confirmed(&again.lease, &at, 2 * Confirmed::MOST as u64 - 1));
+    }
+
     /// Quitting waits a moment for a viewer still closing its archive, and
     /// leaves no temporary copies.
     #[test]

@@ -25,7 +25,7 @@
 //! that is refused at once, larger ones included.
 
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -155,6 +155,8 @@ pub struct Process {
     /// Goes up whenever something happens that a waiting charge may hope
     /// for: see [`MemBudget::charge_patiently`].
     moves: AtomicU64,
+    /// How many charges wait for room, here or in their mount's budget.
+    waiting: AtomicUsize,
     /// The mounts' budgets, whose idle decoders can be ended.
     mounts: Mutex<Vec<Weak<MemBudget>>>,
 }
@@ -199,6 +201,7 @@ impl Process {
             large_from,
             always,
             moves: AtomicU64::new(0),
+            waiting: AtomicUsize::new(0),
             mounts: Mutex::default(),
         }
     }
@@ -224,6 +227,28 @@ impl Process {
         // Outside the lock: ending one waits for its thread.
         let mounts: Vec<Arc<MemBudget>> = self.mounts().iter().filter_map(Weak::upgrade).collect();
         own.reclaim(&there) || mounts.iter().any(|m| m.reclaim(&there))
+    }
+}
+
+/// Whether a decoder waits for memory that others hold, in any mount but a
+/// background one.
+pub fn a_decoder_waits() -> bool {
+    DECODERS.waiting.load(Ordering::Relaxed) > 0
+}
+
+/// Counted in [`Process::waiting`] until it is dropped.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl<'a> Waiting<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Waiting(count)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -388,6 +413,7 @@ impl MemBudget {
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> io::Result<Charge> {
         let mut seen = None;
+        let mut waiting = None;
         let cancelled =
             || cancelled.is_some_and(|c| c()) || self.cancelled.get().is_some_and(|c| c());
         let lane = self.process.lane(n);
@@ -420,6 +446,7 @@ impl MemBudget {
             if Instant::now() >= until {
                 return Err(self.failure(n, &full).io());
             }
+            waiting.get_or_insert_with(|| Waiting::new(&self.process.waiting));
             match full {
                 Full::Mount(_) => self.gate.pause(n),
                 Full::Program(_) => lane.pause(n),
@@ -604,6 +631,33 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn a_charge_counts_as_waiting_only_while_it_does() {
+        let process = Arc::new(Process::new(4, 4, 4, 0));
+        let budget = MemBudget::within(1, process.clone());
+        let waiting = || process.waiting.load(Ordering::Relaxed);
+        // One that is given up, and one that gets its room.
+        for gives_up in [true, false] {
+            let held = budget.charge(1, None).unwrap();
+            assert_eq!(waiting(), 0);
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let is_stopped = || stop.load(Ordering::Relaxed);
+            std::thread::scope(|scope| {
+                let next = scope.spawn(|| budget.charge(1, Some(&is_stopped)).is_ok());
+                while waiting() == 0 {
+                    assert!(!next.is_finished());
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                match gives_up {
+                    true => stop.store(true, Ordering::Relaxed),
+                    false => drop(held),
+                }
+                assert_eq!(next.join().unwrap(), !gives_up);
+            });
+            assert_eq!(waiting(), 0);
+        }
+    }
 
     /// Lanes of 100 (charges up to 20) and 200 MiB.
     fn process() -> Arc<Process> {

@@ -523,12 +523,23 @@ fn serve(
     }
 }
 
-/// Sets [`RestState::ended`] when dropped.
-struct Ending(Arc<RestState>);
+/// The end of the thread that reads the rest, however it comes: sets
+/// [`RestState::ended`] when dropped, and says that the password is not confirmed
+/// if nothing else was said of it.
+struct Ending {
+    state: Arc<RestState>,
+    /// Until there is a verdict on the password, if there is to be one.
+    no_verdict: Option<ReplySender>,
+}
 
 impl Drop for Ending {
     fn drop(&mut self) {
-        self.0.ended.store(true, Ordering::Relaxed);
+        self.state.ended.store(true, Ordering::Relaxed);
+        if let Some(replies) = &self.no_verdict
+            && !self.state.stopped.load(Ordering::Relaxed)
+        {
+            let _ = replies.send(Reply::Unproven(Some(Unproven::Unread)));
+        }
     }
 }
 
@@ -548,7 +559,10 @@ impl Worker {
         let (src, state) = self.src.for_the_rest();
         let (file, replies) = (self.file.clone(), self.replies.clone());
         let enc = self.detected.encoding;
-        let ending = Ending(state.clone());
+        let ending = Ending {
+            state: state.clone(),
+            no_verdict: is_checked.then(|| self.replies.clone()),
+        };
         let name = match index {
             Some(_) => "duet-viewer-index",
             None => "duet-viewer-check",
@@ -557,7 +571,7 @@ impl Worker {
             .name(name.to_string())
             .spawn(move || {
                 // `src` and its memory go first.
-                let _ending = ending;
+                let mut ending = ending;
                 let mut src = src;
                 #[cfg(test)]
                 if is_checked {
@@ -581,13 +595,11 @@ impl Worker {
                         src.confirm();
                     }
                     let _ = replies.send(verdict(&file, read));
+                    ending.no_verdict = None;
                 }
             });
         if let Err(e) = reader {
             tracing::error!(target: "duet_ui::viewer", error = %e, "{name} thread failed to start");
-            if is_checked {
-                let _ = self.replies.send(Reply::Unproven(Some(Unproven::Unread)));
-            }
         }
     }
 
@@ -668,14 +680,11 @@ impl Worker {
             },
             Anchor::Percent(pct) => {
                 let offset = ((len as f64) * (pct.clamp(0.0, 100.0) / 100.0)) as u64;
-                let pos = walker.position_at(offset.min(len.saturating_sub(1)))?;
-                let floor = walker.end_top(rows)?;
-                pos.min(floor)
+                walker.position_at(offset.min(len.saturating_sub(1)))?
             }
         };
         // Clamp a stale `At`/`Scroll` position after a resize.
-        let floor = walker.end_top(rows)?;
-        let top = if top > floor { floor } else { top };
+        let top = walker.held_back(top, rows)?;
         let page = walker.page(top, rows)?;
         let (line, total_lines) = match &self.index {
             Some(index) => {
@@ -1072,6 +1081,32 @@ mod tests {
             Reply::Image { width, height, .. } => assert_eq!((width, height), (3, 2)),
             Reply::Error(e) => panic!("{e}"),
             _ => panic!("expected an image"),
+        }
+    }
+
+    /// Also if the thread that checks the password panics, it is said that it
+    /// isn't confirmed; not if it was told to end, or said more itself.
+    #[test]
+    fn a_check_that_ends_without_a_verdict_is_said() {
+        for (is_stopped, has_verdict) in [(false, false), (true, false), (false, true)] {
+            let (replies, mut said) = tokio::sync::mpsc::unbounded_channel();
+            let state = Arc::new(RestState::default());
+            let ending = Ending {
+                state: state.clone(),
+                no_verdict: Some(replies),
+            };
+            state.stopped.store(is_stopped, Ordering::Relaxed);
+            let thread = std::thread::spawn(move || {
+                let mut ending = ending;
+                if has_verdict {
+                    ending.no_verdict = None;
+                }
+                panic!("as a decoder with a mistake in it");
+            });
+            assert!(thread.join().is_err());
+            assert!(state.ended.load(Ordering::Relaxed));
+            let is_said = matches!(said.try_recv(), Ok(Reply::Unproven(Some(Unproven::Unread))));
+            assert_eq!(is_said, !is_stopped && !has_verdict);
         }
     }
 

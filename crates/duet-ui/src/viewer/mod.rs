@@ -273,9 +273,9 @@ pub(crate) struct ViewerState {
     locked: Option<PasswordNeed>,
     /// While it is asked for. Dropped, the question goes.
     asking: Option<(tokio::sync::watch::Sender<()>, Task<()>)>,
-    /// Ctrl+PgDn/PgUp led here: giving up the password leaves the viewer
-    /// open.
-    stepped: bool,
+    /// Giving up the password leaves the viewer open: Ctrl+PgDn/PgUp led here,
+    /// or the file was shown before its password turned out wrong.
+    stays: bool,
     window: AnyWindowHandle,
 
     viewport: Size<Pixels>,
@@ -292,6 +292,7 @@ pub(crate) struct ViewerState {
     /// The notice and the keys in the status line, as last drawn.
     #[cfg(test)]
     drawn_status: (String, String),
+    fitted: render::Fitted,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -392,7 +393,7 @@ impl ViewerState {
             unproven: None,
             locked: None,
             asking: None,
-            stepped: false,
+            stays: false,
             window: window.window_handle(),
             viewport: Size::default(),
             rows_visible: 40,
@@ -406,6 +407,7 @@ impl ViewerState {
             search_progress: None,
             #[cfg(test)]
             drawn_status: Default::default(),
+            fitted: Default::default(),
             _subscriptions,
         }
     }
@@ -682,21 +684,20 @@ impl ViewerState {
             Reply::Unproven(why) => self.unproven = why,
             Reply::Locked(need) => {
                 self.unproven = None;
+                self.stays |= self.detected.is_some();
                 let text = match (need.why, self.embedded) {
                     (Why::Missing | Why::Wrong, false) => {
                         "This file is password-protected. Enter asks for the password."
                     }
                     (Why::Missing | Why::Wrong, true) => {
-                        "This file is password-protected. F3 in the panel asks for the password."
+                        // (The pane is narrow.)
+                        "Password-protected. F3 asks for it."
                     }
                     (Why::WrongOrDamaged, false) => {
                         "The password is wrong, or the file is damaged. Enter asks for the \
                          password."
                     }
-                    (Why::WrongOrDamaged, true) => {
-                        "The password is wrong, or the file is damaged. F3 in the panel asks for \
-                         the password."
-                    }
+                    (Why::WrongOrDamaged, true) => "Wrong password or damaged. F3 asks again.",
                 };
                 self.status = Some(text.to_string());
                 self.locked = Some(need);
@@ -716,7 +717,7 @@ impl ViewerState {
     }
 
     /// Asks for the password of the file shown, and shows it then. Given up,
-    /// the viewer closes, unless other files were seen in it before.
+    /// the viewer closes, unless this or another file was seen in it before.
     pub(crate) fn ask_password(&mut self, cx: &mut Context<Self>) {
         let (Some(need), Some(ViewFile::Archived { at, lease, .. }), None) =
             (&self.locked, self.file(), &self.asking)
@@ -748,7 +749,7 @@ impl ViewerState {
                     this.asking = None;
                     match fits {
                         Some(true) => this.open_current(cx),
-                        Some(false) if !this.stepped && !this.embedded => this.close(window, cx),
+                        Some(false) if !this.stays && !this.embedded => this.close(window, cx),
                         _ => {}
                     }
                 })
@@ -1068,7 +1069,7 @@ impl ViewerState {
             return;
         }
         self.file_ix = next;
-        self.stepped = true;
+        self.stays = true;
         self.close_bar(window, cx);
         self.open_current(cx);
         let name = self.files[next].clone();

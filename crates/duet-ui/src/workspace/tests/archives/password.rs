@@ -230,6 +230,18 @@ fn f3_asks_for_the_password_of_a_file_in_a_zip(cx: &mut TestAppContext) {
             quick(vcx) == (true, false)
         });
         assert!(!is_asked(&workspace, vcx), "the cursor only passes");
+        // It says what to do, whole in the smallest window.
+        vcx.simulate_resize(gpui::size(px(640.), px(480.)));
+        draw(vcx);
+        let (notice, _) = workspace.read_with(vcx, |ws, cx| {
+            ws.quick_view
+                .as_ref()
+                .unwrap()
+                .viewer
+                .read(cx)
+                .drawn_status()
+        });
+        assert_eq!(notice, "Password-protected. F3 asks for it.");
 
         press_on(vcx, &table, &first, "f3");
         wait_asked(&workspace, vcx);

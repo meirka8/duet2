@@ -3206,8 +3206,8 @@ second half; writing 7z is B13.
   beside the keys. A file read to its end is remembered for as long as its
   archive stays open; opened again, the file is checked again. On a network
   mount that reads up to 1 GiB over the network for one F3, until the viewer
-  is closed. If other work has the memory it takes to unpack the file, the
-  line says so and the file is not checked before the next F3. With a very
+  is closed. Moving about in the file does not interrupt that, except as below.
+  If other work has the memory it takes to unpack the file, the line says so and the file is not checked before the next F3. With a very
   large dictionary (7-Zip's highest levels) there is memory for one reader at
   a time: moving to another place in the file interrupts the check, which
   begins again 2 seconds later at the earliest, and a jump in the file takes

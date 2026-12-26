@@ -127,10 +127,13 @@ pub(crate) struct FileSource {
     rest: Option<Rest>,
 }
 
-/// After this long a read of the view has the one of the rest end: a file
-/// packed with a large dictionary can only be unpacked once at a time, and
-/// the view would wait for that until it gave up.
+/// After this long a read of the view has the one of the rest end if a decoder
+/// waits for memory by then: a file packed with a large dictionary can only be
+/// unpacked once at a time, and the view would wait for that until it gave up. A
+/// read that only takes long doesn't: the other one would begin anew for nothing.
 const GIVE_WAY_AFTER: Duration = Duration::from_secs(1);
+/// And so often it looks again.
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
 /// A thread that reads a file to its end, seen from the view of it. Dropped,
 /// it ends that.
@@ -406,7 +409,7 @@ impl Reader {
 }
 
 /// Runs `work` to its end on `runtime`, or gives up when the viewer closes.
-/// If that takes long, `rest` has to give way.
+/// If that waits for memory, `rest` has to give way ([`GIVE_WAY_AFTER`]).
 fn until_stopped<T>(
     runtime: &tokio::runtime::Handle,
     stop: &StopSignal,
@@ -425,7 +428,10 @@ fn until_stopped<T>(
                     return Err(std::io::Error::other("the viewer was closed"));
                 }
                 () = &mut patience, if rest.is_some() => {
-                    if let Some(rest) = rest.take() {
+                    if !duet_archive::a_decoder_waits() {
+                        let next = tokio::time::Instant::now() + LOOK_AGAIN;
+                        patience.as_mut().reset(next);
+                    } else if let Some(rest) = rest.take() {
                         rest.end();
                     }
                 }
@@ -537,6 +543,22 @@ mod tests {
         let soon = std::time::Duration::from_secs(5);
         assert_eq!(ended.recv_timeout(soon), Ok(true));
         runtime.shutdown_background();
+    }
+
+    /// A read that takes long, but not for want of memory, costs the other one
+    /// nothing.
+    #[test]
+    fn a_slow_read_does_not_end_the_one_of_the_rest() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (_viewer, stop) = watch::channel(());
+        let mut rest = Some(Rest {
+            state: Arc::default(),
+            reading: Some(watch::channel(()).0),
+        });
+        // (Made on the runtime, where there is a clock.)
+        let slow = async { tokio::time::sleep(GIVE_WAY_AFTER + 3 * LOOK_AGAIN).await };
+        until_stopped(runtime.handle(), &stop, &mut rest, slow).unwrap();
+        assert!(rest.unwrap().is_running());
     }
 
     #[test]
