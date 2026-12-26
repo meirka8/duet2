@@ -737,7 +737,11 @@ impl Render for RecoveryDialogState {
         let refusal = self.refusal();
         let has_commands = refusal.is_some_and(|refusal| !refusal.commands.is_empty());
         let has_refusal = refusal.is_some();
-        let list_height = if has_refusal { px(56.) } else { px(320.) };
+        let list_height = if has_refusal {
+            px(56.)
+        } else {
+            crate::workspace::list_height(window, 320., 110.)
+        };
         let refusal = refusal.map(|refusal| render_refusal(refusal, &self.refused_scroll, tokens));
         let title = format!(
             "{} interrupted operation{} \u{2014} review",
@@ -905,14 +909,12 @@ fn render_report_row(
                 .min_w(px(0.))
                 .child(report_summary(report)),
         )
-        .when(inspecting, |this| {
-            this.child(render_inspect_detail(report, tokens))
-        })
+        .when(inspecting, |this| this.child(render_inspect_detail(report)))
 }
 
 /// The cursor row's expanded detail: "`N` of `M` steps remaining", plus one
-/// line per still-dangling step.
-fn render_inspect_detail(report: &RecoveryReport, tokens: &TokenPalette) -> impl IntoElement {
+/// line per still-dangling step. In the colour of the row's text.
+fn render_inspect_detail(report: &RecoveryReport) -> impl IntoElement {
     let step_lines: Vec<_> = report
         .incomplete_steps
         .iter()
@@ -921,7 +923,6 @@ fn render_inspect_detail(report: &RecoveryReport, tokens: &TokenPalette) -> impl
             div()
                 .text_size(px(11.))
                 .min_w(px(0.))
-                .text_color(tokens.color.statusbar_fg)
                 .child(format!("step {ix}: {}", describe_incomplete_step(step)))
         })
         .collect();
@@ -931,16 +932,11 @@ fn render_inspect_detail(report: &RecoveryReport, tokens: &TokenPalette) -> impl
         .flex_col()
         .gap_px()
         .pl_2()
-        .child(
-            div()
-                .text_size(px(11.))
-                .text_color(tokens.color.statusbar_fg)
-                .child(format!(
-                    "{} of {} steps remaining",
-                    report.remaining_steps().len(),
-                    report.plan.steps.len()
-                )),
-        )
+        .child(div().text_size(px(11.)).child(format!(
+            "{} of {} steps remaining",
+            report.remaining_steps().len(),
+            report.plan.steps.len()
+        )))
         .children(step_lines)
 }
 

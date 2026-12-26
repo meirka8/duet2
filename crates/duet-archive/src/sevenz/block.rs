@@ -8,6 +8,8 @@
 use duet_types::{ErrorKind, Result, VfsError};
 use sevenz_rust2::{Archive, Block, Coder, EncoderMethod};
 
+use super::key::{KeyRecipe, KeyedPassword};
+
 /// The most memory one block's decoder may need: 1 GiB dictionaries work.
 /// `7z` itself makes 64 to 256 MiB ones unless told otherwise.
 pub const MAX_BLOCK_MEMORY: u64 = 1152 << 20;
@@ -39,9 +41,9 @@ pub(super) struct BlockInfo {
     pub(super) unsupported: Option<Box<str>>,
     /// Coders its data passes through.
     pub(super) coders: usize,
-    /// Different keys its AES coders derive from the password. Each can take
-    /// most of a second, which nothing interrupts.
-    keys: usize,
+    /// The different keys its AES coders make from the password. Each is a
+    /// lot of work.
+    keys: Vec<KeyRecipe>,
     /// Two methods that compress, one on top of the other.
     twice: Option<(&'static str, &'static str)>,
     /// What all its coders put out together, as declared.
@@ -191,18 +193,6 @@ fn dictionary(coder: &Coder, unpacked: u64) -> u64 {
     }
 }
 
-/// What an AES coder derives its key from, besides the password: the work
-/// factor and the salt.
-fn key_of(coder: &Coder) -> (u8, &[u8]) {
-    let p = coder.properties();
-    let (a, b) = (
-        p.first().copied().unwrap_or(0),
-        p.get(1).copied().unwrap_or(0),
-    );
-    let salt = usize::from(a >> 7) + usize::from(b >> 4);
-    (a & 0x3f, p.get(2..2 + salt).unwrap_or_default())
-}
-
 impl BlockInfo {
     /// `index` is `block`'s in `archive`.
     pub(super) fn of(archive: &Archive, index: usize, block: &Block) -> BlockInfo {
@@ -241,14 +231,14 @@ impl BlockInfo {
             .coders
             .iter()
             .filter(|c| c.encoder_method_id() == EncoderMethod::ID_AES256_SHA256)
-            .map(key_of)
+            .map(KeyRecipe::of)
             .collect();
         keys.sort_unstable();
         keys.dedup();
         BlockInfo {
             encrypted: !keys.is_empty(),
             coders: block.coders.len(),
-            keys: keys.len(),
+            keys,
             twice: compressed_twice(block),
             through: block
                 .coders
@@ -268,6 +258,16 @@ impl BlockInfo {
         }
     }
 
+    /// Makes the key to the block, which `password` then keeps. `false` if
+    /// `cancelled` said so meanwhile. Blocking.
+    pub(super) fn prepare_key(
+        &self,
+        password: &KeyedPassword,
+        cancelled: &dyn Fn() -> bool,
+    ) -> bool {
+        self.keys.iter().all(|k| k.prepare(password, cancelled))
+    }
+
     /// Fails if Duet cannot decode the block, whatever the password.
     pub(super) fn check(&self) -> Result<()> {
         let message = if let Some(name) = &self.unsupported {
@@ -284,7 +284,7 @@ impl BlockInfo {
                 "it is compressed twice, with {first} and then with {second}. Duet doesn\u{2019}t \
                  unpack that: a small archive could keep the computer busy for hours"
             )
-        } else if self.keys > 1 {
+        } else if self.keys.len() > 1 {
             "it needs several keys made from the password at once, which no ordinary 7z archive \
              does, and which Duet doesn\u{2019}t allow"
                 .into()

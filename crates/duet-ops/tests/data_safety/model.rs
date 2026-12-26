@@ -901,6 +901,9 @@ fn check_partial(
                     (Some(Node::File { hash, .. }), Ok(now)) => {
                         *hash == *blake3::hash(&now).as_bytes()
                     }
+                    (Some(Node::Symlink { target }), _) => {
+                        std::fs::read_link(path).is_ok_and(|now| now == Path::new(target))
+                    }
                     _ => false,
                 };
                 return if is_the_link || replaced {

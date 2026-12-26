@@ -69,12 +69,14 @@
 //!    the "discard" action uses.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(any(test, feature = "failpoints"))]
 use std::path::Path;
 
 use duet_types::{ErrorKind, Result, VPath, VfsError};
 use duet_vfs::local::NeverKnownAgain;
 use duet_vfs::{FileSystem, ListOpts, RemoveKind};
 use futures_util::StreamExt;
+#[cfg(any(test, feature = "failpoints"))]
 use futures_util::future::BoxFuture;
 use tokio::io::AsyncReadExt;
 
@@ -84,7 +86,9 @@ use crate::destination::file_in_the_way;
 use crate::drives::Watched;
 use crate::executor::sources::{Asked, Look, Looks};
 use crate::job::JobKind;
-use crate::journal::{Interrupted, Journal, RecoveryReport};
+#[cfg(any(test, feature = "failpoints"))]
+use crate::journal::Journal;
+use crate::journal::{Interrupted, RecoveryReport};
 use crate::plan::Plan;
 use crate::step::{Step, StepKind};
 
@@ -175,7 +179,7 @@ impl std::error::Error for ResumeError {}
 
 /// [`Interrupted::prepare_resume`] for a report a test made up: nobody is kept
 /// from the journal, which is under `state_dir` if there is one.
-#[doc(hidden)]
+#[cfg(any(test, feature = "failpoints"))]
 pub async fn prepare_resume(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
@@ -669,6 +673,7 @@ fn watched<'a>(
 }
 
 /// [`Interrupted::tell_of_drives`], for a journal that is not held.
+#[cfg(any(test, feature = "failpoints"))]
 fn tell(report: &RecoveryReport, state_dir: &Path) -> crate::drives::Tell {
     let (job_id, state_dir) = (report.job_id, state_dir.to_path_buf());
     Box::new(move |mount| {
@@ -1008,7 +1013,7 @@ async fn same_entry(fs: &dyn FileSystem, a: &VPath, b: &VPath) -> Same {
 }
 
 /// [`Interrupted::discard_orphaned_partials`], as [`prepare_resume`] is of its.
-#[doc(hidden)]
+#[cfg(any(test, feature = "failpoints"))]
 pub async fn discard_orphaned_partials(
     fs: &dyn FileSystem,
     report: &RecoveryReport,

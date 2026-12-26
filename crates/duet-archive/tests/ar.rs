@@ -217,6 +217,20 @@ async fn probing_finds_ar_by_magic() {
     assert!(err.to_string().contains("not an ar archive"), "{err}");
 }
 
+/// So that no name out of it is logged.
+#[tokio::test]
+async fn an_archive_in_an_encrypted_one_is_confidential() {
+    for confidential in [false, true] {
+        let mem = MemFs::new();
+        mem.put("/t.a", &ar_gnu(&[(b"f", b"x")]));
+        let mut src = source(mem, "/t.a", "ar");
+        src.confidential = confidential;
+        let provider = ArchiveProvider::new(ArFormat, ArchiveLimits::DEFAULT);
+        let index = TypedProvider::open_index(&provider, &src).await.unwrap();
+        assert_eq!(index.is_confidential(), confidential);
+    }
+}
+
 #[tokio::test]
 async fn a_cancelled_open_is_retryable() {
     let mem = MemFs::new();

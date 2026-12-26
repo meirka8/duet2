@@ -558,7 +558,8 @@ impl X11Client {
                                     events.push(last_keymap_change_event);
                                 }
 
-                                last_key_release = Some(event);
+                                // DUET PATCH (key repeats)
+                                super::held_key::put_off(&mut last_key_release, event, &mut events);
                             }
                             Event::KeyPress(key_press) => {
                                 if let Some(last_keymap_change_event) =
