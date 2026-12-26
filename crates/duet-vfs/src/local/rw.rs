@@ -34,7 +34,7 @@ use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
 
 use super::beneath::Loc;
 use super::guard;
-use super::pathutil::{io_err, partial_sibling_name, rustix_err};
+use super::pathutil::{partial_sibling_name, rustix_err};
 use crate::{AsyncWriteCommit, CommitOutcome, Mode, WriteOpts};
 
 /// The read handle `LocalFs::open_read` returns.
@@ -301,13 +301,8 @@ impl AsyncWriteCommit for LocalWriteHandle {
     async fn commit(self: Box<Self>) -> Result<CommitOutcome> {
         guard::assert_not_ui_thread();
         let this = *self;
-        let flushed = this.file.sync_all();
-        let closed = super::close::close_staged(this.file, &this.dest_vpath);
-        // (A flush can say that all is well, and the close that it is not.)
-        let kept = flushed
-            .map_err(|e| io_err("fsync(temp)", &this.dest_vpath, e))
-            .and(closed);
-        if let Err(e) = kept {
+        let flush = super::close::Flush::Always;
+        if let Err(e) = super::close::close_staged(this.file, &this.dest_vpath, flush) {
             // As below: nothing names it.
             let _ = fs::unlinkat(&*this.dir, &this.temp_name, AtFlags::empty());
             return Err(e);

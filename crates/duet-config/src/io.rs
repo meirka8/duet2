@@ -136,7 +136,7 @@ fn write(path: &Path, contents: &str, private: bool) -> Result<()> {
         }
         let mut file = std::fs::File::from(tmp_fd);
         file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
+        rustix::fs::fsync(&file)?; // (Once: `sync_all` asks again after `EINTR`.)
         close_written(file)?;
         // Atomically replace the target with the temp file.
         rustix::fs::renameat_with(&dir_fd, &tmp_name, &dir_fd, file_name, RenameFlags::empty())?;
@@ -238,7 +238,8 @@ pub fn write_backup(backup_path: &Path, contents: &str) -> Result<()> {
             path: backup_path.to_path_buf(),
             source,
         })?;
-    file.sync_all()
+    rustix::fs::fsync(&file)
+        .map_err(std::io::Error::from)
         .and_then(|()| close_written(file))
         .map_err(|source| ConfigError::Backup {
             path: backup_path.to_path_buf(),
@@ -566,10 +567,13 @@ mod tests {
             eprintln!("skipped: DUET_TEST_DRIVE is not set");
             return;
         };
-        std::fs::write(store.join("lost-EIO.toml"), "old").unwrap();
-        atomic_write(&drive.join("lost-EIO.toml"), "new").unwrap_err();
-        assert_eq!(std::fs::read(store.join("lost-EIO.toml")).unwrap(), b"old");
-        write_backup(&drive.join("lost-EIO.bak"), "new").unwrap_err();
+        for errno in ["EIO", "EINTR"] {
+            let name = format!("lost-{errno}.toml");
+            std::fs::write(store.join(&name), "old").unwrap();
+            atomic_write(&drive.join(&name), "new").unwrap_err();
+            assert_eq!(std::fs::read(store.join(&name)).unwrap(), b"old");
+            write_backup(&drive.join(format!("lost-{errno}.bak")), "new").unwrap_err();
+        }
         eprintln!("the settings were run on the given drive");
     }
 }

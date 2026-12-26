@@ -83,10 +83,21 @@ and closed before any of it was sent. If the upload then fails, or the computer 
 switched off before it, Duet cannot know: a copy is reported as done, and a move
 has removed its source. rclone tries again and says so in its log only. Before
 deleting originals, look in that log or at the remote itself, or use a mount
-without that cache. A driver that says it only to a flush of the same open file,
-and neither when that is closed nor to a later flush of the file, is not heard
-either; none is known. What a driver says when the file is closed (sshfs, NFS) is
-heard: that file is not published and no source removed.
+without that cache. What a driver says when the file is flushed or closed (sshfs,
+NFS) is heard: that file is not published and no source removed. For that, Duet
+flushes each copy on FUSE and network drives before it closes it, also with
+`operations.copy_durability = "none"`: one more round trip for a file on FUSE (3 ms
+a file at 20 ms each, as several are copied at once), none measured on NFS. Not on a
+disk read through FUSE (`ntfs-3g`), whose flush is one for the whole drive.
+
+**A program started during a copy can take the error.** Some FUSE drivers say only
+once that a write was lost, to the first who closes or flushes the file. A program
+that Duet starts at that moment (an editor, a command, a tool for an archive) has
+copies of all of Duet's open files until it runs, and the driver is asked when those
+are closed: it answers there, where nobody listens, and then tells Duet that all is
+well. The copy is then reported as done, and a move has removed its source. Seen with
+a test driver every time. sshfs should be one of these drivers (not tried). So don't
+start programs from Duet while it moves files to such a drive.
 
 **Filesystems that cannot answer.** On FUSE (so NTFS through `ntfs-3g`)
 and network filesystems a read past the page cache is answered by the
