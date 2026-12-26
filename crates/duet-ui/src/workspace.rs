@@ -6418,9 +6418,29 @@ impl Workspace {
         let is_shown = asked
             .is_some_and(|(dialog, job)| dialog.update(cx, |dialog, _| dialog.takes_the_list(job)));
         if !is_shown {
-            let message = what_is_left(report.skipped.len());
-            self.push_pending_notice(NoticeLevel::WarningThatStays, message, cx);
+            self.push_what_is_left(report.skipped.len(), cx);
         }
+    }
+
+    /// Opens the list of what an interrupted delete left. A job's question that is open
+    /// keeps the keyboard; a notice says then where the list is.
+    pub(crate) fn show_what_is_left(
+        &mut self,
+        job: duet_ops::Job,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.conflict_dialog.is_some() {
+            self.push_what_is_left(crate::recovery_dialog::items_left(&job), cx);
+        } else {
+            self.open_job_report_dialog(job, window, cx);
+        }
+    }
+
+    /// Says how many items an interrupted delete left, and where the list of them is.
+    pub(crate) fn push_what_is_left(&mut self, items: usize, cx: &mut Context<Self>) {
+        let message = what_is_left(items, self.recovery_dialog.is_some());
+        self.push_pending_notice(NoticeLevel::WarningThatStays, message, cx);
     }
 
     /// The one close path with no live `Window` --
@@ -8050,9 +8070,12 @@ fn recovery_dialog_overlay(
                 .rounded_md()
                 .child(state.clone())
                 .on_click_outside(cx.listener(|this, _event, window, cx| {
-                    // Nor is a click for it so early.
+                    // Nor is a click for it so early, or one on what lies over it: a
+                    // job's report or question. (Only the card's bounds are compared.)
+                    let is_covered =
+                        this.job_report_dialog.is_some() || this.conflict_dialog.is_some();
                     let list = this.recovery_dialog.as_ref();
-                    if list.is_some_and(|list| !list.read(cx).takes_no_key(cx)) {
+                    if !is_covered && list.is_some_and(|list| !list.read(cx).takes_no_key(cx)) {
                         this.close_recovery_dialog(window, cx);
                     }
                 })),
@@ -9144,14 +9167,18 @@ fn finished_with_skips(files: u64, skipped: usize) -> String {
 }
 
 /// After an interrupted delete was gone on with, where its report can't be opened.
-pub(crate) fn what_is_left(items: usize) -> String {
-    match items {
-        1 => "Nothing more was deleted. 1 item is left: press Ctrl+O, then Enter, to see it."
-            .to_string(),
-        n => format!(
-            "Nothing more was deleted. {n} items are left: press Ctrl+O, then Enter, to see them."
-        ),
-    }
+/// Ctrl+O does nothing while the list of interrupted jobs is open.
+fn what_is_left(items: usize, list_is_open: bool) -> String {
+    let (left, them) = match items {
+        1 => ("1 item is left".to_string(), "it"),
+        n => (format!("{n} items are left"), "them"),
+    };
+    let how = if list_is_open {
+        "close this list, then press Ctrl+O and Enter"
+    } else {
+        "press Ctrl+O, then Enter"
+    };
+    format!("Nothing more was deleted. {left}: {how}, to see {them}.")
 }
 
 /// Turns a finished T-5.2.1 copy/move job's outcome/report into one
