@@ -928,6 +928,9 @@ fn live_progress_line(totals: LineTotals, sample: &ProgressSnapshot) -> String {
 struct LineTotals {
     files: u64,
     bytes: u64,
+    /// It reads from an archive, where all that lies before the first file
+    /// may have to be unpacked.
+    unpacks: bool,
 }
 
 impl LineTotals {
@@ -935,6 +938,7 @@ impl LineTotals {
         LineTotals {
             files: job.plan.totals.files,
             bytes: job.plan.totals.bytes,
+            unpacks: !job.plan.containers.is_empty(),
         }
     }
 }
@@ -1030,14 +1034,14 @@ fn live_progress_parts(totals: LineTotals, sample: &ProgressSnapshot) -> (String
     let mut speed = String::new();
     write_byte_count(&mut speed, sample.throughput_bytes_per_sec);
     let nothing_reported = sample.bytes_done == 0 && copied == 0;
+    let nothing_yet = nothing_reported && sample.throughput_bytes_per_sec == 0;
     let tail = match (sample.stalled_ms, sample.eta_secs) {
+        _ if nothing_yet && totals.unpacks => "unpacking the archive\u{2026}".to_string(),
         (Some(ms), _) => format!(
             "\u{2014} \u{2022} no progress for {}",
             format_quiet_secs(ms / 1000)
         ),
-        (None, None) if nothing_reported && sample.throughput_bytes_per_sec == 0 => {
-            "waiting\u{2026}".to_string()
-        }
+        (None, None) if nothing_yet => "waiting\u{2026}".to_string(),
         (None, Some(eta)) if sample.throughput_bytes_per_sec > 0 => {
             format!("{speed}/s \u{2022} ETA {}", format_eta_secs(eta))
         }
@@ -1852,6 +1856,7 @@ mod tests {
         let totals = LineTotals {
             files: 17,
             bytes: TOTAL,
+            unpacks: false,
         };
         let copying = live_progress_line(totals, &sample(3, 3, HALF));
         assert_eq!(
@@ -1922,6 +1927,7 @@ mod tests {
         let totals = LineTotals {
             files: 10,
             bytes: 1024,
+            unpacks: false,
         };
         assert_eq!(
             live_progress_line(totals, &snapshot(3, 512, 0, None)),
@@ -1931,9 +1937,24 @@ mod tests {
             live_progress_line(totals, &snapshot(0, 0, 0, None)),
             "0/10 files \u{2022} 0 B of 1.0 KB \u{2022} waiting\u{2026}"
         );
+        // Out of an archive: what lies before the first file comes first, which
+        // is no standstill.
+        let unpacks = LineTotals {
+            unpacks: true,
+            ..totals
+        };
+        let mut quiet = snapshot(0, 0, 0, None);
+        for stalled_ms in [None, Some(40_000)] {
+            quiet.stalled_ms = stalled_ms;
+            assert_eq!(
+                live_progress_line(unpacks, &quiet),
+                "0/10 files \u{2022} 0 B of 1.0 KB \u{2022} unpacking the archive\u{2026}"
+            );
+        }
         let one = LineTotals {
             files: 1,
             bytes: 1024,
+            unpacks: false,
         };
         assert_eq!(
             live_progress_line(one, &snapshot(0, 512, 2048, Some(3))),
@@ -1974,6 +1995,7 @@ mod tests {
         let totals = LineTotals {
             files: 17,
             bytes: TOTAL,
+            unpacks: false,
         };
         let finishing = ProgressSnapshot {
             files_copied: 17,

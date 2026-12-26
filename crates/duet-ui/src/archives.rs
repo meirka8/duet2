@@ -234,7 +234,15 @@ pub(crate) fn for_the_log(err: &VfsError) -> String {
 #[allow(clippy::large_enum_variant)] // one per question
 pub(crate) enum ToUnlock {
     Open(Destination),
-    Read { at: VPath, lease: MountLease },
+    Read {
+        at: VPath,
+        lease: MountLease,
+    },
+    /// The same for a file that is to be copied.
+    Copy {
+        at: VPath,
+        lease: MountLease,
+    },
 }
 
 /// Handed over once.
@@ -462,6 +470,15 @@ impl OpenTicket {
         Ok(token)
     }
 
+    /// For opening the archives of a job.
+    pub(crate) fn for_a_job(&self) -> Result<MountOptions, OpenError> {
+        Ok(MountOptions {
+            cancel: self.begin()?,
+            progress: Some(self.progress.clone()),
+            ..MountOptions::default()
+        })
+    }
+
     /// The mount is over; from here its token is left alone. Whether it was
     /// not cancelled.
     fn end(&self) -> bool {
@@ -480,6 +497,16 @@ impl OpenTicket {
             return None;
         }
         Some((now.done.saturating_mul(100) / now.total).min(100) as u8)
+    }
+}
+
+/// Work that opens archives: given up, so is the opening.
+#[derive(Default)]
+pub(crate) struct WithTheWork(pub(crate) OpenTicket);
+
+impl Drop for WithTheWork {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
@@ -601,6 +628,11 @@ impl Archives {
         });
     }
 
+    /// Every filesystem there is, the archives as they are now.
+    pub(crate) fn vfs(&self) -> &Vfs {
+        &self.vfs
+    }
+
     pub(crate) fn table(&self) -> &MountTable {
         self.vfs.table()
     }
@@ -645,11 +677,13 @@ impl Archives {
         }
         let result = match what {
             ToUnlock::Open(to) => self.open(to.clone(), ticket).await.map(Unlocked::Open),
-            ToUnlock::Read { at, lease } => match read_some(lease, at).await {
-                // What else is wrong with it is said by who reads it.
-                Err(err) if PasswordNeed::of(&err).is_some() => Err(OpenError::Failed(err)),
-                _ => Ok(Unlocked::Read),
-            },
+            ToUnlock::Read { at, lease } | ToUnlock::Copy { at, lease } => {
+                match read_some(lease, at).await {
+                    // What else is wrong with it is said by who reads it.
+                    Err(err) if PasswordNeed::of(&err).is_some() => Err(OpenError::Failed(err)),
+                    _ => Ok(Unlocked::Read),
+                }
+            }
         };
         trial.keep = match &result {
             Err(OpenError::Cancelled) => false,
@@ -735,6 +769,16 @@ impl Archives {
             (Ok(lease), true) => Ok(lease),
             (_, false) => Err(OpenError::Cancelled),
             (Err(err), true) => Err(err.into()),
+        }
+    }
+
+    /// The archive `id` as it is now, held open for a job.
+    pub(crate) async fn pin(&self, id: &MountId, ticket: &OpenTicket) -> Result<Vfs, OpenError> {
+        let options = ticket.for_a_job()?;
+        let pinned = self.vfs.pin([id], "job", options).await;
+        match ticket.end() {
+            true => Ok(pinned?),
+            false => Err(OpenError::Cancelled),
         }
     }
 

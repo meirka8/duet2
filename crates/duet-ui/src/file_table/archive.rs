@@ -166,6 +166,15 @@ impl FileTable {
         self.mount.as_ref().is_some_and(|m| m.id() == at.mount())
     }
 
+    /// The archive whose files this tab shows, to copy them; `None` while it is
+    /// still being opened.
+    pub(crate) fn copies_from(&self) -> Option<MountLease> {
+        match &self.location {
+            PanelLocation::Virtual(at) if self.holds(at) => self.mount.clone(),
+            _ => None,
+        }
+    }
+
     /// Where this tab's files are, for a viewer; `None` while its archive is
     /// still being opened.
     pub(crate) fn view_place(&self) -> Option<ViewPlace> {

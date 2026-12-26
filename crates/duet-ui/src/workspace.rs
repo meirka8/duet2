@@ -1162,6 +1162,8 @@ pub(crate) enum Asking<'a> {
     },
     /// The F3 viewer, or the quick view.
     Viewer { embedded: bool },
+    /// F5 out of an archive.
+    CopyDialog,
 }
 
 /// The root workspace view: the dual-pane splitter, the function-key bar,
@@ -3902,6 +3904,11 @@ impl Workspace {
                 self.viewers()
                     .filter_map(|viewer| viewer.read(cx).archive_file()),
             )
+            .chain(
+                self.copy_move_dialog
+                    .iter()
+                    .filter_map(|dialog| dialog.read(cx).archive_file()),
+            )
             .collect();
         files.sort();
         files.dedup();
@@ -3929,6 +3936,11 @@ impl Workspace {
             && in_them(viewer.read(cx).archive_file())
         {
             self.close_viewer(window, cx);
+        }
+        if let Some(dialog) = &self.copy_move_dialog
+            && in_them(dialog.read(cx).archive_file())
+        {
+            self.close_copy_move_dialog(window, cx);
         }
         if let Some(qv) = &mut self.quick_view
             && in_them(qv.viewer.read(cx).archive_file())
@@ -4345,13 +4357,15 @@ impl Workspace {
             PanelSide::Left => PanelSide::Right,
             PanelSide::Right => PanelSide::Left,
         };
-        let (from, into) = if kind == JobKind::Move {
-            (LocalAction::MoveFrom, LocalAction::MoveInto)
+        let into = if kind == JobKind::Move {
+            // Before anything else is looked at.
+            let from = LocalAction::MoveFrom;
+            if self.require_local(source_side, from, window, cx).is_none() {
+                return;
+            }
+            LocalAction::MoveInto
         } else {
-            (LocalAction::CopyFrom, LocalAction::CopyInto)
-        };
-        let Some(current_dir) = self.require_local(source_side, from, window, cx) else {
-            return;
+            LocalAction::CopyInto
         };
         let Some(dest_dir) = self.require_local(dest_side, into, window, cx) else {
             return;
@@ -4362,6 +4376,13 @@ impl Workspace {
         };
 
         let source_table = source_panel.read(cx).active_table().clone();
+        let place = source_table.read(cx).location().clone();
+        let lease = source_table.read(cx).copies_from();
+        if place.is_virtual() && lease.is_none() {
+            let still = "The archive is still being opened. Try again in a moment.";
+            window.push_notification(toast::info(still).id::<NothingToActOnNotice>(), cx);
+            return;
+        }
         let chosen = source_table.read(cx).file_targets(cx);
         let names = chosen.names();
         if names.is_empty() {
@@ -4381,15 +4402,31 @@ impl Workspace {
         }
         let sources: Vec<VPath> = names
             .iter()
-            .filter_map(|name| crate::file_table::local_vpath(&current_dir.join(name)).ok())
+            .filter_map(|name| match place.join(name)? {
+                PanelLocation::Local(path) => crate::file_table::local_vpath(&path).ok(),
+                PanelLocation::Virtual(at) => Some(at),
+            })
             .collect();
         if sources.is_empty() {
             window.push_notification(toast::warning(NOT_UTF8), cx);
             return;
         }
 
-        let listed = crate::as_shown::listed(&chosen.files, &current_dir);
-        let shown = AsShown::new(Arc::new(listed), Act::of(kind));
+        // (In an archive nothing takes the place of a file unseen: the job
+        // reads the version that is shown.)
+        let shown = place.local_dir().map(|dir| {
+            let listed = crate::as_shown::listed(&chosen.files, dir);
+            AsShown::new(Arc::new(listed), Act::of(kind))
+        });
+        let archive = lease.map(|lease| {
+            let still_listing = source_table.read(cx).is_branch_listing();
+            let only = match &names[..] {
+                [only] => Some(only.to_string()),
+                _ => None,
+            };
+            let runtime = self.tokio_handle.clone();
+            crate::copy_out::ArchiveSource::new(lease, runtime, still_listing, only)
+        });
         let panel = source_table.read(cx).state().entity_id();
         self.copy_move_dialog_previous_focus = window.focused(cx);
         let workspace = cx.entity().downgrade();
@@ -4427,8 +4464,11 @@ impl Workspace {
                 cx,
             );
             state.set_flat_source(flat);
+            state.set_archive(archive);
             state.set_why(chosen.why());
-            state.set_shown(shown);
+            if let Some(shown) = shown {
+                state.set_shown(shown);
+            }
             state.set_panel(panel);
             state.set_shown_folder(dest_shown);
             state.set_one_folder(
@@ -5278,6 +5318,7 @@ impl Workspace {
             Asking::Viewer { embedded: true } => {
                 self.a_dialog_is_open() || self.an_overlay_is_open()
             }
+            Asking::CopyDialog => self.is_covered_by_more_than(Layer::CopyMove),
         };
         if covered {
             return false;

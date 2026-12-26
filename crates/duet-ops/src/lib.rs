@@ -176,6 +176,6 @@ pub use recovery::{
 // Without the journal's lock, for tests: see [`Interrupted`] for the real ones.
 #[cfg(any(test, feature = "failpoints"))]
 pub use recovery::{discard_orphaned_partials, prepare_resume};
-pub use rerun::{Again, NotAgain, plan_from_report, run_again};
+pub use rerun::{Again, NotAgain, plan_from_report, run_again, run_again_from_archives};
 pub use step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 pub use trash_restore::{plan_trash_purge, plan_trash_restore};

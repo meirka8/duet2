@@ -293,15 +293,19 @@ impl Cipher {
     }
 }
 
-fn weak_zip(files: &[(&str, &[u8], &str, Option<&str>)]) -> Vec<u8> {
+pub(in crate::workspace) fn weak_zip(files: &[(&str, &[u8], &str, Option<&str>)]) -> Vec<u8> {
     let (mut out, mut directory) = (Vec::new(), Vec::new());
     for (name, data, password, also) in files {
         let mut crc = flate2::Crc::new();
         crc.update(data);
         let crc = crc.sum();
         let check = (crc >> 24) as u8;
+        let encrypted = !password.is_empty();
         let body = (0u32..)
             .find_map(|n| {
+                if !encrypted {
+                    return Some(data.to_vec());
+                }
                 let mut head = [7u8; 12];
                 head[..4].copy_from_slice(&n.to_le_bytes());
                 head[11] = check;
@@ -318,7 +322,7 @@ fn weak_zip(files: &[(&str, &[u8], &str, Option<&str>)]) -> Vec<u8> {
             .unwrap();
         let at = out.len() as u32;
         let mut common = Vec::new();
-        for x in [20u16, 1 | 1 << 11, 0, 0x1883, 0x5022] {
+        for x in [20u16, u16::from(encrypted) | 1 << 11, 0, 0x1883, 0x5022] {
             common.extend(x.to_le_bytes());
         }
         for x in [crc, body.len() as u32, data.len() as u32] {

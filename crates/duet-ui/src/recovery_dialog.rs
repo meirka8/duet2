@@ -753,8 +753,8 @@ fn describe_incomplete_step(step: &Step) -> String {
 /// The plain absolute path, not `VPath`'s `file:///...` `Display` form --
 /// same choice `job_report_dialog::error_path`/`crate::link_dialog` already
 /// make for a line a user is scanning for a filename.
-fn path_str(p: &VPath) -> &str {
-    p.inner().as_str()
+fn path_str(p: &VPath) -> String {
+    crate::location::shown_path(p)
 }
 
 impl Render for RecoveryDialogState {
@@ -930,7 +930,7 @@ fn left_behind(discarded: &Discarded) -> Option<(NoticeLevel, String)> {
         }
         let folders: BTreeSet<String> = files
             .iter()
-            .filter_map(|file| Some(path_str(&file.parent()?).to_owned()))
+            .filter_map(|file| Some(path_str(&file.parent()?)))
             .collect();
         let folders = Vec::from_iter(folders).join(", ");
         Some(format!("{first} and {} more in {folders}", files.len() - 1))
@@ -966,7 +966,7 @@ fn left_behind(discarded: &Discarded) -> Option<(NoticeLevel, String)> {
         }
     });
     let unseen = (!discarded.unseen.is_empty()).then(|| {
-        let folders: Vec<&str> = discarded.unseen.iter().map(path_str).collect();
+        let folders: Vec<String> = discarded.unseen.iter().map(path_str).collect();
         let folders = folders.join(", ");
         format!(
             "Duet couldn't look into {folders}. Files whose names start with “.duet-partial-” \

@@ -62,12 +62,13 @@ use std::path::Path;
 
 use duet_types::{ErrorKind, VPath, VfsError};
 use duet_vfs::FileSystem;
+use duet_vfs::mount::{MountOptions, Vfs};
 
 use crate::anchor::DeviceAnchor;
 use crate::job::JobReport;
 use crate::journal::{Interrupted, NotTaken};
 use crate::plan::Plan;
-use crate::recovery::ResumeError;
+use crate::recovery::{ResumeError, pin_archives};
 use crate::step::{RemoveMode, Step, VerifyAlgorithm};
 
 /// Builds the "re-run what didn't work" plan for a finished job: every
@@ -202,12 +203,58 @@ pub async fn run_again(
     report: &JobReport,
     state_dir: &Path,
 ) -> Result<Again, NotAgain> {
+    let (_, again) = rerun(On::This(fs), original, report, state_dir).await?;
+    Ok(again)
+}
+
+/// [`run_again`] for a job that reads from archives ([`Plan::containers`]): also
+/// answers with `vfs` holding them open, which the new job is to run on. They have to
+/// be the ones it read from before.
+///
+/// `options`: see [`Interrupted::pin`].
+///
+/// # Errors
+/// [`NotAgain`]; [`ResumeError::Archive`] and [`ResumeError::Unopened`] also for a job
+/// that was not left open.
+pub async fn run_again_from_archives(
+    vfs: &Vfs,
+    options: MountOptions,
+    original: &Plan,
+    report: &JobReport,
+    state_dir: &Path,
+) -> Result<(Vfs, Again), NotAgain> {
+    let (pinned, again) = rerun(On::Archives(vfs, options), original, report, state_dir).await?;
+    Ok((pinned.unwrap_or_else(|| vfs.clone()), again))
+}
+
+/// What a job is run again on.
+enum On<'a> {
+    This(&'a dyn FileSystem),
+    /// This, with the job's archives pinned.
+    Archives(&'a Vfs, MountOptions),
+}
+
+/// `None` for [`On::This`].
+async fn rerun(
+    on: On<'_>,
+    original: &Plan,
+    report: &JobReport,
+    state_dir: &Path,
+) -> Result<(Option<Vfs>, Again), NotAgain> {
     let never_began = report.started_at.is_none();
     let Some(left_open) = report.left_open else {
         if never_began {
             return Err(NotAgain::NeverBegan);
         }
-        return again(plan_from_report(original, report), None);
+        let mut plan = plan_from_report(original, report);
+        let pinned = match on {
+            On::Archives(vfs, options) if !plan.steps.is_empty() => {
+                let pinned = pin_archives(vfs, &mut plan, options).await;
+                Some(pinned.map_err(NotAgain::NotResumed)?)
+            }
+            _ => None,
+        };
+        return Ok((pinned, again(plan, None)?));
     };
     // (What it was to go on with is another job, and still offered.)
     if never_began && report.was_cancelled {
@@ -234,6 +281,18 @@ pub async fn run_again(
     } else {
         None
     };
+    let pinned = match &on {
+        On::This(_) => None,
+        On::Archives(vfs, options) => {
+            let pinned = interrupted.pin(vfs, options.clone()).await;
+            Some(pinned.map_err(NotAgain::NotResumed)?)
+        }
+    };
+    let fs: &dyn FileSystem = match (&pinned, &on) {
+        (Some(pinned), _) => pinned,
+        (None, On::This(fs)) => *fs,
+        (None, On::Archives(vfs, _)) => *vfs,
+    };
     let resume = match &only {
         None => interrupted.prepare_resume(fs).await,
         Some(only) => interrupted.prepare_re_run(fs, only).await,
@@ -253,7 +312,7 @@ pub async fn run_again(
             _ => NotAgain::AllDone,
         });
     }
-    again(plan, Some(interrupted))
+    Ok((pinned, again(plan, Some(interrupted))?))
 }
 
 fn again(plan: Plan, goes_on_with: Option<Interrupted>) -> Result<Again, NotAgain> {

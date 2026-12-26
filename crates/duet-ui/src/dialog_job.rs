@@ -61,13 +61,14 @@ use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AsyncApp, Context, EntityId, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    WeakEntity, Window, div, px,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, WeakEntity, Window, div, px,
 };
 use tokio::sync::oneshot;
 
 use crate::as_shown::{AsShown, Replaced};
 use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
+use crate::copy_out::Found;
 use crate::flat_source::{FlatSource, check_flat};
 use crate::own_removals;
 use crate::pause::Pause;
@@ -307,6 +308,8 @@ pub(crate) struct Planning {
 
 /// The last job could not be prepared.
 struct Failed {
+    /// Nothing went wrong: Enter goes on.
+    is_warning: bool,
     /// Why, and what the user can do. It is in the dialog, and goes with it:
     /// "Press Enter" would mean something else afterwards.
     message: String,
@@ -348,12 +351,14 @@ impl Planning {
     }
 
     /// There is no job, and the dialog says why.
-    pub(crate) fn fail(&mut self, why: NotPrepared) {
+    pub(crate) fn fail(&mut self, why: NotPrepared) -> Option<Box<Found>> {
         self.end();
         self.pause = Pause::begun();
         self.failed = Some(Failed {
+            is_warning: why.found.is_some(),
             message: why.message,
         });
+        why.found
     }
 
     /// The same, where there is nothing to prepare yet: `why` is a whole
@@ -371,6 +376,10 @@ impl Planning {
     /// Why the last job could not be prepared.
     pub(crate) fn failure(&self) -> Option<&str> {
         self.failed.as_ref().map(|failed| failed.message.as_str())
+    }
+
+    fn is_warning(&self) -> bool {
+        self.failed.as_ref().is_some_and(|failed| failed.is_warning)
     }
 
     /// The dialog says that it takes a while.
@@ -450,6 +459,9 @@ pub(crate) trait Plans: Sized + 'static {
     /// The user is told that the folder the job was to go to is not there, or
     /// was replaced.
     fn destination_was_replaced(&mut self, _now: DestinationNow, _cx: &mut Context<Self>) {}
+
+    /// The user is told something before the job goes into the queue.
+    fn found(&mut self, _found: Found, _cx: &mut Context<Self>) {}
 }
 
 /// The user was told that `folder` is not the one it `was`.
@@ -601,10 +613,13 @@ pub(crate) fn start_job<D: Plans, E: Into<NotPrepared> + Send + 'static>(
                 Ok(_) => planning.end(),
                 Err(why) => {
                     let destination = why.destination.clone();
-                    planning.fail(why);
+                    let found = planning.fail(why);
                     planning.pass_the_keyboard_on(window);
                     if let Some(now) = destination {
                         this.destination_was_replaced(*now, cx);
+                    }
+                    if let Some(found) = found {
+                        this.found(*found, cx);
                     }
                 }
             }
@@ -776,6 +791,8 @@ pub(crate) struct NotPrepared {
     pub(crate) message: String,
     /// The folder it was to go to is not there or was replaced.
     pub(crate) destination: Option<Box<DestinationNow>>,
+    /// There can be one, once the user knows this.
+    pub(crate) found: Option<Box<Found>>,
 }
 
 impl NotPrepared {
@@ -784,6 +801,7 @@ impl NotPrepared {
         Self {
             message,
             destination: None,
+            found: None,
         }
     }
 }
@@ -835,6 +853,7 @@ impl From<NoPlan> for NotPrepared {
                         was,
                         enter: gone.enter(),
                     })),
+                    found: None,
                 }
             }
         }
@@ -904,10 +923,11 @@ pub(crate) fn planning_cover(planning: &Planning) -> Option<impl IntoElement + u
 pub(crate) fn hint_or_preparing(
     hint: impl IntoElement,
     planning: &Planning,
-    preparing: &'static str,
+    preparing: impl Into<SharedString>,
     tokens: &TokenPalette,
 ) -> gpui::Div {
     let said = planning.said();
+    let preparing = preparing.into();
     let hint = hint.into_any_element();
     let line = div()
         .relative()
@@ -915,14 +935,14 @@ pub(crate) fn hint_or_preparing(
         .when(said, |line| {
             line.child(
                 div()
-                    .debug_selector(|| preparing.into())
+                    .debug_selector(|| preparing.to_string())
                     .absolute()
                     .top_0()
                     .left_0()
                     .whitespace_nowrap()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
-                    .child(preparing),
+                    .child(preparing.clone()),
             )
         });
     div()
@@ -939,8 +959,11 @@ pub(crate) fn hint_or_preparing(
                 // It may name long paths.
                 .max_h(px(120.))
                 .overflow_y_scroll()
-                .text_color(tokens.color.error)
-                .child(why.to_string())
+                .text_color(match planning.is_warning() {
+                    true => tokens.color.warning_fg,
+                    false => tokens.color.error,
+                })
+                .children(why.lines().map(|line| div().child(line.to_string())))
         }))
         .child(line)
 }

@@ -22,8 +22,8 @@ use std::time::Duration;
 use common::*;
 use duet_ops::{
     CancelToken, ConflictPolicy, ExecutionControl, Interrupted, JobId, JobKind, JobReport, Journal,
-    JournalReader, Plan, PlanOptions, ResumeError, Step, execute, pin_archives, plan_copy,
-    plan_from_report,
+    JournalReader, JournalRecord, NotAgain, Plan, PlanOptions, ResumeError, Step, execute,
+    pin_archives, plan_copy, plan_from_report, run_again, run_again_from_archives,
 };
 use duet_types::{MountId, UnixPathBuf, VPath};
 use duet_vfs::mount::{MountLease, MountOptions, PasswordCache, Secret, Vfs};
@@ -820,4 +820,73 @@ fn what_failed_is_run_again_out_of_the_same_archive_only() {
         ));
         assert_eq!(now, again);
     });
+}
+
+/// The report's "re-run", of a job that ended and of one that a mistake in Duet
+/// left open. On the local disk alone neither is, and nothing is touched.
+#[test]
+fn a_re_run_holds_the_archives_open() {
+    for left_open in [false, true] {
+        let d = Disk::with("tar", &tar_of(&members()));
+        std::fs::create_dir_all(d.out.join("d1/f01/mine")).unwrap();
+        block_on(async {
+            let world = World::plain();
+            let vfs = Vfs::new(world.table.clone());
+            let (pinned, plan) = plan(&vfs, &d.sources, &d.out).await;
+            let mut report = run(pinned, JobId(1), plan.clone(), &d.state).await;
+            std::fs::remove_dir_all(d.out.join("d1/f01")).unwrap();
+            if left_open {
+                let mut journal = Journal::create(JobId(7), &d.state).unwrap();
+                let started = JournalRecord::JobStarted {
+                    job_id: JobId(7),
+                    started_at: duet_types::Timestamp::new(1, 0),
+                    plan: plan.clone(),
+                    kind: JobKind::Copy,
+                };
+                journal.append(&started).unwrap();
+                report.left_open = Some(JobId(7));
+                report.was_cancelled = false;
+            }
+            let before = look(&d.out);
+            if left_open {
+                let refused = run_again(&duet_vfs::LocalFs, &plan, &report, &d.state).await;
+                assert!(
+                    matches!(
+                        refused,
+                        Err(NotAgain::NotResumed(ResumeError::Unopened { .. }))
+                    ),
+                    "{refused:?}"
+                );
+                assert_same(&look(&d.out), &before, "refused");
+            }
+
+            let bytes = std::fs::read(d.archive()).unwrap();
+            std::fs::rename(d.archive(), d.dir.join("away")).unwrap();
+            for gone in [true, false] {
+                if !gone {
+                    std::fs::write(d.archive(), tar_of(&members()[..11])).unwrap();
+                }
+                let options = MountOptions::default();
+                let refused =
+                    run_again_from_archives(&vfs, options, &plan, &report, &d.state).await;
+                let Err(NotAgain::NotResumed(ResumeError::Archive { gone: is, .. })) = refused
+                else {
+                    panic!("{gone} {refused:?}");
+                };
+                assert_eq!(is, gone);
+                assert_same(&look(&d.out), &before, "another archive");
+            }
+            std::fs::rename(d.dir.join("away"), d.archive()).unwrap();
+            assert_eq!(std::fs::read(d.archive()).unwrap(), bytes);
+
+            let options = MountOptions::default();
+            let again = run_again_from_archives(&vfs, options, &plan, &report, &d.state).await;
+            let (pinned, again) = again.unwrap();
+            assert_eq!(pinned.pins().len(), 1);
+            assert_eq!(again.goes_on_with.is_some(), left_open);
+            let report = run(pinned, JobId(9), again.plan, &d.state).await;
+            assert_eq!(report.errors, []);
+            assert_eq!(look(&d.out).len(), 15);
+        });
+    }
 }

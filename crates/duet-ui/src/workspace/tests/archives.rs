@@ -350,7 +350,6 @@ fn every_file_key_is_refused_inside_an_archive(cx: &mut TestAppContext) {
         vcx.update(|_, cx| clipboard::write_text(cx, "before".into()));
         let mut wrong = Vec::new();
         for (key, action) in [
-            ("f5", LocalAction::CopyFrom),
             ("f6", LocalAction::MoveFrom),
             ("f7", LocalAction::CreateFolder),
             ("f8", LocalAction::Delete),
@@ -2067,5 +2066,6 @@ fn an_archive_in_a_tar_gz_opens_through_the_cache_folder(cx: &mut TestAppContext
     });
 }
 
+mod copy_out;
 mod password;
 mod search;

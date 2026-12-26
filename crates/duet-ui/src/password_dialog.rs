@@ -341,6 +341,10 @@ impl PasswordDialogState {
                 "Enter to open, Esc to cancel. Duet remembers the password for this archive \
                  until you quit, and never saves it."
             }
+            ToUnlock::Copy { .. } => {
+                "Enter to copy, Esc to cancel. Duet remembers the password for this archive \
+                 until you quit, and never saves it."
+            }
             ToUnlock::Read { .. } => {
                 "Enter to view, Esc to cancel. Duet remembers the password for this archive \
                  until you quit, and never saves it."

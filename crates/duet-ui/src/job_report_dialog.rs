@@ -96,13 +96,14 @@
 //! Over the list of interrupted jobs it *is* stacked: the others there still want an
 //! answer. That list's own check for a click outside asks whether anything lies over it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use duet_ops::{
-    ConflictResolver, JobId, JobKind, JobReport, NotAgain, NotTaken, Plan, QueueManager, SkipEntry,
-    StepFailure, run_again,
+    Again, ConflictResolver, JobId, JobKind, JobReport, NotAgain, NotTaken, Plan, QueueManager,
+    ResumeError, SkipEntry, StepFailure, run_again, run_again_from_archives,
 };
+use duet_types::ErrorKind;
 use duet_vfs::{FileSystem, LocalFs};
 use duet_widgets::input::Escape;
 use duet_widgets::theme::TokenPalette;
@@ -113,10 +114,12 @@ use gpui::{
     WeakEntity, Window, actions, div, px,
 };
 
+use crate::archives::{Archives, WithTheWork};
 use crate::dialog_job::{
     Handover, JobStart, NotPrepared, Planning, Plans, Prepared, hint_or_preparing, planning_cover,
     start_job,
 };
+use crate::location::shown_path;
 use crate::operation_manager::describe_kind;
 use crate::pause::Pause;
 use crate::workspace::Workspace;
@@ -286,10 +289,12 @@ impl JobReportDialogState {
 
         let (kind, plan, report) = (self.kind, Arc::clone(&self.plan), self.report.clone());
         let resolver = self.conflict_resolver.clone();
+        let archives = Archives::current(&self.tokio_handle, cx);
         let work = async move {
-            let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-            let again = run_again(&*fs, &plan, &report, &state_dir).await;
-            let again = again.map_err(|why| NotPrepared::new(not_again(kind, &why)))?;
+            let left_open = report.left_open.is_some();
+            let again = run_the_rest(&archives, &plan, &report, &state_dir).await;
+            let (fs, again) =
+                again.map_err(|why| NotPrepared::new(not_again(kind, left_open, &why)))?;
             Ok::<_, NotPrepared>(Prepared {
                 kind,
                 plan: again.plan,
@@ -319,9 +324,29 @@ impl Focusable for JobReportDialogState {
     }
 }
 
-/// Why nothing was run again.
-fn not_again(kind: JobKind, why: &NotAgain) -> String {
+/// [`run_again`], and what the new job runs on. One that reads from archives
+/// holds them open from now on.
+async fn run_the_rest(
+    archives: &Archives,
+    plan: &Plan,
+    report: &JobReport,
+    state_dir: &Path,
+) -> Result<(Arc<dyn FileSystem>, Again), NotAgain> {
+    if plan.containers.is_empty() {
+        let again = run_again(&LocalFs, plan, report, state_dir).await?;
+        return Ok((Arc::new(LocalFs), again));
+    }
+    let ticket = WithTheWork::default();
+    let options = ticket.0.for_a_job().unwrap_or_default();
+    let vfs = archives.vfs();
+    let again = run_again_from_archives(vfs, options, plan, report, state_dir).await?;
+    Ok((Arc::new(again.0), again.1))
+}
+
+/// Why nothing was run again. `left_open`: Duet offers the job once more.
+fn not_again(kind: JobKind, left_open: bool, why: &NotAgain) -> String {
     let later = match kind.deletes_for_good() {
+        _ if !left_open => "Nothing was re-run.",
         true => {
             "Nothing was re-run. Duet offers the list of what is left the next time it starts, and \
              deletes nothing more."
@@ -333,6 +358,33 @@ fn not_again(kind: JobKind, why: &NotAgain) -> String {
             "This job was already continued or discarded, so nothing was re-run.".to_string()
         }
         NotAgain::NotTaken(why) => format!("This job can't be continued now: {why}. {later}"),
+        NotAgain::NotResumed(ResumeError::Archive { archive, gone }) => {
+            let archive = shown_path(archive);
+            match gone {
+                true => format!(
+                    "\u{201c}{archive}\u{201d} isn\u{2019}t there, and this job copies files \
+                     out of it. {later}"
+                ),
+                false => format!(
+                    "\u{201c}{archive}\u{201d} has changed since this job began, so its files \
+                     could come from two different versions. {later} You can copy them again from \
+                     the panel."
+                ),
+            }
+        }
+        NotAgain::NotResumed(ResumeError::Unopened { archive, error }) => {
+            let archive = shown_path(archive);
+            match error.kind() {
+                ErrorKind::NeedsPassword | ErrorKind::BadPassword => format!(
+                    "\u{201c}{archive}\u{201d} is password-protected. {later} Open it in a \
+                     panel, which asks for the password, and then re-run this job."
+                ),
+                _ => {
+                    let why = crate::plain_errors::why_not_begun(error);
+                    format!("Duet can\u{2019}t open \u{201c}{archive}\u{201d}: {why}. {later}")
+                }
+            }
+        }
         NotAgain::NotResumed(why) => {
             let why = crate::plain_errors::in_plain_words(&why.to_string(), None);
             format!("This job can't be continued now: {why}. {later}")
@@ -388,13 +440,13 @@ fn plural(count: usize) -> &'static str {
 /// at, or `"(no path)"` for the failures that genuinely have none (a
 /// journal write failure, for instance, isn't *about* any one path).
 ///
-/// `VPath::inner().as_str()`, not `VPath`'s `Display` -- the latter renders
-/// the `file:///...` URI form, which is right for error messages and wrong
-/// for a list a user is scanning for filenames. Same choice
-/// `crate::link_dialog` already documents for its own detail line.
+/// Not `VPath`'s `Display`, which renders the `file:///...` URI form: that is
+/// right for error messages and wrong for a list a user is scanning for
+/// filenames. In an archive its file is part of the path
+/// ([`crate::location::shown_path`]).
 fn error_path(failure: &StepFailure) -> String {
     match &failure.path {
-        Some(path) => path.inner().as_str().to_string(),
+        Some(path) => crate::location::shown_path(path),
         None => "(no path)".to_string(),
     }
 }
@@ -417,7 +469,7 @@ fn error_detail(failure: &StepFailure) -> String {
 /// A skip row's first line -- a `SkipEntry`'s path is non-optional, unlike
 /// a `StepFailure`'s.
 fn skip_path(entry: &SkipEntry) -> String {
-    entry.path.inner().as_str().to_string()
+    crate::location::shown_path(&entry.path)
 }
 
 impl Render for JobReportDialogState {
@@ -560,7 +612,7 @@ mod tests {
             (JobKind::Delete { permanent: false }, false),
             (JobKind::Move, false),
         ] {
-            let said = not_again(kind, &NotAgain::NotTaken(NotTaken::InUse));
+            let said = not_again(kind, true, &NotAgain::NotTaken(NotTaken::InUse));
             assert_eq!(said.contains("the list of what is left"), lists, "{said}");
             assert_eq!(said.contains("go on with this job"), !lists, "{said}");
         }

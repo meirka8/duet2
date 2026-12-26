@@ -2776,8 +2776,8 @@ size, modification time, ctime, device and inode are the same.
   time at every look can be browsed, but no job reads from it; it has to be
   copied to this computer first.
 - **A drive cannot be ejected while a job copies out of an archive on it**,
-  also while the job is paused: it keeps the archive open. (From the step on
-  in which F5 copies out of archives, T-6.1.10.)
+  also while the job is paused: it keeps the archive open. Duet
+  names the job when it refuses.
 - **A member that is being read in a panel or the viewer when its archive is
   rewritten in place can show bytes of both versions**, unless the format's
   own checksum notices. A job looks at the archive again at each member's
@@ -2838,9 +2838,10 @@ that does not do yet is the next section.
 
 **Found during:** T-6.1.1 / T-6.1.2 (Phase 6 plan B5), 2026-12-24.
 
-- **Nothing is copied out of or launched from an archive** until B10/B11.
-  F3 and the quick view read members; Enter on one, F5, Ctrl+C, the
-  attributes and the search say that they are not available there.
+- **F5 copies out of an archive; nothing else takes a file out of it.** F3
+  and the quick view read members. Files can't be moved out (F6, Ctrl+X),
+  opened with Enter or copied to the clipboard (Ctrl+C) there; the
+  attributes and the search say that they are not available there either.
 - **Folder sizes (Space) are not computed inside an archive.**
 - **Scrolling back a long way in a large compressed member is slow** in
   the viewer: the member is decompressed again from its start.
@@ -2884,7 +2885,22 @@ that does not do yet is the next section.
 
 ## FR-VFS-06 / T-6.1.10: what a copy out of an archive leaves out
 
-(Planned and tested; the copy command does not offer it yet.)
+- **The names of the files a job copies are in its journal**
+  (`~/.local/state/duet/jobs`), also those out of an archive whose names are
+  encrypted. The copies have the same names. A password is in no file.
+- **A copy that is interrupted** (Duet was killed, the power went) **can't be
+  gone on with yet:** the list of interrupted jobs says that the archive can't
+  be opened, and keeps the job. Discarding it works, or copy the files again.
+- **"Re-run" leaves out the files whose password was not known,** also when it
+  is by now: copy them again from the panel.
+- **When a file is copied from deep inside a compressed archive,** all that
+  lies before it is unpacked first. The job says "unpacking the archive…", but
+  not how far it is.
+- **An archive with files of several passwords:** Duet remembers one for each
+  archive. The files with another one fail when they are copied, and are in the
+  job's report.
+- **Whether there is enough room is only an estimate:** files that are replaced
+  or skipped are not taken off, and links count in full.
 
 - **Symbolic links that lead out of what is copied, or could,** are not made,
   and the report names them: they would lead to something else at the

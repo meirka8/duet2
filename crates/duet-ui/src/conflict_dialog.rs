@@ -172,7 +172,6 @@
 //! depth is bounded by concurrently-running-job count, not by
 //! conflict-per-job count).
 
-use std::sync::Arc;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
@@ -180,7 +179,7 @@ use duet_ops::{
     ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ConflictScope,
 };
 use duet_types::VPath;
-use duet_vfs::{FileSystem, LocalFs};
+use duet_vfs::FileSystem;
 use duet_widgets::input::{
     Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline, focus_and_select,
 };
@@ -779,9 +778,10 @@ impl ConflictDialogState {
             Side::Dest => self.prompt.dest.clone(),
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
+        // (What is in an archive too: the job keeps it open.)
+        let archives = crate::archives::Archives::current(&self.tokio_handle, cx);
         self.tokio_handle.spawn(async move {
-            let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-            let result = hash_one_path(fs.as_ref(), &path).await;
+            let result = hash_one_path(archives.vfs(), &path).await;
             let _ = tx.send(result);
         });
 
@@ -922,8 +922,8 @@ impl Render for ConflictDialogState {
 
         let (source_size, source_modified) = metadata_lines(&self.prompt.source_meta);
         let (dest_size, dest_modified) = metadata_lines(&self.prompt.dest_meta);
-        let source_path = self.prompt.source.to_string();
-        let dest_path = self.prompt.dest.to_string();
+        let source_path = crate::location::shown_path(&self.prompt.source);
+        let dest_path = crate::location::shown_path(&self.prompt.dest);
         let source_hash_line = hash_line("Hash", &self.source_hash);
         let dest_hash_line = hash_line("Hash", &self.dest_hash);
 
@@ -1178,6 +1178,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use duet_types::{EntryKind, Metadata, Timestamp, UnixPathBuf};
+
+    use duet_vfs::LocalFs;
 
     use super::*;
 

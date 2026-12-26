@@ -327,9 +327,10 @@ fn step_paths(step: &Step) -> Vec<&duet_types::VPath> {
 
 /// The first of Duet's own jobs that is not finished (queued, planning,
 /// running, waiting on a prompt, paused) and has a step reading or
-/// writing under one of `mounts`: unmounting under it would let it carry
-/// on against the folder the mount covered. Plain memory, but a plan can
-/// have a step per file: run it off the UI thread.
+/// writing under one of `mounts`, or that reads from an archive there:
+/// unmounting under it would let it carry
+/// on against the folder the mount covered, and an archive it reads from is
+/// kept open. Blocking: an archive can be reached by a link.
 pub(crate) fn job_on_mounts(jobs: &[Job], mounts: &[PathBuf]) -> Option<Job> {
     if mounts.is_empty() {
         return None;
@@ -337,12 +338,14 @@ pub(crate) fn job_on_mounts(jobs: &[Job], mounts: &[PathBuf]) -> Option<Job> {
     jobs.iter()
         .filter(|job| !matches!(job.state, JobState::Terminal { .. }))
         .find(|job| {
+            let archives = job.plan.containers.iter();
+            let archives = archives.filter_map(|c| duet_vfs::local::local_path(&c.path).ok());
             job.plan.steps.iter().any(|step| {
                 step_paths(step).into_iter().any(|p| {
                     duet_vfs::local::local_path(p)
                         .is_ok_and(|p| mounts.iter().any(|mp| p.starts_with(mp)))
                 })
-            })
+            }) || !files_on_mounts(archives.collect(), mounts).is_empty()
         })
         .cloned()
 }

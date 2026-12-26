@@ -11,18 +11,20 @@ use sevenz_rust2::{ArchiveEntry, ArchiveWriter, Password, SourceReader};
 use super::*;
 
 mod keyboard;
+pub(super) use keyboard::weak_zip;
 
 use crate::archives::trying_gate;
 use crate::file_table::listing_gate;
 
-/// A 7z whose names are encrypted too.
-fn sevenz(password: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+/// A 7z whose names are encrypted too, or without a password none of it.
+pub(in crate::workspace) fn sevenz(password: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut w = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
-    w.set_content_methods(vec![
-        AesEncoderOptions::new(Password::new(password)).into(),
-        Lzma2Options::from_level(1).into(),
-    ]);
-    w.set_encrypt_header(true);
+    let mut methods = vec![Lzma2Options::from_level(1).into()];
+    if !password.is_empty() {
+        methods.insert(0, AesEncoderOptions::new(Password::new(password)).into());
+        w.set_encrypt_header(true);
+    }
+    w.set_content_methods(methods);
     let entries = files.iter().map(|(n, _)| ArchiveEntry::new_file(n));
     let data = files
         .iter()
@@ -41,7 +43,10 @@ fn aes_zip() -> Vec<u8> {
 }
 
 /// An archive inside a packed one is read from a temporary copy.
-fn use_cache(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> tempfile::TempDir {
+pub(in crate::workspace) fn use_cache(
+    workspace: &Entity<Workspace>,
+    vcx: &mut VisualTestContext,
+) -> tempfile::TempDir {
     let cache = tempfile::tempdir().unwrap();
     workspace.update(vcx, |ws, cx| {
         let config = duet_vfs::MountTableConfig {
@@ -54,7 +59,10 @@ fn use_cache(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> temp
     cache
 }
 
-fn is_asked(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> bool {
+pub(in crate::workspace) fn is_asked(
+    workspace: &Entity<Workspace>,
+    vcx: &mut VisualTestContext,
+) -> bool {
     workspace.read_with(vcx, |ws, _| ws.password_dialog.is_some())
 }
 
@@ -67,7 +75,10 @@ fn press_on(vcx: &mut VisualTestContext, table: &Entity<FileTable>, name: &str, 
 
 /// Waits for the question; what it is about.
 #[track_caller]
-fn wait_asked(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> String {
+pub(in crate::workspace) fn wait_asked(
+    workspace: &Entity<Workspace>,
+    vcx: &mut VisualTestContext,
+) -> String {
     wait_until(vcx, |vcx| is_asked(workspace, vcx));
     draw(vcx);
     workspace.read_with(vcx, |ws, cx| {
@@ -91,7 +102,7 @@ fn is_trying(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> bool
 
 /// Types `password`, Enter, and waits until it is refused; how.
 #[track_caller]
-fn refused(
+pub(in crate::workspace) fn refused(
     workspace: &Entity<Workspace>,
     vcx: &mut VisualTestContext,
     password: &str,
@@ -106,7 +117,7 @@ fn refused(
     refused.expect("why it was refused")
 }
 
-fn give(vcx: &mut VisualTestContext, password: &str) {
+pub(in crate::workspace) fn give(vcx: &mut VisualTestContext, password: &str) {
     vcx.simulate_input(password);
     vcx.simulate_keystrokes("enter");
 }

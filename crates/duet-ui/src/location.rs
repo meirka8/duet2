@@ -367,6 +367,13 @@ pub(crate) fn container_on_disk(at: &VPath) -> Option<PathBuf> {
     local_path(container).ok()
 }
 
+/// `at` as a list or a sentence shows it: the plain path on disk, and in an
+/// archive the way there through the archive's file. Names come from strangers:
+/// see [`escape_for_display`].
+pub(crate) fn shown_path(at: &VPath) -> String {
+    escape_for_display(&virtual_text(at)).into_owned()
+}
+
 /// `/home/u/a.zip/docs` for `docs` inside `/home/u/a.zip`; the URI for a
 /// place that is not on this machine.
 fn virtual_text(at: &VPath) -> String {
@@ -651,7 +658,6 @@ fn is_pictograph(c: char) -> bool {
 /// elsewhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LocalAction {
-    CopyFrom,
     MoveFrom,
     CopyInto,
     MoveInto,
@@ -676,12 +682,13 @@ impl LocalAction {
     /// messages (T-9.1.14).
     fn refusal(self) -> &'static str {
         match self {
-            Self::CopyFrom | Self::CopyFilesToClipboard => {
-                "Copying out of archives isn\u{2019}t available yet."
+            Self::CopyFilesToClipboard => {
+                "Files in an archive can\u{2019}t be copied to the clipboard yet. F5 copies them \
+                 to the other panel."
             }
             Self::Open => "Opening files from archives isn\u{2019}t available yet. F3 views them.",
             Self::MoveFrom | Self::CutFilesToClipboard => {
-                "Moving files out of archives isn\u{2019}t available yet."
+                "Files can\u{2019}t be moved out of an archive. F5 copies them."
             }
             Self::CopyInto | Self::MoveInto | Self::Paste => {
                 "Adding files to archives isn\u{2019}t available yet."
@@ -745,6 +752,32 @@ mod tests {
 
     fn at(uri: &str) -> PanelLocation {
         PanelLocation::Virtual(uri.parse().unwrap())
+    }
+
+    /// Not the inner path alone, which looks like a file on the disk.
+    #[test]
+    fn a_path_in_an_archive_is_shown_with_the_archive() {
+        for (uri, shown) in [
+            ("file:///u/a.txt", "/u/a.txt"),
+            ("zip:file:///u/a.zip!/docs/a.txt", "/u/a.zip/docs/a.txt"),
+            ("zip:tar:file:///u/b.tar!/in.zip!/a", "/u/b.tar/in.zip/a"),
+        ] {
+            assert_eq!(shown_path(&uri.parse().unwrap()), shown);
+        }
+        let named = VPath::local(duet_types::UnixPathBuf::new("/u/a\u{202e}b").unwrap());
+        assert_eq!(shown_path(&named), "/u/a[U+202E]b");
+    }
+
+    #[test]
+    fn moving_out_of_an_archive_says_what_does_work() {
+        for action in [LocalAction::MoveFrom, LocalAction::CutFilesToClipboard] {
+            assert_eq!(
+                action.refusal(),
+                "Files can\u{2019}t be moved out of an archive. F5 copies them."
+            );
+        }
+        let clipboard = LocalAction::CopyFilesToClipboard.refusal();
+        assert!(clipboard.contains("F5 copies them"), "{clipboard}");
     }
 
     #[test]

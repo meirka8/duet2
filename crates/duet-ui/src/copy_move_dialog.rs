@@ -112,6 +112,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use duet_index::DirectoryModel;
 use duet_ops::{
@@ -119,19 +120,22 @@ use duet_ops::{
     ShownFolder, Target, plan_copy, plan_move,
 };
 use duet_types::{EntryKind, VPath};
-use duet_vfs::{FileSystem, LocalFs};
+use duet_vfs::{FileSystem, LocalFs, Vfs};
 use duet_widgets::input::{
     Escape, IndentInline, InputEvent, InputState, NameField, focus_and_select,
 };
 use duet_widgets::theme::TokenPalette;
 use gpui::{
     App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Render, Styled as _, Subscription, WeakEntity, Window, actions, div, px,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity, Window,
+    actions, div, px,
 };
 
 use gpui::prelude::FluentBuilder as _;
 
+use crate::archives::{Archives, OpenTicket, PasswordNeed, ToUnlock, Why};
 use crate::as_shown::AsShown;
+use crate::copy_out::{self, ArchiveSource, CopyOut, Found, Held, Reads};
 use crate::delete_dialog::{whole_name_line, why_line};
 use crate::dialog_job::{
     DestinationNow, Enter, Handover, JobStart, NoPlan, NotPrepared, Planning, Plans, Prepared,
@@ -140,7 +144,8 @@ use crate::dialog_job::{
 use crate::file_table::local_vpath;
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, single_name};
 use crate::location::{name_for_title, title_line};
-use crate::workspace::Workspace;
+use crate::password_dialog::Question;
+use crate::workspace::{Asking, Workspace};
 
 // This dialog's own options -- see the module doc comment's "Catching
 // Enter/Escape/Tab" section for why Enter/Escape/Tab themselves need no
@@ -166,7 +171,8 @@ actions!(
         SetConflictOverwrite,
         SetConflictAutoRename,
         ToggleVerify,
-        ToggleQueued
+        ToggleQueued,
+        GivePassword
     ]
 );
 
@@ -181,6 +187,7 @@ pub(crate) fn bind_copy_move_dialog_keys(cx: &mut App) {
         KeyBinding::new("ctrl-3", SetConflictAutoRename, Some("CopyMoveDialog")),
         KeyBinding::new("ctrl-k", ToggleVerify, Some("CopyMoveDialog")),
         KeyBinding::new("ctrl-j", ToggleQueued, Some("CopyMoveDialog")),
+        KeyBinding::new("alt-p", GivePassword, Some("CopyMoveDialog")),
     ]);
 }
 
@@ -313,6 +320,19 @@ pub(crate) struct CopyMoveDialogState {
     /// T-6.1.13: set when the sources come from a flat listing (a branch
     /// view or fed search results) -- see `crate::flat_source`.
     flat: Option<FlatSource>,
+    /// The archive the sources are in, if they are.
+    archive: Option<ArchiveSource>,
+    /// The next Enter is about the archive as it is now: the user was told that
+    /// it is another one.
+    archive_as_it_is: bool,
+    /// The version of it the last Enter was about. The next one is, too.
+    pinned: Option<Vfs>,
+    /// The job that waits for what the user says to [`Planning::failure`].
+    held: Option<Held>,
+    /// While the password is asked for: dropped, the question goes too.
+    asking: Option<tokio::sync::watch::Sender<()>>,
+    /// How far the archive is opened that the job is prepared from.
+    opening: Option<OpenTicket>,
     /// What the files were when the key was pressed.
     shown: Option<AsShown>,
     /// See [`crate::own_removals::started_from`].
@@ -382,6 +402,19 @@ impl Plans for CopyMoveDialogState {
             .workspace
             .update(cx, |workspace, cx| workspace.request_panel_refresh(cx));
     }
+
+    fn found(&mut self, found: Found, _cx: &mut Context<Self>) {
+        match found {
+            Found::ArchiveChanged => {
+                self.archive_as_it_is = true;
+                self.pinned = None;
+            }
+            Found::Held(held) => {
+                self.pinned = Some(held.vfs.clone());
+                self.held = Some(held);
+            }
+        }
+    }
 }
 
 impl CopyMoveDialogState {
@@ -421,6 +454,12 @@ impl CopyMoveDialogState {
             state_dir,
             conflict_resolver,
             flat: None,
+            archive: None,
+            archive_as_it_is: false,
+            pinned: None,
+            held: None,
+            asking: None,
+            opening: None,
             shown: None,
             panel: None,
             why: Vec::new(),
@@ -448,6 +487,27 @@ impl CopyMoveDialogState {
     /// dialog says when the listing is not complete yet.
     pub(crate) fn set_flat_source(&mut self, flat: Option<FlatSource>) {
         self.flat = flat;
+    }
+
+    /// The sources are in this archive.
+    pub(crate) fn set_archive(&mut self, archive: Option<ArchiveSource>) {
+        self.archive = archive;
+    }
+
+    /// The file on disk of the archive the sources are in.
+    pub(crate) fn archive_file(&self) -> Option<PathBuf> {
+        self.archive.as_ref().and_then(ArchiveSource::file)
+    }
+
+    fn still_listing(&self) -> bool {
+        let archive = self.archive.as_ref();
+        self.flat.as_ref().is_some_and(|flat| flat.still_listing)
+            || archive.is_some_and(|archive| archive.still_listing)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn says_still_listing(&self) -> bool {
+        self.still_listing()
     }
 
     /// The panel the files are in.
@@ -540,7 +600,7 @@ impl CopyMoveDialogState {
     ) {
         match event {
             InputEvent::PressEnter { .. } => self.confirm(window, cx),
-            InputEvent::Change if self.planning.forget_failure() => cx.notify(),
+            InputEvent::Change => self.the_job_is_another(cx),
             _ => {}
         }
     }
@@ -550,7 +610,19 @@ impl CopyMoveDialogState {
             return;
         }
         self.conflict_choice = choice;
+        if self.held.is_some() {
+            self.the_job_is_another(cx);
+        }
         cx.notify();
+    }
+
+    /// What was said, and the job that waited for an answer, was about what the
+    /// dialog had before.
+    fn the_job_is_another(&mut self, cx: &mut Context<Self>) {
+        self.held = None;
+        if self.planning.forget_failure() {
+            cx.notify();
+        }
     }
 
     fn toggle_verify(&mut self, cx: &mut Context<Self>) {
@@ -558,6 +630,9 @@ impl CopyMoveDialogState {
             return;
         }
         self.verify = !self.verify;
+        if self.held.is_some() {
+            self.the_job_is_another(cx);
+        }
         cx.notify();
     }
 
@@ -625,7 +700,11 @@ impl CopyMoveDialogState {
         if !self.planning.takes_enter(cx) {
             return;
         }
+        self.prepare_the_job(true, window, cx);
+    }
 
+    /// `goes_on`: the user knows what was said of the job that is held.
+    fn prepare_the_job(&mut self, goes_on: bool, window: &mut Window, cx: &mut Context<Self>) {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let dest_text = what_was_typed(&self.destination.value(cx), &self.initial, home.as_deref());
         let Ok(dest_vpath) = local_vpath(Path::new(dest_text.as_str())) else {
@@ -651,6 +730,22 @@ impl CopyMoveDialogState {
             ..PlanOptions::default()
         };
         let priority = if self.queued { 10 } else { 0 };
+        let archives = Archives::current(&self.tokio_handle, cx);
+        let archive = self.archive.as_ref().map(|archive| {
+            if let Some(vfs) = self.pinned.clone() {
+                Reads::Pinned(vfs)
+            } else if self.archive_as_it_is {
+                archive.now()
+            } else {
+                archive.shown()
+            }
+        });
+        let held = self.held.take();
+        let held = held.filter(|held| goes_on && !held.nothing_else);
+        self.opening = match &archive {
+            Some(Reads::Now(_, ticket)) => Some(ticket.clone()),
+            _ => None,
+        };
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
         let flat = self.flat.clone();
         let moved = self.sources.clone();
@@ -660,11 +755,39 @@ impl CopyMoveDialogState {
         let handover = Handover::new().of_panel(self.panel);
         let cancel = handover.token().clone();
         let work = async move {
-            check_flat(flat.clone(), &sources).await?;
+            if let Some(held) = held {
+                let mut prepared = copy_out::go_on(&archives, held).await?;
+                prepared.priority = priority;
+                return Ok(prepared);
+            }
+            check_flat(flat.clone(), &sources)
+                .await
+                .map_err(NoPlan::from)?;
             let mut dest = Target::typed(&dest_vpath, &dest_text);
             if let Some(meant) = &meant {
                 dest = dest.starting_from(&meant.folder, meant.which);
                 dest = dest.or_else(meant.or);
+            }
+            if let Some(reads) = archive {
+                let job = CopyOut {
+                    archives,
+                    reads,
+                    sources,
+                    dest,
+                    folder: &dest_vpath,
+                    options,
+                    starts_in,
+                };
+                let prepare = |plan, vfs| Prepared {
+                    kind,
+                    plan,
+                    priority,
+                    fs: Arc::new(vfs),
+                    state_dir,
+                    resolver: conflict_resolver,
+                    goes_on_with: None,
+                };
+                return job.prepare(&cancel, prepare).await;
             }
             let plan_result = match kind {
                 JobKind::Copy => plan_copy(fs.as_ref(), &sources, dest, options, &cancel).await,
@@ -673,10 +796,15 @@ impl CopyMoveDialogState {
                     "the copy/move dialog only ever plans JobKind::Copy/Move, got {other:?}"
                 ),
             };
-            let mut plan =
-                plan_result.map_err(|err| NoPlan::of_typed(kind, &err, starts_in.as_ref()))?;
+            let mut plan = match plan_result {
+                Ok(plan) => plan,
+                Err(_) if copy_out::is_in_an_archive(&archives, &dest_vpath).await => {
+                    return Err(copy_out::into_an_archive(kind));
+                }
+                Err(err) => return Err(NoPlan::of_typed(kind, &err, starts_in.as_ref()).into()),
+            };
             crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref()).await;
-            Ok::<_, NoPlan>(Prepared {
+            Ok::<_, NotPrepared>(Prepared {
                 kind,
                 plan,
                 priority,
@@ -700,12 +828,91 @@ impl CopyMoveDialogState {
             workspace.close_copy_move_dialog_deferred(cx);
         };
         start_job(self, start, work, started, window, cx);
+        self.follow_the_opening(cx);
+    }
+
+    /// Shows how far an archive is that is opened again.
+    fn follow_the_opening(&self, cx: &mut Context<Self>) {
+        if self.opening.is_none() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PROGRESS_EVERY).await;
+                let goes_on = this.update(cx, |this, cx| {
+                    cx.notify();
+                    this.planning.is_running()
+                });
+                if !goes_on.unwrap_or(false) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The line while the job is prepared: one whole message per case.
+    fn preparing(&self) -> SharedString {
+        match (self.kind, &self.opening) {
+            (JobKind::Move, _) => "Preparing the move\u{2026} (Esc cancels)".into(),
+            (_, None) => "Preparing the copy\u{2026} (Esc cancels)".into(),
+            (_, Some(opening)) => match opening.percent() {
+                Some(percent) => {
+                    format!("Reading the archive\u{2026} {percent}% (Esc cancels)").into()
+                }
+                None => "Reading the archive\u{2026} (Esc cancels)".into(),
+            },
+        }
+    }
+
+    /// Alt+P: asks for the password of the first file that is left out for want
+    /// of one, and plans again with it.
+    fn give_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.planning.is_running() || self.asking.is_some() {
+            return;
+        }
+        let Some((at, lease)) = self.held.as_ref().and_then(|held| held.locked.clone()) else {
+            return;
+        };
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let (asking, wanted) = tokio::sync::watch::channel(());
+        let question = Question {
+            need: PasswordNeed {
+                at: at.clone(),
+                why: Why::Missing,
+            },
+            what: ToUnlock::Copy { at, lease },
+            answer,
+            wanted,
+        };
+        self.asking = Some(asking);
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let asked = workspace.update_in(cx, |workspace, window, cx| {
+                workspace.ask_password(question, Asking::CopyDialog, window, cx)
+            });
+            let fits = matches!(asked, Ok(true)) && matches!(answered.await, Ok(Ok(_)));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.asking = None;
+                if fits {
+                    this.planning.forget_failure();
+                    this.prepare_the_job(false, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 }
+
+/// How often the progress shown follows.
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
 impl CopyMoveDialogState {
     /// A single source's name, in a flat listing its path.
     fn single_name(&self) -> Option<String> {
+        if let Some(archive) = &self.archive {
+            return archive.only.clone();
+        }
         match (&self.flat, self.sources.as_slice()) {
             (Some(flat), sources) => single_name(&flat.root, sources),
             (None, [only]) => only.inner().file_name().map(str::to_string),
@@ -763,17 +970,14 @@ impl Render for CopyMoveDialogState {
             .child(title_line(title).font_weight(FontWeight::BOLD))
             .children(self.why.iter().cloned().map(|why| why_line(why, tokens)))
             .children(whole_name.map(whole_name_line))
-            .when(
-                self.flat.as_ref().is_some_and(|f| f.still_listing),
-                |this| {
-                    this.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(tokens.color.warning_fg)
-                            .child(STILL_LISTING),
-                    )
-                },
-            )
+            .when(self.still_listing(), |this| {
+                this.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(tokens.color.warning_fg)
+                        .child(STILL_LISTING),
+                )
+            })
             .child(self.destination.element(cx))
             .child(
                 div()
@@ -809,11 +1013,7 @@ impl Render for CopyMoveDialogState {
                     .text_color(tokens.color.statusbar_fg)
                     .child("Enter to confirm, Esc to cancel, Tab to complete the destination"),
                 &self.planning,
-                if self.kind == JobKind::Move {
-                    "Preparing the move\u{2026} (Esc cancels)"
-                } else {
-                    "Preparing the copy\u{2026} (Esc cancels)"
-                },
+                self.preparing(),
                 tokens,
             ))
             .children(planning_cover(&self.planning))
@@ -835,6 +1035,9 @@ impl Render for CopyMoveDialogState {
             }))
             .on_action(cx.listener(|this, _: &ToggleVerify, _window, cx| this.toggle_verify(cx)))
             .on_action(cx.listener(|this, _: &ToggleQueued, _window, cx| this.toggle_queued(cx)))
+            .on_action(cx.listener(|this, _: &GivePassword, window, cx| {
+                this.give_password(window, cx);
+            }))
     }
 }
 
@@ -1067,6 +1270,7 @@ mod tests {
             let NotPrepared {
                 message,
                 destination,
+                ..
             } = why.into();
             let told = DestinationNow {
                 folder: at(path),
