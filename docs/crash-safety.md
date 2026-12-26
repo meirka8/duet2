@@ -342,6 +342,49 @@ lets each flush of a move fail once, one after the other;
 `privileged::dm_flakey_a_move_run_again_after_a_short_failure_loses_no_file`
 does it to real drives.
 
+## Drives that were cut off (not a step kind)
+
+Where a drive has no certain journal, a cut can leave two files on the same
+blocks, and blocks in use that count as free. What is written or removed there
+next can destroy a finished file, and no look at the drive finds that out. So the
+cut is remembered until the user says that the drive was checked
+(`crates/duet-ops/src/drives/cut.rs`).
+
+- `JobStarted` has the drives the job writes to, moves from or deletes on
+  (`Drives::written`): volume ID and size (`FileSystem::drive_of`), mount, and the
+  number the kernel gives a device each time it is plugged in (`diskseq`). All of
+  it is asked of one open folder. Network and FUSE drives are left out, and so is
+  what is not on a block device; `fuseblk` (ntfs-3g) is on one.
+- An open journal whose mount is gone says that the drive was cut off. A Duet that
+  was only killed has harmed nothing: the mount is still there, by its unique id
+  (Linux 6.8; before, that cannot be told, and it counts as gone). A drive that
+  was pulled out can stay mounted, and the next one can get its device number:
+  `diskseq` tells them apart.
+- Before such a journal is closed the cut is appended to `cut-drives`, beside the
+  folder `jobs`, and fsync'd. A job that comes to its end does the same if the
+  mount is gone or a write to the drive failed. `Cut` and `Checked` are its
+  records; the answer holds for exactly the cuts it names.
+- `unchecked_drives` says what to ask before a job. A drive or a cut without a
+  volume ID can be any. A journal from before the field names none.
+- `prepare_resume` touches nothing while the answer is missing
+  (`ResumeError::Unchecked`), and `discard_orphaned_partials` leaves what is on
+  such a drive and names it.
+- **After the answer the job's records are no evidence either**: `fsck.vfat`
+  shortens the second of two files that share blocks, and that can be the finished
+  one. A resume compares every finished copy and link there with its original. One
+  that differs is reported and not overwritten, one that is gone is made again,
+  and of those whose original is gone the report says that nobody can tell. A
+  partial file goes only if its source has all that is in it. No source is removed
+  (the drive was mounted again, above).
+
+| Interruption point | Journal state | On-disk state / invariant satisfied | Verifying test |
+|---|---|---|---|
+| Cut off anywhere in the job | No `JobFinished` | The next look at the journals finds it, also if every step was done. | `cut::a_drive_that_was_cut_off_is_asked_about_until_it_was_checked`, `cut::no_kill_makes_duet_forget_that_a_drive_was_cut_off`, `privileged::dm_flakey_a_drive_that_was_cut_off_is_asked_about_until_it_was_checked` |
+| `Cut` is fsync'd, the journal not closed (failpoint `drives.cut.noted`) | As before | Both say the same thing, and it is asked once. | `cut::no_kill_makes_duet_forget_that_a_drive_was_cut_off` |
+| `Cut` cannot be written | The journal stays open: a discard or resume fails and says so, a job reports that its record could not be written | It is still known from there. | `cut::an_answer_or_a_note_that_cannot_be_written_or_read_is_an_error` |
+| Killed while `Cut` or `Checked` is written | | A torn line does not count: the journal is still open, or the question is asked again. | the same |
+| The answer is fsync'd, the resume has not begun | As before | The resume compares: whether the drive was mounted again is told by the journal, not by the answer. | `cut::a_resume_waits_for_the_check_and_then_compares_what_was_finished` |
+
 ## Who writes to a journal (not a step kind)
 
 An open journal is locked (`journal::lock`: an exclusive open-file-description
@@ -840,8 +883,8 @@ there:
   there a published copy and its partial can share their data after a cut, and
   blocks in use can count as free, so that removing the partial, or a new copy,
   destroys a finished file. No text of the program advises either before the
-  drive was checked (`drives::DriveCheck`), and a job of today does not wait for
-  that (`documentation/known_issues.md`, "a drive that was cut off").
+  drive was checked (`drives::DriveCheck`), and a resume waits for that
+  ("Drives that were cut off", above; `documentation/known_issues.md`).
 
   Links, and folders no file was copied into, have no flush of their own
   in this. A copy or move that ran to its end flushes them before

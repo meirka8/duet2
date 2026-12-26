@@ -982,6 +982,23 @@ fn not_resumed(
                 how_to_finish(job),
             )
         }
+        ResumeError::Unchecked(drives) => {
+            let first = drives.first().map(|drive| drive.at());
+            format!(
+                "Can't resume: a drive this operation writes to ({}) lost power or was unplugged \
+                 while Duet was writing to it. Nothing was changed.\n\nCheck the drive first, \
+                 before you copy anything to it or delete anything from it: that can destroy \
+                 other files there, even ones that look fine. To check it, {}. Keep your \
+                 originals until you have looked at the copies this job made.\n\n{}",
+                first.map(path_str).unwrap_or_default(),
+                how(first),
+                how_to_finish(job),
+            )
+        }
+        ResumeError::Unread(error) => format!(
+            "The job wasn't resumed: Duet can't tell which drives have to be checked for errors \
+             ({error}). Nothing was changed; you can try again later."
+        ),
         ResumeError::Away { role, error } => {
             let folder = folder_in(*role);
             format!(

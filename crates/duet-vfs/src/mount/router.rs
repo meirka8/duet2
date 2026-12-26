@@ -420,6 +420,11 @@ impl FileSystem for Vfs {
         }
     }
 
+    async fn drive_of(&self, p: &VPath) -> Result<crate::Drive> {
+        let (p, lease) = self.lease(p).await?;
+        self.on(&lease).drive_of(&p).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;

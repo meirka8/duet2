@@ -207,14 +207,29 @@ Then compare the files the job had copied or replaced with their originals. Afte
 the check unfinished files can be deleted.
 
 Duet's texts say so since 2026-12-26; before, the notice after a discard advised
-deleting the unfinished files. **But Duet does not hold up a new job** on such a
-drive, and on NTFS and `ext2` a resume still copies to the drive and removes the
-unfinished files by itself, without a check (it keeps the sources of a move). A
-network drive has to be checked on the computer it is connected to.
+deleting the unfinished files. Since then a resume or discard also touches nothing
+on such a drive that was mounted again, and the cut is remembered. **But Duet does
+not ask yet, and does not hold up a new job.** There is no way to tell it that the
+drive was checked either: the interrupted job can only be discarded and started
+again. A network drive has to be checked on the computer it is connected to.
 
-**To close this out:** remember the cut, also after a discard, and ask before the
-next job writes to that drive; touch nothing there in a resume or discard before
-it was checked.
+What stays so:
+
+- The check can repair a drive by shortening a file, also a finished one. After it
+  a resumed job compares what it had finished with the originals. Where a move had
+  removed those, nobody can tell whether the files are whole, and the report says
+  how many there are.
+- Only cuts during a job of Duet are known, not those of other programs.
+- Before Linux 6.8 the same mount cannot be recognised, so a Duet that was only
+  killed counts as a cut too. So does every interrupted job of an earlier version
+  whose folder is not certainly on a drive with a journal.
+- Of two drives with the same volume ID and size (a copy of a drive) one answer
+  counts for both.
+- Pulled out within about half a minute after a job was discarded, a drive counts
+  as sound, though the removals may not have reached it.
+
+**To close this out:** ask before the next job writes to that drive, with "I've
+checked it" as the way on.
 
 ## T-5.1.10: a drive that says it is full, but isn't, can still be waited for
 

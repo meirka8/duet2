@@ -170,6 +170,10 @@ impl FileSystem for LocalFs {
         UNCONFINED.journal_is_certain(p).await
     }
 
+    async fn drive_of(&self, p: &VPath) -> Result<crate::Drive> {
+        UNCONFINED.drive_of(p).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         UNCONFINED.sync_fs(p).await
     }
@@ -575,6 +579,33 @@ impl FileSystem for Confined {
             matches!((st, statfs), (Ok(st), Ok(statfs))
                 if super::settle::journal_is_certain(statfs.f_type, st.st_dev))
         })
+    }
+
+    /// All from one open descriptor: something else can be mounted at the path
+    /// between two looks at it.
+    async fn drive_of(&self, p: &VPath) -> Result<crate::Drive> {
+        super::guard::assert_not_ui_thread();
+        let failed = |call| move |e| super::pathutil::rustix_err(call, p, e);
+        let at = self.roots.resolve(p)?;
+        // `O_PATH`: also of what the user may not read.
+        let flags = rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC;
+        let fd = rustix::fs::openat(at.dirfd(), at.name(), flags, RustixMode::empty())
+            .map_err(failed("openat(drive)"))?;
+        let (dev, mount_id) = statx::device_of_open(&fd).map_err(failed("statx"))?;
+        if rustix::fs::major(dev) == 0 {
+            return Ok(crate::Drive::None);
+        }
+        let statfs = rustix::fs::fstatfs(&fd).map_err(failed("fstatfs"))?;
+        let (id, attached) = super::drive_id::of(dev);
+        Ok(crate::Drive::Is(crate::OnDrive {
+            mount: crate::DeviceIdentity {
+                dev: Some(dev),
+                mount_id,
+            },
+            journal_is_certain: super::settle::journal_is_certain(statfs.f_type, dev),
+            id,
+            attached,
+        }))
     }
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {

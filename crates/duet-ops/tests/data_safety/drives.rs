@@ -38,7 +38,7 @@ use crate::harness::{
 use crate::model::{check_no_content_lost, read_journal, real};
 
 /// Every path with a component that starts like this is on the drive.
-const MARKER: &str = "duet-drive";
+pub const MARKER: &str = "duet-drive";
 
 /// Linux gives out ids from here on once only (6.8); before, small ones, again
 /// and again.
@@ -72,6 +72,11 @@ pub struct Drive {
     /// The error of the call that fails.
     pub errno: i32,
     pub full: Option<Full>,
+    /// Its volume ID, where it is asked for what names it (0: it has none).
+    /// `None`: it does not count as a drive of this computer.
+    pub id: Option<u64>,
+    /// How often a device was plugged in.
+    pub attached: Option<u64>,
 }
 
 /// It says that it is full.
@@ -99,7 +104,7 @@ pub enum To {
 }
 
 impl Drive {
-    fn new() -> Drive {
+    pub fn new() -> Drive {
         Drive {
             mounted: 1,
             old_linux: false,
@@ -111,6 +116,8 @@ impl Drive {
             dead: None,
             errno: libc::EIO,
             full: None,
+            id: None,
+            attached: None,
         }
     }
 
@@ -428,6 +435,21 @@ impl FileSystem for DriveFs {
     async fn journal_is_certain(&self, p: &VPath) -> bool {
         self.drive.journal || !on_drive(p)
     }
+    async fn drive_of(&self, p: &VPath) -> VfsResult<duet_vfs::Drive> {
+        let mount = self.device_of(p).await?;
+        Ok(match self.drive.id.filter(|_| on_drive(p)) {
+            None => duet_vfs::Drive::None,
+            Some(id) => duet_vfs::Drive::Is(duet_vfs::OnDrive {
+                mount,
+                journal_is_certain: self.drive.journal,
+                id: (id > 0).then(|| duet_vfs::DriveId {
+                    uuid: format!("{id:08X}"),
+                    size: 1 << 30,
+                }),
+                attached: self.drive.attached,
+            }),
+        })
+    }
     async fn device_of(&self, p: &VPath) -> VfsResult<DeviceIdentity> {
         if on_drive(p)
             && let Some((errno, from)) = self.drive.dead
@@ -462,12 +484,12 @@ impl FileSystem for DriveFs {
 }
 
 /// Files, one of them empty, folders, links: every way a source can go.
-struct Moved {
-    world: World,
-    to: VPath,
+pub struct Moved {
+    pub world: World,
+    pub to: VPath,
 }
 
-const NAMES: [&str; 8] = [
+pub const NAMES: [&str; 8] = [
     "a.bin",
     "d/b.bin",
     "d/empty.bin",
@@ -479,7 +501,7 @@ const NAMES: [&str; 8] = [
 ];
 
 impl Moved {
-    fn new() -> Moved {
+    pub fn new() -> Moved {
         let world = World::with_second_device();
         let src = world.root.join("src");
         for (i, name) in ["a.bin", "d/b.bin", "e/c.bin"].iter().enumerate() {
@@ -499,7 +521,7 @@ impl Moved {
         Moved { world, to }
     }
 
-    fn plan(&self, drive: Drive) -> Plan {
+    pub fn plan(&self, drive: Drive) -> Plan {
         let options = PlanOptions {
             default_conflict: ConflictPolicy::Overwrite,
             ..PlanOptions::default()
@@ -514,7 +536,7 @@ impl Moved {
     }
 
     /// Runs `plan`; no source may go once the drive has failed.
-    fn run(&self, fs: DriveFs, job: u64, plan: &Plan, what: &str) -> (JobReport, bool, u64) {
+    pub fn run(&self, fs: DriveFs, job: u64, plan: &Plan, what: &str) -> (JobReport, bool, u64) {
         let before = self.world.capture();
         let fs = Arc::new(fs);
         let shared = Arc::clone(&fs) as Arc<dyn FileSystem>;
@@ -534,7 +556,7 @@ impl Moved {
         (report, failed, fs.faults.made.load(Ordering::SeqCst))
     }
 
-    fn sources(&self) -> Vec<&'static str> {
+    pub fn sources(&self) -> Vec<&'static str> {
         let there = |name: &&str| {
             let at = self.world.root.join("src").join(name);
             at.symlink_metadata().is_ok()
@@ -542,14 +564,14 @@ impl Moved {
         NAMES.into_iter().filter(there).collect()
     }
 
-    fn all_arrived(&self) -> bool {
+    pub fn all_arrived(&self) -> bool {
         let to = real(&self.to).join("src");
         NAMES
             .iter()
             .all(|name| to.join(name).symlink_metadata().is_ok())
     }
 
-    fn spec(&self, drive: Drive) -> ChildSpec {
+    pub fn spec(&self, drive: Drive) -> ChildSpec {
         ChildSpec {
             plan: self.plan(drive),
             kind: JobKind::Move,
@@ -1273,7 +1295,7 @@ fn a_resume_on_a_drive_mounted_again_finishes_the_copies_and_keeps_the_sources()
 }
 
 /// Makes the journals in `state` look as if from before `Plan::drives`.
-fn forget_the_drives(state: &Path) {
+pub fn forget_the_drives(state: &Path) {
     let mut found = false;
     for entry in std::fs::read_dir(state.join("jobs")).unwrap().flatten() {
         let Ok(text) = std::fs::read_to_string(entry.path()) else {

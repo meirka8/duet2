@@ -54,11 +54,13 @@ use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 
 pub use check::DriveCheck;
+pub use cut::{CutDrive, as_begun, drives_checked, unchecked_drives};
 
 use crate::anchor::AnchorRole;
 use crate::plan::Plan;
 
 mod check;
+pub(crate) mod cut;
 mod learned;
 mod place;
 mod watched;
@@ -88,6 +90,11 @@ pub struct Drives {
     /// Mounts a write to which had failed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) failed: Vec<Mount>,
+    /// Those of them that a cut can harm ([`cut`]), and the ones it takes sources
+    /// from or removes something on. `None`: not known, in a journal from before
+    /// the field, and in the plan of a job that has not begun.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) written: Option<Vec<cut::WrittenTo>>,
 }
 
 impl Drives {
@@ -107,6 +114,8 @@ impl Drives {
                     .unwrap_or_else(|| begins_on(original)),
             ),
             failed: drives.failed.clone(),
+            // As it finds them when it begins.
+            written: None,
         }
     }
 }

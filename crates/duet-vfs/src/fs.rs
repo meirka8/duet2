@@ -21,6 +21,39 @@ pub struct DeviceIdentity {
     pub mount_id: Option<u64>,
 }
 
+/// What tells a drive from others however often it is mounted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveId {
+    /// The ID its filesystem was made with. FAT's and exFAT's have only 32 bits,
+    /// and a copy of a drive has the same.
+    pub uuid: String,
+    /// Of its device, in bytes.
+    pub size: u64,
+}
+
+/// What [`FileSystem::drive_of`] reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Drive {
+    /// Not a drive of this computer.
+    None,
+    Is(OnDrive),
+}
+
+/// What is known of the drive a path is on: all of the same one, whatever is
+/// mounted there meanwhile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnDrive {
+    pub mount: DeviceIdentity,
+    /// As [`FileSystem::journal_is_certain`].
+    pub journal_is_certain: bool,
+    /// `None`: it has none, or that cannot be told now.
+    pub id: Option<DriveId>,
+    /// Counts up whenever a device is plugged in, until the next boot (Linux
+    /// 5.15). A drive that was pulled out can stay mounted, and the next one can
+    /// get its device number: this one it does not get.
+    pub attached: Option<u64>,
+}
+
 /// What [`FileSystem::entry_identity`] reports: which entry a path names,
 /// the path itself and not what a symlink there points at -- `st_dev` and
 /// `st_ino`. Two paths with the same identity are one entry (two hard
@@ -779,6 +812,18 @@ pub trait FileSystem: Send + Sync {
     async fn journal_is_certain(&self, p: &VPath) -> bool {
         let _ = p;
         false
+    }
+
+    /// The drive `p` is on (a symlink is followed), by what still names it after
+    /// it was mounted again. Answered from what the system knows already: the
+    /// drive itself is not asked. The provided implementation says that it is
+    /// none, which is right for whatever is not on this computer.
+    ///
+    /// # Errors
+    /// `p` cannot be looked at.
+    async fn drive_of(&self, p: &VPath) -> Result<Drive> {
+        let _ = p;
+        Ok(Drive::None)
     }
 
     /// Makes everything written so far to the filesystem containing `p`

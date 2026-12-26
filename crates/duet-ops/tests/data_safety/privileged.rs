@@ -63,8 +63,8 @@ use duet_vfs::{FileSystem, LocalFs};
 use tempfile::TempDir;
 
 use crate::harness::{
-    Backend, Child, ChildEnd, ChildSpec, JOB, RESUME_JOB, World, block_on, crash_at, pattern,
-    resume, resume_in, resume_until_full, run_job, vp, write_file,
+    Backend, Child, ChildEnd, ChildSpec, JOB, RESUME_JOB, World, block_on, crash_at, discard,
+    pattern, resume, resume_in, resume_until_full, run_job, vp, write_file,
 };
 use crate::model::{
     StepStatus, Tree, check_no_content_lost, is_partial, read_journal, real, step_statuses,
@@ -2881,7 +2881,14 @@ fn dm_flakey_a_move_resumed_after_a_cut_and_cut_again_loses_no_file() {
             let report = world.scan(JOB).expect("a journal was written");
             // FAT numbers its folders anew each time it is mounted, so that
             // the job's folder cannot be recognised: nothing is resumed.
-            let ready = block_on(duet_ops::prepare_resume(&LocalFs, &report, &world.state));
+            let prepare = || block_on(duet_ops::prepare_resume(&LocalFs, &report, &world.state));
+            let mut ready = prepare();
+            if let Err(duet_ops::ResumeError::Unchecked(drives)) = &ready {
+                assert!(!journal, "{context}: {drives:?}");
+                // The user says so, and it isn't true.
+                duet_ops::drives_checked(&world.state, drives).unwrap();
+                ready = prepare();
+            }
             if let Err(e) = &ready {
                 assert!(!journal, "{context}: {e}");
                 eprintln!("not resumed: {context}: {e}");
@@ -2904,6 +2911,102 @@ fn dm_flakey_a_move_resumed_after_a_cut_and_cut_again_loses_no_file() {
         }
     }
     assert!(lost.is_empty(), "files lost: {lost:#?}");
+}
+
+/// A drive that was cut off is known by its volume ID after it was mounted
+/// again, and asked about until the user says that it was checked. After a Duet
+/// that was only killed it is not, nor is another drive in its place.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_flakey_a_drive_that_was_cut_off_is_asked_about_until_it_was_checked() {
+    let asked = |world: &World, to: &Path| {
+        let src = world.root.join("another");
+        write_file(&src.join("f"), &pattern(9, 1000));
+        let cancel = CancelToken::new();
+        let options = PlanOptions::default();
+        let (from, to) = ([vp(&src)], vp(to));
+        let plan = block_on(plan_move(&LocalFs, &from, &to, options, &cancel)).unwrap();
+        world.scan(JOB);
+        let asked = duet_ops::unchecked_drives(&LocalFs, &world.state, JobKind::Move, &plan);
+        block_on(asked).unwrap()
+    };
+    let killed = |world: &World, scenario: &Scenario| {
+        let spec = ChildSpec {
+            linger: true,
+            ..scenario.spec(world, Backend::Local)
+        };
+        let mut child = Child::spawn(world, &spec, None);
+        wait_for_journal(&world.state, scenario.plan.steps.len());
+        child.kill();
+        assert!(matches!(child.wait(), ChildEnd::Killed));
+    };
+    let has_udev = std::fs::read_dir("/run/udev/data").is_ok_and(|mut all| all.next().is_some());
+    for (make, journal) in every_drive() {
+        let Some(fs) = make() else {
+            eprintln!("skipped: no tool to make this one");
+            continue;
+        };
+        let world = World::new();
+        let (scenario, dst) = move_onto(&world, &fs.mnt);
+        let to = fs.mnt.join("dst");
+        fs.settle();
+        killed(&world, &scenario);
+        let is_unique = block_on(LocalFs.device_of(&vp(&to))).unwrap().mount_id >= Some(1 << 31);
+        if is_unique {
+            assert_eq!(asked(&world, &to), [], "{}: only killed", fs.kind);
+            let report = world.scan(JOB).unwrap();
+            let resumed = resume(&world, Backend::Local, &report);
+            // (FAT takes no links.)
+            let mut left = walked(&world.root.join("src"));
+            left.retain(|at| at.extension().is_some_and(|ext| ext == "bin"));
+            let nothing: [PathBuf; 0] = [];
+            assert_eq!(left, nothing, "{}: {:?}", fs.kind, resumed.report);
+            fs.remount();
+            assert_eq!(asked(&world, &to), [], "{}: finished", fs.kind);
+        }
+
+        let world = World::new();
+        std::fs::remove_dir_all(&dst).ok();
+        let (scenario, _) = move_onto(&world, &fs.mnt);
+        fs.settle();
+        killed(&world, &scenario);
+        fs.mode("drop");
+        fs.remount();
+        let cut = asked(&world, &to);
+        assert_eq!(cut.len(), usize::from(!journal), "{}: {cut:?}", fs.kind);
+        let report = world.scan(JOB).unwrap();
+        if journal {
+            continue;
+        }
+        assert_eq!(cut[0].is_named(), has_udev, "{}: {cut:?}", fs.kind);
+        if has_udev {
+            let other = FlakeyFs::vfat(64);
+            assert_eq!(asked(&world, &other.mnt), [], "{}: another one", fs.kind);
+        }
+        let there = walked(&dst);
+        discard(&world, Backend::Local, &report);
+        assert_eq!(walked(&dst), there, "{}: touched", fs.kind);
+        fs.remount();
+        assert_eq!(asked(&world, &to), cut, "{}: after the discard", fs.kind);
+        duet_ops::drives_checked(&world.state, &cut).unwrap();
+        assert_eq!(asked(&world, &to), [], "{}: checked", fs.kind);
+    }
+}
+
+/// Every entry below `dir`.
+fn walked(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut open = vec![dir.to_path_buf()];
+    while let Some(dir) = open.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                open.push(entry.path());
+            }
+            found.push(entry.path());
+        }
+    }
+    found.sort();
+    found
 }
 
 /// Forty 256 KiB files in four directories, to be copied onto the device.

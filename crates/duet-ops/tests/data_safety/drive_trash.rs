@@ -108,6 +108,7 @@ pub fn plan_trashing(path: &Path, data_home: &Path) -> (Plan, TrashEntry) {
 
 /// A job killed before it did anything.
 pub fn interrupted(kind: JobKind, plan: Plan) -> RecoveryReport {
+    let plan = block_on(duet_ops::as_begun(&LocalFs, kind, plan));
     RecoveryReport {
         job_id: duet_ops::JobId(JOB),
         kind,

@@ -284,6 +284,15 @@ pub fn device_of(
     Ok((dev, mount_id_of(&st)))
 }
 
+/// [`device_of`] of what `fd` is open on.
+pub fn device_of_open(fd: impl AsFd) -> Result<(u64, Option<u64>), Errno> {
+    let mask = fs::StatxFlags::MNT_ID | fs::StatxFlags::from_bits_retain(STATX_MNT_ID_UNIQUE);
+    let flags = AtFlags::EMPTY_PATH | AtFlags::STATX_DONT_SYNC;
+    let st = fs::statx(fd.as_fd(), c"", flags, mask)?;
+    let dev = fs::makedev(st.stx_dev_major, st.stx_dev_minor);
+    Ok((dev, mount_id_of(&st)))
+}
+
 /// Whether any mount this process can see is of the device `dev` (an
 /// `st_dev`), wherever it is and whatever covers it. `None`: not known.
 /// Blocks on `/proc`.

@@ -82,6 +82,7 @@ use crate::anchor::AnchorRole;
 use crate::conflict::ConflictPolicy;
 use crate::destination::file_in_the_way;
 use crate::drives::Watched;
+use crate::drives::cut::{CutDrive, Unchecked};
 use crate::executor::sources::{Asked, Look, Looks};
 use crate::job::JobKind;
 use crate::journal::{Interrupted, Journal, RecoveryReport};
@@ -147,6 +148,12 @@ pub enum ResumeError {
     /// A folder in which an unfinished rename may have left a file under a
     /// private name could not be listed. No step was run.
     Unseen { folder: VPath, error: Box<VfsError> },
+    /// The job writes to these drives, was cut off from them or another one was,
+    /// and nobody has checked them since ([`crate::drives_checked`]). Nothing was
+    /// touched.
+    Unchecked(Vec<CutDrive>),
+    /// Whether there are such drives cannot be read. Nothing was touched.
+    Unread(Box<VfsError>),
 }
 
 impl ResumeError {
@@ -166,7 +173,13 @@ impl std::fmt::Display for ResumeError {
             ResumeError::Away { error, .. }
             | ResumeError::NeverAgain { error, .. }
             | ResumeError::Partial(error)
+            | ResumeError::Unread(error)
             | ResumeError::Unseen { error, .. } => error.fmt(f),
+            ResumeError::Unchecked(drives) => {
+                f.write_str("an earlier job was cut off from a drive it writes to:")?;
+                let mut drives = drives.iter();
+                drives.try_for_each(|drive| write!(f, " {}", drive.at().inner().as_str()))
+            }
         }
     }
 }
@@ -181,7 +194,8 @@ pub async fn prepare_resume(
     report: &RecoveryReport,
     state_dir: &Path,
 ) -> std::result::Result<ResumePlan, ResumeError> {
-    decide(&watched(fs, report, tell(report, state_dir)), report).await
+    let fs = watched(fs, report, tell(report, state_dir));
+    decide(&fs, report, state_dir).await
 }
 
 impl Interrupted {
@@ -213,7 +227,8 @@ impl Interrupted {
         fs: &dyn FileSystem,
     ) -> std::result::Result<ResumePlan, ResumeError> {
         let report = self.report();
-        decide(&watched(fs, report, self.tell_of_drives()), report).await
+        let fs = watched(fs, report, self.tell_of_drives());
+        decide(&fs, report, &self.state_dir()).await
     }
 
     /// Removes every scratch file the interrupted job left behind -- the whole
@@ -258,20 +273,29 @@ impl Interrupted {
     /// disk, unaccounted for, would never be offered for cleanup again.
     pub async fn discard_orphaned_partials(&self, fs: &dyn FileSystem) -> Result<Discarded> {
         let report = self.report();
-        discard(&watched(fs, report, self.tell_of_drives()), report).await
+        let fs = watched(fs, report, self.tell_of_drives());
+        discard(&fs, report, &self.state_dir()).await
     }
 }
 
 async fn decide(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
+    state_dir: &Path,
 ) -> std::result::Result<ResumePlan, ResumeError> {
     let report = &RecoveryReport {
         plan: report.plan.clone().with_roots_as_numbered_now(fs).await,
         ..report.clone()
     };
     roots_are_there(fs, report).await?;
-    let mut cleared = clear_up(fs, report).await.map_err(ResumeError::Partial)?;
+    let unchecked = Unchecked::now(fs, state_dir, Some(report)).await;
+    let unchecked = unchecked.map_err(ResumeError::Unread)?;
+    let drives = unchecked.of_a_job(fs, report.kind, &report.plan).await;
+    if !drives.is_empty() {
+        return Err(ResumeError::Unchecked(drives));
+    }
+    let cleared = clear_up(fs, report, &unchecked).await;
+    let mut cleared = cleared.map_err(ResumeError::Partial)?;
     if let Some(partial) = cleared.left_alone.pop() {
         return Err(ResumeError::Partial(partial.why));
     }
@@ -311,7 +335,51 @@ async fn decide(
 
     let landed = landings(&report.plan);
 
-    let mut redo: BTreeSet<u32> = BTreeSet::new();
+    // Mounted again since, and checked: neither says that a finished copy there
+    // is what it was. (The check shortens the one of two files that share a
+    // block.) So each is looked at again, whatever the journal says.
+    let mut doubted: BTreeSet<u32> = BTreeSet::new();
+    let mut originals_gone: Vec<VPath> = Vec::new();
+    for index in 0..report.plan.steps.len() as u32 {
+        let has_record = !report.incomplete_steps.contains(&index)
+            && !report.not_started_steps.contains(&index)
+            && !report.unsuccessful_steps.contains(&index);
+        if !has_record {
+            continue;
+        }
+        let Some(step) = where_it_landed(&report.plan, &landed, index) else {
+            continue;
+        };
+        let Some(at) = step.written_path().filter(|_| is_copy_or_link(&step)) else {
+            continue;
+        };
+        let Some(folder) = at.parent() else {
+            continue;
+        };
+        if out_of_reach(fs, at) || !unchecked.was_cut_off(fs, &folder).await {
+            continue;
+        }
+        let original = match &step {
+            Step::CopyFile { source, .. } | Step::Reflink { source, .. } => Some(source),
+            Step::Link { original, .. } => original.as_ref(),
+            _ => None,
+        };
+        let holds = match original {
+            Some(original) if !is_absent(fs, original).await => {
+                same_file_content(fs, original, at).await
+            }
+            Some(_) => {
+                originals_gone.push(at.clone());
+                true
+            }
+            None => already_took_effect(fs, &step).await,
+        };
+        if !holds {
+            doubted.insert(index);
+        }
+    }
+
+    let mut redo: BTreeSet<u32> = doubted.clone();
     let mut already_applied: Vec<u32> = Vec::new();
     for &index in &report.incomplete_steps {
         let Some(step) = where_it_landed(&report.plan, &landed, index) else {
@@ -612,7 +680,11 @@ async fn decide(
                     There::SomethingElse => {
                         let done = !report.incomplete_steps.contains(&index)
                             && !report.unsuccessful_steps.contains(&index);
-                        let why = if done { Why::Changed } else { Why::InTheWay };
+                        let why = match done {
+                            true if doubted.contains(&index) => Why::ChangedOrDamaged,
+                            true => Why::Changed,
+                            false => Why::InTheWay,
+                        };
                         kept.insert(index, Kept::by(fs, why, step).await);
                     }
                     There::CannotTell(error) => {
@@ -649,6 +721,29 @@ async fn decide(
             ),
             path,
         }));
+    plan.steps
+        .extend(cleared.not_of_its_source.into_iter().map(|path| {
+            Step::Skip {
+                reason:
+                    "an unfinished copy left by the interrupted job, whose drive was cut off and \
+                     checked for errors since. It does not agree with its source, so it was not \
+                     removed: it can hold what is missing in another file. Look at the files that \
+                     job made before you delete it."
+                        .to_string(),
+                path,
+            }
+        }));
+    if let Some(first) = originals_gone.first() {
+        plan.steps.push(Step::Skip {
+            reason: format!(
+                "the interrupted job had finished this one and {} more on a drive that was cut \
+                 off and checked for errors since, and their originals are gone, so nothing says \
+                 whether they are whole. Look at the files that job made there.",
+                originals_gone.len() - 1
+            ),
+            path: first.clone(),
+        });
+    }
     Ok(ResumePlan {
         plan,
         redo: redo_list,
@@ -806,6 +901,8 @@ struct Kept {
 enum Why {
     /// The journal calls it done, and it is not what is at the source.
     Changed,
+    /// The same, on a drive that was cut off since.
+    ChangedOrDamaged,
     /// It was not finished.
     InTheWay,
     /// One of the two cannot be read.
@@ -845,6 +942,17 @@ impl Kept {
         match (&self.why, self.source) {
             (Why::Changed, true) => format!("changed since it was {moved}; the source was kept"),
             (Why::Changed, false) => format!("changed since it was {moved}; left as it is"),
+            (Why::ChangedOrDamaged, true) => {
+                "it is not what the interrupted job put there: it was \
+                                              changed since, or damaged when its drive was cut \
+                                              off or checked for errors. It was not overwritten, \
+                                              and the source was kept."
+                    .to_string()
+            }
+            (Why::ChangedOrDamaged, false) => "it is not what the interrupted job put there: it \
+                                               was changed since, or damaged when its drive was \
+                                               cut off or checked for errors. It was left as it is."
+                .to_string(),
             (Why::InTheWay, true) => format!(
                 "something else is there now, perhaps a damaged copy left by the interrupted job; \
                  it was not overwritten, and the source was kept. If the drive was unplugged or \
@@ -1008,11 +1116,17 @@ pub async fn discard_orphaned_partials(
     report: &RecoveryReport,
     state_dir: &Path,
 ) -> Result<Discarded> {
-    discard(&watched(fs, report, tell(report, state_dir)), report).await
+    let fs = watched(fs, report, tell(report, state_dir));
+    discard(&fs, report, state_dir).await
 }
 
-async fn discard(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Discarded> {
-    let cleared = clear_up(fs, report).await?;
+async fn discard(
+    fs: &dyn FileSystem,
+    report: &RecoveryReport,
+    state_dir: &Path,
+) -> Result<Discarded> {
+    let unchecked = Unchecked::now(fs, state_dir, Some(report)).await?;
+    let cleared = clear_up(fs, report, &unchecked).await?;
     let mut unseen: Vec<VPath> = cleared.unseen.into_iter().map(|(dir, _)| dir).collect();
     for dir in cleared.gone {
         if !unseen.contains(&dir) {
@@ -1025,10 +1139,12 @@ async fn discard(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Discard
         .partition(|file| file.withdrawn);
     let mut left = cleared.left;
     left.extend(withdrawn.into_iter().map(|file| file.file));
+    let mut partials: Vec<VPath> = partials.into_iter().map(|file| file.file).collect();
+    partials.extend(cleared.not_of_its_source);
     Ok(Discarded {
         left,
         unseen,
-        partials: partials.into_iter().map(|file| file.file).collect(),
+        partials,
     })
 }
 
@@ -1069,6 +1185,9 @@ struct Cleared {
     gone: Vec<VPath>,
     /// Renames found finished by the private file they had left.
     finished: BTreeSet<u32>,
+    /// Partial files that stay: their drive was cut off since, and they are not
+    /// the beginning of their source.
+    not_of_its_source: Vec<VPath>,
 }
 
 /// Why nothing is to be done at `path`: the job's folder above it is not there
@@ -1096,10 +1215,16 @@ async fn why_untouchable(fs: &dyn FileSystem, plan: &Plan, path: &VPath) -> Opti
 async fn unless_untouchable<T>(
     fs: &dyn FileSystem,
     plan: &Plan,
+    unchecked: &Unchecked,
     path: &VPath,
     act: impl Future<Output = T>,
 ) -> std::result::Result<T, Box<VfsError>> {
     if let Some(why) = why_untouchable(fs, plan, path).await {
+        return Err(why);
+    }
+    if let Some(folder) = path.parent()
+        && let Some(why) = unchecked.forbids(fs, &folder).await
+    {
         return Err(why);
     }
     let answer = act.await;
@@ -1109,7 +1234,11 @@ async fn unless_untouchable<T>(
     }
 }
 
-async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleared> {
+async fn clear_up(
+    fs: &dyn FileSystem,
+    report: &RecoveryReport,
+    unchecked: &Unchecked,
+) -> Result<Cleared> {
     // Removed under the job's own symlink-swap guard (`Plan::roots`): a
     // folder swapped for a symlink since then fails the removal (and so
     // keeps the journal) rather than removing a file outside the tree.
@@ -1119,6 +1248,7 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
     let mut left_alone = Vec::new();
     let mut unseen = Vec::new();
     let mut left = Vec::new();
+    let mut not_of_its_source = Vec::new();
     for (step_index, partial_name) in &report.orphaned_partials {
         // A stale or foreign step index names nothing to delete --
         // `orphaned_partial_path` degrades to `None` for it.
@@ -1128,8 +1258,48 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
         if out_of_reach(fs, &path) {
             continue;
         }
+        if let Some(folder) = path.parent()
+            && why_untouchable(fs, &plan, &path).await.is_none()
+            && let Some(why) = unchecked.forbids(fs, &folder).await
+        {
+            // Those that are there: they can be seen.
+            let is_one = |n: &str| n == partial_name || is_staging_of(n, partial_name);
+            for file in siblings(fs, &folder, is_one).await? {
+                left_alone.push(LeftAlone {
+                    file,
+                    why: Box::new(VfsError::new(why.kind(), why.to_string())),
+                    withdrawn: report.withdrawn.contains(step_index),
+                });
+            }
+            // Or could be, until the drive went in the middle of it.
+            if let Some(why) = why_untouchable(fs, &plan, &path).await {
+                left_alone.push(LeftAlone {
+                    file: path,
+                    why,
+                    withdrawn: report.withdrawn.contains(step_index),
+                });
+            }
+            continue;
+        }
+        if let Some(folder) = path.parent()
+            && why_untouchable(fs, &plan, &path).await.is_none()
+            && unchecked.was_cut_off(fs, &folder).await
+        {
+            let source = copied_from(report, *step_index);
+            let whole = report.withdrawn.contains(step_index);
+            let clear = keep_what_is_not_in(fs, source, &folder, partial_name, whole);
+            match unless_untouchable(fs, &plan, unchecked, &path, clear).await {
+                Ok(kept) => not_of_its_source.extend(kept?),
+                Err(why) => left_alone.push(LeftAlone {
+                    file: path,
+                    why,
+                    withdrawn: whole,
+                }),
+            }
+            continue;
+        }
         let remove = remove_partial(fs, report, *step_index, &path, partial_name);
-        match unless_untouchable(fs, &plan, &path, remove).await {
+        match unless_untouchable(fs, &plan, unchecked, &path, remove).await {
             Ok(removed) => {
                 if !removed? {
                     left.push(path);
@@ -1146,6 +1316,9 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
     if report.was_interrupted() && report.not_started_steps.len() == report.plan.steps.len() {
         use crate::executor::one_folder::{is_mark_of, remove_mark};
         for anchor in &report.plan.anchors {
+            if unchecked.forbids(fs, &anchor.path).await.is_some() {
+                continue;
+            }
             let marks = siblings(fs, &anchor.path, |n| is_mark_of(n, report.job_id)).await;
             for mark in marks.unwrap_or_default() {
                 remove_mark(fs, &mark).await;
@@ -1158,18 +1331,28 @@ async fn clear_up(fs: &dyn FileSystem, report: &RecoveryReport) -> Result<Cleare
             && let (Some(parent), Some(name)) = (info_path.parent(), info_path.inner().file_name())
             && !out_of_reach(fs, info_path)
         {
+            // What such a file holds is not known any more.
+            if unchecked.was_cut_off(fs, &parent).await {
+                let there = siblings(fs, &parent, |n| is_staging_of(n, name));
+                match unless_untouchable(fs, &plan, unchecked, info_path, there).await {
+                    Ok(there) => not_of_its_source.extend(there?),
+                    Err(why) => unseen.push((parent.clone(), why)),
+                }
+                continue;
+            }
             // (Listing the folder itself is not refused, only what is in it.)
             let remove = remove_staging_siblings(fs, &parent, name);
-            match unless_untouchable(fs, &plan, info_path, remove).await {
+            match unless_untouchable(fs, &plan, unchecked, info_path, remove).await {
                 Ok(removed) => removed?,
                 Err(why) => unseen.push((parent.clone(), why)),
             }
         }
     }
-    let mut cleared = settle_set_aside(fs, &plan, report).await?;
+    let mut cleared = settle_set_aside(fs, &plan, unchecked, report).await?;
     unseen.retain(|(dir, _)| !cleared.unseen.iter().any(|(seen, _)| seen == dir));
     cleared.unseen.append(&mut unseen);
     cleared.left_alone = left_alone;
+    cleared.not_of_its_source = not_of_its_source;
     left.append(&mut cleared.left);
     cleared.left = left;
     Ok(cleared)
@@ -1205,15 +1388,51 @@ async fn is_a_whole_copy(
     step_index: u32,
     partial: &VPath,
 ) -> bool {
-    let source = match report.plan.steps.get(step_index as usize) {
-        Some(Step::CopyFile { source, .. } | Step::Reflink { source, .. }) => source,
-        Some(Step::Link {
-            original: Some(original),
-            ..
-        }) => original,
-        _ => return false,
+    let Some(source) = copied_from(report, step_index) else {
+        return false;
     };
     compare_content(fs, source, partial).await.unwrap_or(false)
+}
+
+/// What `step_index` copies.
+fn copied_from(report: &RecoveryReport, step_index: u32) -> Option<&VPath> {
+    match report.plan.steps.get(step_index as usize)? {
+        Step::CopyFile { source, .. } | Step::Reflink { source, .. } => Some(source),
+        Step::Link { original, .. } => original.as_ref(),
+        _ => None,
+    }
+}
+
+/// Removes the partial file `name` in `folder` and the backend's staging files
+/// of it, as far as `source` has all that is in them, or, if they can be another
+/// program's, is the same as a `whole`. Returns the others.
+async fn keep_what_is_not_in(
+    fs: &dyn FileSystem,
+    source: Option<&VPath>,
+    folder: &VPath,
+    name: &str,
+    whole: bool,
+) -> Result<Vec<VPath>> {
+    let mut kept = Vec::new();
+    for file in siblings(fs, folder, |n| n == name || is_staging_of(n, name)).await? {
+        let is_in_it = match source {
+            Some(source) => compare(fs, &file, source, whole).await.unwrap_or(false),
+            None => false,
+        };
+        if is_in_it {
+            remove_if_present(fs, &file).await?;
+        } else {
+            kept.push(file);
+        }
+    }
+    Ok(kept)
+}
+
+/// Whether `name` is one of the backend's staging files of `final_name`.
+fn is_staging_of(name: &str, final_name: &str) -> bool {
+    let rest = name.strip_prefix(".duet-partial-");
+    let rest = rest.and_then(|rest| rest.strip_suffix(final_name)?.strip_suffix('-'));
+    rest.is_some_and(|random| !random.is_empty())
 }
 
 /// Clears up after renames cut short while their old name was set aside, as
@@ -1233,6 +1452,7 @@ async fn is_a_whole_copy(
 async fn settle_set_aside(
     fs: &dyn FileSystem,
     plan: &Plan,
+    unchecked: &Unchecked,
     report: &RecoveryReport,
 ) -> Result<Cleared> {
     use duet_vfs::local::set_aside_for;
@@ -1242,6 +1462,7 @@ async fn settle_set_aside(
         left_alone: Vec::new(),
         gone: Vec::new(),
         finished: BTreeSet::new(),
+        not_of_its_source: Vec::new(),
     };
     let mut listed: HashMap<VPath, Vec<VPath>> = HashMap::new();
     let landed = landings(&report.plan);
@@ -1258,6 +1479,12 @@ async fn settle_set_aside(
         };
         if out_of_reach(fs, &source) {
             continue;
+        }
+        if !listed.contains_key(&dir)
+            && let Some(why) = unchecked.forbids(fs, &dir).await
+        {
+            cleared.unseen.push((dir.clone(), why));
+            listed.insert(dir.clone(), Vec::new());
         }
         if !listed.contains_key(&dir) {
             let private = match private_files(fs, &dir).await {
@@ -1542,8 +1769,18 @@ async fn same_file_content(fs: &dyn FileSystem, a: &VPath, b: &VPath) -> bool {
 
 /// See [`same_file_content`].
 async fn compare_content(fs: &dyn FileSystem, a: &VPath, b: &VPath) -> Result<bool> {
+    compare(fs, a, b, true).await
+}
+
+/// Whether `a` and `b` are files with the same content, or, unless the `whole` of
+/// `b` is asked for, `b` begins with all that is in `a`.
+async fn compare(fs: &dyn FileSystem, a: &VPath, b: &VPath, whole: bool) -> Result<bool> {
     let (meta_a, meta_b) = (fs.stat(a, false).await?, fs.stat(b, false).await?);
-    if !meta_a.kind.is_file() || !meta_b.kind.is_file() || meta_a.size != meta_b.size {
+    let sizes_fit = match whole {
+        true => meta_a.size == meta_b.size,
+        false => meta_a.size <= meta_b.size,
+    };
+    if !meta_a.kind.is_file() || !meta_b.kind.is_file() || !sizes_fit {
         return Ok(false);
     }
     let (mut reader_a, mut reader_b) = (fs.open_read(a).await?, fs.open_read(b).await?);
@@ -1558,7 +1795,7 @@ async fn compare_content(fs: &dyn FileSystem, a: &VPath, b: &VPath) -> Result<bo
         let m = read_full(&mut *reader_b, &mut buf_b)
             .await
             .map_err(|e| failed(b, e))?;
-        if n != m || buf_a[..n] != buf_b[..m] {
+        if n > m || whole && n < m || buf_a[..n] != buf_b[..n] {
             return Ok(false);
         }
         if n == 0 {

@@ -59,6 +59,7 @@
 
 mod checklist;
 mod conflicts;
+mod cut;
 mod destinations;
 mod drive_trash;
 mod drives;

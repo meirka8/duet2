@@ -789,7 +789,15 @@ impl Journal {
         self.close(report, reason)
     }
 
+    /// The folder it is in belongs to.
+    pub(crate) fn state_dir(&self) -> &Path {
+        let jobs = self.path.parent().unwrap_or(&self.path);
+        jobs.parent().unwrap_or(jobs)
+    }
+
     fn close(&mut self, report: &RecoveryReport, reason: &str) -> Result<()> {
+        // Nothing else knows of a drive the job was cut off from.
+        crate::drives::cut::before_closing(self.state_dir(), report)?;
         for &step_index in &report.incomplete_steps {
             self.append(&JournalRecord::Completion {
                 step_index,
@@ -801,7 +809,9 @@ impl Journal {
         self.append(&JournalRecord::JobFinished {
             outcome: JobOutcome::Cancelled,
             finished_at: Timestamp::from(std::time::SystemTime::now()),
-        })
+        })?;
+        crate::drives::cut::closed(self.state_dir(), self.job_id);
+        Ok(())
     }
 }
 
@@ -901,6 +911,11 @@ impl Interrupted {
     /// What it left, as its journal says now.
     pub fn report(&self) -> &RecoveryReport {
         &self.report
+    }
+
+    /// Where its journal is.
+    pub(crate) fn state_dir(&self) -> PathBuf {
+        self.journal.lock().unwrap().state_dir().to_path_buf()
     }
 
     /// Closes it for good ([`Journal::resolve`]).
@@ -1058,6 +1073,7 @@ impl JournalReader {
         scanned
             .reports
             .retain(|report| !taken_over.contains(&report.job_id) || !report.needs_attention());
+        crate::drives::cut::found(state_dir, &scanned.reports);
         Ok((scanned, unclear))
     }
 

@@ -150,7 +150,7 @@ pub use deleter::{
 // crate-graph shape `documentation/design.md` §8.1 lays out (`duet-ops`
 // sits between `duet-platform`/`duet-vfs` and `duet-ui`).
 pub use destination::{ShownFolder, Target};
-pub use drives::{DriveCheck, Drives, Mount};
+pub use drives::{CutDrive, DriveCheck, Drives, Mount, as_begun, drives_checked, unchecked_drives};
 pub use duet_platform::trash::{
     MountScan, TrashEntry, TrashError, TrashListing, list_trash_entries,
     list_trash_entries_with_mounts, list_trash_with_mounts,

@@ -2577,6 +2577,7 @@ pub async fn execute(
     let started_at = Timestamp::from(SystemTime::now());
     // (Not always the job's: `Journal::create`.)
     let journal_id = journal.job_id();
+    let state_dir = journal.state_dir().to_path_buf();
     let journal = JournalHandle::spawn(journal);
 
     // For the journal, so that whoever goes on with the job knows.
@@ -2587,6 +2588,9 @@ pub async fn execute(
     }
     crate::drives::remember(&plan.drives.failed);
     plan.drives.failed = crate::drives::known_to_have_failed();
+    let written = drives::cut::written_by(&*fs, kind, &plan).await;
+    drives::cut::begins(&state_dir, journal_id, kind, &written);
+    plan.drives.written = Some(written);
     if let Err(e) = journal
         .append(JournalRecord::JobStarted {
             job_id: journal_id,
@@ -2601,6 +2605,7 @@ pub async fn execute(
         // -- fail the whole job up front rather than run steps a crash
         // right now could never recover context for.
         journal.let_go().await;
+        drives::cut::closed(&state_dir, journal_id);
         let finished_at = Timestamp::from(SystemTime::now());
         let report = JobReport {
             files_completed: 0,
@@ -2903,14 +2908,17 @@ pub async fn execute(
     // Awaited: this is also what makes every fire-and-forget `Completion`
     // before it durable (the writer is FIFO). A failure here is the one
     // place a poisoned journal (a batch that failed to write) surfaces.
-    if let Err(e) = ctx
-        .journal
-        .append(JournalRecord::JobFinished {
-            outcome: job_outcome,
-            finished_at,
-        })
-        .await
-    {
+    // What was cut off is noted first: if it cannot be, the journal stays open.
+    let noted = drives::cut::ends(&*ctx.fs, &state_dir, journal_id).await;
+    let finished = JournalRecord::JobFinished {
+        outcome: job_outcome,
+        finished_at,
+    };
+    let closed = match noted {
+        Ok(()) => ctx.journal.append(finished).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = closed {
         report.errors.push(StepFailure {
             step_index: plan.steps.len() as u32,
             path: None,

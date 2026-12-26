@@ -55,13 +55,18 @@ pub(super) fn write(state_dir: &Path, mounts: &[Mount]) -> std::io::Result<()> {
         serde_json::to_writer(&mut text, &JournalRecord::DriveFailed { mount })?;
         text.push(b'\n');
     }
-    let at = file(state_dir);
+    append(state_dir, &file(state_dir), &text)
+}
+
+/// Appends `text` to the file `at` in `state_dir`, and returns once it is on the
+/// drive.
+pub(super) fn append(state_dir: &Path, at: &Path, text: &[u8]) -> std::io::Result<()> {
     let mut options = OpenOptions::new();
-    let (mut to, len) = open(options.create(true).append(true), &at)?;
+    let (mut to, len) = open(options.create(true).append(true), at)?;
     if len + text.len() as u64 > MOST {
         return Err(too_large());
     }
-    to.write_all(&text)?;
+    to.write_all(text)?;
     to.sync_all()?;
     File::open(state_dir)?.sync_all()
 }
@@ -98,7 +103,8 @@ fn is_old(entry: &std::fs::DirEntry) -> bool {
     changed.is_ok_and(|then| then.elapsed().is_ok_and(|age| age > OLD))
 }
 
-fn content(at: &Path) -> std::io::Result<Vec<u8>> {
+/// All of it; an error if it is not a file or too large.
+pub(super) fn content(at: &Path) -> std::io::Result<Vec<u8>> {
     let (file, _) = open(OpenOptions::new().read(true), at)?;
     let mut text = Vec::new();
     // (Not by its length: it can grow meanwhile.)

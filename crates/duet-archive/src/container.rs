@@ -270,6 +270,10 @@ impl FileSystem for VerifyingFs {
         self.inner.journal_is_certain(p).await
     }
 
+    async fn drive_of(&self, p: &VPath) -> Result<duet_vfs::Drive> {
+        self.inner.drive_of(p).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         self.inner.sync_fs(p).await
     }

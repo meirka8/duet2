@@ -24,6 +24,7 @@
 
 mod beneath;
 mod cachestat;
+mod drive_id;
 mod fs;
 mod guard;
 mod meta;

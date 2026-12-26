@@ -447,6 +447,10 @@ where
         self.fs.journal_is_certain(p).await
     }
 
+    async fn drive_of(&self, p: &VPath) -> Result<duet_vfs::Drive> {
+        self.fs.drive_of(p).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         let on = self.drive_of(here(p)).await;
         let flushed = self.fs.sync_fs(p).await;
