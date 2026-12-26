@@ -130,6 +130,7 @@ use gpui::{
 
 use crate::archives::{Archives, OpenError, OpenTicket};
 use crate::dialog_job::focus_at_end;
+use crate::entry_key::listed_name;
 use crate::file_table::{fed_model, write_date, write_size};
 use crate::location::{PanelLocation, escape_for_display};
 use crate::viewer::ViewPlace;
@@ -1090,11 +1091,20 @@ impl SearchDialogState {
         }
         match &found {
             PanelLocation::Local(path) if path.to_str().is_none() => {
-                let name = escape_for_display(&name);
-                let message = format!(
-                    "The name of \u{201c}{name}\u{201d} is not valid text (UTF-8), so Duet \
-                     can\u{2019}t view it."
-                );
+                let message = match folder.up_to_valid() {
+                    Some((_, broken)) => {
+                        let folder = escape_for_display(listed_name(&broken));
+                        format!(
+                            "The name of the folder \u{201c}{folder}\u{201d} is not valid text \
+                             (UTF-8), so Duet can\u{2019}t view what is in it."
+                        )
+                    }
+                    None => format!(
+                        "The name of \u{201c}{}\u{201d} is not valid text (UTF-8), so Duet \
+                         can\u{2019}t view it.",
+                        escape_for_display(&name)
+                    ),
+                };
                 self.say(message, cx);
             }
             PanelLocation::Local(_) => {

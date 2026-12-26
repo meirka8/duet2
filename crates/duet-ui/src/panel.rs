@@ -212,11 +212,10 @@ impl TabEntry {
         let table = self.table.read(cx);
         match self.lock.base() {
             Some(base) if self.away_from_base(cx) => (base.clone(), None, Unchosen::default()),
-            _ => (
-                table.location().clone(),
-                table.cursor_key(cx),
-                table.unchosen(cx),
-            ),
+            _ => {
+                let (cursor, unchosen) = table.remembered_cursor(cx);
+                (table.location().clone(), cursor, unchosen)
+            }
         }
     }
 }
@@ -690,9 +689,10 @@ impl Panel {
         let active = &self.tabs[self.active];
         let location = active.table.read(cx).location().clone();
         let lock = active.lock.clone();
+        let (cursor_name, unchosen) = active.table.read(cx).remembered_cursor(cx);
         let restore = TabRestore {
-            cursor_name: active.table.read(cx).cursor_key(cx),
-            unchosen: active.table.read(cx).unchosen(cx),
+            cursor_name,
+            unchosen,
             found: false,
             sort: active.table.read(cx).sort_state(cx),
             view: active.table.read(cx).view_mode(),
@@ -963,12 +963,24 @@ impl Panel {
                     let (sort_column, sort_ascending) = table.sort_state(cx);
                     let (sort_column, unsorted) = sort_column_to_session(sort_column);
                     let (location, cursor_name, unchosen) = t.remembered_place(cx);
-                    // From an archive the session remembers its folder.
-                    let cursor_moved_from = match &location {
-                        PanelLocation::Local(_) => unchosen.moved_from(),
-                        PanelLocation::Virtual(_) => None,
+                    let here = location.clone();
+                    let inside = here.inside_archive(cursor_name.as_deref());
+                    let mut place = location.session_place(cursor_name);
+                    // The format holds only paths that are valid text, and
+                    // with another one nothing would be saved.
+                    if let Some((PanelLocation::Local(above), broken)) =
+                        PanelLocation::Local(place.0.clone()).up_to_valid()
+                    {
+                        place = (above, Some(broken));
+                    }
+                    // What it says is about the folder the tab is in. From an
+                    // archive the cursor goes to the whole of it.
+                    let cursor_moved_from = if here == PanelLocation::Local(place.0.clone()) {
+                        unchosen.moved_from()
+                    } else {
+                        inside
                     };
-                    let (dir, cursor_name) = location.session_place(cursor_name);
+                    let (dir, cursor_name) = place;
                     let (locked, lock_dir_change) = t.lock.flags();
                     SessionTab {
                         dir,

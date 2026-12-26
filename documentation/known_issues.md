@@ -971,7 +971,7 @@ keeps its source. What is left:
   (`RENAME_EXCHANGE`, above): the same re-copy is 3–13% faster than
   before #118 and 25–46% faster than with the folder turn.
 - **Overwrite by exchange: a file another program moves into the way.**
-  A copy that overwrites by `RENAME_EXCHANGE` leaves what it replaced
+  A copy or link that overwrites by `RENAME_EXCHANGE` leaves what it replaced
   under its `.duet-partial-*` name for the instant before that entry is
   identified. The job's own replaces cannot put one of its outputs there
   (they wait for each other's turn), but another program that moves a
@@ -1010,7 +1010,8 @@ keeps its source. What is left:
     Duet does not look at a drive's own id (volume ID) yet, which could tell.
   - A job in the journal of an older Duet has no mount recorded and is
     refused on such a drive, for good. (The same is said of one that was on
-    another kind of drive, if a FAT one is in its place now.)
+    another kind of drive, if a FAT one with that drive's device number is in
+    its place now.)
   - While the drive stays mounted, a folder in the job's place that is another
     one is taken for something to put right (the old one renamed, say), and
     the user is told that the job can be resumed later. If it is the right
@@ -1022,7 +1023,9 @@ keeps its source. What is left:
     resume), and a job in a drive's *top* folder does not notice another
     stick in its place, unless it had already started: a delete, a copy with
     "overwrite", "Re-run failed" and a resume then act on that other stick
-    (seen on 6.6). Only the drive's volume ID could tell.
+    (seen on 6.6). Only the drive's volume ID could tell. And a job whose
+    folder on FAT was renamed, with an empty one made in its place, is said to
+    be lost for good, although it can be resumed once the name is put right.
   - A folder without a known time of birth (dated 1980-01-01 by a camera, or
     `mount -t msdos`) is refused once it has another number at the start.
   - FAT and exFAT keep that time to 10 ms. Two folders made by one program
@@ -1046,14 +1049,14 @@ keeps its source. What is left:
   table compares the container's inode number, so reading from an archive
   whose file was loaded anew can fail with "the archive changed since it was
   opened". Nothing is lost; opening it again helps. Not reproduced.
-- **Replacing a link, symlink or folder removes first.** Overwriting with a
-  hard link, a symlink or a folder removes what is there and then creates
-  the new entry -- two calls, so another program can create something in
-  between (the create then fails and the step is reported failed), and a
-  crash in between leaves neither. A file copy's overwrite is a single
-  atomic rename. Making the other three atomic (create at a temporary
-  sibling, rename over) needs a journaled temporary name so recovery can
-  clean it up; not done.
+- **Replacing a file by a folder removes first.** Overwriting with a folder
+  removes what is there and then creates the new entry -- two calls, so
+  another program can create something in between (the create then fails and
+  the step is reported failed), and a crash or a failing drive in between
+  leaves neither. A copy, a hard link and a symlink replace in one atomic
+  rename. (An older Duet that resumes or discards a job killed while it
+  replaced something by a symlink does not remove the symlink's
+  `.duet-partial-*` name, nor does it name it.)
 - **A failed rename whose effect is unknown keeps its entry protected.** A
   rename (or hard link) that fails with an error that does not prove
   nothing happened -- an I/O error, a timeout, a retryable error, as from
@@ -1409,7 +1412,10 @@ not. A step that fails for good, or is skipped, tries twice, and if the
 file is still there after that the job's report names it. But when the
 device is gone, not merely slow, nobody can say whether it is there, and it
 stays on that device. So does one that an earlier attempt of a step left, if
-the step then succeeds and it still cannot be removed. It is marked (`.duet-partial-*`), never under a real
+the step then succeeds, or the job is cancelled, and it still cannot be
+removed: then nothing names it. After write errors on the drive
+a discard can say that nothing is left, and a partial file is there all the
+same (12 of 40 discards on FAT, Linux 6.18). It is marked (`.duet-partial-*`), never under a real
 name, and holds a copy of its source or the beginning of one; nothing is lost. But the
 job has finished (with an error), so its journal no longer lists the
 file as an orphan and no later recovery pass offers to discard it.
@@ -2089,8 +2095,8 @@ file. What that leaves:
 - **With `restore_selection_after_operation = false`** F8 asks after every
   finished copy that ended the marks, since it is then about another file.
 - **Only delete asks.** F5, F6, Shift+F6 and Ctrl+A open a dialog that names
-  the file in any case (F5 and F6 also say why it is this one); Ctrl+X takes
-  the file under the cursor without one.
+  the file in any case and says why it is this one; Ctrl+X takes the
+  file under the cursor and says so in its notice.
 - **A program that saves by writing a new file over the old one** (many
   editors do) makes another file of it: F8 on it asks once more and says that
   it was replaced, until the user moves the cursor or marks it again. Not
@@ -2100,7 +2106,15 @@ file. What that leaves:
   (`mv`) is another file, whatever its time says.
 - **After a restart** the file under a tab's cursor is known by its name
   only: one that was replaced while Duet was not running is not noticed.
-  The same for a folder returned to through the history.
+  (Alt+Left, Alt+Right, going up and a reopened tab do know the file: F8
+  asks if another one has its place, or if it is gone.)
+- **Back from search results or a branch view** the cursor is on the folder
+  the file was in, and F8 asks before it deletes the whole of it. The same
+  for an archive the tab was inside at the last start. Backspace out of an
+  archive or a folder leads onto it as ever, and F8 is about it.
+- **A folder returned to asks once more than needed** when the user's own
+  job took the file away meanwhile, and after marks were left behind there:
+  marks do not come back, so F8 would be about the file under the cursor.
 
 ## T-5.2.6: what the delete question does and does not notice
 
@@ -2138,12 +2152,31 @@ compared. The panel uses the same rule. What is left:
   compared by modification time and size.
 - On X11 a key held down while the window is without the keyboard for over a
   second counts as pressed anew when it comes back.
-- The check is made right before the job is queued. A file replaced after
-  that, while the job waits or runs, goes: the job's steps carry paths, not
-  files (`delete_dialog::Checked` is what they would need).
+- The check, for every command, is made right before the job is queued. A
+  file replaced after that, while the job waits or runs, goes: the job's
+  steps carry paths, not files (`delete_dialog::Checked` is what they would
+  need). There is no limit to that time for a job that waits in the queue
+  behind others, or for space on the drive. Comparing again in the executor
+  would close the gap.
+- A file that is written to all the time, on a drive without times of
+  creation, is refused as a replaced one by each paste of a cut (stop the
+  program first); the dialogs go on after the second Enter.
 - With `never` a full folder is deleted without a word, as it says; so is
   one that was empty in the panel and has been filled since.
-- F5, F6 and the other dialogs act on whatever has the name on Enter.
+- F6, Shift+F6 and Ctrl+A compare too, with the same rule, right before the
+  job is queued: for a replaced file nothing is done, the dialog stays open
+  and says so, and the next Enter (not within 300 ms) is for what is there
+  now. A copy goes on with the new file, since it takes nothing away, unless
+  its kind changed (a folder or a link in the file's place). What does not
+  compare: the symbolic and hard link commands, which take nothing away; a
+  paste of files that were copied; a paste of files that another program, or
+  another running Duet, cut; and "Re-run failed and skipped", which queues
+  the old job's steps again. A paste of files cut in Duet compares and moves
+  nothing if one was replaced: then none of them is cut any more. It does not
+  compare if something else was copied since and the cut was picked again
+  from a clipboard manager.
+- Reading the clipboard of another program has no time limit: while a
+  program that owns it does not answer, Ctrl+V waits for it.
 - Of a selected folder only the folder itself is compared, not its contents.
 - Spaces that are not the ordinary one (no-break, em, ideographic) are
   written out in the questions (`[U+00A0]`) but look like it in the panel;
@@ -2544,9 +2577,7 @@ the same day.
   name"). On such filesystems this can leave real files unlisted.
 - **Folders with non-UTF-8 names are not listed.** `VPath` carries text,
   so no path can be built to them yet; they are counted in the footer
-  ("N folders not listed: their names are not valid UTF-8"). The check is
-  for U+FFFD in the decoded name, so a folder whose real name contains
-  U+FFFD (valid UTF-8) is skipped the same way. A *file* with
+  ("N folders not listed: their names are not valid UTF-8"). A *file* with
   such a name is listed under its lossily decoded name, as in any panel, and
   every command on it is refused with a notice (copying its name as text is
   not); so is one on marks that include such a file. What is *inside* a

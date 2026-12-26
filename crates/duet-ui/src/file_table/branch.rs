@@ -57,7 +57,7 @@ use crate::location::PanelLocation;
 use crate::own_removals::{OwnJobs, OwnRemovals};
 
 use super::targets::Place;
-use super::{FedKind, FedListing, FileTable, NextCursor, ViewMode, local_vpath};
+use super::{FedKind, FedListing, FileTable, ViewMode, local_vpath};
 
 /// The most entries the table takes in one batch (small in tests, so a
 /// walk of a small tree still fills every queue and waits on the table).
@@ -219,14 +219,10 @@ impl FileTable {
     /// Neither direction touches the history: it is the same directory.
     pub(crate) fn toggle_branch_view(&mut self, cx: &mut Context<Self>) {
         if self.is_branch_view() {
-            let back = self
-                .state
-                .read(cx)
-                .delegate()
-                .cursor_key()
-                .map(|key| crate::entry_key::top_of(&key));
+            // The top of its path, on which the cursor was if it has no other.
+            let next = self.leaving(cx).back();
             let dir = self.location.clone();
-            self.navigate_in_place(dir, super::History::Keep, NextCursor::named(back), cx);
+            self.navigate_in_place(dir, super::History::Keep, next, cx);
             return;
         }
         self.start_branch_view(Restore::default(), cx);

@@ -261,10 +261,9 @@ impl JobReportDialogState {
     ///
     /// On success the dialog closes immediately without waiting for the
     /// retry job itself (this app's own "dialog closes, operation proceeds
-    /// in background" convention); on failure it stays open with the error
-    /// surfaced as a toast.
+    /// in background" convention); on failure it stays open and says why.
     fn rerun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning.is_running() || !has_anything_to_report(&self.report) {
+        if !self.planning.takes_enter(cx) || !has_anything_to_report(&self.report) {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {

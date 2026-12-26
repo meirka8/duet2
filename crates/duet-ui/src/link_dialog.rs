@@ -247,7 +247,7 @@ impl LinkDialogState {
     /// can reject a directory before a doomed job ever reaches the
     /// executor.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning.is_running() {
+        if !self.planning.takes_enter(cx) {
             return;
         }
 

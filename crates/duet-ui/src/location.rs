@@ -142,6 +142,20 @@ impl PanelLocation {
         }
     }
 
+    /// Where this place, or its entry `cursor`, is in the (outermost)
+    /// archive, from the archive's name on: `a.zip/docs/x`. `None` for the
+    /// archive itself and outside of one.
+    pub(crate) fn inside_archive(&self, cursor: Option<&str>) -> Option<String> {
+        let archive = self.container_on_disk()?;
+        let folder = archive.parent()?.to_str()?.trim_end_matches('/');
+        let mut path = self.path_text();
+        if let Some(cursor) = cursor {
+            path = format!("{}/{cursor}", path.trim_end_matches('/'));
+        }
+        let inside = path.strip_prefix(folder)?.trim_start_matches('/');
+        inside.contains('/').then(|| inside.to_string())
+    }
+
     /// The folder on disk whose drive this place is on. Only to find the
     /// drive or to watch: an action on files must ask [`Self::local_dir`].
     pub(crate) fn folder_on_disk(&self) -> Option<PathBuf> {
@@ -172,6 +186,18 @@ impl PanelLocation {
     /// UTF-8: its text is not its path, and may be another folder's.
     pub(crate) fn is_lossy(&self) -> bool {
         self.local_dir().is_some_and(|dir| dir.to_str().is_none())
+    }
+
+    /// For a folder that [`Self::is_lossy`]: the last one on the way to it that
+    /// is not, and the entry there that leads on.
+    pub(crate) fn up_to_valid(&self) -> Option<(PanelLocation, String)> {
+        let dir = self.local_dir().filter(|_| self.is_lossy())?;
+        let broken = dir
+            .components()
+            .position(|part| part.as_os_str().to_str().is_none())?;
+        let above: PathBuf = dir.components().take(broken).collect();
+        let name = dir.components().nth(broken)?;
+        Some((above.into(), crate::entry_key::os_key(name.as_os_str())))
     }
 
     /// `path`, typed or changed by the user where [`Self::path_text`] was
@@ -760,6 +786,11 @@ mod tests {
         assert_eq!(sub.local_dir(), Some(dir.join("sub").as_path()));
         assert_eq!(sub.parent(), Some(location.clone()));
         assert_eq!(location.segments().last().unwrap().1, location);
+        let above = (
+            PathBuf::from("/tmp").into(),
+            crate::entry_key::os_key(dir.file_name().unwrap()),
+        );
+        assert_eq!(location.up_to_valid(), Some(above));
         assert_eq!(location.session_place(None), (dir, None));
     }
 
@@ -972,7 +1003,7 @@ mod tests {
         );
         let local = PanelLocation::Local("/u".into());
         assert_eq!(
-            local.session_place(Some("x".into())),
+            local.clone().session_place(Some("x".into())),
             ("/u".into(), Some("x".into()))
         );
         assert_eq!(

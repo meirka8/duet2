@@ -186,11 +186,10 @@ impl MkdirDialogState {
     /// thread (`crate::dialog_job::prepare`), bridged back
     /// with `cx.spawn`. On success the dialog closes without waiting for
     /// the job itself (TC's own "dialog closes, operation proceeds in
-    /// background" convention); on failure it stays open with the error as
-    /// a toast, so the user can fix the path they typed rather than start
-    /// over.
+    /// background" convention); on failure it stays open and says why,
+    /// so the user can fix the path they typed rather than start over.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning.is_running() {
+        if !self.planning.takes_enter(cx) {
             return;
         }
 
