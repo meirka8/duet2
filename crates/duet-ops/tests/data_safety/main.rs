@@ -53,6 +53,9 @@
 //!   below a file, and a new name for a copy that is taken as well.
 //! - [`while_planned`] -- another folder, or no drive, at the destination by
 //!   the time the job is planned.
+//! - [`panics`] -- a mistake in the code of a step: its job ends, and is
+//!   offered again as after a crash.
+//! - [`left_deletes`] -- an interrupted delete deletes nothing more.
 //! - [`two_jobs`] -- two jobs of one Duet writing to a drive that goes.
 //! - [`checklist`] -- keeps the table in `docs/crash-safety.md` and the
 //!   tests here from drifting apart.
@@ -71,11 +74,13 @@ mod foreign;
 mod harness;
 mod journal_lock;
 mod late_errors;
+mod left_deletes;
 mod linked_folder;
 mod model;
 mod mounted_inside;
 mod new_name;
 mod no_rename_flags;
+mod panics;
 mod permissions;
 mod private_files;
 mod privileged;

@@ -1219,10 +1219,10 @@ fn a_save_between_any_two_resumes_is_never_lost() {
     }
 }
 
-/// A resumed delete is no move: it deletes what it was asked to, also when
-/// that has changed since.
+/// A resumed delete is no move, whose sources have copies to be compared with: it
+/// leaves what is left, whether that has changed since or not.
 #[test]
-fn a_resumed_delete_deletes_a_file_that_changed() {
+fn a_resumed_delete_deletes_nothing_whether_it_changed_or_not() {
     use duet_ops::RemoveMode;
     let moved = Move::of(&["a"], Some("single"));
     let remove = |name: &str| Step::Remove {
@@ -1249,11 +1249,16 @@ fn a_resumed_delete_deletes_a_file_that_changed() {
         crate::harness::no_journals(),
     ))
     .unwrap();
-    change(&moved.from("single"), Change::Saved);
+    let (gone, left) = match moved.from("a").exists() {
+        true => ("single", "a"),
+        false => ("a", "single"),
+    };
+    change(&moved.from(left), Change::Saved);
     let state = &moved.world.state;
     let report = run_job(Arc::new(LocalFs), state, RESUME_JOB, kind, resume.plan, 1);
-    assert!(report.skipped.is_empty(), "{report:?}");
-    assert!(!moved.from("single").exists(), "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.skipped.len(), 1, "{report:?}");
+    assert!(moved.from(left).exists() && !moved.from(gone).exists());
 }
 
 /// Killed at every point of a link that has become a copy.

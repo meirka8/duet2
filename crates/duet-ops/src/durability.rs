@@ -119,7 +119,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -249,6 +249,7 @@ pub(crate) struct SyncWindow {
     next_id: Arc<AtomicU64>,
     flushing: Arc<AtomicU64>,
     disk: Arc<DiskProgress>,
+    panicked: Arc<OnceLock<String>>,
 }
 
 impl SyncWindow {
@@ -269,13 +270,15 @@ impl SyncWindow {
         begins: Begins,
     ) -> Option<SyncWindow> {
         let (flushing, disk) = (Arc::clone(&self.flushing), Arc::default());
-        SyncWindow::start(fs, limits, flushing, disk, Some(begins))
+        let panicked = Arc::clone(&self.panicked);
+        SyncWindow::start(fs, limits, flushing, disk, panicked, Some(begins))
     }
 
     pub(crate) fn spawn_with(fs: Arc<dyn FileSystem>, limits: Limits) -> Option<SyncWindow> {
         let disk = Arc::new(DiskProgress::default());
         DiskProgress::spawn_sampler(&disk, Arc::clone(&fs));
-        SyncWindow::start(fs, limits, Arc::default(), disk, None)
+        let (flushing, panicked) = Default::default();
+        SyncWindow::start(fs, limits, flushing, disk, panicked, None)
     }
 
     fn start(
@@ -283,6 +286,7 @@ impl SyncWindow {
         limits: Limits,
         flushing: Arc<AtomicU64>,
         disk: Arc<DiskProgress>,
+        panicked: Arc<OnceLock<String>>,
         begins: Option<Begins>,
     ) -> Option<SyncWindow> {
         let handle = tokio::runtime::Handle::current();
@@ -313,6 +317,7 @@ impl SyncWindow {
             starved: false,
             devices: HashMap::new(),
             flushing: Arc::clone(&flushing),
+            panicked: Arc::clone(&panicked),
             disk: Arc::clone(&disk),
             next_track: 0,
         };
@@ -326,7 +331,14 @@ impl SyncWindow {
             next_id: Arc::new(AtomicU64::new(0)),
             flushing,
             disk,
+            panicked,
         })
+    }
+
+    /// What the first flush that panicked said, of this window or of one beside
+    /// it. Known before what waited for it has its answer.
+    pub(crate) fn panicked(&self) -> Option<&str> {
+        self.panicked.get().map(String::as_str)
     }
 
     /// How much of the staged content handed to this window the kernel
@@ -541,6 +553,8 @@ struct Coordinator {
     /// Nonzero while a window is being made durable; read by the progress
     /// sampler only (see [`SyncWindow::flush_gauge`]).
     flushing: Arc<AtomicU64>,
+    /// See [`SyncWindow::panicked`].
+    panicked: Arc<OnceLock<String>>,
     /// Staged files handed to the window, for the on-disk display only
     /// (see [`crate::disk_progress`]).
     disk: Arc<DiskProgress>,
@@ -692,14 +706,34 @@ impl Coordinator {
         self.opened = None;
         // T-10.2.1 point: a window is about to be made durable, keyed by
         // its number in the job (0 for the first).
-        match &self.begins {
-            Some(begins) => begins(),
-            None => duet_vfs::failpoint::hit("sync_window.before_flush", self.flushes),
-        }
+        let number = self.flushes;
         self.flushes += 1;
         self.flushing.fetch_add(1, Ordering::Relaxed);
-        let results = self.make_durable(&waiters);
+        // The one that panicked can have been told of a failed write, and the
+        // system tells that only once: another flush would say all is well.
+        let before = self.panicked.get().cloned();
+        let gone_wrong = |what: &str| {
+            let e = VfsError::new(ErrorKind::Fatal, format!("the flush failed: {what}"));
+            let each = waiters.iter().map(|w| Err(failed(&w.target, &e)));
+            each.collect()
+        };
+        // A panic answers those that wait, with an error, and not with silence.
+        let flushed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(what) = &before {
+                return gone_wrong(what);
+            }
+            match &self.begins {
+                Some(begins) => begins(),
+                None => duet_vfs::failpoint::hit("sync_window.before_flush", number),
+            }
+            self.make_durable(&waiters)
+        }));
         self.flushing.fetch_sub(1, Ordering::Relaxed);
+        let results = flushed.unwrap_or_else(|panic| {
+            let what = crate::executor::what_panicked(&*panic);
+            let _ = self.panicked.set(what.clone());
+            gone_wrong(&what)
+        });
         for (waiter, result) in waiters.into_iter().zip(results) {
             if let Some(parked) = self.members.get_mut(&waiter.id)
                 && *parked
@@ -985,7 +1019,8 @@ fn other_dirs(members: &[&Waiter], dir: &VPath) -> impl Iterator<Item = VPath> {
 
 /// Runs one `sync_fs` for the filesystem of `dir` on a thread of its own,
 /// which hands the outcome to `answer`. Returns the flag that is set while
-/// it runs; `None` if the thread could not be started.
+/// it runs; `None` if the thread could not be started. If the flush panics,
+/// `answer` is dropped uncalled: the files are then flushed one by one.
 fn start_sync_fs(
     fs: &Arc<dyn FileSystem>,
     handle: &tokio::runtime::Handle,
@@ -1001,9 +1036,17 @@ fn start_sync_fs(
             Arc::clone(&running),
         );
         move || {
-            let outcome = handle.block_on(fs.sync_fs(&dir));
+            let flush = std::panic::AssertUnwindSafe(|| handle.block_on(fs.sync_fs(&dir)));
+            let outcome = std::panic::catch_unwind(flush);
             running.store(false, Ordering::Release);
-            answer(outcome);
+            match outcome {
+                Ok(outcome) => answer(outcome),
+                Err(panic) => tracing::error!(
+                    "the flush of the drive with {dir} panicked ({}); its files are flushed one \
+                     by one",
+                    crate::executor::what_panicked(&*panic)
+                ),
+            }
         }
     };
     std::thread::Builder::new()
@@ -2414,6 +2457,26 @@ mod tests {
         // Its window is done; were the window to retract too, it would
         // have done so before this point.
         assert_eq!(disk.confirmed(), 100, "the window retracted nothing");
+    }
+
+    /// The one that panicked can have been told of a write that failed, and the
+    /// next would not be. That goes for both windows of the job.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_is_flushed_after_a_flush_that_panicked() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            ..CountingFs::default()
+        });
+        let window = SyncWindow::spawn_with(fs.clone(), LONG).unwrap();
+        let begins = Box::new(|| panic!("a mistake"));
+        let beside = window.spawn_beside(fs.clone(), LONG, begins).unwrap();
+        for window in [&beside, &beside, &window] {
+            let member = window.join(1).remove(0);
+            let err = member.park(data(0), 1, None).await.unwrap_err();
+            assert!(err.message().contains("a mistake"), "{err}");
+        }
+        assert!(fs.sync_fs_calls.lock().unwrap().is_empty());
+        assert_eq!(fs.sync_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

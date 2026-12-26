@@ -71,6 +71,10 @@ impl FileSystem for ActsAt<'_> {
         self.call();
         LocalFs.numbers_are_lent(p).await
     }
+    async fn is_in_memory(&self, p: &VPath) -> bool {
+        self.call();
+        LocalFs.is_in_memory(p).await
+    }
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         self.call();
         LocalFs.exchange_replace_supported(p).await

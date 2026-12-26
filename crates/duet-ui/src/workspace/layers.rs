@@ -82,8 +82,9 @@ layers! {
     Link: Dialog = link_dialog;
     Attributes: Dialog = attributes_dialog;
     OperationManager: List = operation_manager;
-    JobReport: Dialog = job_report_dialog;
     Recovery: Dialog = recovery_dialog;
+    // What is left of a delete that was in that list.
+    JobReport: Dialog = job_report_dialog;
     Trash: Dialog = trash_dialog;
     Conflict: Dialog = conflict_dialog;
 }
