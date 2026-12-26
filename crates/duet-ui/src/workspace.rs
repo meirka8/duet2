@@ -5,6 +5,7 @@
 //! command-line row, all themed by [`crate::theme_controller`].
 
 mod file_keys;
+mod layers;
 mod paste;
 
 use std::borrow::Cow;
@@ -47,6 +48,7 @@ use self::file_keys::{
     DeleteOf, GoingFiles, NOT_AS_SHOWN, PreparingDialog, ShownThen, StartingDelete,
     WRITE_PROTECTED, some_going,
 };
+use self::layers::Layer;
 use crate::archives::{Archives, OpenError};
 use crate::as_shown::{Act, AsShown};
 use crate::attributes_dialog::{
@@ -179,7 +181,9 @@ actions!(
         CmdlineInsertName,
         CmdlineInsertPath,
         CmdlineFocusHistory,
-        CmdlineToggleFocus
+        CmdlineToggleFocus,
+        NextField,
+        PreviousField
     ]
 );
 
@@ -353,6 +357,27 @@ actions!(duet_workspace, [OpenSearchDialog]);
 // Appendix A.4). The menu's own keys are in `crate::drive_menu`.
 actions!(duet_workspace, [DriveChangeLeft, DriveChangeRight]);
 
+/// The default keymap.
+fn bind_all_keys(cx: &mut App) {
+    bind_workspace_keys(cx);
+    crate::command_line::bind_command_line_keys(cx);
+    crate::viewer::bind_viewer_keys(cx);
+    crate::file_table::bind_file_table_keys(cx);
+    bind_panel_keys(cx);
+    bind_copy_move_dialog_keys(cx);
+    bind_delete_dialog_keys(cx);
+    bind_operation_manager_keys(cx);
+    bind_job_report_dialog_keys(cx);
+    bind_conflict_dialog_keys(cx);
+    bind_attributes_dialog_keys(cx);
+    bind_recovery_dialog_keys(cx);
+    bind_trash_dialog_keys(cx);
+    bind_search_dialog_keys(cx);
+    bind_mask_dialog_keys(cx);
+    bind_drive_menu_keys(cx);
+    crate::password_dialog::bind_password_dialog_keys(cx);
+}
+
 /// Registers the workspace's own keybindings. Called once from [`run`],
 /// before any window opens. `Some("Workspace")` scopes the splitter
 /// bindings to elements tagged with that key context -- see the root
@@ -384,11 +409,17 @@ fn bind_workspace_keys(cx: &mut App) {
             Some("FileTable && !PopupMenu"),
         ),
         KeyBinding::new("tab", FocusOtherPanel, Some("FileTable && !PopupMenu")),
+        // Before the window's own, which know no dialogs.
+        KeyBinding::new("tab", NextField, Some(layers::ANY)),
+        KeyBinding::new("shift-tab", PreviousField, Some(layers::ANY)),
         KeyBinding::new(
             "ctrl-shift-p",
             OpenCommandPalette,
             Some("Workspace && !PopupMenu"),
         ),
+        // The viewer does not have the workspace's keys, but its commands are
+        // in the palette.
+        KeyBinding::new("ctrl-shift-p", OpenCommandPalette, Some("Viewer")),
         KeyBinding::new("ctrl-d", OpenHotlist, Some("Workspace && !PopupMenu")),
         KeyBinding::new(
             "ctrl-shift-d",
@@ -627,23 +658,7 @@ pub fn run() {
     app.run(move |cx: &mut App| {
         duet_widgets::init(cx);
         cx.set_global(archives);
-        bind_workspace_keys(cx);
-        crate::command_line::bind_command_line_keys(cx);
-        crate::viewer::bind_viewer_keys(cx);
-        crate::file_table::bind_file_table_keys(cx);
-        bind_panel_keys(cx);
-        bind_copy_move_dialog_keys(cx);
-        bind_delete_dialog_keys(cx);
-        bind_operation_manager_keys(cx);
-        bind_job_report_dialog_keys(cx);
-        bind_conflict_dialog_keys(cx);
-        bind_attributes_dialog_keys(cx);
-        bind_recovery_dialog_keys(cx);
-        bind_trash_dialog_keys(cx);
-        bind_search_dialog_keys(cx);
-        bind_mask_dialog_keys(cx);
-        bind_drive_menu_keys(cx);
-        crate::password_dialog::bind_password_dialog_keys(cx);
+        bind_all_keys(cx);
 
         // T-4.2.6: the icon tables load on the Tokio runtime; every
         // window refreshes once they are in.
@@ -1052,11 +1067,14 @@ impl PasswordAsker {
 
 /// Who asks for a password ([`Workspace::ask_password`]).
 pub(crate) enum Asking<'a> {
-    Panel(&'a Entity<FileTable>),
-    /// The F3 viewer, or the quick view.
-    Viewer {
-        embedded: bool,
+    Panel {
+        table: &'a Entity<FileTable>,
+        /// The archive was asked for with a path: `cd`, the path bar, the
+        /// hotlist.
+        by_path: bool,
     },
+    /// The F3 viewer, or the quick view.
+    Viewer { embedded: bool },
 }
 
 /// The root workspace view: the dual-pane splitter, the function-key bar,
@@ -1373,6 +1391,12 @@ pub struct Workspace {
     starting_deletes: Vec<StartingDelete>,
     /// Pastes Esc can still stop: see [`paste`].
     starting_pastes: Vec<paste::StartingPaste>,
+    /// The field that had the focus last in the open dialog.
+    layer_focus: Option<(Layer, FocusHandle)>,
+    was_drawn: bool,
+    /// See [`Self::drop_stray_keys`].
+    stray_keys_until: Option<Instant>,
+    _keys_go_to_the_layer: Subscription,
     /// What the notice about them says, while there is one.
     paste_notice: Option<String>,
     /// Cuts that were pasted while another program had the focus: they may
@@ -1404,6 +1428,8 @@ pub struct Workspace {
     /// The question for an archive's password ([`Self::ask_password`]).
     password_dialog: Option<Entity<PasswordDialogState>>,
     password_dialog_previous_focus: Option<FocusHandle>,
+    /// That of the open password dialog's field.
+    password_field_focus: Option<FocusHandle>,
 
     /// `Some` while the Num + / Num − mask dialog is open (FR-SEL-03);
     /// see `crate::mask_dialog`.
@@ -2210,6 +2236,10 @@ impl Workspace {
             preparing_dialog: None,
             starting_deletes: Vec::new(),
             starting_pastes: Vec::new(),
+            layer_focus: None,
+            was_drawn: false,
+            stray_keys_until: None,
+            _keys_go_to_the_layer: layers::keys_go_to_the_layer(window, cx),
             paste_notice: None,
             pasted_cuts: Vec::new(),
             _activation_watch: cx
@@ -2222,6 +2252,7 @@ impl Workspace {
             mkdir_dialog_previous_focus: None,
             password_dialog: None,
             password_dialog_previous_focus: None,
+            password_field_focus: None,
             mask_dialog: None,
             mask_dialog_previous_focus: None,
             mask_history,
@@ -3196,27 +3227,40 @@ impl Workspace {
                     cx.notify();
                     return;
                 }
-                this.open_with_previous_focus = window.focused(cx);
-                let weak_workspace = cx.entity().downgrade();
-                let state = cx.new(|cx| {
-                    ListState::new(
-                        OpenWithDelegate::new(paths, choices, weak_workspace),
-                        window,
-                        cx,
-                    )
-                });
-                state.update(cx, |state, cx| {
-                    // The list's own index, not just the delegate's:
-                    // `ListState` only confirms on Enter with one set, so
-                    // without this Enter did nothing until an arrow key.
-                    state.set_selected_index(Some(IndexPath::new(0)), window, cx);
-                    state.focus(window, cx);
-                });
-                this.open_with = Some(state);
-                cx.notify();
+                // Not over a dialog that came up in the meantime.
+                if !this.is_covered() {
+                    this.show_open_with(paths, choices, window, cx);
+                }
             });
         })
         .detach();
+    }
+
+    fn show_open_with(
+        &mut self,
+        paths: Vec<PathBuf>,
+        choices: Vec<launcher::AppChoice>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_with_previous_focus = window.focused(cx);
+        let weak_workspace = cx.entity().downgrade();
+        let state = cx.new(|cx| {
+            ListState::new(
+                OpenWithDelegate::new(paths, choices, weak_workspace),
+                window,
+                cx,
+            )
+        });
+        state.update(cx, |state, cx| {
+            // The list's own index, not just the delegate's:
+            // `ListState` only confirms on Enter with one set, so
+            // without this Enter did nothing until an arrow key.
+            state.set_selected_index(Some(IndexPath::new(0)), window, cx);
+            state.focus(window, cx);
+        });
+        self.open_with = Some(state);
+        cx.notify();
     }
 
     pub(crate) fn close_open_with(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3681,7 +3725,7 @@ impl Workspace {
             anchor.left(px(6.))
         };
         Some(
-            gpui::deferred(anchor.child(menu.clone()))
+            gpui::deferred(Layer::DriveMenu.mark(anchor).child(menu.clone()))
                 .with_priority(1)
                 .into_any_element(),
         )
@@ -3937,43 +3981,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Whether a dialog that takes the keyboard is open.
-    fn a_dialog_is_open(&self) -> bool {
-        self.search_dialog.is_some() || self.another_dialog_is_open()
-    }
-
-    /// The same, but for the search dialog: a job's question, say, that
-    /// came up over it.
-    fn another_dialog_is_open(&self) -> bool {
-        self.copy_move_dialog.is_some()
-            || self.delete_dialog.is_some()
-            || self.mkdir_dialog.is_some()
-            || self.password_dialog.is_some()
-            || self.mask_dialog.is_some()
-            || self.rename_dialog.is_some()
-            || self.link_dialog.is_some()
-            || self.attributes_dialog.is_some()
-            || self.recovery_dialog.is_some()
-            || self.trash_dialog.is_some()
-            || self.job_report_dialog.is_some()
-            || self.conflict_dialog.is_some()
-    }
-
-    /// Whether something else than a dialog covers the panels and has the
-    /// keyboard.
-    fn an_overlay_is_open(&self) -> bool {
-        self.viewer.is_some() || self.a_list_is_open()
-    }
-
-    /// The same, but for the viewer.
-    fn a_list_is_open(&self) -> bool {
-        self.command_palette.is_some()
-            || self.hotlist.is_some()
-            || self.open_with.is_some()
-            || self.operation_manager.is_some()
-            || self.drive_menu.is_some()
-    }
-
     /// F5 (`CopyDialog`) / F6 (`MoveDialog`), T-5.2.1: resolves what to
     /// operate on from whichever panel currently has focus (selection, or
     /// the cursor row if nothing's selected -- `FileTable::file_targets`),
@@ -4045,6 +4052,7 @@ impl Workspace {
 
         let listed = crate::as_shown::listed(&chosen.files, &current_dir);
         let shown = AsShown::new(Arc::new(listed), Act::of(kind));
+        let panel = source_table.read(cx).state().entity_id();
         self.copy_move_dialog_previous_focus = window.focused(cx);
         let workspace = cx.entity().downgrade();
         let tokio_handle = self.tokio_handle.clone();
@@ -4082,6 +4090,7 @@ impl Workspace {
             state.set_flat_source(flat);
             state.set_why(chosen.why());
             state.set_shown(shown);
+            state.set_panel(panel);
             state
         });
         self.show_dialog(|ws| &mut ws.copy_move_dialog, state, cx);
@@ -4241,6 +4250,7 @@ impl Workspace {
             permanent,
             permanent_forced,
             flat,
+            panel: Some(source_table.read(cx).state().entity_id()),
             full_unsaid: self.confirm_delete == "never",
         };
         if policy == "never" {
@@ -4340,6 +4350,7 @@ impl Workspace {
                 cx,
             );
             state.set_flat_source(delete.flat);
+            state.set_panel(delete.panel);
             state.set_listed(delete.listed, delete.full_unsaid);
             state.set_why(why);
             state
@@ -4368,7 +4379,7 @@ impl Workspace {
             self.push_pending_notice(NoticeLevel::Error, crate::dialog_job::NO_STATE_DIR, cx);
             return;
         };
-        let handover = crate::dialog_job::Handover::new();
+        let handover = crate::dialog_job::Handover::new().of_panel(delete.panel);
         self.dialogs_prepared += 1;
         let seq = self.dialogs_prepared;
         self.starting_deletes.push(StartingDelete {
@@ -4899,7 +4910,7 @@ impl Workspace {
     /// Asks for the password of an archive. `false`, and nobody is asked, if
     /// something else has the keyboard, or if what needs it is not what the
     /// user looks at: an archive that took long to open must not ask in the
-    /// middle of something else.
+    /// middle of something else, a line typed on the same side, say.
     pub(crate) fn ask_password(
         &mut self,
         question: Question,
@@ -4908,10 +4919,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         let covered = match who {
-            Asking::Panel(table) => {
-                self.a_dialog_is_open()
-                    || self.an_overlay_is_open()
+            Asking::Panel { table, by_path } => {
+                self.is_covered()
                     || !self.shows(self.active_side(cx), table, cx)
+                    || !(table.focus_handle(cx).contains_focused(window, cx)
+                        || (by_path && self.only_waits_for_the_path(window, cx)))
             }
             // The viewer may be over the search dialog.
             Asking::Viewer { embedded: false } => {
@@ -4925,11 +4937,24 @@ impl Workspace {
             return false;
         }
         self.password_dialog_previous_focus = window.focused(cx);
+        // What is typed has a field again.
+        self.stray_keys_until = None;
         let workspace = cx.entity().downgrade();
         let runtime = self.tokio_handle.clone();
         let state = cx.new(|cx| PasswordDialogState::new(question, runtime, workspace, window, cx));
+        self.password_field_focus = Some(state.read(cx).field().focus_handle(cx));
         self.show_dialog(|ws| &mut ws.password_dialog, state, cx);
         true
+    }
+
+    /// Whether the keyboard is in the field that a path under way was typed
+    /// into, and nothing was typed there since.
+    fn only_waits_for_the_path(&self, window: &Window, cx: &App) -> bool {
+        self.command_line.read(cx).only_waits_for_cd(window, cx)
+            || self
+                .path_bar
+                .as_ref()
+                .is_some_and(|bar| bar.read(cx).only_waits(window, cx))
     }
 
     /// `fits`: a password was given, and a quick view that waits for one
@@ -4940,14 +4965,41 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let elsewhere = self.another_has_the_keyboard(Layer::Password, window);
         self.password_dialog = None;
-        if let Some(handle) = self.password_dialog_previous_focus.take() {
-            window.focus(&handle);
+        let field = self.password_field_focus.take();
+        if let Some(back) = self.password_dialog_previous_focus.take() {
+            if elsewhere {
+                self.leave_the_keyboard_to(field, back);
+            } else {
+                window.focus(&back);
+            }
         }
         if fits && let Some(qv) = &self.quick_view {
             qv.viewer.update(cx, |viewer, cx| viewer.try_unlocked(cx));
         }
         cx.notify();
+    }
+
+    /// A dialog closed under another one that has the keyboard. That one keeps
+    /// it, and gives it to `back` instead of to `gone`, the field of the
+    /// dialog that closed.
+    fn leave_the_keyboard_to(&mut self, gone: Option<FocusHandle>, back: FocusHandle) {
+        let over_it = [
+            &mut self.conflict_dialog_previous_focus,
+            &mut self.recovery_dialog_previous_focus,
+            &mut self.trash_dialog_previous_focus,
+            &mut self.job_report_dialog_previous_focus,
+            &mut self.operation_manager_previous_focus,
+        ];
+        let mut over_it = over_it.into_iter();
+        match over_it.find(|previous| gone.is_some() && **previous == gone) {
+            Some(previous) => *previous = Some(back),
+            None => {
+                self.pending_focus_restore = Some(back);
+                self.focus_restore_waits = true;
+            }
+        }
     }
 
     /// Mirrors `close_copy_move_dialog` exactly -- always has a live
@@ -6499,6 +6551,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_covered() {
+            return;
+        }
         let (side, _, name) = self.command_line_context(cx);
         let table = self.table_on(side, cx);
         let line = self.command_line.read(cx);
@@ -6539,6 +6594,9 @@ impl Workspace {
     /// `Alt+F8` (`cmdline.history`): focus the command line and recall the
     /// newest entry -- TC's way into the command line's history.
     fn focus_command_line(&mut self, recall: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_covered() {
+            return;
+        }
         self.command_line.update(cx, |cl, cx| {
             cl.focus(window, cx);
             if recall {
@@ -6552,6 +6610,9 @@ impl Workspace {
     /// when the command line has it. No recall, no text change -- the
     /// keyboard-only counterpart of clicking the field.
     fn toggle_command_line_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_covered() {
+            return;
+        }
         let in_command_line = self
             .command_line
             .read(cx)
@@ -6691,6 +6752,8 @@ impl Render for Workspace {
             window.focus(&handle);
         }
 
+        self.keep_the_keyboard(window, cx);
+
         // T-4.3.7 / T-5.2.1: every deferred toast queued since the last
         // render -- see `pending_notice`'s doc comment for why this is a
         // drain-everything loop rather than a single `.take()` (T-4.3.7's
@@ -6731,7 +6794,7 @@ impl Render for Workspace {
 
         v_flex()
             .id("workspace-root")
-            .key_context("Workspace")
+            .key_context(self.key_context())
             .relative()
             .size_full()
             .bg(bg)
@@ -6768,6 +6831,12 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ResizeSplitterRight, _window, cx| {
                 this.resize_splitter_by(SPLITTER_KEYBOARD_STEP, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextField, window, cx| {
+                this.tab_within_the_layer(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviousField, window, cx| {
+                this.tab_within_the_layer(false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusOtherPanel, window, cx| {
                 this.focus_other_panel(window, cx);
@@ -6976,58 +7045,62 @@ impl Render for Workspace {
             .child(self.function_key_bar(cx))
             // Under the viewer, which F3 on a result opens.
             .when_some(self.search_dialog.clone(), |this, state| {
-                this.child(search_dialog_overlay(&state, viewport_height, cx))
+                this.child(Layer::Search.over_all(search_dialog_overlay(
+                    &state,
+                    viewport_height,
+                    cx,
+                )))
             })
             .when_some(self.viewer.clone(), |this, state| {
-                this.child(viewer_overlay(&state, cx))
+                this.child(Layer::Viewer.over_all(viewer_overlay(&state, cx)))
             })
             .when_some(self.command_palette.clone(), |this, state| {
-                this.child(command_palette_overlay(&state, cx))
+                this.child(Layer::CommandPalette.over_all(command_palette_overlay(&state, cx)))
             })
             .when_some(self.hotlist.clone(), |this, state| {
-                this.child(hotlist_overlay(&state, cx))
+                this.child(Layer::Hotlist.over_all(hotlist_overlay(&state, cx)))
             })
             .when_some(self.open_with.clone(), |this, state| {
-                this.child(open_with_overlay(&state, cx))
+                this.child(Layer::OpenWith.over_all(open_with_overlay(&state, cx)))
             })
             .when_some(self.copy_move_dialog.clone(), |this, state| {
-                this.child(copy_move_dialog_overlay(&state, cx))
+                this.child(Layer::CopyMove.over_all(copy_move_dialog_overlay(&state, cx)))
             })
             .when_some(self.delete_dialog.clone(), |this, state| {
-                this.child(delete_dialog_overlay(&state, cx))
+                this.child(Layer::Delete.over_all(delete_dialog_overlay(&state, cx)))
             })
             .when_some(self.mkdir_dialog.clone(), |this, state| {
-                this.child(mkdir_dialog_overlay(&state, cx))
+                this.child(Layer::Mkdir.over_all(mkdir_dialog_overlay(&state, cx)))
             })
             .when_some(self.password_dialog.clone(), |this, state| {
-                this.child(password_dialog_overlay(&state, cx))
+                this.child(Layer::Password.over_all(password_dialog_overlay(&state, cx)))
             })
             .when_some(self.mask_dialog.clone(), |this, state| {
-                this.child(mask_dialog_overlay(&state, cx))
+                this.child(Layer::Mask.over_all(mask_dialog_overlay(&state, cx)))
             })
             .when_some(self.rename_dialog.clone(), |this, state| {
-                this.child(rename_dialog_overlay(&state, cx))
+                this.child(Layer::Rename.over_all(rename_dialog_overlay(&state, cx)))
             })
             .when_some(self.link_dialog.clone(), |this, state| {
-                this.child(link_dialog_overlay(&state, cx))
+                this.child(Layer::Link.over_all(link_dialog_overlay(&state, cx)))
             })
             .when_some(self.attributes_dialog.clone(), |this, state| {
-                this.child(attributes_dialog_overlay(&state, cx))
+                this.child(Layer::Attributes.over_all(attributes_dialog_overlay(&state, cx)))
             })
             .when_some(self.operation_manager.clone(), |this, state| {
-                this.child(operation_manager_overlay(&state, cx))
+                this.child(Layer::OperationManager.over_all(operation_manager_overlay(&state, cx)))
             })
             .when_some(self.job_report_dialog.clone(), |this, state| {
-                this.child(job_report_dialog_overlay(&state, cx))
+                this.child(Layer::JobReport.over_all(job_report_dialog_overlay(&state, cx)))
             })
             .when_some(self.conflict_dialog.clone(), |this, state| {
-                this.child(conflict_dialog_overlay(&state, cx))
+                this.child(Layer::Conflict.over_all(conflict_dialog_overlay(&state, cx)))
             })
             .when_some(self.recovery_dialog.clone(), |this, state| {
-                this.child(recovery_dialog_overlay(&state, cx))
+                this.child(Layer::Recovery.over_all(recovery_dialog_overlay(&state, cx)))
             })
             .when_some(self.trash_dialog.clone(), |this, state| {
-                this.child(trash_dialog_overlay(&state, cx))
+                this.child(Layer::Trash.over_all(trash_dialog_overlay(&state, cx)))
             })
     }
 }
@@ -7419,7 +7492,10 @@ fn password_dialog_overlay(
                 .rounded_md()
                 .child(state.clone())
                 .on_click_outside(cx.listener(|this, _event, window, cx| {
-                    this.close_password_dialog(false, window, cx);
+                    // Not a click into a question that lies over it.
+                    if this.is_on_top(Layer::Password) {
+                        this.close_password_dialog(false, window, cx);
+                    }
                 })),
         )
 }
@@ -8558,7 +8634,9 @@ mod tests {
     mod delete_question;
     mod exactly_what_was_chosen;
     mod fast_keys;
+    mod filter_and_cursor;
     mod focus_after_clicks;
+    mod keyboard_stays;
     mod line_breaks;
     mod look_alikes;
     mod path_bar_leaves;
@@ -8750,23 +8828,7 @@ mod tests {
             duet_widgets::init(cx);
             duet_widgets::theme::TokenPalette::built_in(duet_widgets::theme::ThemeMode::Dark)
                 .install(cx);
-            bind_workspace_keys(cx);
-            crate::command_line::bind_command_line_keys(cx);
-            crate::viewer::bind_viewer_keys(cx);
-            crate::file_table::bind_file_table_keys(cx);
-            bind_panel_keys(cx);
-            bind_copy_move_dialog_keys(cx);
-            bind_delete_dialog_keys(cx);
-            bind_operation_manager_keys(cx);
-            bind_job_report_dialog_keys(cx);
-            bind_conflict_dialog_keys(cx);
-            bind_attributes_dialog_keys(cx);
-            bind_recovery_dialog_keys(cx);
-            bind_trash_dialog_keys(cx);
-            bind_search_dialog_keys(cx);
-            bind_mask_dialog_keys(cx);
-            bind_drive_menu_keys(cx);
-            crate::password_dialog::bind_password_dialog_keys(cx);
+            bind_all_keys(cx);
         });
 
         // Read on this thread before it is marked, as `run` does.
@@ -14294,6 +14356,14 @@ mod tests {
         }
     }
 
+    /// Past the time in which a question that just came takes no key.
+    fn questions_take_keys(vcx: &mut VisualTestContext) {
+        vcx.run_until_parked();
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        vcx.run_until_parked();
+        vcx.executor().advance_clock(Duration::from_millis(310));
+    }
+
     /// Opens a [`ConflictDialogState`] directly against `prompt`, bypassing
     /// the real executor/`InteractiveConflictResolver` round trip --
     /// exactly the shape [`Workspace::spawn_conflict_dialog_entity`]
@@ -14323,6 +14393,7 @@ mod tests {
             state
         });
         let _ = vcx.update(|window, cx| window.draw(cx));
+        questions_take_keys(vcx);
         (state, response_rx)
     }
 
@@ -17675,6 +17746,52 @@ mod tests {
         );
     }
 
+    /// Enter and `D` on a job somebody has: it stays in the list, and the dialog
+    /// takes keys again.
+    #[gpui::test]
+    fn a_job_that_is_being_worked_on_stays_in_the_recovery_dialog(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("new");
+        let job_id = JobId(204);
+        with_configured_workspace_and_recovery_seed(
+            cx,
+            {
+                let new = new.clone();
+                move |state_dir| {
+                    let plan = duet_ops::Plan::new(
+                        vec![duet_ops::Step::CreateDir {
+                            dest: crate::file_table::local_vpath(&new).unwrap(),
+                            mode: None,
+                        }],
+                        duet_ops::PlanOptions::default(),
+                    );
+                    write_dangling_journal(state_dir, job_id, JobKind::CreateDir, &plan, 0, None);
+                }
+            },
+            move |workspace, vcx, _data_dir| {
+                let state = recovery_dialog_state(&workspace, vcx);
+                let state_dir = duet_config::paths::duet_state_dir().unwrap();
+                let held = Journal::open(job_id, &state_dir).unwrap();
+                for discards in [false, true] {
+                    if discards {
+                        vcx.dispatch_action(RecoveryDialogDiscard);
+                    } else {
+                        vcx.dispatch_action(RecoveryDialogResume);
+                    }
+                    wait_until(vcx, |vcx| state.read_with(vcx, |state, _| !state.busy()));
+                    state.read_with(vcx, |state, _| assert_eq!(state.reports().len(), 1));
+                    workspace.read_with(vcx, |ws, _| assert!(ws.recovery_dialog.is_some()));
+                }
+                assert!(!new.exists());
+                drop(held);
+                vcx.dispatch_action(RecoveryDialogResume);
+                wait_until(vcx, |vcx| {
+                    new.is_dir() && workspace.read_with(vcx, |ws, _| ws.recovery_dialog.is_none())
+                });
+            },
+        );
+    }
+
     /// Enter on a job whose destination folder is away (its drive is not
     /// mounted, say): the job stays, in the dialog and in its journal, and can
     /// be resumed once the folder is back. (What
@@ -17700,6 +17817,7 @@ mod tests {
                         path: crate::file_table::local_vpath(&away).unwrap(),
                         identity: None,
                         born: None,
+                        mount: None,
                         role: duet_ops::AnchorRole::Destination,
                     }];
                     write_dangling_journal(state_dir, job_id, JobKind::CreateDir, &plan, 0, None);

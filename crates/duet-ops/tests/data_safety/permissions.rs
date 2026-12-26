@@ -60,6 +60,52 @@ impl Drop for Restore<'_> {
     }
 }
 
+/// Two files whose names differ only in case, onto two that are there, with
+/// "overwrite", moved into a folder that may be written to and not listed.
+#[test]
+fn two_names_apart_in_case_replace_theirs_in_a_folder_that_cannot_be_listed() {
+    let world = World::new();
+    require_unprivileged(&world);
+    let dst = world.root.join("dst");
+    for name in ["README", "readme"] {
+        write_file(&world.root.join(name), name.as_bytes());
+        write_file(&dst.join(name), b"old");
+    }
+    if !block_on(duet_vfs::FileSystem::exchange_replace_supported(
+        &LocalFs,
+        &vp(&dst),
+    )) {
+        eprintln!("skipped: not one of the filesystems known for their numbers");
+        return;
+    }
+    let options = PlanOptions {
+        default_conflict: duet_ops::ConflictPolicy::Overwrite,
+        ..PlanOptions::default()
+    };
+    let sources = ["README", "readme"].map(|name| vp(&world.root.join(name)));
+    let cancel = CancelToken::new();
+    chmod(&dst, 0o333);
+    let restore = Restore(vec![(&dst, 0o755)]);
+    let plan = block_on(plan_move(&LocalFs, &sources, &vp(&dst), options, &cancel));
+    let report = run_job(
+        Backend::Local.fs(),
+        &world.state,
+        JOB,
+        JobKind::Move,
+        plan.unwrap(),
+        2,
+    );
+    drop(restore);
+    assert!(
+        report.errors.is_empty() && report.skipped.is_empty(),
+        "{report:?}"
+    );
+    for name in ["README", "readme"] {
+        assert_eq!(std::fs::read(dst.join(name)).unwrap(), name.as_bytes());
+        assert!(!world.root.join(name).exists());
+    }
+}
+
 #[test]
 fn copy_with_an_unreadable_source_file_reports_it_and_copies_the_rest() {
     let world = World::new();

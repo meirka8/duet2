@@ -683,6 +683,8 @@ impl ViewerState {
                 };
                 self.status = Some(text.to_string());
                 self.locked = Some(need);
+                // Found out late, what is shown so far is noise.
+                (self.text, self.hex, self.image) = (None, None, None);
                 // The quick view asks nothing: the cursor only passes.
                 if !self.embedded {
                     self.ask_password(cx);

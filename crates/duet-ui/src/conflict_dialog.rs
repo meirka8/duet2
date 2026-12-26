@@ -118,6 +118,9 @@
 //! needed) is the policy this dialog offers instead for "keep renaming
 //! everything from here on."
 //!
+//! None of them acts in the first 300 ms (`takes_no_key`): the question may
+//! come between two keys meant for something else.
+//!
 //! Two more on-demand actions, with no TC precedent (hashing was not part
 //! of Total Commander's own conflict dialog): `Alt+H` hashes the source
 //! side, `Alt+Shift+H` the destination side.
@@ -170,6 +173,7 @@
 //! conflict-per-job count).
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use duet_ops::{
     ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ConflictScope,
@@ -188,6 +192,7 @@ use gpui::{
 };
 use tokio::io::AsyncReadExt;
 
+use crate::delete_dialog::ENTER_HELD;
 use crate::file_table::{write_byte_count, write_date};
 use crate::rename_dialog::split_stem_extension;
 use crate::workspace::Workspace;
@@ -416,6 +421,9 @@ pub(crate) struct ConflictDialogState {
     /// `Window`" section for why this can't simply be built in `Self::new`.
     rename_input: Option<NameField>,
     rename_error: Option<String>,
+    was_drawn: bool,
+    /// See [`Self::takes_no_key`]; `None` until the question is on the screen.
+    keys_held_until: Option<Instant>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -444,8 +452,21 @@ impl ConflictDialogState {
             renaming: false,
             rename_input: None,
             rename_error: None,
+            was_drawn: false,
+            keys_held_until: None,
             _subscriptions: Vec::new(),
         }
+    }
+
+    /// The question comes whenever the job gets there, also between two keys
+    /// meant for something else, and a letter of it overwrites a file. So
+    /// none is for it before the user has had [`ENTER_HELD`] to see it, nor
+    /// one held down since before. What was pressed while the question was
+    /// being drawn comes before that time begins.
+    pub(crate) fn takes_no_key(&self, cx: &App) -> bool {
+        let now = cx.background_executor().now();
+        let seen = self.keys_held_until.is_some_and(|until| now >= until);
+        !seen || (!self.renaming && duet_widgets::compat::key_is_held(cx))
     }
 
     /// Test-only accessors -- same reasoning as `CopyMoveDialogState`'s
@@ -837,6 +858,15 @@ fn metadata_lines(meta: &duet_types::Metadata) -> (String, String) {
 
 impl Render for ConflictDialogState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !std::mem::replace(&mut self.was_drawn, true) {
+            // This frame first.
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.keys_held_until = Some(cx.background_executor().now() + ENTER_HELD);
+                });
+            })
+            .detach();
+        }
         // Extracted as plain `Hsla` values (not a held `&TokenPalette`)
         // specifically so this doesn't keep an immutable borrow of `cx`
         // alive across the `cx.listener(...)` calls further down --

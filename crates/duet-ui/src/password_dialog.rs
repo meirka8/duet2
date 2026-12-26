@@ -17,11 +17,15 @@
 //!
 //! Enter tries the password, Esc gives up (also while one is tried), Alt+S
 //! shows the text. While a password is tried the field is locked and Enter
-//! does nothing.
+//! does nothing. Tab stays: there is no other field.
+//!
+//! The dialog can go by itself, with what it was for (a drive is let go of).
+//! What is typed on then goes nowhere (`Workspace::drop_stray_keys`): it would
+//! be the rest of a password.
 
 use duet_types::VPath;
 use duet_vfs::mount::Secret;
-use duet_widgets::password::{PasswordChanged, PasswordField};
+use duet_widgets::password::{PasswordChanged, PasswordField, PasswordTooLong};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -40,7 +44,12 @@ use crate::workspace::Workspace;
 
 actions!(
     duet_password_dialog,
-    [TryPassword, GiveUpPassword, TogglePasswordShown]
+    [
+        TryPassword,
+        GiveUpPassword,
+        TogglePasswordShown,
+        StayInPassword,
+    ]
 );
 
 pub(crate) fn bind_password_dialog_keys(cx: &mut App) {
@@ -49,6 +58,8 @@ pub(crate) fn bind_password_dialog_keys(cx: &mut App) {
         KeyBinding::new("enter", TryPassword, here),
         KeyBinding::new("escape", GiveUpPassword, here),
         KeyBinding::new("alt-s", TogglePasswordShown, here),
+        KeyBinding::new("tab", StayInPassword, here),
+        KeyBinding::new("shift-tab", StayInPassword, here),
     ]);
 }
 
@@ -93,6 +104,10 @@ pub(crate) struct PasswordDialogState {
     /// Why the last password was not taken, until the text changes. Enter
     /// (held down) does not try the same one again.
     refused: Option<&'static str>,
+    /// The last thing typed or pasted was not taken.
+    too_long: bool,
+    /// The password of the archive around this one was right just now.
+    one_was_right: bool,
     archives: Archives,
     runtime: tokio::runtime::Handle,
     workspace: WeakEntity<Workspace>,
@@ -118,11 +133,21 @@ impl PasswordDialogState {
         cx.spawn_in(window, async move |this, cx| {
             // Nothing is ever sent: this is the sender's end.
             while wanted.changed().await.is_ok() {}
-            let _ = this.update_in(cx, |this, window, cx| this.end(None, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                let _ = this
+                    .workspace
+                    .update(cx, |workspace, cx| workspace.drop_stray_keys(cx));
+                this.end(None, window, cx);
+            });
         })
         .detach();
         let changed = cx.subscribe(&field, |this, _, _: &PasswordChanged, cx| {
             this.refused = None;
+            this.too_long = false;
+            cx.notify();
+        });
+        let not_taken = cx.subscribe(&field, |this, _, _: &PasswordTooLong, cx| {
+            this.too_long = true;
             cx.notify();
         });
         Self {
@@ -131,16 +156,17 @@ impl PasswordDialogState {
             what,
             answer: Some(answer),
             field,
+            too_long: false,
+            one_was_right: false,
             trying: None,
             attempt: 0,
             archives: Archives::current(&runtime, cx),
             runtime,
             workspace,
-            _subscriptions: vec![changed],
+            _subscriptions: vec![changed, not_taken],
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn field(&self) -> &Entity<PasswordField> {
         &self.field
     }
@@ -152,7 +178,12 @@ impl PasswordDialogState {
 
     #[cfg(test)]
     pub(crate) fn refused(&self) -> Option<&'static str> {
-        self.refused
+        self.message()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn told(&self) -> Option<String> {
+        self.right_so_far()
     }
 
     /// The archive or file it is about, whole.
@@ -174,6 +205,7 @@ impl PasswordDialogState {
             .read(cx)
             .read(|text| Secret::from_slice(text.as_bytes()));
         self.refused = None;
+        self.too_long = false;
         self.attempt += 1;
         let attempt = self.attempt;
         let ticket = OpenTicket::default();
@@ -239,6 +271,7 @@ impl PasswordDialogState {
             });
             self.refused = (need.why != Why::Missing).then_some(OLD_ONE_WRONG);
             self.attempt += 1;
+            self.one_was_right = true;
             self.need = need;
         }
         cx.notify();
@@ -268,15 +301,55 @@ impl PasswordDialogState {
         cx.notify();
     }
 
-    /// One whole message per case (T-9.1.14).
-    fn title(&self) -> String {
+    /// The archive's own name.
+    fn name(&self) -> String {
         let archive = self.need.at.mount().parent();
         let name = archive.and_then(|file| file.inner().file_name());
-        let name = escape_for_display(name.unwrap_or_default());
-        format!("Password for \u{201c}{name}\u{201d}:")
+        escape_for_display(name.unwrap_or_default()).into_owned()
+    }
+
+    /// One whole message per case (T-9.1.14).
+    fn title(&self) -> String {
+        format!("Password for \u{201c}{}\u{201d}:", self.name())
+    }
+
+    /// Why what was typed was not taken.
+    fn message(&self) -> Option<&'static str> {
+        self.too_long.then_some(TOO_LONG).or(self.refused)
+    }
+
+    /// The first password of two was right, and the empty field does not mean
+    /// the opposite.
+    fn right_so_far(&self) -> Option<String> {
+        self.one_was_right.then(|| {
+            let name = self.name();
+            format!("That password was right. \u{201c}{name}\u{201d} has one of its own.")
+        })
+    }
+
+    fn hint(&self) -> &'static str {
+        if self.trying.as_ref().is_some_and(|trying| trying.shown) {
+            return "Checking the password\u{2026} (Esc cancels)";
+        }
+        match self.what {
+            ToUnlock::Open(_) => {
+                "Enter to open, Esc to cancel. Duet remembers the password for this archive \
+                 until you quit, and never saves it."
+            }
+            ToUnlock::Read { .. } => {
+                "Enter to view, Esc to cancel. Duet remembers the password for this archive \
+                 until you quit, and never saves it."
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hint_for_test(&self) -> &'static str {
+        self.hint()
     }
 }
 
+const TOO_LONG: &str = "Too long for a password.";
 const OLD_ONE_WRONG: &str = "The password given before doesn\u{2019}t open it.";
 
 /// The archive, with those around it, or the file in it.
@@ -293,16 +366,8 @@ fn path_of(at: &VPath) -> String {
 }
 
 impl Render for PasswordDialogState {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
-        let checking = self.trying.as_ref().is_some_and(|trying| trying.shown);
-        let hint = match checking {
-            true => "Checking the password\u{2026} (Esc cancels)",
-            false => {
-                "Enter to open, Esc to cancel. Duet remembers the password for this archive \
-                 until you quit, and never saves it."
-            }
-        };
         let shown = match self.field.read(cx).is_shown() {
             true => "[x] Show the password (Alt+S)",
             false => "[ ] Show the password (Alt+S)",
@@ -316,8 +381,20 @@ impl Render for PasswordDialogState {
             .p_3()
             .child(div().font_weight(FontWeight::BOLD).child(self.title()))
             .child(whole_name_line(path_of(&self.need.at)))
+            .when_some(self.right_so_far(), |this, message| {
+                this.child(div().text_size(px(11.)).child(message))
+            })
             .child(self.field.clone())
-            .when_some(self.refused, |this, why| {
+            .when(window.capslock().on, |this| {
+                this.child(
+                    div()
+                        .debug_selector(|| "caps-lock-on".to_string())
+                        .text_size(px(11.))
+                        .child("Caps Lock is on."),
+                )
+            })
+            .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
+            .when_some(self.message(), |this, why| {
                 this.child(
                     div()
                         .debug_selector(|| "password-refused".to_string())
@@ -338,12 +415,13 @@ impl Render for PasswordDialogState {
                 div()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
-                    .child(hint),
+                    .child(self.hint()),
             )
             .on_action(cx.listener(|this, _: &TryPassword, window, cx| this.try_it(window, cx)))
             .on_action(cx.listener(|this, _: &GiveUpPassword, window, cx| {
                 this.end(None, window, cx);
             }))
+            .on_action(|_: &StayInPassword, _, _| {})
             .on_action(cx.listener(|this, _: &TogglePasswordShown, _, cx| this.toggle_shown(cx)))
     }
 }

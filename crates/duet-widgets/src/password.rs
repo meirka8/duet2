@@ -16,16 +16,17 @@ use std::ops::Range;
 use gpui::{
     App, Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
-    ParentElement as _, Pixels, Point, Render, Styled as _, TextRun, UTF16Selection, Window,
-    actions, canvas, div, fill, point, px, size,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, Styled as _, TextRun,
+    UTF16Selection, Window, actions, canvas, div, fill, point, px, size,
 };
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::input::is_line_break;
 use crate::theme::TokenPalette;
 
-/// The longest password, in bytes. Longer text is not taken at all.
-pub const LONGEST: usize = 4096;
+/// The longest password, in bytes: with 7z, the work of trying one grows with
+/// its length. Longer text is not taken at all ([`PasswordTooLong`]).
+pub const LONGEST: usize = 512;
 
 const CONTEXT: &str = "PasswordField";
 const DOT: char = '\u{2022}';
@@ -123,6 +124,10 @@ impl Kept {
 /// The text was edited.
 pub struct PasswordChanged;
 
+/// Something typed or pasted was not taken: it would get longer than
+/// [`LONGEST`].
+pub struct PasswordTooLong;
+
 /// See the module documentation. Enter and Esc are the dialog's.
 pub struct PasswordField {
     kept: Kept,
@@ -133,6 +138,8 @@ pub struct PasswordField {
     marked: Option<Range<usize>>,
     shown: bool,
     locked: bool,
+    /// The mouse button went down in it and is still held.
+    dragging: bool,
     focus_handle: FocusHandle,
     /// Where each character begins, and the end, as last drawn.
     stops: Vec<Pixels>,
@@ -148,6 +155,7 @@ impl fmt::Debug for PasswordField {
 }
 
 impl EventEmitter<PasswordChanged> for PasswordField {}
+impl EventEmitter<PasswordTooLong> for PasswordField {}
 
 impl Focusable for PasswordField {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -164,6 +172,7 @@ impl PasswordField {
             marked: None,
             shown: false,
             locked: false,
+            dragging: false,
             focus_handle: cx.focus_handle(),
             stops: Vec::new(),
             origin: px(0.),
@@ -188,6 +197,7 @@ impl PasswordField {
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         (self.anchor, self.head) = (0, self.kept.len);
+        self.marked = None;
         cx.notify();
     }
 
@@ -215,6 +225,7 @@ impl PasswordField {
     /// Returns whether the text was taken.
     fn edit(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) -> bool {
         if !self.kept.replace(range.clone(), text) {
+            cx.emit(PasswordTooLong);
             return false;
         }
         self.head = range.start + text.len();
@@ -237,6 +248,8 @@ impl PasswordField {
 
     fn go(&mut self, to: usize, select: bool, cx: &mut Context<Self>) {
         self.head = to;
+        // What an input method writes next is at the cursor.
+        self.marked = None;
         if !select {
             self.anchor = to;
         }
@@ -315,13 +328,32 @@ impl PasswordField {
             self.select_all(cx);
             return;
         }
-        let x = event.position.x - self.origin;
+        self.dragging = true;
+        self.go(self.byte_under(event.position.x), event.modifiers.shift, cx);
+    }
+
+    fn drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.dragging {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.dragging = false;
+            return;
+        }
+        let to = self.byte_under(event.position.x);
+        if to != self.head {
+            self.go(to, true, cx);
+        }
+    }
+
+    /// The border between two characters that is nearest to `x` in the window.
+    fn byte_under(&self, x: Pixels) -> usize {
+        let x = x - self.origin;
         let far = |stop: &Pixels| (f32::from(*stop - x).abs() * 64.) as u32;
         let nearest = (0..self.stops.len()).min_by_key(|ix| far(&self.stops[*ix]));
         let text = self.kept.text();
         let byte = text.char_indices().nth(nearest.unwrap_or(0));
-        let byte = byte.map_or(text.len(), |(ix, _)| ix);
-        self.go(byte, event.modifiers.shift, cx);
+        byte.map_or(text.len(), |(ix, _)| ix)
     }
 }
 
@@ -417,6 +449,19 @@ impl Render for PasswordField {
                     ElementInputHandler::new(bounds, field.clone()),
                     cx,
                 );
+                // Beside the field too, for as long as the button is held.
+                let dragged = field.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase.bubble() {
+                        dragged.update(cx, |field, cx| field.drag(event, cx));
+                    }
+                });
+                let released = field.clone();
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                    if phase.bubble() {
+                        released.update(cx, |field, _| field.dragging = false);
+                    }
+                });
                 let style = window.text_style();
                 let font_size = style.font_size.to_pixels(window.rem_size());
                 let text = field.read(cx).drawn();
@@ -625,5 +670,78 @@ mod tests {
         vcx.simulate_input("y");
         vcx.simulate_keystrokes("backspace ctrl-backspace");
         assert_eq!(text(&field, vcx), "\u{1f600}x\u{e9}", "while locked");
+    }
+
+    /// The cursor went elsewhere while an input method was composing: what it
+    /// writes then goes there, not over what it had begun.
+    #[gpui::test]
+    fn a_composition_ends_where_the_cursor_goes(cx: &mut TestAppContext) {
+        for (moved, then) in [
+            ("home", "\u{e9}ab\u{b4}"),
+            ("left", "ab\u{e9}\u{b4}"),
+            ("ctrl-a", "\u{e9}"),
+        ] {
+            let (field, vcx) = field(cx);
+            vcx.simulate_input("ab");
+            field.update_in(vcx, |field, window, cx| {
+                field.replace_and_mark_text_in_range(None, "\u{b4}", None, window, cx);
+            });
+            vcx.simulate_keystrokes(moved);
+            field.update_in(vcx, |field, window, cx| {
+                assert_eq!(field.marked_text_range(window, cx), None, "{moved}");
+                field.replace_text_in_range(None, "\u{e9}", window, cx);
+            });
+            assert_eq!(text(&field, vcx), then, "{moved}");
+        }
+    }
+
+    #[gpui::test]
+    fn too_long_a_text_is_refused_aloud(cx: &mut TestAppContext) {
+        let (field, vcx) = field(cx);
+        let refusals = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = refusals.clone();
+        vcx.update(|_, cx| {
+            cx.subscribe(&field, move |_, _: &PasswordTooLong, _| {
+                count.set(count.get() + 1);
+            })
+            .detach();
+        });
+        let put = |vcx: &mut VisualTestContext, len: usize| {
+            let text = ClipboardItem::new_string("w".repeat(len));
+            vcx.update(|_, cx| cx.write_to_clipboard(text));
+            vcx.simulate_keystrokes("ctrl-a ctrl-v");
+        };
+        put(vcx, LONGEST);
+        assert_eq!(refusals.get(), 0);
+        vcx.simulate_input("x");
+        assert_eq!(refusals.get(), 1);
+        put(vcx, LONGEST + 1);
+        assert_eq!(refusals.get(), 2);
+        assert_eq!(text(&field, vcx), "w".repeat(LONGEST));
+    }
+
+    #[gpui::test]
+    fn the_mouse_selects(cx: &mut TestAppContext) {
+        let (field, vcx) = field(cx);
+        vcx.simulate_input("abcdef");
+        vcx.run_until_parked();
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        let at = |vcx: &mut VisualTestContext, ix: usize| {
+            let x = field.read_with(vcx, |field, _| field.origin + field.stops[ix]);
+            point(x, px(12.))
+        };
+        let none = gpui::Modifiers::default();
+        let selected = |vcx: &mut VisualTestContext| field.read_with(vcx, |f, _| f.selected());
+        let (two, four) = (at(vcx, 2), at(vcx, 4));
+        vcx.simulate_mouse_down(two, MouseButton::Left, none);
+        assert_eq!(selected(vcx), 2..2);
+        vcx.simulate_mouse_move(four, MouseButton::Left, none);
+        assert_eq!(selected(vcx), 2..4);
+        // Beside and below the field.
+        vcx.simulate_mouse_move(point(px(-50.), px(300.)), MouseButton::Left, none);
+        assert_eq!(selected(vcx), 0..2);
+        vcx.simulate_mouse_up(four, MouseButton::Left, none);
+        vcx.simulate_mouse_move(four, None, none);
+        assert_eq!(selected(vcx), 0..2, "the button is up");
     }
 }

@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: MIT
+//! What can lie over the panels, and that the keyboard stays in it.
+//!
+//! Tab leaves no dialog: behind it is the command line, where Enter runs what
+//! is in it. And the command line takes no keys while anything is open,
+//! however the focus got there.
+//!
+//! Only the dialog's own keys act, of whatever is in the keymap: the root's
+//! key context is another one then ([`Workspace::key_context`]), and a key
+//! that comes while the focus is behind the dialog brings it back instead
+//! ([`keys_go_to_the_layer`]). Of the workspace's own bindings two are for
+//! both contexts, Tab and Shift+Tab.
+//!
+//! Two more keys go nowhere: those that go on after a password dialog went by
+//! itself ([`Workspace::drop_stray_keys`]), and those that a job's question
+//! came in between of (`ConflictDialogState::takes_no_key`).
+//!
+//! Every dialog is named once, in the list below: what asks whether one is
+//! open goes through it, and so does the drawing. A test compares it with
+//! [`Workspace`]'s fields and opens every one.
+
+use std::time::Duration;
+
+use gpui::{
+    Context, FocusHandle, InteractiveElement, IntoElement, KeyContext, ParentElement as _,
+    Styled as _, Subscription, Window,
+};
+
+use super::Workspace;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Dialog,
+    /// It may be open under another one: a job's question comes over it.
+    Search,
+    Viewer,
+    List,
+}
+
+macro_rules! layers {
+    ($($layer:ident: $kind:ident = $field:ident;)+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum Layer { $($layer),+ }
+
+        impl Layer {
+            /// In the order they are drawn: the last one is on top.
+            pub(super) const ALL: &[Layer] = &[$(Layer::$layer),+];
+
+            /// The field of [`Workspace`] it is in.
+            pub(super) const fn field(self) -> &'static str {
+                match self { $(Layer::$layer => stringify!($field)),+ }
+            }
+
+            const fn kind(self) -> Kind {
+                match self { $(Layer::$layer => Kind::$kind),+ }
+            }
+
+            pub(super) fn is_open(self, workspace: &Workspace) -> bool {
+                match self { $(Layer::$layer => workspace.$field.is_some()),+ }
+            }
+        }
+    };
+}
+
+layers! {
+    DriveMenu: List = drive_menu;
+    Search: Search = search_dialog;
+    Viewer: Viewer = viewer;
+    CommandPalette: List = command_palette;
+    Hotlist: List = hotlist;
+    OpenWith: List = open_with;
+    CopyMove: Dialog = copy_move_dialog;
+    Delete: Dialog = delete_dialog;
+    Mkdir: Dialog = mkdir_dialog;
+    Password: Dialog = password_dialog;
+    Mask: Dialog = mask_dialog;
+    Rename: Dialog = rename_dialog;
+    Link: Dialog = link_dialog;
+    Attributes: Dialog = attributes_dialog;
+    OperationManager: List = operation_manager;
+    JobReport: Dialog = job_report_dialog;
+    Conflict: Dialog = conflict_dialog;
+    Recovery: Dialog = recovery_dialog;
+    Trash: Dialog = trash_dialog;
+}
+
+/// The key context entry that names a layer.
+const LAYER: &str = "layer";
+
+/// The root's key context, and what it is while a layer is open.
+pub(super) const OPEN: &str = "Workspace";
+pub(super) const COVERED: &str = "CoveredWorkspace";
+/// The context of a binding for both.
+pub(super) const ANY: &str = "Workspace || CoveredWorkspace";
+
+/// A pause this long, and the user is not typing on any more.
+const TYPED_ON: Duration = Duration::from_millis(700);
+
+/// More fields than any window has.
+const FIELDS: usize = 1000;
+
+impl Layer {
+    /// Whether the focus is in it.
+    pub(super) fn has_the_keyboard(self, window: &Window) -> bool {
+        let is_it = |context: &KeyContext| context.get(LAYER).is_some_and(|l| l == self.field());
+        window.context_stack().iter().any(is_it)
+    }
+
+    /// `element` with its key context; its place and size stay its own.
+    pub(super) fn mark<E: InteractiveElement>(self, element: E) -> E {
+        let mut context = KeyContext::default();
+        context.set(LAYER, self.field());
+        element.key_context(context)
+    }
+
+    /// `content` as this layer, over the whole window.
+    pub(super) fn over_all(self, content: impl IntoElement) -> gpui::Div {
+        self.mark(gpui::div()).absolute().size_full().child(content)
+    }
+}
+
+/// No key goes to what is behind an open layer: the focus is not in it (it
+/// went with something that closed, say, or a command took it), so the key is
+/// for nobody and the focus goes back.
+pub(super) fn keys_go_to_the_layer(window: &Window, cx: &mut Context<Workspace>) -> Subscription {
+    let (workspace, ours) = (cx.weak_entity(), window.window_handle());
+    cx.intercept_keystrokes(move |_, window, cx| {
+        if window.window_handle() != ours {
+            return;
+        }
+        let Some(workspace) = workspace.upgrade() else {
+            return;
+        };
+        if workspace.update(cx, Workspace::is_stray_key) {
+            cx.stop_propagation();
+            return;
+        }
+        let workspace = workspace.read(cx);
+        let Some(layer) = workspace.layer_in_use(window) else {
+            return;
+        };
+        if layer.has_the_keyboard(window) {
+            let question = workspace.conflict_dialog.as_ref();
+            if layer == Layer::Conflict && question.is_some_and(|q| q.read(cx).takes_no_key(cx)) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if let Some(back) = workspace.focus_in(layer).cloned() {
+            window.focus(&back);
+        }
+        cx.stop_propagation();
+    })
+}
+
+impl Workspace {
+    /// Of the root. While a layer is open it is another one, so that no
+    /// binding for the workspace is found.
+    pub(super) fn key_context(&self) -> &'static str {
+        if self.is_covered() { COVERED } else { OPEN }
+    }
+
+    fn one_is_open(&self, is: impl Fn(Kind) -> bool) -> bool {
+        let mut all = Layer::ALL.iter();
+        all.any(|layer| is(layer.kind()) && layer.is_open(self))
+    }
+
+    /// Whether a dialog that takes the keyboard is open.
+    pub(super) fn a_dialog_is_open(&self) -> bool {
+        self.one_is_open(|kind| matches!(kind, Kind::Dialog | Kind::Search))
+    }
+
+    /// The same, but for the search dialog: a job's question, say, that came
+    /// up over it.
+    pub(super) fn another_dialog_is_open(&self) -> bool {
+        self.one_is_open(|kind| kind == Kind::Dialog)
+    }
+
+    /// Whether something else than a dialog covers the panels and has the
+    /// keyboard.
+    pub(super) fn an_overlay_is_open(&self) -> bool {
+        self.one_is_open(|kind| matches!(kind, Kind::Viewer | Kind::List))
+    }
+
+    /// The same, but for the viewer.
+    pub(super) fn a_list_is_open(&self) -> bool {
+        self.one_is_open(|kind| kind == Kind::List)
+    }
+
+    /// Whether anything lies over the panels: the command line takes no keys.
+    pub(crate) fn is_covered(&self) -> bool {
+        self.one_is_open(|_| true)
+    }
+
+    /// A field the user typed something secret into is gone, and nobody told
+    /// him. What he types on goes nowhere, up to the first pause.
+    pub(crate) fn drop_stray_keys(&mut self, cx: &mut Context<Self>) {
+        self.stray_keys_until = Some(cx.background_executor().now() + TYPED_ON);
+    }
+
+    fn is_stray_key(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = cx.background_executor().now();
+        let stray = self.stray_keys_until.is_some_and(|until| now < until);
+        self.stray_keys_until = stray.then(|| now + TYPED_ON);
+        stray
+    }
+
+    /// Whether `layer` is open with nothing over it.
+    pub(super) fn is_on_top(&self, layer: Layer) -> bool {
+        let mut open = Layer::ALL.iter().rev().filter(|layer| layer.is_open(self));
+        open.next() == Some(&layer)
+    }
+
+    /// Whether the keyboard is in another open layer than `layer`.
+    pub(super) fn another_has_the_keyboard(&self, layer: Layer, window: &Window) -> bool {
+        let mut others = Layer::ALL.iter().filter(|other| **other != layer);
+        others.any(|other| other.is_open(self) && other.has_the_keyboard(window))
+    }
+
+    /// The layer that has the keyboard, or else the one on top.
+    fn layer_in_use(&self, window: &Window) -> Option<Layer> {
+        let open = || Layer::ALL.iter().rev().filter(|layer| layer.is_open(self));
+        open()
+            .find(|layer| layer.has_the_keyboard(window))
+            .or_else(|| open().next())
+            .copied()
+    }
+
+    /// Tab, Shift+Tab: to the next field of the open dialog. What has no
+    /// other field keeps the focus where it is.
+    pub(super) fn tab_within_the_layer(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(layer) = self.layer_in_use(window) else {
+            // A context menu has no fields either.
+            if !window
+                .context_stack()
+                .iter()
+                .any(|c| c.contains("PopupMenu"))
+            {
+                cx.propagate();
+            }
+            return;
+        };
+        let start = window.focused(cx);
+        let mut first = None;
+        for _ in 0..FIELDS {
+            if forward {
+                window.focus_next();
+            } else {
+                window.focus_prev();
+            }
+            if layer.has_the_keyboard(window) {
+                return;
+            }
+            let now = window.focused(cx);
+            if now == start || (first.is_some() && now == first) {
+                break;
+            }
+            first = first.or(now);
+        }
+        if let Some(back) = self.focus_in(layer).cloned().or(start) {
+            window.focus(&back);
+        }
+    }
+
+    fn focus_in(&self, layer: Layer) -> Option<&FocusHandle> {
+        let last = self.layer_focus.as_ref().filter(|last| last.0 == layer);
+        last.map(|(_, handle)| handle)
+    }
+
+    /// Every frame: remembers which field of the open layer has the focus,
+    /// gives it back when the command line got it, and tells that whether it
+    /// takes keys.
+    pub(super) fn keep_the_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Before the first frame nothing has a key context, and no key came.
+        if !std::mem::replace(&mut self.was_drawn, true) {
+            let covered = self.is_covered();
+            self.command_line
+                .update(cx, |line, cx| line.set_covered(covered, cx));
+            return;
+        }
+        let layer = self.layer_in_use(window);
+        if let Some(layer) = layer
+            && layer.has_the_keyboard(window)
+        {
+            self.layer_focus = window.focused(cx).map(|handle| (layer, handle));
+        } else if let Some(layer) = layer
+            && self.command_line.read(cx).has_focus(window, cx)
+            && let Some(back) = self.focus_in(layer)
+        {
+            window.focus(back);
+        } else if layer.is_none() {
+            self.layer_focus = None;
+        }
+        let covered = self.is_covered();
+        self.command_line
+            .update(cx, |line, cx| line.set_covered(covered, cx));
+    }
+}

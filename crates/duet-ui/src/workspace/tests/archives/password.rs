@@ -9,6 +9,9 @@ use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, Password, SourceReader};
 
 use super::*;
+
+mod keyboard;
+
 use crate::archives::trying_gate;
 use crate::file_table::listing_gate;
 
@@ -35,6 +38,20 @@ fn aes_zip() -> Vec<u8> {
         "../../../../../duet-archive/tests/fixtures/zip/encrypted/7z_aes256_stored.zip"
     );
     bytes.to_vec()
+}
+
+/// An archive inside a packed one is read from a temporary copy.
+fn use_cache(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> tempfile::TempDir {
+    let cache = tempfile::tempdir().unwrap();
+    workspace.update(vcx, |ws, cx| {
+        let config = duet_vfs::MountTableConfig {
+            spill_root: Some(cache.path().join("mounts")),
+            ..duet_vfs::MountTableConfig::default()
+        };
+        let limits = duet_archive::ArchiveLimits::DEFAULT;
+        cx.set_global(Archives::new(config, limits, ws.tokio_handle.clone()));
+    });
+    cache
 }
 
 fn is_asked(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> bool {
@@ -270,16 +287,7 @@ fn the_viewer_stays_when_it_only_passed_an_encrypted_file(cx: &mut TestAppContex
 #[gpui::test]
 fn nested_archives_are_asked_for_one_after_the_other(cx: &mut TestAppContext) {
     with_workspace(cx, |workspace, vcx| {
-        // The inner one is read from a temporary copy.
-        let cache = tempfile::tempdir().unwrap();
-        workspace.update(vcx, |ws, cx| {
-            let config = duet_vfs::MountTableConfig {
-                spill_root: Some(cache.path().join("mounts")),
-                ..duet_vfs::MountTableConfig::default()
-            };
-            let limits = duet_archive::ArchiveLimits::DEFAULT;
-            cx.set_global(Archives::new(config, limits, ws.tokio_handle.clone()));
-        });
+        let _cache = use_cache(&workspace, vcx);
         let inner = sevenz("inner", &[("deep.txt", b"deep")]);
         let outer = sevenz("outer", &[("in.7z", &inner)]);
         let (_dir, dir) = folder(&[("out.7z", outer)]);
@@ -314,7 +322,7 @@ fn nobody_is_asked_in_the_middle_of_something_else(cx: &mut TestAppContext) {
     with_workspace(cx, |workspace, vcx| {
         let (_dir, dir) = folder(&[("a.7z", sevenz("right", &[("n.txt", b"inside")]))]);
         let table = left_at(&workspace, vcx, &dir);
-        for elsewhere in ["tab", "f7"] {
+        for elsewhere in ["tab", "f7", "ctrl-`", "ctrl-l"] {
             focus_left_panel(&workspace, vcx);
             let held = listing_gate::hold(&listing_gate::opening(&dir.join("a.7z")));
             press_on(vcx, &table, "a.7z", "enter");
@@ -328,6 +336,7 @@ fn nobody_is_asked_in_the_middle_of_something_else(cx: &mut TestAppContext) {
                 "{notice}"
             );
             vcx.simulate_keystrokes("escape");
+            focus_left_panel(&workspace, vcx);
         }
     });
 }
@@ -384,9 +393,26 @@ fn the_question_goes_with_what_it_is_for(cx: &mut TestAppContext) {
         let table = left_at(&workspace, vcx, &dir);
         press_on(vcx, &table, "a.7z", "enter");
         wait_asked(&workspace, vcx);
+        vcx.simulate_input("abc");
         table.update(vcx, |t, cx| t.let_go_of(&[dir.join("a.7z")], cx));
         wait_until(vcx, |vcx| !is_asked(&workspace, vcx));
         assert!(panel_has_the_keyboard(&workspace, vcx));
+        // The rest of the password goes nowhere, up to a pause.
+        let line = |vcx: &mut VisualTestContext| {
+            workspace.read_with(vcx, |ws, cx| ws.command_line.read(cx).value(cx))
+        };
+        let searched = |vcx: &mut VisualTestContext| {
+            table.read_with(vcx, |t, cx| t.quick_search_indicator_text(cx))
+        };
+        for _ in 0..3 {
+            vcx.simulate_input("Zq");
+            vcx.executor().advance_clock(Duration::from_millis(500));
+        }
+        vcx.simulate_keystrokes("enter");
+        assert_eq!((line(vcx), searched(vcx)), (String::new(), None));
+        vcx.executor().advance_clock(Duration::from_millis(710));
+        vcx.simulate_input("n");
+        assert!(searched(vcx).is_some() || line(vcx) == "n");
     });
 }
 

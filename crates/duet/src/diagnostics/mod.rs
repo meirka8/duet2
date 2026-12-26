@@ -29,9 +29,19 @@ mod ring_buffer;
 pub use crash::{crash_dir, install_panic_hook};
 pub use ring_buffer::{RING_BUFFER_CAPACITY, RingBuffer, RingBufferLayer};
 
+use tracing::Metadata;
+use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
+
+/// Whatever `DUET_LOG` asks for: below `info`, the library that lays out text
+/// logs that text, a password shown with Alt+S as well. It would be on stderr
+/// and in the crash file.
+fn says_no_text(metadata: &Metadata<'_>) -> bool {
+    !metadata.target().starts_with("cosmic_text") || *metadata.level() <= LevelFilter::INFO
+}
 
 /// Installs the global `tracing` subscriber and returns the [`RingBuffer`]
 /// it feeds, ready to be handed to [`install_panic_hook`].
@@ -45,7 +55,8 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 ///
 /// The filter is read from the `DUET_LOG` environment variable (design.md
 /// §12: "per-crate filters; `--log-level` and `DUET_LOG`"), falling back
-/// to `info` if unset or invalid. `--log-level` CLI plumbing is left for
+/// to `info` if unset or invalid. `cosmic_text` is capped at `info` whatever
+/// it says ([`says_no_text`]). `--log-level` CLI plumbing is left for
 /// whichever task wires up `duet`'s argument parser (none exists yet --
 /// `main.rs` is still a Phase 2 skeleton); a future flag can set
 /// `DUET_LOG` in the process environment before calling this function, or
@@ -67,9 +78,41 @@ pub fn init_tracing() -> RingBuffer {
 
     tracing_subscriber::registry()
         .with(env_filter)
+        .with(filter_fn(says_no_text))
         .with(fmt_layer)
         .with(ring_layer)
         .init();
 
     ring
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text of every line drawn stays out of the log, however much of it
+    /// is asked for.
+    #[test]
+    fn no_directive_makes_the_text_library_talk() {
+        for directives in [
+            "trace",
+            "cosmic_text=trace",
+            "info,cosmic_text::shape=trace",
+        ] {
+            let ring = RingBuffer::new(RING_BUFFER_CAPACITY);
+            let subscriber = tracing_subscriber::registry()
+                .with(EnvFilter::new(directives))
+                .with(filter_fn(says_no_text))
+                .with(RingBufferLayer::new(ring.clone()));
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::trace!(target: "cosmic_text::shape", "Line LTR: 'hunter2'");
+                tracing::debug!(target: "cosmic_text", "hunter2");
+                tracing::warn!(target: "cosmic_text::font", "no fonts");
+                tracing::info!(target: "duet", "started");
+            });
+            let kept = format!("{:?}", ring.snapshot());
+            assert!(!kept.contains("hunter2"), "{directives}: {kept}");
+            assert!(kept.contains("no fonts"), "{directives}: {kept}");
+        }
+    }
 }

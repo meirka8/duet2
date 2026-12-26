@@ -135,6 +135,29 @@ impl FileTable {
         self.mount.as_ref()
     }
 
+    /// Whether the names here, in an archive, are nobody else's business: it,
+    /// or one around it, is encrypted. Also while that is not known.
+    pub(crate) fn names_are_confidential(&self) -> bool {
+        match (&self.location, &self.mount) {
+            (PanelLocation::Local(_), _) => false,
+            (PanelLocation::Virtual(at), Some(lease)) if self.holds(at) => {
+                lease.fs().content_traits(at).confidential
+            }
+            _ => true,
+        }
+    }
+
+    /// `from`, what the cursor was on before it came to where it is now, as
+    /// `session.json` has it: only the folder or archive it was in, which is
+    /// all that is said of it. The rest may be a name out of an encrypted
+    /// archive the tab has left.
+    pub(crate) fn for_the_session(from: String) -> String {
+        match from.split_once('/') {
+            Some((top, _)) => format!("{top}/\u{2026}"),
+            None => from,
+        }
+    }
+
     /// Whether `at` is in the archive this tab has open.
     pub(super) fn holds(&self, at: &VPath) -> bool {
         self.mount.as_ref().is_some_and(|m| m.id() == at.mount())
@@ -370,17 +393,19 @@ impl FileTable {
             }
             opening.asking = Some(asking);
             cx.notify();
-            Some(ToUnlock::Open(opening.to.clone()))
+            Some((ToUnlock::Open(opening.to.clone()), opening.by_path))
         });
+        let (what, by_path) = what.ok()??;
         let question = Question {
             need,
-            what: what.ok()??,
+            what,
             answer,
             wanted,
         };
         let (table, asker) = (this.upgrade()?, PasswordAsker::current(cx)?);
         let asked = asker.update_in(cx, |workspace, window, cx| {
-            workspace.ask_password(question, Asking::Panel(&table), window, cx)
+            let table = &table;
+            workspace.ask_password(question, Asking::Panel { table, by_path }, window, cx)
         });
         drop(table);
         let answer = match asked {

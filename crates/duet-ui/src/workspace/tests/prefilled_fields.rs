@@ -106,6 +106,7 @@ fn typing_a_new_name_for_a_taken_one(cx: &mut TestAppContext) {
                 dialog.rename_input().unwrap().read(cx).value().to_string()
             })
         };
+        questions_take_keys(vcx);
         vcx.simulate_keystrokes("alt-r");
         draw(vcx);
         assert_eq!(name(vcx), "into.tar");
@@ -118,7 +119,7 @@ fn typing_a_new_name_for_a_taken_one(cx: &mut TestAppContext) {
 }
 
 /// What is for the panels does not open while a dialog is: it would lie under
-/// it with the keyboard. The operation manager lies over it.
+/// it with the keyboard. Nor does the operation manager, which lies over it.
 #[gpui::test]
 fn nothing_opens_under_a_dialog(cx: &mut TestAppContext) {
     with_workspace(cx, |workspace, vcx| {
@@ -130,13 +131,14 @@ fn nothing_opens_under_a_dialog(cx: &mut TestAppContext) {
         for (dialog, name) in [("f5", "copy/move"), ("f7", "mkdir"), ("f9", "search")] {
             vcx.simulate_keystrokes(dialog);
             draw(vcx);
-            for key in ["ctrl-shift-p", "ctrl-d", "alt-f1", "alt-f2"] {
+            for key in ["ctrl-shift-p", "ctrl-d", "alt-f1", "alt-f2", "ctrl-o"] {
                 let focused = vcx.update(|window, cx| window.focused(cx));
                 vcx.simulate_keystrokes(key);
                 assert!(!covered(vcx), "{key} over {name}");
                 assert_eq!(vcx.update(|window, cx| window.focused(cx)), focused);
             }
-            vcx.simulate_keystrokes("ctrl-o");
+            // A click on the jobs opens it.
+            workspace.update_in(vcx, |ws, window, cx| ws.open_operation_manager(window, cx));
             assert!(covered(vcx), "{name}");
             draw(vcx);
             for key in ["ctrl-shift-p", "ctrl-d", "alt-f1"] {

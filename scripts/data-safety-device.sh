@@ -22,6 +22,12 @@
 #   fat-up      <image> <mountpoint> <size-mb> <vfat|exfat>
 #       The same with the kernel's FAT or exFAT driver.
 #
+#   fat-again   <image> <mountpoint> <vfat|exfat>
+#       Mount such an image again, or another one in its place.
+#   drop-caches
+#       Makes the kernel forget what it knows of files and folders nobody
+#       has open: FAT and exFAT then give them other inode numbers.
+#
 #   flakey-up   <name> <image> <mountpoint> <size-mb>
 #       The same, but through a device-mapper `flakey` target, so the
 #       device can be made to fail.
@@ -50,6 +56,11 @@
 #       Unmount, restore normal operation, mount again (replaying the
 #       filesystem journal): the machine coming back up.
 #   flakey-down <name> <mountpoint>
+#
+#   private-up  <directory>
+#       Makes the directory a mount of its own that shares nothing, so that
+#       a mount in it can be moved (undone by bind-down).
+#   mount-move  <mountpoint> <directory>
 #
 #   bind-up     <directory> <mountpoint>
 #       Bind-mount <directory> at <mountpoint>: the same files under a
@@ -129,8 +140,19 @@ fat-up)
     case $kind in vfat|exfat) ;; *) die "not a FAT filesystem: $kind" ;; esac
     make_image "$image" "$size_mb"
     "mkfs.$kind" "$image" >/dev/null || die "mkfs.$kind failed"
+    # For a test that changes the unmounted image.
+    chown "$owner_uid:$owner_gid" "$image"
     mkdir -p "$mnt"
     mount -t "$kind" -o "loop,uid=$owner_uid,gid=$owner_gid" "$image" "$mnt"
+    ;;
+fat-again)
+    image=$1; mnt=$2; kind=$3
+    case $kind in vfat|exfat) ;; *) die "not a FAT filesystem: $kind" ;; esac
+    [ -f "$image" ] && [ ! -L "$image" ] || die "not an image file: '$image'"
+    mount -t "$kind" -o "loop,uid=$owner_uid,gid=$owner_gid" "$image" "$mnt"
+    ;;
+drop-caches)
+    echo 2 > /proc/sys/vm/drop_caches
     ;;
 loop-down)
     mnt=$1
@@ -278,11 +300,27 @@ bind-up)
     done
     mount --bind "$src" "$mnt"
     ;;
+private-up)
+    # A mount can only be moved out of one that shares nothing.
+    dir=$1
+    [ -d "$dir" ] && [ ! -L "$dir" ] || die "not a directory: '$dir'"
+    [ "$(stat -c %u "$dir")" = "$owner_uid" ] || die "not owned by the caller: '$dir'"
+    mount --bind "$dir" "$dir"
+    mount --make-private "$dir"
+    ;;
+mount-move)
+    src=$1; mnt=$2
+    for dir in "$src" "$mnt"; do
+        [ -d "$dir" ] && [ ! -L "$dir" ] || die "not a directory: '$dir'"
+        [ "$(stat -c %u "$dir")" = "$owner_uid" ] || die "not owned by the caller: '$dir'"
+    done
+    mount --move "$src" "$mnt"
+    ;;
 bind-down)
     mnt=$1
     umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
     ;;
 *)
-    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-btrfs|flakey-up-f2fs|flakey-up-ntfs3|flakey-up-ntfs-3g|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down ..."
+    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|fat-again|drop-caches|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-btrfs|flakey-up-f2fs|flakey-up-ntfs3|flakey-up-ntfs-3g|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down|private-up|mount-move ..."
     ;;
 esac

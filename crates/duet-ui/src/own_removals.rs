@@ -9,14 +9,18 @@
 //! watcher) before it hears that a job is over, so it does not wait for
 //! reports: it looks at the job queue itself, where every job is, with all
 //! the paths of its plan, before its first step runs.
+//!
+//! Their own is what was started from the panel that asks. With both panels on
+//! one folder, a delete in the left one moves the cursor of the right one to a
+//! file the user never saw it on.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use duet_ops::{Job, JobOutcome, JobState, Published, QueueManager, Step};
+use duet_ops::{Job, JobId, JobOutcome, JobState, Published, QueueManager, Step};
 use duet_types::{FileKey, MountId, Timestamp, VPath};
-use gpui::{App, Global};
+use gpui::{App, EntityId, Global};
 
 /// The queues of the open windows.
 #[derive(Default)]
@@ -32,6 +36,23 @@ pub(crate) fn register(queue: &Arc<QueueManager>, cx: &mut App) {
     queues.push(Arc::downgrade(queue));
 }
 
+/// Which panel's files a job takes away, by the panel's table.
+static STARTED_FROM: Mutex<BTreeMap<JobId, EntityId>> = Mutex::new(BTreeMap::new());
+
+fn started() -> MutexGuard<'static, BTreeMap<JobId, EntityId>> {
+    STARTED_FROM.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs `enqueue`, which queues a job for the files of `panel`. The job may be
+/// over before this returns: whoever asks meanwhile waits. Not on the UI
+/// thread, as queueing a job is not.
+pub(crate) fn started_from(panel: EntityId, enqueue: impl FnOnce() -> JobId) -> JobId {
+    let mut started = started();
+    let job = enqueue();
+    started.insert(job, panel);
+    job
+}
+
 /// The user's jobs that may have removed something from a folder since some
 /// moment: those running, and those that ended after it. A job that was
 /// over before a listing was read cannot have taken a file it shows.
@@ -39,12 +60,14 @@ pub(crate) struct OwnJobs {
     /// The folder's path.
     dir: String,
     since: Timestamp,
+    /// The panel that asks.
+    panel: EntityId,
     /// Each with what it has put at its destinations.
     jobs: Vec<(Job, Published)>,
 }
 
 impl OwnJobs {
-    pub(crate) fn since(since: Timestamp, dir: &Path, cx: &App) -> Self {
+    pub(crate) fn since(since: Timestamp, dir: &Path, panel: EntityId, cx: &App) -> Self {
         let queues = cx.try_global::<JobQueues>().map(|queues| &queues.0);
         let jobs = queues
             .into_iter()
@@ -63,6 +86,7 @@ impl OwnJobs {
             // A path that is not UTF-8 has no jobs.
             dir: dir.to_str().unwrap_or_default().to_string(),
             since,
+            panel,
             jobs,
         }
     }
@@ -82,7 +106,11 @@ impl OwnJobs {
     fn look_through(&self) -> OwnRemovals {
         let mut own = self.renames();
         for (job, published) in &self.jobs {
-            removed_by(job, self.since, &self.dir, &mut own.gone);
+            // What another panel's F8 or F6 took is a surprise in this one.
+            let panel = started().get(&job.id).copied();
+            if panel.is_none_or(|panel| panel == self.panel) {
+                removed_by(job, self.since, &self.dir, &mut own.gone);
+            }
             written_by(job, published, &self.dir, &mut own.written);
         }
         own
@@ -288,7 +316,7 @@ fn written_by(
 
 #[cfg(test)]
 mod tests {
-    use duet_ops::{JobId, JobKind, JobReport, Plan, PlanOptions, RemoveMode, SkipEntry};
+    use duet_ops::{JobKind, JobReport, Plan, PlanOptions, RemoveMode, SkipEntry};
 
     use super::*;
 
@@ -401,6 +429,7 @@ mod tests {
         let jobs = OwnJobs {
             dir: dir.path().to_str().unwrap().to_string(),
             since: Timestamp::new(0, 0),
+            panel: EntityId::from(1),
             jobs: vec![(queue.job(id).unwrap(), published)],
         };
         let own = jobs.look_through();
@@ -474,6 +503,7 @@ mod tests {
             let jobs = OwnJobs {
                 dir: "/d".to_string(),
                 since: Timestamp::new(10, 0),
+                panel: EntityId::from(1),
                 jobs: jobs
                     .into_iter()
                     .map(|job| (job, Published::default()))

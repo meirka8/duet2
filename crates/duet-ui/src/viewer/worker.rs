@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
 
-use crate::archives::PasswordNeed;
+use crate::archives::{PROOF, PasswordNeed};
 use crate::svg_helper::Refusal;
 
 use super::hex::{self, HexLayout, HexRow};
@@ -231,6 +231,7 @@ fn read_while_wanted(
 
 struct Worker {
     svg_by_name: bool,
+    file: ViewFile,
     src: FileSource,
     detected: Detected,
     index: Option<Arc<Mutex<LineIndex>>>,
@@ -254,6 +255,14 @@ struct Signals {
     image_wanted: Arc<AtomicBool>,
 }
 
+/// Why reading `file` failed.
+fn failed(file: &ViewFile, e: &std::io::Error) -> Reply {
+    match password_need(file, e) {
+        Some(need) => Reply::Locked(need),
+        None => Reply::Error(read_error_text(e)),
+    }
+}
+
 fn serve(
     file: ViewFile,
     stopped: StopSignal,
@@ -267,24 +276,36 @@ fn serve(
         search_cancel,
         image_wanted,
     } = signals;
-    let failed = |e: &std::io::Error| match password_need(&file, e) {
-        Some(need) => Reply::Locked(need),
-        None => Reply::Error(read_error_text(e)),
-    };
     let mut src = match FileSource::open(&file, &stopped) {
         Ok(src) => src,
         Err(e) => {
-            let _ = replies.send(failed(&e));
+            let _ = replies.send(failed(&file, &e));
             return;
         }
     };
     let head = match src.read(0, HEAD_BYTES) {
         Ok(h) => h,
         Err(e) => {
-            let _ = replies.send(failed(&e));
+            let _ = replies.send(failed(&file, &e));
             return;
         }
     };
+    // Shown only once a password is known to fit, where that costs no more
+    // than when it is asked for: what a wrong one makes of the file is noise.
+    if file.may_be_noise() {
+        let end = src.len().min(PROOF);
+        let mut at = head.len() as u64;
+        while at < end {
+            match src.read(at, CHUNK as usize) {
+                Ok(read) if read.is_empty() => break,
+                Ok(read) => at += read.len() as u64,
+                Err(e) => {
+                    let _ = replies.send(failed(&file, &e));
+                    return;
+                }
+            }
+        }
+    }
     let detected = text::detect(&head);
     let mime = duet_meta::sniff(&head);
     let len = src.len();
@@ -346,6 +367,7 @@ fn serve(
         svg_by_name: std::path::Path::new(&file.name())
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz")),
+        file,
         src,
         detected,
         index,
@@ -426,7 +448,7 @@ impl Worker {
                 encoding,
             } => self.search(&query, from, backward, fold_case, encoding),
         };
-        Some(result.unwrap_or_else(|e| Reply::Error(read_error_text(&e))))
+        Some(result.unwrap_or_else(|e| failed(&self.file, &e)))
     }
 
     fn text_page(
@@ -598,9 +620,12 @@ impl Worker {
         // Through the file already open, not by its path once more: another
         // file may have taken its place.
         let bytes = match len {
-            0..=MAX_IMAGE_BYTES => {
-                read_while_wanted(&mut self.src, &unwanted)?.map_err(|e| read_error_text(&e))
-            }
+            0..=MAX_IMAGE_BYTES => match read_while_wanted(&mut self.src, &unwanted)? {
+                Err(e) if password_need(&self.file, &e).is_some() => {
+                    return Some(failed(&self.file, &e));
+                }
+                read => read.map_err(|e| read_error_text(&e)),
+            },
             _ => Err("Image is larger than 256 MiB".to_string()),
         };
         let decoded = match bytes {
@@ -968,8 +993,12 @@ mod tests {
         std::fs::write(&path, crate::svg_helper::tests::svg(8, "")).unwrap();
         Worker {
             svg_by_name: true,
-            src: FileSource::open(&ViewFile::Local(path), &tokio::sync::watch::channel(()).1)
-                .unwrap(),
+            src: FileSource::open(
+                &ViewFile::Local(path.clone()),
+                &tokio::sync::watch::channel(()).1,
+            )
+            .unwrap(),
+            file: ViewFile::Local(path),
             detected: text::detect(b""),
             index: None,
             replies: tokio::sync::mpsc::unbounded_channel().0,

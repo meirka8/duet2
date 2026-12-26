@@ -25,12 +25,20 @@ journal (FAT, exFAT, NTFS, `ext4` or `ext2` made without one):
   are made, sources stay, and the report asks to mount the drive again.
   What is left: a copy whose source was removed in the moments before the
   failure was reported; a failure only another program was told of, because it
-  flushed the drive first (Duet's own flush of a *file* still finds out on most
-  drives, that of a folder does not, and on NTFS with `ntfs3` neither does: with
-  a program calling `syncfs` all the time, 1 of 33 rounds of an audit ended with
-  the source removed and a copy of 2,000 bytes that was all zeroes, and nothing
-  said so); and Duet killed between the kernel's answer and its note in the
-  journal;
+  flushed the drive at the same moment (below); and Duet killed between the
+  kernel's answer and its note in the journal;
+- another program flushes the drive (`sync`, `syncfs`) in the moment a write
+  fails, and is told of it instead of Duet. On FAT and exFAT Duet still finds
+  out through the flushes of its files: in an experiment on Linux 6.18 with a
+  program that flushed all the time, one of them had failed by the time any
+  lost file was done, though not always that file's own. On `ext2` too, except
+  that in some runs up to 8 of 245 lost files were known only from a later
+  flush. On NTFS (`ntfs3`) it may not find out: 1 of 33 rounds of an audit
+  ended with the source removed and a small copy of nothing but zeroes, and
+  nothing said so; a copy can also be empty after the next mount. It takes a
+  drive that fails writes. Neither a descriptor held open from the start of the
+  job (35 of 269 losses not reported in time, 6 never) nor reading the file back
+  past the page cache (it looks right) finds these losses;
 - another program that deletes or changes the copy after it was flushed, and
   before or after the source is removed: Duet looks once more just before the
   removal, on every kind of drive, and not after it;
@@ -55,6 +63,9 @@ although something can be missing, if
   open there, and it is then mounted again;
 - it is still mounted in another mount namespace (a container, a sandboxed
   program, a service with a view of its own) and is mounted again in Duet's;
+- the same storage is mounted a second time under another device number (two
+  `sshfs` or rclone mounts of one folder, overlayfs over the drive): a failure
+  seen through one of them is not known for the other;
 - the second place appears and the first goes within the same instant, or
   while Duet is not running, or Duet ends, or cannot write to its state folder,
   right after the second place appeared;
@@ -736,7 +747,7 @@ are the remaining differences from `cp -a` / `mv`.
 - **A name conflict on a symlink is asked about with less to go on.**
   The existing conflict machinery handles it (skip, overwrite, rename,
   auto-rename, abort all work), but the prompt shows the destination's
-  metadata on both sides, and "overwrite if older" / "if size differs"
+  metadata on both sides, and "overwrite if older" / "if different size"
   decline to overwrite: a link has no content to date or measure. This
   is how the create-symlink command (T-5.2.7) already behaved.
 
@@ -913,9 +924,12 @@ keeps its source. What is left:
   again): entries the job created under a name that differs only in case
   are compared again at the moment of the conflict, and on a backend
   without inode numbers a name that differs only in case is refused
-  outright. An evicted-and-renumbered entry whose name differs in
-  something a case fold does not see (NFC/NFD on vfat, which does not
-  normalise anyway) is the one gap.
+  outright. Dots at the end of a name, which vfat and exFAT drop, count
+  as no difference either. One gap is left: two names that differ in
+  something else (a file really called `LONGFI~1.TXT` next to the
+  `Longfilename.txt` vfat gives that short name), with "overwrite" and the
+  first copy dropped from the kernel's cache in between. The second then
+  replaces the first, whose source a move has removed.
 
   Covered as well: both twins meeting a file of the user's that was
   already there under one of the names, with "overwrite". Before
@@ -972,13 +986,66 @@ keeps its source. What is left:
   an inode renumbered inside the swap window defeats every check by
   inode number (forced in a test, a move then lost a twin in 9 of 40
   runs), so those filesystems keep the folder turn.
-- **A folder renumbered while a twin holds its replace turn.** The turn
-  is keyed by the destination folder's identity and re-probed once held,
-  but if vfat/exFAT renumber the folder's inode (an inode-cache eviction)
-  inside one twin's check-and-rename, a second twin probing the new number
-  takes a different turn. The folder was just looked up, so it is pinned
-  in the cache for that window; not reproduced. Where the identity cannot
-  be probed at all, the turn is one per mount.
+- **A folder renumbered while a twin holds its replace turn** (fixed). vfat
+  and exFAT can give the destination folder another number inside one
+  twin's check-and-rename. The turn is now also the folder's path, so the
+  second twin waits all the same. Where the identity cannot be probed at
+  all, the turn is one per mount.
+- **Which folder a job works in, on FAT and exFAT.** The kernel gives a
+  folder there another number each time it loads it, and the next stick gets
+  the device number of the one before. When a job starts, a folder with
+  another number counts as the one planned for if it is on the same mount and
+  was made at the same time; from then on its number is kept (an inotify
+  watch, which does not keep the drive from being unmounted). In doubt the
+  job is refused and nothing is changed. What remains:
+  - A stick that was taken out, or only mounted again, since the job was
+    planned is refused, also when it is the same one: a waiting or paused
+    job, "Re-run failed" and a resume. The files have to be copied or moved
+    anew. If the first job was to overwrite, with "Overwrite": "Overwrite if
+    different size" would keep an older file of the same size. If not, only
+    what it left unfinished is to be overwritten; "Overwrite" for all would
+    replace files it had left alone. An interrupted
+    job can be discarded; a partial file it left is then
+    not removed, but named. This goes for jobs in the drive's top folder too.
+    Duet does not look at a drive's own id (volume ID) yet, which could tell.
+  - A job in the journal of an older Duet has no mount recorded and is
+    refused on such a drive, for good. (The same is said of one that was on
+    another kind of drive, if a FAT one is in its place now.)
+  - While the drive stays mounted, a folder in the job's place that is another
+    one is taken for something to put right (the old one renamed, say), and
+    the user is told that the job can be resumed later. If it is the right
+    one with another number and no time of birth, that never comes true, and
+    the job is to be discarded.
+  - Before Linux 6.8 the kernel can give a mount the id of an earlier one.
+    There a folder that has another number when the job starts is always
+    refused (after a wait in the queue with little memory free, say, or on a
+    resume), and a job in a drive's *top* folder does not notice another
+    stick in its place, unless it had already started: a delete, a copy with
+    "overwrite", "Re-run failed" and a resume then act on that other stick
+    (seen on 6.6). Only the drive's volume ID could tell.
+  - A folder without a known time of birth (dated 1980-01-01 by a camera, or
+    `mount -t msdos`) is refused once it has another number at the start.
+  - FAT and exFAT keep that time to 10 ms. Two folders made by one program
+    can share it, and one put in the other's place on the same drive between
+    planning and the start of the job is taken for it.
+  - exFAT sets the time anew when something is renamed in the folder, which
+    every copy into it does (measured on Linux 6.6, 6.12 and 6.18). If the
+    folder also got another number since the job was planned, the job is
+    refused ("the drive does not say whether ...").
+  - On exFAT a folder with the same number on the same mount is taken for the
+    job's whatever its time of birth, which changes by itself there. Another
+    folder can only have that number if the kernel gave it out again.
+  - A job that gets no watch (the user's inotify limit) compares its folders
+    like that for every item, and can stop half way on exFAT.
+- **Drives where every name has its own number and case does not count**
+  (sshfs to such a server). Two items that are one name there are told by the
+  folder's listing: unless both names are in it, the second is refused as
+  "already written by this job". Names the server changes in other ways
+  (Unicode normalisation) are not recognised there. Simulated only.
+- **An archive on a FAT or exFAT drive can be called changed.** The mount
+  table compares the container's inode number, so reading from an archive
+  whose file was loaded anew can fail with "the archive changed since it was
+  opened". Nothing is lost; opening it again helps. Not reproduced.
 - **Replacing a link, symlink or folder removes first.** Overwriting with a
   hard link, a symlink or a folder removes what is there and then creates
   the new entry -- two calls, so another program can create something in
@@ -1338,10 +1405,12 @@ or resumed, or if another job wrote it; it describes a file that is not in the t
 
 **Behavior:** every abandoned attempt removes its `.duet-partial-*`
 staging file, and a retry now removes the ones an earlier attempt could
-not. But when a step *fails for good* and the removal of its staging
-file fails too -- the device is gone, not merely slow -- the file stays
-on that device. It is marked (`.duet-partial-*`), never under a real
-name, and holds only a prefix of its source; nothing is lost. But the
+not. A step that fails for good, or is skipped, tries twice, and if the
+file is still there after that the job's report names it. But when the
+device is gone, not merely slow, nobody can say whether it is there, and it
+stays on that device. So does one that an earlier attempt of a step left, if
+the step then succeeds and it still cannot be removed. It is marked (`.duet-partial-*`), never under a real
+name, and holds a copy of its source or the beginning of one; nothing is lost. But the
 job has finished (with an error), so its journal no longer lists the
 file as an orphan and no later recovery pass offers to discard it.
 
@@ -1381,6 +1450,31 @@ compares that.)
   one and discard the other. The same after going back to an older Duet, which
   does not look at the name and offers a job left out here again.
 
+- **Two Duets at once: an older one, or a filesystem without locks.** Since
+  2026-12-25 a journal is locked while its job runs or is resumed, so that a
+  second Duet neither offers the job nor touches the journal. An older Duet
+  does not know the lock: started beside a newer one it still offers a running
+  job as interrupted, and resuming or discarding it there can damage that
+  job's journal and do the work twice. Where the folder with the journals
+  (`~/.local/state/duet`) is on a filesystem that has no locks, two Duets are
+  not kept apart at all, as before; the log says so. The same for a home
+  folder used from two computers through a network filesystem whose locks are
+  only local (`nolock`).
+- **A second Duet does not say that it left a job out**: a job another Duet
+  runs or resumes is not in its list, and not mentioned.
+- **One damaged journal can keep earlier interrupted jobs from being resumed or
+  discarded.** If its first record cannot be read, it can be of a job that
+  already goes on with any job that has a lower number (the name of a journal
+  is its job's number), and doing the work twice is worse. So a damaged journal
+  that is newer than the interrupted job still blocks it, and so does one whose
+  name is not a number; an older one does not. A job that goes on with another
+  has the higher number since this was introduced; one resumed by a development
+  build from between pull request 149 and then can have a lower one, if the
+  clock had been set back, and is then not recognised if its journal is damaged
+  too. The message names the file; if no other Duet is in use (a newer one may be
+  able to read it, and resume the job there), it can be moved out of the folder
+  with the journals, and the others can be resumed.
+
 ## FR-OPS-07 / T-5.2.5: what a resumed job leaves to the user
 
 **Found during:** the safety audit of the resumed move, 2026-12-24. A
@@ -1399,23 +1493,17 @@ interrupted job had begun or finished
   again.
 - **After a reboot some jobs cannot be resumed.** If the drive got another
   device number, its folder is recognised by inode number and time of
-  birth. A journal from before 2026-12-24, a filesystem that keeps no birth
-  times, and the root folder of a FAT drive give nothing to recognise it
-  by: the resume is refused, nothing is changed, and the job stays in the
-  list until the drive has its old number again or the job is discarded
-  (the files are then copied or moved anew). If the job left a partial file
-  there, discarding it is refused as well, and it is offered at every start.
-- **A job into a folder on a FAT or exFAT stick cannot be resumed once the
-  stick was unplugged.** These filesystems keep no inode numbers; Linux
-  makes them up at every mount, so every folder but the root looks like
-  another one ("it is not the folder it was when the job was planned"),
-  also under the same device number, and waiting does not help. The files
-  are copied or moved anew. To close it: record which filesystem the
-  folder is on (its volume ID) and compare that and the path instead of
-  the inode number where inode numbers do not last.
-- **Another drive can be taken for the right one**: one mounted at the same
-  path that got the same device number, when the job wrote into its root
-  folder (whose inode number is the same on every drive of a kind). A
+  birth. A journal from before 2026-12-24 and a filesystem that keeps no
+  birth times give nothing to recognise it by: the resume is refused,
+  nothing is changed, and the job stays in the list until the drive has its
+  old number again or the job is discarded (the files are then copied or
+  moved anew). On FAT and exFAT waiting does not help: see "Which folder a
+  job works in, on FAT and exFAT". Discarding it does not touch
+  what is in that folder: it names the partial file that may be left there.
+- **Another drive can be taken for the right one** (not on FAT and exFAT from
+  Linux 6.8 on, where the mount decides): one mounted at the same path that
+  got the same device number, when the job wrote into its root folder (whose
+  inode number is the same on every drive of a kind). A
   resumed move then puts the remaining files on that drive, without an
   error; none is lost.
 - **A copy resumed on a rolled-back or cloned disk can miss files.** A btrfs
@@ -1969,8 +2057,8 @@ does not do:
   works on either of them (Duet says why). Enter on such a search result leaves the cursor on no
   file when several look the same.
 - **A folder whose path is not valid UTF-8** can't be added to the
-  hotlist or copied or inserted as text, and while a tab is on one, the
-  session (all tabs of both panels) is not saved.
+  hotlist or copied or inserted as text, and a tab on one comes back after a
+  restart in the nearest folder above it whose path is.
 - **Not refreshed live:** the Tree view's own directory tree, a fed search
   listing (it is not the directory's listing; F2 re-stats its entries),
   and hidden tabs (each compares what it shows with the disk when shown
@@ -1990,8 +2078,12 @@ or views or opens the file; if the lost file comes back before that, the
 cursor goes back to it. The same when all the marked files are gone: F8 would
 then be about the file under the cursor. After the user's own delete or move
 there is no question, and after Shift+F6 the cursor stays on the renamed
-file. What that leaves:
+file. A delete or move started from the other panel counts as another
+program's in this one. The quick filter puts the cursor on the first name that
+matches, or on nothing; Esc brings it back. What that leaves:
 
+- **A job that is not started from one panel** (a paste, Shift+F6, "Re-run
+  failed and skipped") counts as the user's own in both.
 - **A job that failed or was cancelled part of the way asks once more than
   needed.** Its files do not count as removed by the user, not even those it
   did remove, unless the panel saw them go while the job was still running.
@@ -2015,7 +2107,8 @@ file. What that leaves:
   (Alt+Left, Alt+Right, going up and a reopened tab do know the file: F8
   asks if another one has its place, or if it is gone.)
 - **Back from search results or a branch view** the cursor is on the folder
-  the file was in, and F8 asks before it deletes the whole of it. The same
+  the file was in, and F8 asks before it deletes the whole of it, however
+  one gets out (Alt+Left, up, a path, `cd`). The same
   for an archive the tab was inside at the last start. Backspace out of an
   archive or a folder leads onto it as ever, and F8 is about it.
 - **A folder returned to asks once more than needed** when the user's own
@@ -2080,7 +2173,9 @@ compared. The panel uses the same rule. What is left:
   the old job's steps again. A paste of files cut in Duet compares and moves
   nothing if one was replaced: then none of them is cut any more. It does not
   compare if something else was copied since and the cut was picked again
-  from a clipboard manager.
+  from a clipboard manager. After such a refusal the cut is taken off the
+  clipboard; that is so too if another program has cut exactly the same
+  paths in the meantime, since the clipboard then says the same.
 - Reading the clipboard of another program has no time limit: while a
   program that owns it does not answer, Ctrl+V waits for it.
 - Of a selected folder only the folder itself is compared, not its contents.
@@ -2780,18 +2875,26 @@ second half; writing 7z is B13.
   encrypted file does. Nothing asks unless a key was pressed for it: the
   quick view says that F3 asks, a search leaves such files out and counts
   them, and an archive that took long to open while you went on to something
-  else only says that Enter asks. After a start no tab is in an archive, so
+  else (the command line, the path bar, another panel) only says that Enter
+  asks. If the question goes by itself, because the drive is let go of, what
+  is typed on goes nowhere until a pause of 0.7 seconds. After a start no tab is in an archive, so
   none asks. A changed archive that needs another password stays as it was
   on the screen; leave it and enter it again.
 - **What a password's secrecy covers.** It is kept in memory until Duet
   quits, for its archive's path only, and wiped then; it is in no file, log
   or message, and cannot be copied out of the field or brought back with
   undo. An archive put in the place of another one is tried with the same
-  password. Not covered: what the desktop and the toolkit keep of each key
+  password. `session.json` names no file out of such an archive, only the
+  archive itself. Below `info`, nothing the text library logs is kept,
+  whatever `DUET_LOG` says: it logs every line it lays out. Not covered: what the desktop and the toolkit keep of each key
   pressed and of a pasted text; the text once "Show the password" was on;
   swap, hibernation, and another program that may read Duet's memory.
+- **A password has at most 512 bytes** (in UTF-8). A longer one cannot be
+  typed or pasted, and the dialog says so; archives made with one do not
+  open. With 7z the work of trying a password grows with its length.
 - **A password for a file over 16 MiB may turn out wrong later.** Duet reads
-  up to 16 MiB before it says that a password fits. A wrong ZipCrypto one
+  up to 16 MiB before it says that a password fits, and before the viewer
+  shows an encrypted file, so F3 on one takes a moment longer each time. A wrong ZipCrypto one
   that passes the quick check (1 in 256), or a 7z one with no small file to
   try it on, shows garbage until the end of such a file; the viewer then
   says so, and opening the file again asks again.
@@ -2818,9 +2921,13 @@ second half; writing 7z is B13.
   out of archives (T-6.1.10, Phase 6 plan B10) has to sort by it.
 - **What a hostile archive can still cost** (after the safety audit of
   2026-12-25). Leaving an archive while it opens stops the work within
-  64 KiB of unpacked data, except for two things that run to their end:
-  making a key from the password (under a second), and parsing a table of
-  contents that is already unpacked (about a second for a million files).
+  64 KiB of unpacked data, except for parsing a table of contents that is
+  already unpacked (about a second for a million files). Making a key from
+  the password cannot be stopped either: under a second for an ordinary
+  password, but the longest one against the highest work factor hashes
+  17 GB, some 10 seconds to a minute of one processor core. Nobody waits
+  for that: Esc and quitting take effect at once, and the work goes on
+  beside them or ends with Duet.
   A file nobody reads any more stops as soon, or after another 1 MiB of the
   archive when nothing comes out of it. A block or table of contents that
   passes through more than 8 methods, needs more than one key made from the

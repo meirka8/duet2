@@ -66,6 +66,17 @@ pub(crate) enum ViewFile {
 }
 
 impl ViewFile {
+    /// Whether a password that does not fit shows only at the file's end.
+    pub(crate) fn may_be_noise(&self) -> bool {
+        match self {
+            ViewFile::Local(_) => false,
+            ViewFile::Archived { at, lease, .. } => {
+                let traits = lease.fs().content_traits(at);
+                traits.encrypted && traits.checked_at_end
+            }
+        }
+    }
+
     /// The file's own name, for its extension.
     pub(crate) fn name(&self) -> String {
         match self {

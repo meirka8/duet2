@@ -234,7 +234,7 @@ pub(crate) enum Unlocked {
 
 /// How much of a file is read to see whether its password fits: a wrong one
 /// may show only at its end.
-const PROOF: u64 = 16 << 20;
+pub(crate) const PROOF: u64 = 16 << 20;
 
 /// A password being tried. Unless it is kept, the one there was before is
 /// there again when this is dropped.
@@ -470,7 +470,7 @@ fn on_disk(path: &Path) -> Result<OnDisk, OpenError> {
 }
 
 /// The root folder of the archive `mount`.
-fn root_of(mount: MountId) -> VPath {
+pub(crate) fn root_of(mount: MountId) -> VPath {
     VPath::new(mount, UnixPathBuf::root())
 }
 
