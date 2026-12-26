@@ -68,6 +68,10 @@ feasible. `schema_version = 0` is reserved for files predating this field (treat
 implicitly version 0 and migrated up on first load by the version that introduces this doc's
 schema, which is version 1).
 
+A file with a mistake in it (it does not parse, or a value is of the wrong kind,
+`schema_version` included) is never written, by a migration or otherwise, until the user has
+mended it; nor is one that has changed since it was read.
+
 **Forward compatibility (reading a file written by a newer build).** An older build must
 degrade, not fail, on what a newer one added. Rules for every new field: (1) a new key is
 optional (`#[serde(default)]`) and an older build ignores keys it does not know (no

@@ -92,6 +92,7 @@ use crate::live_refresh::{
 };
 use crate::location::{LocalAction, PanelLocation, escape_for_display, require_local};
 use crate::own_removals::{OwnJobs, OwnRemovals};
+use crate::settings_notice::SettingsNotice;
 use crate::tree_view::{EnterHandler, TreeView};
 use crate::view_mode::{
     BRIEF_COLUMN_WIDTH, BRIEF_ROW_HEIGHT, BriefGeometry, GridGeometry, THUMB_CELL_HEIGHT,
@@ -4655,7 +4656,7 @@ impl SortPrefs {
     /// values actually changed, so Duet's own writes to the file
     /// (splitter ratio, column layout) do not re-sort anything. A missing
     /// file keeps the defaults; a malformed edit keeps the values in
-    /// effect and is only logged (`known_issues.md`, FR-NAV-06).
+    /// effect, and a notice says so ([`SettingsNotice`]).
     pub(crate) fn install_from(
         cx: &mut App,
         tokio_handle: &tokio::runtime::Handle,
@@ -4666,7 +4667,10 @@ impl SortPrefs {
         let Some(path) = path else {
             return;
         };
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SortPrefs>();
+        // Whether it is the first read, and what it gave.
+        type Read = (bool, Result<SortPrefs, duet_config::ConfigError>);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Read>();
+        let of = path.clone();
         tokio_handle.spawn_blocking(move || {
             if let Some(dir) = path.parent()
                 && let Err(err) = std::fs::create_dir_all(dir)
@@ -4677,19 +4681,20 @@ impl SortPrefs {
                     "could not create the config directory: {err}"
                 );
             }
-            let on_change = tx.clone();
+            let (on_change, on_error) = (tx.clone(), tx.clone());
             let watched = duet_config::watch::<duet_config::Settings>(
                 path.clone(),
                 duet_config::MigrationRegistry::settings(),
                 duet_config::settings::SETTINGS_SCHEMA_VERSION,
                 move |settings| {
-                    let _ = on_change.send(Self::from_settings(&settings));
+                    let _ = on_change.send((false, Ok(Self::from_settings(&settings))));
                 },
-                |err| {
+                move |err| {
                     tracing::warn!(
                         target: "duet_ui::file_table",
                         "settings.toml reload failed, sort settings unchanged: {err}"
                     );
+                    let _ = on_error.send((false, Err(err)));
                 },
             );
             match watched {
@@ -4699,20 +4704,22 @@ impl SortPrefs {
                     "sort settings will not follow edits to settings.toml: {err}"
                 ),
             }
-            match duet_config::settings::load(&path).and_then(|file| file.typed()) {
-                Ok(settings) => {
-                    let _ = tx.send(Self::from_settings(&settings));
-                }
-                Err(err) => tracing::info!(
+            let read = duet_config::settings::load(&path).and_then(|file| file.typed());
+            if let Err(err) = &read {
+                tracing::info!(
                     target: "duet_ui::file_table",
                     "using default sort settings (settings.toml not loaded: {err})"
-                ),
+                );
             }
+            let _ = tx.send((true, read.map(|settings| Self::from_settings(&settings))));
         });
         cx.spawn(async move |cx| {
-            while let Some(prefs) = rx.recv().await {
+            while let Some((first, read)) = rx.recv().await {
                 let applied = cx.update(|cx| {
-                    if Self::current(cx) != prefs {
+                    SettingsNotice::was_read(&of, first, read.as_ref().err(), cx);
+                    if let Ok(prefs) = read
+                        && Self::current(cx) != prefs
+                    {
                         cx.set_global(prefs);
                     }
                 });

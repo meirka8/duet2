@@ -46,13 +46,19 @@ pub enum ConfigError {
 
     /// The document parsed as TOML but did not match the expected typed
     /// shape (e.g. a field with the wrong type).
-    #[error("failed to interpret {path} as its expected schema: {source}")]
+    #[error(
+        "failed to interpret {path} as its expected schema at line {line}, column {column}: {source}"
+    )]
     Deserialize {
         /// The file whose contents didn't match the schema.
         path: PathBuf,
+        /// 1-based line number of the value that doesn't match, 0 if unknown.
+        line: usize,
+        /// 1-based column number of that value, 0 if unknown.
+        column: usize,
         /// The underlying deserialization error.
         #[source]
-        source: toml_edit::de::Error,
+        source: Box<toml_edit::de::Error>,
     },
 
     /// A migration step declared a `(from_version, to_version)` pair that
@@ -163,6 +169,18 @@ pub enum ConfigError {
     /// (e.g. the watcher's background thread failed to spawn).
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl ConfigError {
+    /// Whether the file is there but can't be used as it is: its text has a
+    /// mistake, or it can't be read. (Not one that is missing.)
+    pub fn is_a_broken_file(&self) -> bool {
+        match self {
+            Self::Read { source, .. } => source.kind() != std::io::ErrorKind::NotFound,
+            Self::Parse { .. } | Self::Deserialize { .. } => true,
+            _ => false,
+        }
+    }
 }
 
 /// Convenience alias used throughout this crate.

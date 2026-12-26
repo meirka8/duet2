@@ -157,6 +157,7 @@ use gpui::{
 
 use crate::copy_move_dialog::JOB_CONCURRENCY;
 use crate::file_table::write_date;
+use crate::follow_cursor::{FollowCursor, least_height};
 use crate::workspace::{NoticeLevel, Workspace};
 
 /// How long a `D`/`E` "arm" stays live before a second press is required to
@@ -250,6 +251,7 @@ pub(crate) struct TrashDialogState {
     /// no text field to compete with" shape `crate::recovery_dialog::
     /// RecoveryDialogState::cursor` already establishes.
     cursor: usize,
+    follow_cursor: FollowCursor,
     /// `true` while a restore/purge batch is running -- guards against a
     /// double-Enter/double-`D`/double-`E` re-entering [`Self::run_jobs`]
     /// while a previous one is still in flight, same reasoning as every
@@ -307,6 +309,7 @@ impl TrashDialogState {
             entries,
             marked: HashSet::new(),
             cursor: 0,
+            follow_cursor: FollowCursor::default(),
             busy: false,
             confirm_armed: None,
             loading,
@@ -715,6 +718,9 @@ fn trash_dialog_hint(
 
 impl Render for TrashDialogState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let row = self.cursor + usize::from(self.loading);
+        let shape = self.entries.len();
+        let scroll = self.follow_cursor.follow(row, shape, window, cx).clone();
         let tokens = TokenPalette::current(cx);
         let title = trash_dialog_title(
             self.loading,
@@ -769,15 +775,19 @@ impl Render for TrashDialogState {
             .flex_col()
             .gap_2()
             .p_3()
+            .max_h(crate::workspace::dialog_height(window))
             .child(div().font_weight(FontWeight::BOLD).child(title))
             .child(
                 div()
                     .id("trash-dialog-list")
+                    .debug_selector(|| "trash-dialog-list".into())
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .max_h(crate::workspace::list_height(window, 360., 110.))
+                    .min_h(least_height(self.entries.len()))
+                    .max_h(px(360.))
                     .overflow_y_scroll()
+                    .track_scroll(&scroll)
                     .children(reading)
                     .children(rows),
             )
@@ -860,7 +870,8 @@ fn render_entry_row(
         .px_2()
         .py_1()
         .when(selected, |this| {
-            this.bg(tokens.color.selection_bg)
+            this.debug_selector(|| "trash-dialog-cursor".into())
+                .bg(tokens.color.selection_bg)
                 .text_color(tokens.color.selection_fg)
         })
         .child(div().text_size(px(11.)).child(marker))

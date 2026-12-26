@@ -44,6 +44,8 @@ impl<T: DeserializeOwned> ConfigFile<T> {
     /// [`crate::migrate`]). The migrated content is saved back to `path`
     /// immediately, matching `docs/config-schema.md`'s "migrations ... run
     /// synchronously on load before the file is handed to its consumer".
+    /// Not a file with a mistake in it, whose [`Self::typed`] is an error:
+    /// that is left as it is, and so is one that was changed meanwhile.
     ///
     /// Not for use on the UI thread (T-3.1.6): this performs blocking
     /// filesystem I/O. Callers on the I/O runtime, or the initial
@@ -66,8 +68,19 @@ impl<T: DeserializeOwned> ConfigFile<T> {
         let mut doc: DocumentMut = text.parse().map_err(|e| parse_error(path, text, &e))?;
 
         let before = read_schema_version(&doc);
-        let schema_version = migrations.run(&mut doc, path, target_version)?;
-        if schema_version != before {
+        let original = doc.clone();
+        let mut schema_version = migrations.run(&mut doc, path, target_version)?;
+        let is_migrated = schema_version != before;
+        // Another kind of version than a number is no version 0.
+        let has_mistake = || {
+            let version = original.get("schema_version");
+            version.is_some_and(|v| v.as_integer().and_then(|v| u32::try_from(v).ok()).is_none())
+                || toml_edit::de::from_document::<T>(doc.clone()).is_err()
+        };
+        if is_migrated && has_mistake() {
+            doc = original;
+            schema_version = before;
+        } else if is_migrated && io::read_to_string(path).is_ok_and(|now| now == text) {
             // A migration ran: persist the upgraded document immediately,
             // after a backup of the pre-migration bytes. `before` is the
             // version the file was at before `run`, which is also the
@@ -104,9 +117,12 @@ impl<T: DeserializeOwned> ConfigFile<T> {
     /// absent from the returned value (they still exist in the underlying
     /// document and survive a subsequent [`Self::save`]).
     pub fn typed(&self) -> Result<T> {
-        toml_edit::de::from_document(self.doc.clone()).map_err(|source| ConfigError::Deserialize {
-            path: self.path.clone(),
-            source,
+        toml_edit::de::from_document(self.doc.clone()).map_err(|err| {
+            // The document no longer knows where its values were read; its
+            // text does.
+            let text = self.doc.to_string();
+            let err = toml_edit::de::from_str::<T>(&text).err().unwrap_or(err);
+            deserialize_error(&self.path, &text, err)
         })
     }
 
@@ -233,6 +249,24 @@ fn parse_error(path: &Path, text: &str, err: &toml_edit::TomlError) -> ConfigErr
     }
 }
 
+/// `err`, from reading `text` as the contents of `path`.
+pub(crate) fn deserialize_error(
+    path: &Path,
+    text: &str,
+    source: toml_edit::de::Error,
+) -> ConfigError {
+    let (line, column) = source
+        .span()
+        .map(|span| offset_to_line_col(text, span.start))
+        .unwrap_or((0, 0));
+    ConfigError::Deserialize {
+        path: path.to_path_buf(),
+        line,
+        column,
+        source: Box::new(source),
+    }
+}
+
 /// Converts a byte offset into a 1-based (line, column) pair.
 fn offset_to_line_col(text: &str, offset: usize) -> (usize, usize) {
     let mut line = 1usize;
@@ -338,6 +372,47 @@ some_new_key = 42
         .unwrap();
         assert!(reloaded.raw().get("future_feature").is_some());
         assert!(reloaded.typed().unwrap().panels.show_hidden);
+    }
+
+    /// A file with a mistake is the user's to mend, whatever version it is
+    /// of, and the error is about their text.
+    #[test]
+    fn a_file_with_a_mistake_is_not_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        for (text, line) in [
+            ("# mine\n[panels]\nshow_hidden = 3\n", 3),
+            ("schema_version = \"1\"\n[panels]\n", 1),
+            ("\nschema_version = 5000000000\n", 2),
+            ("schema_version = -1\n", 1),
+            ("schema_version = 0\n[panels]\nshow_hidden = 3\n", 3),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let file = crate::settings::load(&path).unwrap();
+            match file.typed() {
+                Err(ConfigError::Deserialize { line: at, .. }) => assert_eq!(at, line, "{text}"),
+                other => panic!("{text}: {other:?}"),
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "{text}");
+        }
+    }
+
+    /// What was read is not written over what is there by now.
+    #[test]
+    fn a_file_changed_since_it_was_read_is_not_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "[panels\n").unwrap();
+        let old = "[panels]\nshow_hidden = true\n";
+        let file = ConfigFile::<Settings>::from_str(
+            &path,
+            old,
+            &MigrationRegistry::settings(),
+            SETTINGS_SCHEMA_VERSION,
+        );
+        assert!(file.unwrap().typed().unwrap().panels.show_hidden);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[panels\n");
     }
 
     /// T-3.3.1 AC: "a v0->v1 migration test passes with a backup written".
