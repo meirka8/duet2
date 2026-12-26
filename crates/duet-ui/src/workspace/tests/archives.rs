@@ -422,6 +422,10 @@ fn no_palette_command_reaches_a_real_file_from_an_archive(cx: &mut TestAppContex
                 decoy.enter(&workspace, vcx, PanelSide::Left);
             }
             take_refusal(vcx);
+            let history = |vcx: &mut VisualTestContext| {
+                workspace.read_with(vcx, |ws, cx| ws.command_line.read(cx).history().len())
+            };
+            let recorded_before = history(vcx);
             // One update per command, so one frame at most.
             workspace.update_in(vcx, |ws, window, cx| {
                 window.clear_notifications(cx);
@@ -433,9 +437,10 @@ fn no_palette_command_reaches_a_real_file_from_an_archive(cx: &mut TestAppContex
                 ws.hotlist = None;
                 ws.viewer = None;
                 ws.quick_view = None;
-                // Run in the real folder, it would delete the decoy.
+                // Run in the real folder, it would delete the decoy. (The
+                // history keeps equal lines once: each is another.)
                 ws.command_line.update(cx, |cl, cx| {
-                    cl.replace_text("rm a.txt".into(), window, cx);
+                    cl.replace_text(format!("rm a.txt # {id}"), window, cx);
                 });
                 ws.dispatch_palette_command(id, id.as_str(), window, cx);
             });
@@ -458,7 +463,8 @@ fn no_palette_command_reaches_a_real_file_from_an_archive(cx: &mut TestAppContex
             // or have an answer field, before its process did anything.
             workspace.read_with(vcx, |ws, cx| {
                 let cl = ws.command_line.read(cx);
-                let recorded = cl.history().len() != 0 && cl.not_run_text().is_empty();
+                let recorded =
+                    cl.history().len() != recorded_before && cl.not_run_text().is_empty();
                 if recorded || cl.run_info().is_some() || cl.answer_entity().is_some() {
                     open.push("the command line".to_string());
                 }

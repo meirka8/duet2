@@ -497,7 +497,7 @@ The most safety-critical component. Structure: **plan → execute → journal**.
 - On next launch, incomplete journals surface as "3 interrupted operations — review". The user can resume (re-plan the remainder, using `APPEND_RESUME` where the backend allows), discard partials, or inspect.
 - Deletes are journaled before execution so the undo stack (FR-OPS-14) has something to work from for trash operations.
 
-**Queue.** Jobs are queued, not fire-and-forget. UI surface: a tray in the status bar showing aggregate progress, expanding to a full manager with per-job pause/resume/cancel/reorder/priority and an errors-and-skips list that can be re-run.
+**Queue.** Jobs are queued, not fire-and-forget. UI surface: a tray at the end of the command line's row showing aggregate progress, expanding to a full manager with per-job pause/resume/cancel/reorder/priority and an errors-and-skips list that can be re-run.
 
 **Progress.** Updated on a 100 ms timer sampling atomic counters — decoupled from I/O chunk size so throughput never distorts the refresh rate. ETA uses an exponentially-weighted moving average with separate small-file and large-file regimes, because a naive average lies badly on mixed sets.
 
@@ -544,7 +544,7 @@ Default keymap extract (full table in Appendix A; every entry validated against 
 
 ### 9.5 `duet-ui` — the shell
 
-- **Workspace** owns two `PanelView`s, the splitter, command line, function bar, status bar, and the operation tray; overlays (palette, dialogs, viewer) are rendered above via a layered root.
+- **Workspace** owns two `PanelView`s, the splitter, the command line with the operation tray at the end of its row, and the function bar; there is no status bar (each panel's footer has its own status, and what else there is to say is a notification); overlays (palette, dialogs, viewer) are rendered above via a layered root.
 - **FileTable** is the performance-critical view. It renders only visible rows (from `gpui-component`'s virtualised `Table`, wrapped by `duet-widgets`), reading directly from the `EntryStore` columns by index. No per-frame allocation, no per-row `String` formatting: size and date strings are formatted into a per-frame arena and cached by value.
 - **Quick view** swaps a panel's table for a preview surface driven by the same viewer stack as F3 (§9.6), so there is one preview implementation, not two.
 - **Dialogs** are modal overlays with a shared focus-trap and a keyboard-complete contract (NFR-11): every dialog is fully operable with Tab/arrows/Enter/Escape, verified by a test.

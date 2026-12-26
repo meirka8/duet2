@@ -612,12 +612,51 @@ pub(crate) fn prepare_and_queue<E: Send + 'static>(
     rx
 }
 
+/// Why no plan could be made.
+pub(crate) enum NoPlan {
+    /// A reason, to be told after what could not be done.
+    Because(String),
+    /// All there is to say.
+    Whole(String),
+}
+
+impl NoPlan {
+    /// Of a job of this `kind`.
+    pub(crate) fn of(kind: JobKind, err: &PlannerError) -> Self {
+        let why = describe_planner_error(err);
+        match (err, kind) {
+            (PlannerError::DestinationGone { .. }, JobKind::Move) => {
+                Self::Whole(format!("{why}. Nothing was moved."))
+            }
+            (PlannerError::DestinationGone { .. }, _) => {
+                Self::Whole(format!("{why}. Nothing was copied."))
+            }
+            _ => Self::Because(why),
+        }
+    }
+}
+
+impl From<String> for NoPlan {
+    fn from(why: String) -> Self {
+        Self::Because(why)
+    }
+}
+
 /// Why there is no job, as the user is told.
 pub(crate) struct NotPrepared(String);
 
 impl From<String> for NotPrepared {
     fn from(why: String) -> Self {
         Self(format!("Couldn't plan the operation: {why}"))
+    }
+}
+
+impl From<NoPlan> for NotPrepared {
+    fn from(why: NoPlan) -> Self {
+        match why {
+            NoPlan::Because(why) => why.into(),
+            NoPlan::Whole(message) => Self(message),
+        }
     }
 }
 
@@ -628,14 +667,14 @@ impl From<Replaced> for NotPrepared {
 }
 
 /// `work`, which then makes sure that the files are the ones that were `shown`.
-pub(crate) async fn checked<E: From<String> + From<Replaced>>(
+pub(crate) async fn checked<E: From<String> + From<Replaced>, P: Into<E>>(
     shown: Option<AsShown>,
-    work: impl Future<Output = Result<Prepared, String>>,
+    work: impl Future<Output = Result<Prepared, P>>,
     cancel: CancelToken,
 ) -> Result<Prepared, E> {
     match shown {
         Some(shown) => shown.after(work, cancel).await,
-        None => work.await.map_err(E::from),
+        None => work.await.map_err(Into::into),
     }
 }
 
@@ -751,7 +790,7 @@ pub(crate) async fn prepare<F, Fut>(
     resolver: Arc<dyn ConflictResolver>,
     guard: Option<(FlatSource, Vec<VPath>)>,
     plan: F,
-) -> Result<Prepared, String>
+) -> Result<Prepared, NoPlan>
 where
     F: FnOnce(Arc<dyn FileSystem>) -> Fut,
     Fut: Future<Output = Result<Plan, PlannerError>>,
@@ -765,7 +804,7 @@ where
     let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
     let mut plan = plan(Arc::clone(&fs))
         .await
-        .map_err(|err| describe_planner_error(&err))?;
+        .map_err(|err| NoPlan::of(kind, &err))?;
     crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref()).await;
     Ok(Prepared {
         kind,

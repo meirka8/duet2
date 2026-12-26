@@ -15,10 +15,13 @@
 //!   dedicated background thread (never the UI thread, per T-3.1.6) and
 //!   calls back with an already-deserialized [`duet_config::ThemeTokensDocument`];
 //!   the callback hands it to GPUI's foreground executor over a
-//!   `tokio::sync::mpsc` channel, the same executor-bridging shape
-//!   `workspace`'s T-4.1.1 demo already established (a channel `Receiver`
-//!   polls fine under any executor, GPUI's included -- it only needs a
-//!   `Waker`, not a live Tokio runtime underfoot).
+//!   `tokio::sync::mpsc` channel (a channel `Receiver` polls fine under any
+//!   executor, GPUI's included -- it only needs a `Waker`, not a live Tokio
+//!   runtime underfoot).
+//!
+//! A file that is there and can't be used is told in a notification, at the
+//! start, on the switch to its mode and when it is saved. It stays until it is
+//! dismissed or the file can be used.
 //!
 //! The UI thread reads no theme file ("the UI thread does no I/O"): both
 //! modes' files are read once before the window opens ([`ThemeFiles::load`],
@@ -27,12 +30,13 @@
 //! the core runtime, applying it when it arrives (an edit made while the
 //! other mode was active, and so unwatched, is not missed).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use duet_config::ThemeTokensDocument;
+use duet_config::{ConfigError, ThemeTokensDocument};
 use duet_widgets::theme::{Theme, ThemeMode, TokenPalette};
-use gpui::{App, Entity, Subscription, Window};
+use gpui::{App, Context, Entity, Subscription, Window};
 
+use crate::location::escape_for_display;
 use crate::workspace::Workspace;
 
 /// Keeps the live theme system alive for as long as the window is open.
@@ -40,11 +44,13 @@ use crate::workspace::Workspace;
 /// appearance observer and stops the file watcher.
 pub struct ThemeController {
     mode: ThemeMode,
-    active_file: Option<PathBuf>,
     /// Each mode's theme file as read at startup or at the last switch to
     /// that mode (a hot reload applies without updating it; the re-read on
     /// the next switch does).
     files: ThemeFiles,
+    /// The last word on a file that can't be used, and the file's mode: not
+    /// said again however often the desktop says which mode it is in.
+    told: Option<(ThemeMode, String)>,
     _appearance_sub: Option<Subscription>,
     _file_watch: Option<duet_config::ConfigWatcher>,
 }
@@ -67,7 +73,11 @@ impl ThemeController {
         tokio_handle: tokio::runtime::Handle,
     ) -> Self {
         let mode = Theme::global(cx).mode;
-        let active_file = build_and_install(mode, files.get(mode), cx);
+        build_and_install(mode, files.get(mode), cx);
+        let told = files.unusable(mode).map(|why| (mode, why.to_string()));
+        if let Some((_, why)) = &told {
+            workspace.update(cx, |ws, cx| ws.set_theme_notice(Some(why.clone()), cx));
+        }
 
         let appearance_sub = {
             let workspace = workspace.clone();
@@ -80,11 +90,10 @@ impl ThemeController {
                 );
                 duet_widgets::compat::sync_theme_with_window(window, cx);
                 let cached = workspace.read(cx).theme_files(new_mode).cloned();
-                let new_active_file = build_and_install(new_mode, cached.as_ref(), cx);
+                build_and_install(new_mode, cached.as_ref(), cx);
                 let new_watch = spawn_file_watch(new_mode, workspace.clone(), cx);
                 workspace.update(cx, |ws, cx| {
                     ws.theme_mut().mode = new_mode;
-                    ws.theme_mut().active_file = new_active_file;
                     ws.theme_mut()._file_watch = new_watch;
                     cx.notify();
                 });
@@ -102,19 +111,11 @@ impl ThemeController {
 
         Self {
             mode,
-            active_file,
             files,
+            told,
             _appearance_sub: Some(appearance_sub),
             _file_watch: file_watch,
         }
-    }
-
-    pub fn mode(&self) -> ThemeMode {
-        self.mode
-    }
-
-    pub fn active_file(&self) -> Option<&PathBuf> {
-        self.active_file.as_ref()
     }
 }
 
@@ -140,12 +141,25 @@ fn resolve_theme_path(mode: ThemeMode) -> Option<PathBuf> {
 /// One mode's theme override file as read: its path and its tokens.
 pub(crate) type ThemeFile = (PathBuf, ThemeTokensDocument);
 
-/// Both modes' theme override files (`None` where there is no usable
-/// file), read before the window opens -- see this module's doc comment.
-#[derive(Debug, Clone, Default)]
+/// A mode's theme override file, `None` where there is none (the common
+/// case: Duet ships no themes/*.toml), or why it can't be used.
+type ReadTheme = Result<Option<ThemeFile>, String>;
+
+/// Both modes' theme override files, read before the window opens -- see
+/// this module's doc comment.
+#[derive(Debug, Clone)]
 pub(crate) struct ThemeFiles {
-    dark: Option<ThemeFile>,
-    light: Option<ThemeFile>,
+    dark: ReadTheme,
+    light: ReadTheme,
+}
+
+impl Default for ThemeFiles {
+    fn default() -> Self {
+        Self {
+            dark: Ok(None),
+            light: Ok(None),
+        }
+    }
 }
 
 impl ThemeFiles {
@@ -157,15 +171,23 @@ impl ThemeFiles {
         }
     }
 
-    pub(crate) fn get(&self, mode: ThemeMode) -> Option<&ThemeFile> {
+    fn of(&self, mode: ThemeMode) -> &ReadTheme {
         if mode.is_dark() {
-            self.dark.as_ref()
+            &self.dark
         } else {
-            self.light.as_ref()
+            &self.light
         }
     }
 
-    fn set(&mut self, mode: ThemeMode, file: Option<ThemeFile>) {
+    pub(crate) fn get(&self, mode: ThemeMode) -> Option<&ThemeFile> {
+        self.of(mode).as_ref().ok()?.as_ref()
+    }
+
+    pub(crate) fn unusable(&self, mode: ThemeMode) -> Option<&str> {
+        self.of(mode).as_ref().err().map(String::as_str)
+    }
+
+    fn set(&mut self, mode: ThemeMode, file: ReadTheme) {
         if mode.is_dark() {
             self.dark = file;
         } else {
@@ -174,41 +196,109 @@ impl ThemeFiles {
     }
 }
 
+/// Whether `err` says only that there is no such file.
+fn is_missing(err: &ConfigError) -> bool {
+    matches!(err, ConfigError::Read { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Why the theme file at `path` can't be used, in one line.
+fn reason(path: &Path, err: &ConfigError) -> (String, String) {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let why = match err {
+        ConfigError::Read { source, .. } => source.to_string(),
+        ConfigError::Parse {
+            line,
+            column,
+            message,
+            ..
+        } => format!("line {line}, column {column}: {message}"),
+        ConfigError::Deserialize { source, .. } => source.message().to_string(),
+        other => other.to_string(),
+    };
+    let why = why.lines().next().unwrap_or_default().trim();
+    (
+        escape_for_display(&name.to_string_lossy()).into_owned(),
+        escape_for_display(why).into_owned(),
+    )
+}
+
+/// The word on a theme file that can't be used when its mode begins.
+fn unusable_text(path: &Path, err: &ConfigError) -> String {
+    let (name, why) = reason(path, err);
+    format!("The theme file {name} can\u{2019}t be used, so Duet shows its own colours: {why}")
+}
+
+/// The same when it was edited while in use.
+fn not_reloaded_text(path: &Path, err: &ConfigError) -> String {
+    let (name, why) = reason(path, err);
+    format!("The theme file {name} can\u{2019}t be used, so the colours stay as they were: {why}")
+}
+
+/// `mode`'s file can't be used (`Some`: why), or can again.
+fn tell(ws: &mut Workspace, mode: ThemeMode, why: Option<String>, cx: &mut Context<Workspace>) {
+    let told = &mut ws.theme_mut().told;
+    match why {
+        Some(why) => {
+            if *told != Some((mode, why.clone())) {
+                *told = Some((mode, why.clone()));
+                ws.set_theme_notice(Some(why), cx);
+            }
+        }
+        None if told.as_ref().is_some_and(|(of, _)| *of == mode) => {
+            *told = None;
+            ws.set_theme_notice(None, cx);
+        }
+        None => {}
+    }
+}
+
+/// [`tell`] after a save: a mistake that is still there is said again.
+pub(crate) fn tell_saved(
+    ws: &mut Workspace,
+    mode: ThemeMode,
+    why: Option<String>,
+    cx: &mut Context<Workspace>,
+) {
+    if why.is_some() {
+        ws.theme_mut().told = None;
+    }
+    tell(ws, mode, why, cx);
+}
+
 impl ThemeController {
     pub(crate) fn files(&self) -> &ThemeFiles {
         &self.files
     }
 }
 
-/// Reads `mode`'s theme override file: `None` if there is none (the
-/// common case -- Duet ships no built-in themes/*.toml) or it failed to
-/// read, parse or match the schema; the built-in default covers all of
-/// those, matching `duet-config::watch`'s "a malformed reload does not
-/// tear down the running config" posture. Blocking I/O: never on the UI
-/// thread.
-fn read_theme_file(mode: ThemeMode) -> Option<ThemeFile> {
-    let path = resolve_theme_path(mode)?;
-    let file = duet_config::theme::load_tokens(&path).ok()?;
-    match file.typed() {
-        Ok(doc) => Some((path, doc)),
+/// Reads `mode`'s theme override file. The built-in default covers one that
+/// can't be read, parsed or matched to the schema, as `duet-config::watch`'s
+/// "a malformed reload does not tear down the running config" does. Blocking
+/// I/O: never on the UI thread.
+fn read_theme_file(mode: ThemeMode) -> ReadTheme {
+    let Some(path) = resolve_theme_path(mode) else {
+        return Ok(None);
+    };
+    match duet_config::theme::load_tokens(&path).and_then(|file| file.typed()) {
+        Ok(doc) => Ok(Some((path, doc))),
+        Err(err) if is_missing(&err) => Ok(None),
         Err(err) => {
             tracing::warn!(
                 target: "duet_ui::theme_controller",
                 path = %path.display(),
-                "theme file did not match the expected schema, using built-in default: {err}"
+                "theme file can't be used, using the built-in default: {err}"
             );
-            None
+            Err(unusable_text(&path, &err))
         }
     }
 }
 
 /// Builds the built-in palette for `mode`, merges `file`'s overrides on
 /// top if there is one, installs the result as the process-wide
-/// [`TokenPalette`] (and onto `gpui-component`'s own `Theme`), and returns
-/// the path of the file that was applied. No I/O.
-fn build_and_install(mode: ThemeMode, file: Option<&ThemeFile>, cx: &mut App) -> Option<PathBuf> {
+/// [`TokenPalette`] (and onto `gpui-component`'s own `Theme`). No I/O.
+fn build_and_install(mode: ThemeMode, file: Option<&ThemeFile>, cx: &mut App) {
     let mut palette = TokenPalette::built_in(mode);
-    let applied_path = file.map(|(path, doc)| {
+    if let Some((path, doc)) = file {
         palette.apply_overrides(&doc.color, &doc.syntax, &doc.spacing);
         tracing::info!(
             target: "duet_ui::theme_controller",
@@ -216,16 +306,14 @@ fn build_and_install(mode: ThemeMode, file: Option<&ThemeFile>, cx: &mut App) ->
             name = %doc.name,
             "loaded custom theme file override"
         );
-        path.clone()
-    });
+    }
     palette.install(cx);
-    applied_path
 }
 
 /// After a light/dark switch: re-reads `mode`'s file on the core runtime
 /// and, when it differs from `cached` (the copy just applied) and `mode`
 /// is still the active one, applies it.
-fn spawn_reread(
+pub(crate) fn spawn_reread(
     mode: ThemeMode,
     cached: Option<ThemeFile>,
     workspace: Entity<Workspace>,
@@ -242,11 +330,18 @@ fn spawn_reread(
         };
         let _ = workspace.update(cx, |ws, cx| {
             ws.theme_mut().files.set(mode, fresh.clone());
-            if fresh == cached || ws.theme_mut().mode != mode {
+            if ws.theme_mut().mode != mode {
                 return;
             }
-            let applied = build_and_install(mode, fresh.as_ref(), cx);
-            ws.theme_mut().active_file = applied;
+            let (fresh, why) = match fresh {
+                Ok(fresh) => (fresh, None),
+                Err(why) => (None, Some(why)),
+            };
+            tell(ws, mode, why, cx);
+            if fresh == cached {
+                return;
+            }
+            build_and_install(mode, fresh.as_ref(), cx);
             cx.notify();
         });
     })
@@ -278,14 +373,16 @@ fn spawn_file_watch(
         );
         return None;
     }
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<duet_config::ThemeTokensDocument>();
+    let (tx, mut rx) =
+        tokio::sync::mpsc::unbounded_channel::<Result<ThemeTokensDocument, Option<String>>>();
+    let failed = tx.clone();
 
     let watch_result = duet_config::watch::<duet_config::ThemeTokensDocument>(
         path.clone(),
         duet_config::MigrationRegistry::generic_v0_to_v1(),
         duet_config::theme::THEME_SCHEMA_VERSION,
         move |doc| {
-            let _ = tx.send(doc);
+            let _ = tx.send(Ok(doc));
         },
         {
             let path = path.clone();
@@ -295,6 +392,9 @@ fn spawn_file_watch(
                     path = %path.display(),
                     "theme file hot-reload error (kept previous palette): {err}"
                 );
+                // (Nor is one that is gone unusable.)
+                let why = (!is_missing(&err)).then(|| not_reloaded_text(&path, &err));
+                let _ = failed.send(Err(why));
             }
         },
     );
@@ -312,7 +412,19 @@ fn spawn_file_watch(
     };
 
     cx.spawn(async move |cx| {
-        while let Some(doc) = rx.recv().await {
+        while let Some(read) = rx.recv().await {
+            let doc = match read {
+                Ok(doc) => doc,
+                Err(why) => {
+                    if workspace
+                        .update(cx, |ws, cx| tell_saved(ws, mode, why, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            };
             // `mode` is fixed to whichever mode this watch was started for
             // (this file's own path is `theme_file_name(mode)`); the
             // document's own `variant` field is metadata, not re-consulted
@@ -327,7 +439,10 @@ fn spawn_file_watch(
             if updated.is_err() {
                 break; // App shut down mid-reload.
             }
-            let notified = workspace.update(cx, |_ws, cx| cx.notify());
+            let notified = workspace.update(cx, |ws, cx| {
+                tell_saved(ws, mode, None, cx);
+                cx.notify();
+            });
             tracing::info!(target: "duet_ui::theme_controller", "theme file hot-reload applied");
             if notified.is_err() {
                 break;
@@ -337,4 +452,35 @@ fn spawn_file_watch(
     .detach();
 
     Some(watcher)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(text: &str) -> Result<ThemeTokensDocument, ConfigError> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("duet-dark.toml");
+        std::fs::write(&path, text).unwrap();
+        duet_config::theme::load_tokens(&path).and_then(|file| file.typed())
+    }
+
+    #[test]
+    fn a_theme_file_that_cannot_be_used_is_told_in_one_line() {
+        let path = Path::new("/somewhere/duet-dark.toml");
+        for (text, says) in [
+            ("schema_version = 1\n[color\n", "line 2, column "),
+            ("schema_version = 1\ncolor = 3\n", "expected a map"),
+        ] {
+            let err = read(text).unwrap_err();
+            assert!(!is_missing(&err));
+            for told in [unusable_text(path, &err), not_reloaded_text(path, &err)] {
+                assert!(told.starts_with("The theme file duet-dark.toml "), "{told}");
+                assert!(told.contains(says), "{told}");
+                assert_eq!(told.lines().count(), 1, "{told}");
+            }
+        }
+        let none = duet_config::theme::load_tokens(Path::new("/nowhere/at/all.toml"));
+        assert!(none.is_err_and(|err| is_missing(&err)));
+    }
 }

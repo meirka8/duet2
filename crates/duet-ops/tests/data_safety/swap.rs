@@ -551,61 +551,65 @@ fn a_drive_pulled_out_during_a_discard_leaves_no_partial_unnamed() {
 
 /// A copy was killed, and a file is in the place of the folder it wrote into:
 /// the resume waits for the folder, and the job can be discarded. The partial
-/// that is wherever the folder went is named, and the file stays.
+/// that is wherever the folder went is named, and the file stays. The same if it
+/// was in a folder below (`below`).
 #[test]
 fn a_file_in_the_place_of_a_jobs_folder_does_not_keep_the_job() {
-    use crate::harness::{Backend, ChildSpec, crash_at};
-    let world = World::new();
-    let (src, dst) = (world.root.join("src/a"), world.root.join("dst"));
-    write_file(&src, &crate::harness::pattern(5, 100_000));
-    std::fs::create_dir_all(&dst).unwrap();
-    let plan = block_on(plan_copy(
-        &LocalFs,
-        &[vp(&src)],
-        &vp(&dst),
-        PlanOptions::default(),
-        &CancelToken::new(),
-    ))
-    .unwrap();
-    let is_copy = |step: &duet_ops::Step| matches!(step, duet_ops::Step::CopyFile { .. });
-    let copy = plan.steps.iter().position(is_copy).unwrap();
-    let spec = ChildSpec {
-        plan,
-        kind: JobKind::Copy,
-        job_id: JOB,
-        state_dir: world.state.clone(),
-        concurrency: 1,
-        backend: Backend::Local,
-        linger: false,
-    };
-    crash_at(&world, &spec, &format!("copy.before_publish@{copy}"));
-    let report = world.scan(JOB).expect("it was interrupted");
-    let [(_, partial)] = &report.orphaned_partials[..] else {
-        panic!("one partial: {report:?}");
-    };
-    let moved = world.root.join("dst.x");
-    std::fs::rename(&dst, &moved).unwrap();
-    std::fs::write(&dst, b"hi").unwrap();
+    for below in [false, true] {
+        use crate::harness::{Backend, ChildSpec, crash_at};
+        let world = World::new();
+        let (src, dst) = (world.root.join("src/a"), world.root.join("dst"));
+        write_file(&src, &crate::harness::pattern(5, 100_000));
+        std::fs::create_dir_all(&dst).unwrap();
+        let plan = block_on(plan_copy(
+            &LocalFs,
+            &[vp(if below { src.parent().unwrap() } else { &src })],
+            &vp(&dst),
+            PlanOptions::default(),
+            &CancelToken::new(),
+        ))
+        .unwrap();
+        let is_copy = |step: &duet_ops::Step| matches!(step, duet_ops::Step::CopyFile { .. });
+        let copy = plan.steps.iter().position(is_copy).unwrap();
+        let spec = ChildSpec {
+            plan,
+            kind: JobKind::Copy,
+            job_id: JOB,
+            state_dir: world.state.clone(),
+            concurrency: 1,
+            backend: Backend::Local,
+            linger: false,
+        };
+        crash_at(&world, &spec, &format!("copy.before_publish@{copy}"));
+        let report = world.scan(JOB).expect("it was interrupted");
+        let [(_, partial)] = &report.orphaned_partials[..] else {
+            panic!("one partial: {report:?}");
+        };
+        let moved = world.root.join("dst.x");
+        std::fs::rename(&dst, &moved).unwrap();
+        std::fs::write(&dst, b"hi").unwrap();
 
-    let resumed = block_on(duet_ops::prepare_resume(&LocalFs, &report, &world.state));
-    assert!(
-        matches!(resumed, Err(duet_ops::ResumeError::Away { .. })),
-        "{resumed:?}"
-    );
-    let discarded = block_on(duet_ops::discard_orphaned_partials(
-        &LocalFs,
-        &report,
-        &world.state,
-    ))
-    .expect("the job can go");
-    assert_eq!(discarded.partials, [vp(&dst.join(partial))]);
-    assert_eq!(std::fs::read(&dst).unwrap(), b"hi");
-    assert!(moved.join(partial).exists());
+        let resumed = block_on(duet_ops::prepare_resume(&LocalFs, &report, &world.state));
+        assert!(
+            matches!(resumed, Err(duet_ops::ResumeError::Away { .. })),
+            "{resumed:?}"
+        );
+        let at = if below { "src" } else { "" };
+        let discarded = block_on(duet_ops::discard_orphaned_partials(
+            &LocalFs,
+            &report,
+            &world.state,
+        ))
+        .expect("the job can go");
+        assert_eq!(discarded.partials, [vp(&dst.join(at).join(partial))]);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"hi");
+        assert!(moved.join(at).join(partial).exists());
 
-    // The folder is back: so is the job.
-    std::fs::remove_file(&dst).unwrap();
-    std::fs::rename(&moved, &dst).unwrap();
-    block_on(duet_ops::prepare_resume(&LocalFs, &report, &world.state)).unwrap();
+        // The folder is back: so is the job.
+        std::fs::remove_file(&dst).unwrap();
+        std::fs::rename(&moved, &dst).unwrap();
+        block_on(duet_ops::prepare_resume(&LocalFs, &report, &world.state)).unwrap();
+    }
 }
 
 /// When [`SwapFs`] swaps its folder.

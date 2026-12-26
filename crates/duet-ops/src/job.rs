@@ -177,6 +177,12 @@ pub struct JobReport {
     /// file that was at the planned name (`crate::plan_from_report`).
     #[serde(default)]
     pub landed: Vec<crate::plan::Landing>,
+    /// The destination folder could not be made ([`crate::Plan::makes_first`]),
+    /// and so nothing else was tried. That folder's step is in `errors`; one
+    /// that is there because the folder was made and then could not be confirmed
+    /// to be on disk does not set this: everything else was done.
+    #[serde(default)]
+    pub no_destination: bool,
 }
 
 /// One item of a finished job that was carried over under another name

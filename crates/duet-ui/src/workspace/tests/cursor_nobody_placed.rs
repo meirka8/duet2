@@ -447,6 +447,36 @@ fn the_copy_and_move_dialogs_name_the_file(cx: &mut TestAppContext) {
     });
 }
 
+/// What the line under the field promises: a file or a link gets the name that is
+/// typed, a folder and several items go into a folder.
+#[gpui::test]
+fn the_copy_dialog_says_what_a_new_path_is(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let dir = folder();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink("sub", dir.path().join("to-sub")).unwrap();
+        let table = at(&workspace, vcx, dir.path(), "a");
+        let said = |vcx: &mut VisualTestContext, key: &str| {
+            vcx.simulate_keystrokes(key);
+            let said = workspace.read_with(vcx, |ws, cx| {
+                let dialog = ws.copy_move_dialog.as_ref().unwrap().read(cx);
+                dialog.what_is_made()
+            });
+            vcx.simulate_keystrokes("escape");
+            said
+        };
+        let name = "A new path is a file\u{2019}s new name. End it with / to make a folder.";
+        let folder = "A missing folder will be created.";
+        for (on, says) in [("a", name), ("to-sub", name), ("sub", folder)] {
+            table.update(vcx, |t, cx| t.select_file_by_name(on, cx));
+            assert_eq!([said(vcx, "f5"), said(vcx, "f6")], [says; 2], "{on}");
+        }
+        table.update(vcx, |t, cx| t.select_file_by_name("a", cx));
+        vcx.simulate_keystrokes("insert insert");
+        assert_eq!(said(vcx, "f5"), folder);
+    });
+}
+
 /// A branch view and search results are read again the same way.
 #[gpui::test]
 fn a_flat_listing_asks_as_well(cx: &mut TestAppContext) {

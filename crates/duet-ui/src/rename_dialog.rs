@@ -288,7 +288,7 @@ impl RenameDialogState {
             move |_fs| async move { plan_rename_in_place(&source, &new_name, PlanOptions::default()) },
         );
         let handover = Handover::new().of_panel(self.panel);
-        let work = checked::<NotPrepared>(self.shown.clone(), work, handover.token().clone());
+        let work = checked::<NotPrepared, _>(self.shown.clone(), work, handover.token().clone());
         let start = JobStart {
             tokio_handle: self.tokio_handle.clone(),
             queue: self.queue.clone(),
