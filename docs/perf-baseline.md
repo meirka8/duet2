@@ -351,7 +351,7 @@ file) and, for empty folders, the folder itself.
 
 A plain copy (`batched`) that replaces files on FAT or exFAT flushes the names
 of those in groups of eight, so that a failed flush costs eight older files at
-most and not thousands (`docs/crash-safety.md`, defect 70). New files are not
+most and not thousands (`docs/crash-safety.md`, defect 80). New files are not
 affected. Test build, virtual machine (Linux 6.18, 4 CPUs), in seconds, one run
 for each of one and four copies at once (the range; with 10 ms four runs, "one by
 one" excepted), on a machine in use.
@@ -374,7 +374,7 @@ disk under the image instead, and counts what the ext4 the image is on writes fo
 each flush too, which a stick would not have. Neither is a stick. "One by one" was
 measured in another round, and is why there are groups.
 
-2026-12-26, since one window at a time flushes such a drive (defect 71), both ways
+2026-12-26, since one window at a time flushes such a drive (defect 81), both ways
 in turn in the same virtual machine, two rounds each for one and four copies at
 once: no difference beyond the noise.
 

@@ -159,6 +159,11 @@ struct Place {
 impl Notes {
     /// A write to the drive of `on` failed.
     async fn drive_failed(&self, fs: &dyn FileSystem, on: &Place, why: Because) {
+        // Before anything is waited for: a flush that ends meanwhile must not be
+        // believed. (Where the journal is certain nobody asks for it.)
+        if why == Because::Broken && on.mount.dev.is_some() {
+            failed_now(on.mount.dev);
+        }
         // Of what is mounted there now the answer about the journal is.
         let certain = fs.journal_is_certain(&on.at).await;
         if certain && on.mount.dev.is_none() {
