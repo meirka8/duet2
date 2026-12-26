@@ -530,10 +530,12 @@ impl Packed {
         // Looks after an eviction before there is another.
         let mut ending = 0;
         let mut look = Duration::ZERO;
+        let mut waiting = None;
         loop {
             if let Some(turn) = Turn::wait(look, background) {
                 return Ok(turn);
             }
+            waiting.get_or_insert_with(|| self.shared.budget.waits());
             look = LOOK;
             if gone.load(Ordering::Relaxed) {
                 return Err(abandoned());

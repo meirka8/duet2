@@ -1176,14 +1176,18 @@ async fn a_wait_for_those_that_do_not_get_on() {
     let stuck: Vec<_> = (0..MOST_AT_ONCE).map(|_| read(&raw)).collect();
     until("four", || raw.state.started() == MOST_AT_ONCE as u64).await;
     let of_four = raw.state.memory();
+    assert!(!duet_archive::a_decoder_waits());
     // Given up while it waits for its turn, it does not wait to the end.
     let fifth = read(&raw);
     until("it waits", || raw.state.queued() == 1).await;
+    // Whoever reads on without need can make room for it.
+    until("that is known", duet_archive::a_decoder_waits).await;
     // Others can have the memory meanwhile.
     assert_eq!(raw.state.memory(), of_four);
     let begun = Instant::now();
     fifth.abort();
     until("it is gone", || raw.state.queued() == 0).await;
+    assert!(!duet_archive::a_decoder_waits());
     assert!(begun.elapsed() < Duration::from_secs(5));
     // Another time it may work.
     format.patience = Duration::from_millis(300);

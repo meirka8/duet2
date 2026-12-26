@@ -37,7 +37,7 @@ impl ViewerState {
         }
     }
 
-    fn position_text(&self) -> String {
+    pub(crate) fn position_text(&self) -> String {
         if self.len == 0 {
             return "empty".to_string();
         }
@@ -57,11 +57,14 @@ impl ViewerState {
                             thousands(line + 1),
                             thousands(total)
                         ),
-                        (Some(line), None) => format!(
-                            "Line {} · {pct}% · indexing {:.0}%",
-                            thousands(line + 1),
-                            self.index_progress.unwrap_or(0.0) * 100.0
-                        ),
+                        (Some(line), None) => match self.index_progress {
+                            Some(p) => format!(
+                                "Line {} · {pct}% · indexing {:.0}%",
+                                thousands(line + 1),
+                                p * 100.0
+                            ),
+                            None => format!("Line {} · {pct}%", thousands(line + 1)),
+                        },
                         _ => match self.index_progress {
                             Some(p) => format!("{pct}% · indexing {:.0}%", p * 100.0),
                             None => format!("offset {} · {pct}%", thousands(offset)),
@@ -491,7 +494,8 @@ impl Render for ViewerState {
         // as long as the file is shown, beside them.
         let (notice, hints) = match (status, self.unproven) {
             (Some(status), _) => (Some(status), &hints[..0]),
-            (None, why) => (why.map(|why| why.message().into()), hints),
+            (None, Some(why)) => (Some(why.message().into()), hints),
+            (None, None) => (self.unread.clone().map(Into::into), hints),
         };
 
         let key_context = if self.embedded {

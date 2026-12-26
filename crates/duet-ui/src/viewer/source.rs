@@ -128,8 +128,9 @@ pub(crate) struct FileSource {
 }
 
 /// After this long a read of the view has the one of the rest end if a decoder
-/// waits for memory by then: a file packed with a large dictionary can only be
-/// unpacked once at a time, and the view would wait for that until it gave up. A
+/// waits for memory or a program by then: a file packed with a large dictionary
+/// can only be unpacked once at a time, few programs unpack RAR archives at a
+/// time, and the view would wait for that until it gave up. A
 /// read that only takes long doesn't: the other one would begin anew for nothing.
 const GIVE_WAY_AFTER: Duration = Duration::from_secs(1);
 /// And so often it looks again.
@@ -409,7 +410,7 @@ impl Reader {
 }
 
 /// Runs `work` to its end on `runtime`, or gives up when the viewer closes.
-/// If that waits for memory, `rest` has to give way ([`GIVE_WAY_AFTER`]).
+/// If that waits for memory or a program, `rest` has to give way ([`GIVE_WAY_AFTER`]).
 fn until_stopped<T>(
     runtime: &tokio::runtime::Handle,
     stop: &StopSignal,
@@ -470,6 +471,23 @@ pub(crate) fn read_error_text(err: &std::io::Error) -> String {
         }
         Some((_, e)) => format!("Can\u{2019}t read this file: {}", e.message()),
         None => format!("Can\u{2019}t read this file: {err}"),
+    }
+}
+
+/// The same where a part of the file is shown, and only the rest can't be read.
+pub(crate) fn unread_text(err: &std::io::Error) -> String {
+    use std::io::ErrorKind::{InvalidData, UnexpectedEof};
+    if is_out_of_memory(err) {
+        return "Lines not counted: not enough memory now.".to_string();
+    }
+    if matches!(err.kind(), InvalidData | UnexpectedEof) {
+        return "The file can\u{2019}t be read to its end: it is damaged or cut short.".to_string();
+    }
+    let vfs = err.get_ref().and_then(|e| e.downcast_ref::<VfsError>());
+    match vfs {
+        Some(e) if e.kind() == ErrorKind::Retryable => read_error_text(err),
+        Some(e) => format!("The file can\u{2019}t be read to its end: {}", e.message()),
+        None => format!("The file can\u{2019}t be read to its end: {err}"),
     }
 }
 
@@ -570,6 +588,26 @@ mod tests {
         let on_open = Error::other(VfsError::new(ErrorKind::Memory, why));
         assert_eq!(read_error_text(&on_open), shown);
         assert_eq!(read_error_text(&Error::new(OutOfMemory, why)), shown);
+    }
+
+    #[test]
+    fn why_the_rest_is_not_read_is_said_as_it_is() {
+        use std::io::{Error, ErrorKind as Io};
+        let vfs = |kind, why| Error::other(VfsError::new(kind, why));
+        for (err, says) in [
+            (Io::InvalidData.into(), "it is damaged or cut short."),
+            (Io::UnexpectedEof.into(), "it is damaged or cut short."),
+            (Io::OutOfMemory.into(), "not enough memory now."),
+            (vfs(ErrorKind::Memory, "in use"), "not enough memory now."),
+            (vfs(ErrorKind::Retryable, "other"), "The archive changed."),
+            (
+                vfs(ErrorKind::Fatal, "the drive is gone"),
+                "its end: the drive is gone",
+            ),
+        ] {
+            let text = unread_text(&err);
+            assert!(text.contains(says), "{text}");
+        }
     }
 
     #[test]

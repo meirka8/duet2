@@ -269,6 +269,8 @@ pub(crate) struct ViewerState {
     status: Option<String>,
     /// Why what is shown may be noise.
     unproven: Option<worker::Unproven>,
+    /// Why its lines aren't counted.
+    unread: Option<String>,
     /// The password without which the file cannot be shown.
     locked: Option<PasswordNeed>,
     /// While it is asked for. Dropped, the question goes.
@@ -391,6 +393,7 @@ impl ViewerState {
             index_progress: None,
             status: None,
             unproven: None,
+            unread: None,
             locked: None,
             asking: None,
             stays: false,
@@ -478,6 +481,7 @@ impl ViewerState {
         self.replies = None;
         self.locked = None;
         self.unproven = None;
+        self.unread = None;
         self.asking = None;
         self.files.clear();
         self.file_ix = 0;
@@ -573,6 +577,7 @@ impl ViewerState {
         self.index_progress = None;
         self.status = None;
         self.unproven = None;
+        self.unread = None;
         self.locked = None;
         self.asking = None;
         self.highlight = None;
@@ -598,7 +603,7 @@ impl ViewerState {
         cx.notify();
     }
 
-    fn on_reply(&mut self, reply: Reply, cx: &mut Context<Self>) {
+    pub(crate) fn on_reply(&mut self, reply: Reply, cx: &mut Context<Self>) {
         // What was on its way when the password turned out wrong is noise.
         if self.locked.is_some() {
             return;
@@ -681,9 +686,19 @@ impl ViewerState {
                 self.search_progress = None;
                 self.status = Some(message);
             }
-            Reply::Unproven(why) => self.unproven = why,
+            Reply::Unproven(why) => {
+                self.unproven = why;
+                if why != Some(worker::Unproven::Checking) {
+                    // Whoever counted the lines is through as well.
+                    self.index_progress = None;
+                }
+            }
+            Reply::Unread(why) => {
+                self.index_progress = None;
+                self.unread = Some(why);
+            }
             Reply::Locked(need) => {
-                self.unproven = None;
+                (self.unproven, self.unread) = (None, None);
                 self.stays |= self.detected.is_some();
                 let text = match (need.why, self.embedded) {
                     (Why::Missing | Why::Wrong, false) => {
@@ -768,6 +783,11 @@ impl ViewerState {
     #[cfg(test)]
     pub(crate) fn drawn_status(&self) -> (String, String) {
         self.drawn_status.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_counting(&self) -> bool {
+        self.index_progress.is_some()
     }
 
     #[cfg(test)]

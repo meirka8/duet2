@@ -35,7 +35,7 @@ use super::index::{self, LineIndex};
 use super::search::{self, SearchSpec};
 use super::source::{
     ByteSource, CHUNK, FileSource, RestState, StopSignal, ViewFile, is_out_of_memory,
-    password_need, read_error_text,
+    password_need, read_error_text, unread_text,
 };
 use super::text::{self, Detected, HEAD_BYTES, Page, Pager, Position, TextEncoding, Walker};
 
@@ -119,6 +119,9 @@ pub(crate) enum Reply {
     /// What is shown may be the noise a wrong password makes. `None`: the
     /// file was read to its end, and the password fits.
     Unproven(Option<Unproven>),
+    /// Its lines can't be counted, as the file can't be read to its end: what
+    /// to say for as long as it is shown.
+    Unread(String),
     /// The file cannot be read without a password, or without another one.
     Locked(PasswordNeed),
     /// Human-readable; the viewer shows it in its status line.
@@ -524,21 +527,21 @@ fn serve(
 }
 
 /// The end of the thread that reads the rest, however it comes: sets
-/// [`RestState::ended`] when dropped, and says that the password is not confirmed
-/// if nothing else was said of it.
+/// [`RestState::ended`] when dropped, and says that the file wasn't read if it
+/// didn't come to its regular end.
 struct Ending {
     state: Arc<RestState>,
-    /// Until there is a verdict on the password, if there is to be one.
-    no_verdict: Option<ReplySender>,
+    /// What to say then.
+    otherwise: Option<(ReplySender, Reply)>,
 }
 
 impl Drop for Ending {
     fn drop(&mut self) {
         self.state.ended.store(true, Ordering::Relaxed);
-        if let Some(replies) = &self.no_verdict
+        if let Some((replies, reply)) = self.otherwise.take()
             && !self.state.stopped.load(Ordering::Relaxed)
         {
-            let _ = replies.send(Reply::Unproven(Some(Unproven::Unread)));
+            let _ = replies.send(reply);
         }
     }
 }
@@ -555,13 +558,21 @@ impl Worker {
             // Not where one that gave way had got to.
             let fresh = LineIndex::new(self.detected.bom, self.src.len());
             *index.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+            let _ = self.replies.send(Reply::IndexProgress {
+                fraction: 0.0,
+                complete: false,
+            });
         }
         let (src, state) = self.src.for_the_rest();
         let (file, replies) = (self.file.clone(), self.replies.clone());
         let enc = self.detected.encoding;
+        let otherwise = match is_checked {
+            true => Reply::Unproven(Some(Unproven::Unread)),
+            false => Reply::Unread("The file can\u{2019}t be read to its end.".to_string()),
+        };
         let ending = Ending {
             state: state.clone(),
-            no_verdict: is_checked.then(|| self.replies.clone()),
+            otherwise: Some((self.replies.clone(), otherwise)),
         };
         let name = match index {
             Some(_) => "duet-viewer-index",
@@ -595,8 +606,10 @@ impl Worker {
                         src.confirm();
                     }
                     let _ = replies.send(verdict(&file, read));
-                    ending.no_verdict = None;
+                } else if let Err(e) = read {
+                    let _ = replies.send(Reply::Unread(unread_text(&e)));
                 }
+                ending.otherwise = None;
             });
         if let Err(e) = reader {
             tracing::error!(target: "duet_ui::viewer", error = %e, "{name} thread failed to start");
@@ -1093,13 +1106,13 @@ mod tests {
             let state = Arc::new(RestState::default());
             let ending = Ending {
                 state: state.clone(),
-                no_verdict: Some(replies),
+                otherwise: Some((replies, Reply::Unproven(Some(Unproven::Unread)))),
             };
             state.stopped.store(is_stopped, Ordering::Relaxed);
             let thread = std::thread::spawn(move || {
                 let mut ending = ending;
                 if has_verdict {
-                    ending.no_verdict = None;
+                    ending.otherwise = None;
                 }
                 panic!("as a decoder with a mistake in it");
             });

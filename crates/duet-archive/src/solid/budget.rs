@@ -155,7 +155,8 @@ pub struct Process {
     /// Goes up whenever something happens that a waiting charge may hope
     /// for: see [`MemBudget::charge_patiently`].
     moves: AtomicU64,
-    /// How many charges wait for room, here or in their mount's budget.
+    /// How many charges wait for room, here or in their mount's budget, and how
+    /// many wait for something else ([`MemBudget::waits`]).
     waiting: AtomicUsize,
     /// The mounts' budgets, whose idle decoders can be ended.
     mounts: Mutex<Vec<Weak<MemBudget>>>,
@@ -230,14 +231,14 @@ impl Process {
     }
 }
 
-/// Whether a decoder waits for memory that others hold, in any mount but a
-/// background one.
+/// Whether a decoder waits for memory that others hold, or for one of the few
+/// programs that unpack RAR archives, in any mount but a background one.
 pub fn a_decoder_waits() -> bool {
     DECODERS.waiting.load(Ordering::Relaxed) > 0
 }
 
 /// Counted in [`Process::waiting`] until it is dropped.
-struct Waiting<'a>(&'a AtomicUsize);
+pub struct Waiting<'a>(&'a AtomicUsize);
 
 impl<'a> Waiting<'a> {
     fn new(count: &'a AtomicUsize) -> Self {
@@ -379,6 +380,13 @@ impl MemBudget {
     ) -> io::Result<Charge> {
         let until = Instant::now() + patience;
         self.charge_with(n, until, Some(patience), Some(cancelled))
+    }
+
+    /// Somebody waits for something else than memory that others have, until
+    /// this is dropped.
+    #[cfg(feature = "rar")]
+    pub fn waits(&self) -> Waiting<'_> {
+        Waiting::new(&self.process.waiting)
     }
 
     /// Somebody who holds a charge got on.
