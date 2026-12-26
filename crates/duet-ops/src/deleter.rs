@@ -93,7 +93,7 @@
 //! `duet-config` everywhere else.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use duet_types::{ErrorKind, UnixPathBuf, VPath};
 use duet_vfs::FileSystem;
@@ -178,7 +178,8 @@ async fn plan_trash_delete(
         if cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
         }
-        if is_in_one_of(target, &all) && is_really_in_one_of(fs, target, &all).await {
+        let seems_in_one = is_in_one_of(target, &all);
+        if seems_in_one && is_really_in_one_of(fs, target, &all).await {
             continue;
         }
         // Before anything looks at it: the trash is on the local disk, and
@@ -194,8 +195,15 @@ async fn plan_trash_delete(
             Err(e) => return Err(PlannerError::Vfs(e)),
         }
 
+        // The trash remembers where it was. The way through a link that goes to
+        // the trash as well would lead nowhere then.
+        let was_at = if seems_in_one {
+            real_place(target_path).await
+        } else {
+            target_path
+        };
         let resolved = duet_platform::trash::resolve_trash_destination(
-            &target_path,
+            &was_at,
             &data_home_path,
             &mut reservations,
         )
@@ -295,6 +303,16 @@ fn path_to_vpath(path: &Path, target: &VPath) -> Result<VPath, PlannerError> {
 /// Whether one of `folders` is above `path`.
 fn is_in_one_of(path: &VPath, folders: &HashSet<&VPath>) -> bool {
     std::iter::successors(path.parent(), VPath::parent).any(|above| folders.contains(&above))
+}
+
+/// `path` without links among the folders it is in; it may be one itself.
+async fn real_place(path: PathBuf) -> PathBuf {
+    let shown = path.clone();
+    let real = tokio::task::spawn_blocking(move || {
+        let folder = std::fs::canonicalize(path.parent()?).ok()?;
+        Some(folder.join(path.file_name()?))
+    });
+    real.await.ok().flatten().unwrap_or(shown)
 }
 
 /// Whether one of `folders` goes with `path` in it: none of the folders from
@@ -487,6 +505,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use duet_platform::trash::TrashEntry;
 
     fn vpath_for(p: &Path) -> VPath {
         VPath::local(UnixPathBuf::new(p.to_str().unwrap()).unwrap())
@@ -1065,7 +1084,50 @@ mod tests {
             let trash = data_home.path().join("Trash/files");
             assert_eq!(std::fs::read(trash.join("chosen")).unwrap(), b"chosen");
             assert!(trash.join("folder/in it").exists() && !trash.join("in it").exists());
+
+            // It comes back to where it was, without the link.
+            let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+            let entries = duet_platform::trash::list_trash_entries(data_home.path()).unwrap();
+            let mut entries = entries.into_iter();
+            let entry = entries.find(|e| e.content_path == trash.join("chosen"));
+            restore(fs, entry.unwrap(), state.path()).await;
+            assert_eq!(std::fs::read(away.join("chosen")).unwrap(), b"chosen");
+            assert!(link.symlink_metadata().is_err());
         }
+    }
+
+    async fn restore(fs: Arc<dyn FileSystem>, entry: TrashEntry, state: &Path) {
+        let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+        let plan = crate::plan_trash_restore(&*fs, &[entry], options, &cancel).await;
+        let report = run(fs, plan.unwrap(), state).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+
+    /// Through a link that stays, it goes back the same way.
+    #[tokio::test]
+    async fn a_file_trashed_through_a_link_that_stays_comes_back() {
+        let dir = TempDir::new().unwrap();
+        let (away, link) = (dir.path().join("away"), dir.path().join("link"));
+        std::fs::create_dir(&away).unwrap();
+        std::fs::write(away.join("chosen"), "chosen").unwrap();
+        std::os::unix::fs::symlink(&away, &link).unwrap();
+        let data_home = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+        let mode = DeleteMode::Trash {
+            data_home: data_home_vpath(&data_home),
+        };
+        let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+        let targets = [vpath_for(&link.join("chosen"))];
+        let plan = plan_delete(&*fs, &targets, mode, options, &cancel).await;
+        let report = run(fs.clone(), plan.unwrap(), state.path()).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(!away.join("chosen").exists());
+
+        let mut entries = duet_platform::trash::list_trash_entries(data_home.path()).unwrap();
+        assert_eq!(entries[0].original_path, link.join("chosen"));
+        restore(fs, entries.remove(0), state.path()).await;
+        assert_eq!(std::fs::read(away.join("chosen")).unwrap(), b"chosen");
     }
 
     /// The freedesktop-spec-mandated collision behaviour: trashing two

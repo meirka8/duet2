@@ -192,6 +192,7 @@ use gpui::{
 use tokio::io::AsyncReadExt;
 
 use crate::file_table::{write_byte_count, write_date};
+use crate::location::escape_for_display;
 use crate::pause::Pause;
 use crate::rename_dialog::split_stem_extension;
 use crate::workspace::Workspace;
@@ -383,9 +384,16 @@ fn rename_alternate(dest: &VPath, new_name: &str) -> Result<VPath, String> {
     let Some(parent) = dest.parent() else {
         return Err("The destination has no parent directory to rename within.".to_string());
     };
-    parent
+    let shown = escape_for_display(trimmed);
+    let new = parent
         .join(trimmed)
-        .map_err(|e| format!("\u{201c}{trimmed}\u{201d} isn't a valid name: {e}"))
+        .map_err(|e| format!("\u{201c}{shown}\u{201d} isn't a valid name: {e}"))?;
+    if new == *dest {
+        return Err(format!(
+            "\u{201c}{shown}\u{201d} is the name that is taken. Enter another one."
+        ));
+    }
+    Ok(new)
 }
 
 /// T-5.2.3's conflict dialog: side-by-side source/destination metadata, an
@@ -1281,6 +1289,17 @@ mod tests {
     fn rename_alternate_rejects_a_name_containing_a_slash() {
         let dest = VPath::local(UnixPathBuf::new("/tmp/dst/a.txt").unwrap());
         assert!(rename_alternate(&dest, "sub/b.txt").is_err());
+    }
+
+    #[test]
+    fn rename_alternate_rejects_the_name_that_is_taken() {
+        let dest = VPath::local(UnixPathBuf::new("/tmp/dst/a.txt").unwrap());
+        for name in ["a.txt", " a.txt "] {
+            assert_eq!(
+                rename_alternate(&dest, name).unwrap_err(),
+                "\u{201c}a.txt\u{201d} is the name that is taken. Enter another one."
+            );
+        }
     }
 
     #[test]

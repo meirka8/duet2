@@ -896,6 +896,9 @@ fn an_enter_before_the_prompt_is_heard_of_runs_no_password(cx: &mut TestAppConte
             // The window's thread does nothing meanwhile.
             std::thread::sleep(Duration::from_millis(1500));
             assert_eq!(t.waiting(), ["./say hunter2"], "not heard of");
+            // (No second half of the Enter that started it. Passing the time
+            // here would let the prompt be heard of.)
+            t.cl.update(t.vcx, |cl, _| cl.answer_was_seen());
             t.keys(keys);
             std::fs::write(t.root.join("go"), "").unwrap();
             if log.is_empty() {

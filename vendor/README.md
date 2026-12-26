@@ -259,9 +259,9 @@ the job waited for the test's answer.
   that only the test's own thread feeds.
 - `tick` and the next `run_until_parked`: what was held back is run first, the
   oldest before the others.
-- `drain_was_cut`: whether something was held back. A test that says that
-  something did *not* happen must not pass because of that: `duet-ui`'s
-  `run_until_idle` goes on until nothing is left, and panics after 10 s.
+- `held_back`: how many tasks were. A test that says that something did *not* happen must not pass because
+  of that: `duet-ui`'s `run_until_idle` goes on until nothing is left. After
+  60 s it stops if it has gone on at least 50 times, and panics otherwise.
 - `let_time_pass`: moves the clock and runs nothing, for a slow draw.
 
 Covered by `duet-ui`'s

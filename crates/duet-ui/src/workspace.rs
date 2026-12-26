@@ -1480,6 +1480,11 @@ pub struct Workspace {
     /// A paste was refused as another folder is there: one more is of the same
     /// key press until the user has had the time to read that.
     paste_pause: crate::pause::Pause,
+    /// After a folder was taken off the hotlist, for the next one.
+    hotlist_pause: crate::pause::Pause,
+    /// What the last single click was on: the layer on top, and whether a menu
+    /// was open.
+    clicked_on: (Option<Layer>, bool),
     /// How many were prepared: tells one [`PreparingDialog`] from the next.
     dialogs_prepared: u64,
     /// Saved by `open_delete_dialog`, restored and cleared by
@@ -2343,6 +2348,8 @@ impl Workspace {
                 .observe_window_activation(window, Self::take_pasted_cuts_off_the_clipboard),
             files_going: Vec::new(),
             paste_pause: Default::default(),
+            hotlist_pause: Default::default(),
+            clicked_on: (None, false),
             dialogs_prepared: 0,
             delete_dialog_previous_focus: None,
             mkdir_dialog: None,
@@ -4069,8 +4076,8 @@ impl Workspace {
     /// persists the change immediately. A no-op if nothing is selected
     /// (an empty hotlist).
     fn remove_selected_hotlist_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Held down it would empty the list.
-        if duet_widgets::compat::key_is_held(cx) {
+        // One press, one folder.
+        if !self.hotlist_pause.takes_a_press(cx) {
             return;
         }
         let Some(state) = self.hotlist.clone() else {
@@ -4095,8 +4102,11 @@ impl Workspace {
             // changes via `ListDelegate::set_selected_index`, it doesn't
             // read the delegate's own copy back.
             state.set_selected_index(new_selected.map(IndexPath::new), window, cx);
+            // That does not draw it.
+            cx.notify();
             entries
         });
+        self.hotlist_pause = crate::pause::Pause::begun();
         self.hotlist_entries = entries;
         self.persist_hotlist(None, cx);
     }
@@ -4128,6 +4138,7 @@ impl Workspace {
             delegate.entries.swap(selected, target);
             let entries = delegate.entries.clone();
             state.set_selected_index(Some(IndexPath::new(target)), window, cx);
+            cx.notify();
             entries
         });
         self.hotlist_entries = entries;
@@ -7000,6 +7011,7 @@ impl Render for Workspace {
         let bg = theme.background;
         let fg = theme.foreground;
         let viewport_height = window.viewport_size().height;
+        crate::pause::frame_begins(cx);
         #[cfg(test)]
         {
             RENDERS.set(RENDERS.get() + 1);
@@ -7122,6 +7134,7 @@ impl Render for Workspace {
             .size_full()
             .bg(bg)
             .text_color(fg)
+            .child(layers::clicks_go_to_what_is_seen(cx.weak_entity()))
             .capture_action(
                 cx.listener(|this, _: &file_table::EnterDirectory, window, cx| {
                     if this.enter_is_early(window, cx) {
@@ -7661,6 +7674,7 @@ fn hotlist_overlay(
         .child(
             gpui::div()
                 .id("hotlist-card")
+                .debug_selector(|| "hotlist-card".into())
                 .key_context("HotlistOverlay")
                 .occlude()
                 .w(crate::hotlist::CARD_WIDTH)
@@ -9244,6 +9258,7 @@ mod tests {
     mod prefilled_fields;
     mod second_press;
     mod stale_rows;
+    mod starts_nothing;
     mod the_same_file;
     mod while_planning;
 
@@ -12090,6 +12105,7 @@ mod tests {
                 Some(note.clone())
             );
 
+            questions_take_keys(vcx);
             vcx.dispatch_action(EnterDirectory);
             wait_until(vcx, |_| fixture.launches() == 1);
             assert_eq!(fixture.recorded(), std::slice::from_ref(&note));
@@ -12149,6 +12165,7 @@ mod tests {
             });
             let targets = table.read_with(vcx, |t, cx| t.open_targets(cx));
             assert_eq!(targets.len(), 2, "both selected files");
+            questions_take_keys(vcx);
             vcx.dispatch_action(OpenDefault);
             wait_until(vcx, |_| fixture.launches() == 3);
             assert_eq!(
@@ -12276,7 +12293,8 @@ mod tests {
             left_table.read_with(vcx, |t, cx| t.focus_handle(cx))
         };
         vcx.update(|window, _cx| window.focus(&handle));
-        let _ = vcx.update(|window, cx| window.draw(cx));
+        // The files have been there for a while.
+        questions_take_keys(vcx);
         expected
     }
 
@@ -12331,7 +12349,7 @@ mod tests {
             );
 
             // Enter in the chooser launches exactly those files.
-            let _ = vcx.update(|window, cx| window.draw(cx));
+            questions_take_keys(vcx);
             vcx.simulate_keystrokes("enter");
             wait_until(vcx, |_| fixture.recorded() == expected);
             let right_focus = workspace.read_with(vcx, |ws, cx| {
@@ -14062,17 +14080,34 @@ mod tests {
     #[track_caller]
     fn run_until_idle(vcx: &mut VisualTestContext) {
         let deadline = std::time::Instant::now() + WAIT_UNTIL_DEADLINE;
+        let mut rounds = 0;
         loop {
             vcx.run_until_parked();
-            if !vcx.executor().drain_was_cut() {
+            rounds += 1;
+            let (here, elsewhere) = vcx.executor().held_back();
+            if here + elsewhere == 0 {
                 return;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "there is always something left to run"
+            if std::time::Instant::now() < deadline {
+                continue;
+            }
+            // While a job is not over there may always be something: it reports
+            // ten times a second, and on a busy machine a frame takes longer.
+            // What there was at first has long been run, as each round begins
+            // with what the one before left.
+            if rounds >= ROUNDS_ENOUGH {
+                return;
+            }
+            panic!(
+                "run_until_idle, called at {}: after {rounds} rounds there is still \
+                 something to run ({here} tasks of the main thread, {elsewhere} others)",
+                std::panic::Location::caller()
             );
         }
     }
+
+    /// So many steps one after the other nothing takes that a test waits for.
+    const ROUNDS_ENOUGH: usize = 50;
 
     /// Draws take none of the test's time from here on, for a test that counts
     /// the milliseconds itself (each test has a thread of its own).
@@ -15036,6 +15071,17 @@ mod tests {
                 });
             }
             assert!(!queued(more[0]) && queued(more[1]));
+            // Nor is a second press: the cursor went with its job.
+            vcx.simulate_keystrokes("c");
+            questions_take_keys(vcx);
+            vcx.simulate_keystrokes("c");
+            assert!(queued(more[1]));
+            let row = state.read_with(vcx, |s, _| s.cursor_for_test());
+            assert_eq!(order(vcx)[row], more[0]);
+            let up = row - order(vcx).iter().position(|id| *id == more[1]).unwrap();
+            for _ in 0..up {
+                vcx.dispatch_action(OperationManagerCursorUp);
+            }
             vcx.simulate_keystrokes("c");
             assert!(!queued(more[1]));
             assert_eq!(order(vcx)[..3], [started, second, first]);
@@ -15538,7 +15584,9 @@ mod tests {
             });
 
             // Pause via the manager's own keyboard control -- the cursor
-            // defaults to row 0, and this is the only job in the queue.
+            // defaults to row 0, and this is the only job in the queue. (It
+            // came under the cursor by itself.)
+            questions_take_keys(vcx);
             vcx.dispatch_action(OperationManagerPauseSelected);
             // (It pauses after the files in hand.)
             drop(held);
