@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use duet_ops::{
-    ConflictPrompt, ConflictResolution, ConflictResolver, ExecutionControl, Job, JobEvent, JobId,
-    JobKind, JobOutcome, JobReport, JobState, Journal, QueueManager, Step, execute,
+    Again, ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ExecutionControl,
+    Interrupted, Job, JobEvent, JobId, JobKind, JobOutcome, JobReport, JobState, Journal, NotAgain,
+    NotTaken, Plan, PlanOptions, QueueManager, RemoveMode, Step, execute, run_again,
 };
 use duet_vfs::LocalFs;
 
@@ -255,8 +256,19 @@ impl ConflictResolver for Panics {
 }
 
 /// `count` files to go to where there are others already.
-fn conflicts(root: &Path, kind: JobKind, count: usize) -> duet_ops::Plan {
-    let (src, dst) = (root.join("src"), root.join("dst"));
+fn conflicts(root: &Path, kind: JobKind, count: usize) -> Plan {
+    let dst = root.join("dst");
+    conflicts_in(root, &dst, kind, count, PlanOptions::default())
+}
+
+fn conflicts_in(
+    root: &Path,
+    dst: &Path,
+    kind: JobKind,
+    count: usize,
+    options: PlanOptions,
+) -> Plan {
+    let src = root.join("src");
     for i in 0..count {
         write_file(
             &src.join(format!("{i:02}.txt")),
@@ -267,13 +279,13 @@ fn conflicts(root: &Path, kind: JobKind, count: usize) -> duet_ops::Plan {
     let sources: Vec<_> = (0..count)
         .map(|i| vp(&src.join(format!("{i:02}.txt"))))
         .collect();
-    let (options, cancel) = (Default::default(), duet_ops::CancelToken::new());
+    let cancel = duet_ops::CancelToken::new();
     block_on(async {
         match kind {
             JobKind::Move => {
-                duet_ops::plan_move(&LocalFs, &sources, &vp(&dst), options, &cancel).await
+                duet_ops::plan_move(&LocalFs, &sources, &vp(dst), options, &cancel).await
             }
-            _ => duet_ops::plan_copy(&LocalFs, &sources, &vp(&dst), options, &cancel).await,
+            _ => duet_ops::plan_copy(&LocalFs, &sources, &vp(dst), options, &cancel).await,
         }
     })
     .unwrap()
@@ -363,6 +375,7 @@ fn data_safety_a_panic_that_is_no_steps_ends_the_job_too() {
     let mut plan = conflicts(&world.root, JobKind::Move, 2);
     // Looked for by the job then, before its first step.
     plan.roots.iter_mut().for_each(|root| root.identity = None);
+    let planned = plan.clone();
     let fs = DeviceFs::new(Device::Mounted);
     fs.at_next_probe(|| panic!("the backend has a mistake in it"));
     let journal = Journal::create(JobId(JOB), &world.state).unwrap();
@@ -398,6 +411,190 @@ fn data_safety_a_panic_that_is_no_steps_ends_the_job_too() {
     assert!(failed, "{last:?}");
     nothing_was_touched(&world.root, 2);
     assert!(world.scan(JOB).unwrap().needs_attention());
-    let again = duet_ops::Interrupted::take(JobId(JOB), &world.state);
+    let again = Interrupted::take(JobId(JOB), &world.state);
     assert!(again.is_ok(), "{again:?}");
+
+    // The report knows of no item that is left. Run again, the job is not done
+    // for having nothing in it.
+    assert!(
+        duet_ops::plan_from_report(&planned, &report)
+            .steps
+            .is_empty()
+    );
+    let busy = block_on(run_again(&LocalFs, &planned, &report, &world.state));
+    let busy = matches!(busy, Err(NotAgain::NotTaken(NotTaken::InUse)));
+    assert!(busy, "somebody else has it");
+    drop(again);
+    let kind = JobKind::Move;
+    let (outcome, second) = re_run(&world, kind, &planned, &report).unwrap();
+    assert_eq!(outcome, JobOutcome::CompletedWithSkips, "{second:?}");
+    assert_eq!(second.skipped.len(), 2, "{second:?}");
+    nothing_was_touched(&world.root, 2);
+    is_closed(&world, JOB);
+    let gone = block_on(run_again(&LocalFs, &planned, &report, &world.state));
+    assert!(matches!(gone, Err(NotAgain::NotTaken(NotTaken::Closed))));
+}
+
+/// "Re-run failed", as the report's dialog does it.
+fn re_run(
+    world: &World,
+    kind: JobKind,
+    plan: &Plan,
+    report: &JobReport,
+) -> Result<(JobOutcome, JobReport), NotAgain> {
+    block_on(async {
+        let Again { plan, goes_on_with } = run_again(&LocalFs, plan, report, &world.state).await?;
+        assert!(!plan.steps.is_empty());
+        let (events, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let queue = QueueManager::new(1, events);
+        let (fs, state) = (Arc::new(LocalFs), world.state.clone());
+        match goes_on_with {
+            Some(first) => {
+                let (_, closed) = queue.enqueue_resumed(first, plan, 0, fs, state, 4, None);
+                closed.await.unwrap().unwrap();
+            }
+            None => drop(queue.enqueue(kind, plan, 0, fs, state, 4, None)),
+        }
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(60), told.recv());
+            let event = event.await.expect("it ends").unwrap();
+            if let JobEvent::Finished {
+                outcome, report, ..
+            } = event
+            {
+                return Ok((outcome, report));
+            }
+        }
+    })
+}
+
+/// Neither offered at the next start nor there to be gone on with.
+#[track_caller]
+fn is_closed(world: &World, job: u64) {
+    let left = world.scan(job);
+    assert!(!left.is_some_and(|left| left.needs_attention()));
+    let taken = Interrupted::take(JobId(job), &world.state);
+    assert!(matches!(taken, Err(NotTaken::Closed)), "{taken:?}");
+}
+
+/// Found by the review: the old job was offered after its re-run, and deleted what
+/// had been made since under the old names.
+#[test]
+fn data_safety_what_is_made_after_a_re_run_is_not_deleted_by_the_first_job() {
+    for failpoint in ["step.before_effect@0", "step.after_effect@0"] {
+        let world = World::new();
+        let scenario = scenarios::delete_tree(&world);
+        let spec = scenario.spec(&world, Backend::Local);
+        let report = panic_at(&world, &spec, failpoint);
+        assert_eq!(report.left_open, Some(JobId(JOB)));
+        let (outcome, second) = re_run(&world, scenario.kind, &scenario.plan, &report).unwrap();
+        assert_eq!(outcome, JobOutcome::Completed, "{failpoint}: {second:?}");
+        assert!(scenario.deletable.iter().all(|gone| !gone.exists()));
+
+        let again = scenarios::delete_tree(&world);
+        assert_eq!(again.plan.steps.len(), scenario.plan.steps.len());
+        let new = world.capture();
+        is_closed(&world, JOB);
+        let refused = block_on(run_again(&LocalFs, &scenario.plan, &report, &world.state));
+        assert!(matches!(refused, Err(NotAgain::NotTaken(NotTaken::Closed))));
+        assert_eq!(world.capture(), new);
+    }
+}
+
+/// The source is gone, and that is what the step was for.
+#[test]
+fn data_safety_a_re_run_does_not_miss_a_source_that_was_removed() {
+    let new = || {
+        let world = World::with_second_device();
+        let scenario = scenarios::move_tree_across_devices(&world, false);
+        (world, scenario)
+    };
+    let steps = new().1.plan.steps;
+    let removes = |step: &Step| match step {
+        Step::Remove { mode, .. } => Some(*mode),
+        _ => None,
+    };
+    let of = |mode| steps.iter().position(|step| removes(step) == Some(mode));
+    for step in [of(RemoveMode::File), of(RemoveMode::EmptyDir)] {
+        let failpoint = format!("step.after_effect@{}", step.unwrap());
+        let (world, scenario) = new();
+        let spec = scenario.spec(&world, Backend::Local);
+        let report = panic_at(&world, &spec, &failpoint);
+        let (outcome, second) = re_run(&world, scenario.kind, &scenario.plan, &report).unwrap();
+        assert!(second.errors.is_empty(), "{failpoint}: {second:?}");
+        assert_ne!(outcome, JobOutcome::Failed, "{failpoint}");
+        for step in &steps {
+            if let Step::Remove { target, .. } = step {
+                assert!(!real(target).exists(), "{failpoint}: {target}");
+            }
+        }
+        is_closed(&world, JOB);
+    }
+}
+
+/// A move that replaces files: whatever the re-run leaves, no source is gone
+/// without its copy, and what the user does then stays.
+#[test]
+fn data_safety_edits_after_a_re_run_of_an_overwriting_move_stay() {
+    const COUNT: usize = 20;
+    for failpoint in [
+        "step.before_effect@3",
+        "copy.replace.exchanged@3",
+        "step.after_effect@3",
+    ] {
+        let world = World::with_second_device();
+        let dst = world.far().join("dst");
+        let options = PlanOptions {
+            default_conflict: ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let plan = conflicts_in(&world.root, &dst, JobKind::Move, COUNT, options);
+        let scenario = Scenario::planned(JobKind::Move, plan);
+        let spec = scenario.spec(&world, Backend::Local);
+        let report = panic_at(&world, &spec, failpoint);
+        let (_, second) = re_run(&world, scenario.kind, &scenario.plan, &report).unwrap();
+        for i in 0..COUNT {
+            let name = format!("{i:02}.txt");
+            let copy = std::fs::read_to_string(dst.join(&name)).unwrap();
+            let is_copied = copy == format!("new {i}");
+            assert!(is_copied || copy == "old", "{failpoint} {name}: {copy}");
+            let source = world.root.join("src").join(&name);
+            assert!(is_copied || source.exists(), "{failpoint} {name}");
+            // Nothing is left out in silence.
+            let is_told = |path: Option<&duet_types::VPath>| {
+                path.is_some_and(|path| path.to_string().ends_with(&name))
+            };
+            let told = second.errors.iter().any(|e| is_told(e.path.as_ref()))
+                || second.skipped.iter().any(|skip| is_told(Some(&skip.path)));
+            assert!(!source.exists() || told, "{failpoint} {name}: {second:?}");
+            std::fs::write(dst.join(&name), "edited").unwrap();
+        }
+        is_closed(&world, JOB);
+        let edited = |i| std::fs::read_to_string(dst.join(format!("{i:02}.txt"))).unwrap();
+        assert!((0..COUNT).all(|i| edited(i) == "edited"));
+    }
+}
+
+/// Its journal can't be made: "Re-run failed" would be the first step alone.
+#[test]
+fn data_safety_a_job_that_never_began_is_not_run_again_in_part() {
+    let world = World::new();
+    let plan = conflicts(&world.root, JobKind::Copy, 3);
+    let no_folder = world.root.join("a file");
+    write_file(&no_folder, b"");
+    let report = block_on(async {
+        let (events, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let queue = QueueManager::new(1, events);
+        let fs = Arc::new(LocalFs);
+        queue.enqueue(JobKind::Copy, plan.clone(), 0, fs, no_folder, 4, None);
+        loop {
+            if let JobEvent::Finished { report, .. } = told.recv().await.unwrap() {
+                return report;
+            }
+        }
+    });
+    assert_eq!(report.errors[0].step_index, u32::MAX, "{report:?}");
+    let again = block_on(run_again(&LocalFs, &plan, &report, &world.state));
+    assert!(matches!(again, Err(NotAgain::NeverBegan)));
+    nothing_was_touched(&world.root, 3);
 }

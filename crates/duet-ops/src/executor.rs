@@ -2710,6 +2710,7 @@ pub async fn execute(
 ) -> JobReport {
     // (Not always the job's: `Journal::create`.)
     let journal_id = journal.job_id();
+    let goes_on_with = plan.goes_on_with;
     let journal = JournalHandle::spawn(journal);
     let mut report = JobReport::default();
     let job = run_job(
@@ -2729,7 +2730,21 @@ pub async fn execute(
     if let Err(panic) = std::panic::AssertUnwindSafe(job).catch_unwind().await {
         let what = panicked::what(&*panic);
         drop(panic);
-        panicked::end_job(job_id, what, &journal, &events, &control, &mut report).await;
+        // (Not on record yet: the one it goes on with still is.)
+        let left_open = match report.started_at {
+            Some(_) => journal_id,
+            None => goes_on_with.unwrap_or(journal_id),
+        };
+        panicked::end_job(
+            job_id,
+            what,
+            &journal,
+            &events,
+            &control,
+            &mut report,
+            left_open,
+        )
+        .await;
     }
     report
 }
@@ -2779,16 +2794,19 @@ async fn run_job(
             bytes_completed: 0,
             skipped: Vec::new(),
             errors: vec![StepFailure {
-                step_index: 0,
+                step_index: u32::MAX,
                 path: None,
                 kind: e.kind(),
                 message: format!("couldn't write the job's record: {e}"),
             }],
-            started_at: Some(started_at),
+            // Without one it never ran.
+            started_at: None,
             finished_at: Some(finished_at),
             renamed: Vec::new(),
             landed: Vec::new(),
             no_destination: false,
+            // The record can be there all the same.
+            left_open: Some(plan.goes_on_with.unwrap_or(journal_id)),
         };
         let _ = events.send(JobEvent::Finished {
             job_id,
@@ -3067,8 +3085,9 @@ async fn run_job(
     // Not written after a panic: what the step left is for a resume to look at,
     // as after a crash. (A job the user cancelled is over all the same; the
     // step's own `Intent` is still offered.)
-    let is_over = cancelled || !ctx.own.broken.load(Ordering::Relaxed);
-    if is_over
+    let is_broken = ctx.own.broken.load(Ordering::Relaxed);
+    report.left_open = is_broken.then_some(journal_id);
+    if (cancelled || !is_broken)
         && let Err(e) = ctx
             .journal
             .append(JournalRecord::JobFinished {
@@ -3077,8 +3096,9 @@ async fn run_job(
             })
             .await
     {
+        report.left_open = Some(journal_id);
         report.errors.push(StepFailure {
-            step_index: plan.steps.len() as u32,
+            step_index: u32::MAX,
             path: None,
             kind: e.kind(),
             message: format!("couldn't write the job's record: {e}"),

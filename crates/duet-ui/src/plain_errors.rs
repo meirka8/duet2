@@ -66,7 +66,11 @@ pub(crate) fn why_not_begun(e: &VfsError) -> String {
     if plain != whole {
         return plain;
     }
-    match e.path().and_then(|path| path.inner().file_name()) {
+    // (Some of it names the item itself.)
+    let path = e
+        .path()
+        .filter(|path| !e.message().contains(&path.to_string()));
+    match path.and_then(|path| path.inner().file_name()) {
         Some(name) => format!(
             "\u{201c}{}\u{201d}: {}",
             escape_for_display(name),
@@ -260,6 +264,10 @@ mod tests {
         let why = "another file is mounted on this one. Unmount it first; nothing was changed";
         let e = VfsError::new(ErrorKind::Conflict, why).with_path(at("/a b/c"));
         assert_eq!(why_not_begun(&e), format!("\u{201c}c\u{201d}: {why}"));
+        // It names the item itself.
+        let why = format!("{} is a file, not a folder", at("/a b/c"));
+        let e = VfsError::new(ErrorKind::Conflict, why.clone()).with_path(at("/a b/c"));
+        assert_eq!(why_not_begun(&e), why);
         let why = "it can't be told whether a drive is mounted inside what is to go, so it stays";
         assert_eq!(why_not_begun(&VfsError::new(ErrorKind::Fatal, why)), why);
         // What the system said is as everywhere.

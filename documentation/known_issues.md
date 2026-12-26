@@ -3520,15 +3520,14 @@ doesn't know that it was the first one's own, and one it can't vouch for is kept
 another job could rely on it. To fix it, `prepare_resume` would have to hand over
 which ones the first job wrote.
 
-## A job stopped by a mistake in Duet is offered again even if it was run again
+## Going on with a job that a mistake in Duet stopped leaves changed files alone
 
-If the code of a step panics, the job ends with an error that names the file, and
-the next start offers to go on with it (`docs/crash-safety.md`, "A step that
-panics"). "Re-run failed" works at once, but doesn't close the first job's record,
-so the job is offered at the next start all the same. Going on with it then changes
-no file that is there already; a move reports the sources that are gone. Discard it
-instead. To fix it, a re-run would have to take the first job over, as a resume does
-(`QueueManager::enqueue_resumed`).
+If the code of a step panics, the job ends with an error that names the file.
+"Re-run failed" goes on with it, and so does the next start, if it wasn't run again
+(`docs/crash-safety.md`, "A step that panics"). As after a crash, a file that the job
+had begun with and that is there now is left alone, also if the job was to overwrite:
+it can't be told whether it is still the old one. The new job's report names each of
+them; copy or move those again.
 
 ## Names with a line break in them
 

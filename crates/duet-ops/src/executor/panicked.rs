@@ -48,10 +48,7 @@ pub(super) fn stop_job(
         step_index,
         path: step_primary_path(step),
         kind: ErrorKind::Fatal,
-        message: format!(
-            "a mistake in Duet stopped the job here ({what}). Duet offers to go on with it the \
-             next time it starts."
-        ),
+        message: format!("a mistake in Duet stopped the job here ({what}). {GOES_ON}"),
     };
     let outcome = StepOutcome::Failed(failure.clone());
     // (Whatever happened to the others' lock.)
@@ -66,6 +63,10 @@ pub(super) fn stop_job(
     outcome
 }
 
+/// Both take the job over from its journal ([`crate::run_again`]).
+const GOES_ON: &str = "\u{201c}Re-run failed\u{201d} goes on with it now; otherwise Duet offers \
+                       to do that the next time it starts.";
+
 /// The job stops at `step`, which has failed: something panicked.
 pub(super) fn stop_after(ctx: &ExecutorContext, step: &Step, what: &str) {
     ctx.own.broken.store(true, Ordering::Relaxed);
@@ -77,7 +78,9 @@ pub(super) fn stop_after(ctx: &ExecutorContext, step: &Step, what: &str) {
 }
 
 /// The job itself panicked, between two steps, and
-/// `what` is what that said: it ends with what `report` has.
+/// `what` is what that said: it ends with what `report` has. `left_open`: see
+/// [`JobReport::left_open`].
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn end_job(
     job_id: JobId,
     what: String,
@@ -85,15 +88,17 @@ pub(super) async fn end_job(
     events: &mpsc::UnboundedSender<JobEvent>,
     control: &ExecutionControl,
     report: &mut JobReport,
+    left_open: JobId,
 ) {
     // Whatever of it still runs.
     control.cancel();
     control.published().settle();
     journal.let_go().await;
     let goes_on = match report.started_at {
-        Some(_) => " Duet offers to go on with it the next time it starts.",
-        None => "",
+        Some(_) => format!(" {GOES_ON}"),
+        None => String::new(),
     };
+    report.left_open = Some(left_open);
     report.errors.push(StepFailure {
         // (No step's.)
         step_index: u32::MAX,

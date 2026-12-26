@@ -51,8 +51,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use duet_ops::{
-    CancelToken, ConflictResolver, JobId, JobKind, JobOutcome, JobState, OtherDrive, Plan,
-    PlannerError, QueueManager, ShownFolder,
+    CancelToken, ConflictResolver, Interrupted, JobId, JobKind, JobOutcome, JobState, OtherDrive,
+    Plan, PlannerError, QueueManager, ShownFolder,
 };
 use duet_types::VPath;
 use duet_vfs::{FileSystem, LocalFs};
@@ -523,11 +523,31 @@ pub(crate) struct Prepared {
     pub(crate) fs: Arc<dyn FileSystem>,
     pub(crate) state_dir: PathBuf,
     pub(crate) resolver: Option<Arc<dyn ConflictResolver>>,
+    /// The job it is the rest of, if that was left open.
+    pub(crate) goes_on_with: Option<Interrupted>,
 }
 
 impl Prepared {
     /// Opens the job's journal: call it on the core runtime.
     fn enqueue(self, queue: &QueueManager) -> JobId {
+        if let Some(interrupted) = self.goes_on_with {
+            let (job, closed) = queue.enqueue_resumed(
+                interrupted,
+                self.plan,
+                self.priority,
+                self.fs,
+                self.state_dir,
+                JOB_CONCURRENCY,
+                self.resolver,
+            );
+            // (The new job's journal names it, so it is not offered all the same.)
+            tokio::spawn(async move {
+                if let Ok(Err(e)) = closed.await {
+                    tracing::error!("the journal of a job that is run again stays open: {e}");
+                }
+            });
+            return job;
+        }
         queue.enqueue(
             self.kind,
             self.plan,
@@ -757,7 +777,8 @@ pub(crate) struct NotPrepared {
 }
 
 impl NotPrepared {
-    fn new(message: String) -> Self {
+    /// `message` is all that is said.
+    pub(crate) fn new(message: String) -> Self {
         Self {
             message,
             destination: None,
@@ -971,6 +992,7 @@ where
         fs,
         state_dir,
         resolver: Some(resolver),
+        goes_on_with: None,
     })
 }
 

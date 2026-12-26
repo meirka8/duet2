@@ -399,9 +399,28 @@ steps without a `Completion` are offered.)
 | Interruption point | Journal state | On-disk state / invariant satisfied | Verifying test |
 |---|---|---|---|
 | In a step, before, in or after its effect | `Intent` without `Completion`, no `JobFinished`; steps that were not begun have none or a `Completion { Failed }` | As after a kill there. A resume finishes the job, and nothing is copied that is there already. | `panics::data_safety_a_copy_that_panics_ends_its_job_and_can_be_gone_on_with`, `panics::data_safety_a_copy_that_panics_while_it_replaces_a_file_loses_neither`, `panics::data_safety_whatever_step_of_a_move_panics_no_source_goes_without_its_copy`, `panics::data_safety_other_steps_that_panic_leave_what_a_crash_there_leaves`, `panics::data_safety_a_question_nobody_can_answer_ends_the_job_and_the_next_one_runs` |
-| In the flush of a window | The same for every copy that waited for it | Each of them gets an error for an answer. Copies are under their scratch or their final name; none counts as on disk. | `panics::data_safety_a_flush_that_panics_ends_the_job` |
+| In the flush of a window | The same for every copy that waited for it | Each of them gets an error for an answer, and so does whoever waits for a later flush of the job: the one that panicked can have been told of a failed write, and the kernel tells that once. Copies are under their scratch or their final name; none counts as on disk. | `panics::data_safety_a_flush_that_panics_ends_the_job`, `durability::tests::nothing_is_flushed_after_a_flush_that_panicked` |
+| In the flush of the whole drive, on its own thread | Nothing special: the job goes on | It counts as not done, which is logged, and the files are flushed one by one. | `drives::a_panic_in_the_flush_of_the_whole_drive_costs_nothing` |
+| Beside a cancel | `JobFinished`, or none | No source goes without its copy. What is offered is what “Re-run failed” takes. | `drives::a_cancel_beside_a_panic_loses_nothing` |
 | Between two steps, or while the job begins or ends | No `JobFinished` | What the finished steps did; the report has what was done so far. | `panics::data_safety_a_panic_that_is_no_steps_ends_the_job_too` |
 | On the thread that writes the journal | Ends there | Every later step that needs a record fails before it does anything. | `panics::data_safety_a_journal_that_panics_ends_the_job` |
+
+**“Re-run failed” of such a job** (`rerun::run_again`) goes on with the old one, as the
+next start would: it takes its journal (`JobReport::left_open`, the journal's own
+number), prepares the resume from it and not from the report, and closes it once
+the new job is on record. If the old one stayed open, it would be offered again
+after its work was done, and a delete would then take what is new at the old
+names. The report alone would not do either: after a panic between two steps it
+knows of no item that is left. Of a job that was also cancelled, only what is in
+the report is run again; the journal is closed all the same. Where the journal
+can't be taken, nothing is run again. The same goes for a job whose journal could
+not take its last record.
+
+| Interruption point | Journal state | On-disk state / invariant satisfied | Verifying test |
+|---|---|---|---|
+| Before the new job is on record | The old one is open and offered | Only scratch files of the old job can be gone, as in a resume. | as for a resume |
+| After it | The new one names the old (`goes_on_with`), closed or not: only the new one is offered | What the new job's steps did. | `panics::data_safety_what_is_made_after_a_re_run_is_not_deleted_by_the_first_job`, `panics::data_safety_a_panic_that_is_no_steps_ends_the_job_too`, `panics::data_safety_a_re_run_does_not_miss_a_source_that_was_removed`, `panics::data_safety_edits_after_a_re_run_of_an_overwriting_move_stay` |
+| No journal could be made: the job never began | None | Nothing was touched, and it isn't run again in part. | `panics::data_safety_a_job_that_never_began_is_not_run_again_in_part` |
 
 ## Table coverage summary
 

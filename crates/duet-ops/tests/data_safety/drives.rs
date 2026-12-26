@@ -179,6 +179,8 @@ pub struct DriveFs {
     before_turn: Mutex<Option<Happens>>,
     /// The copy that gets this name panics then.
     panics_at: Option<&'static str>,
+    /// Every flush of the whole drive panics; how often it did.
+    whole_flush_panics: Option<Arc<AtomicU64>>,
 }
 
 fn on_drive(p: &VPath) -> bool {
@@ -207,6 +209,7 @@ impl DriveFs {
             before_turn: Mutex::default(),
             replaced: Mutex::default(),
             panics_at: None,
+            whole_flush_panics: None,
         }
     }
 
@@ -454,6 +457,10 @@ impl FileSystem for DriveFs {
     async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
         if !self.drive.whole_flush {
             return Ok(SyncFsOutcome::Unsupported);
+        }
+        if let Some(panics) = &self.whole_flush_panics {
+            panics.fetch_add(1, Ordering::SeqCst);
+            panic!("the whole flush has a mistake in it");
         }
         self.flush(p)?;
         LocalFs.sync_fs(p).await?;
@@ -2023,6 +2030,94 @@ fn a_panic_in_a_group_does_not_hang_the_job() {
         let path = named[0].path.as_ref().unwrap().to_string();
         assert!(path.ends_with(name), "{name}: {path}");
         assert_eq!(old_and_gone(&world).1, 0);
+    }
+}
+
+/// That thread is nobody's to wait for: the files are flushed one by one.
+#[test]
+fn a_panic_in_the_flush_of_the_whole_drive_costs_nothing() {
+    let world = World::with_second_device();
+    let options = PlanOptions {
+        default_conflict: ConflictPolicy::Overwrite,
+        ..PlanOptions::default()
+    };
+    let plan = forty_replaced(&world, "copy", 791_000, options);
+    let mut fs = DriveFs::new(Drive {
+        whole_flush: true,
+        ..Drive::sound(791_000)
+    });
+    let panics = Arc::new(AtomicU64::new(0));
+    fs.whole_flush_panics = Some(Arc::clone(&panics));
+    let report = run_job(Arc::new(fs), &world.state, JOB, JobKind::Copy, plan, 4);
+    assert!(panics.load(Ordering::SeqCst) > 0, "never asked");
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.left_open, None);
+    assert_eq!(old_and_gone(&world), (0, 0));
+}
+
+/// A cancel just before a flush panics or a moment after: no source goes without
+/// its copy, and "Re-run failed" and the next start agree on what is left.
+#[test]
+fn a_cancel_beside_a_panic_loses_nothing() {
+    for (n, late) in [None, Some(0), Some(1), Some(3)].into_iter().enumerate() {
+        for at in ["src/n02", "src/n19", "src/n38"] {
+            let world = World::with_second_device();
+            let options = PlanOptions {
+                default_conflict: ConflictPolicy::Overwrite,
+                ..PlanOptions::default()
+            };
+            let mounted = 792_000 + n as u64;
+            let plan = forty_replaced(&world, "move", mounted, options);
+            let fs = DriveFs::new(Drive::sound(mounted));
+            let control = ExecutionControl::new();
+            let cancels = control.clone();
+            let happens = move || {
+                match late {
+                    None => cancels.cancel(),
+                    Some(ms) => drop(std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        cancels.cancel();
+                    })),
+                }
+                panic!("the flush has a mistake in it");
+            };
+            *fs.meanwhile.lock().unwrap() = Some((at, Box::new(happens)));
+            let journal = Journal::create(JobId(JOB), &world.state).unwrap();
+            let (events, _told) = tokio::sync::mpsc::unbounded_channel();
+            let report = block_on(duet_ops::execute(
+                Arc::new(fs),
+                JobId(JOB),
+                JobKind::Move,
+                plan.clone(),
+                journal,
+                4,
+                events,
+                control,
+                None,
+            ));
+            let what = format!("{at}, {late:?}");
+            let whole = |i: u64| {
+                let read = |at: std::path::PathBuf| std::fs::read(at).ok();
+                let new = Some(crate::harness::pattern(i, 30_000));
+                read(world.root.join(format!("src/n{i:02}"))) == new
+                    || read(world.far().join(MARKER).join(format!("src/n{i:02}"))) == new
+            };
+            assert!((0..40).all(whole), "{what}: {report:?}");
+            assert_eq!(old_and_gone(&world).1, 0, "{what}");
+            let offered = world.scan(JOB).unwrap().needs_attention();
+            let open = offered.then_some(JobId(JOB));
+            assert_eq!(report.left_open, open, "{what}: {report:?}");
+            let sound = DriveFs::new(Drive::sound(mounted));
+            let again = block_on(duet_ops::run_again(&sound, &plan, &report, &world.state));
+            if offered {
+                let taken = again
+                    .as_ref()
+                    .is_ok_and(|again| again.goes_on_with.is_some())
+                    || matches!(again, Err(duet_ops::NotAgain::AllDone));
+                assert!(taken, "{what}: {again:?}");
+            }
+            assert!((0..40).all(whole), "{what}: {report:?}");
+        }
     }
 }
 
