@@ -14,7 +14,9 @@ use duet_ops::{
 use duet_platform::trash::entry_now;
 use duet_vfs::LocalFs;
 
-use crate::harness::{Backend, Child, ChildEnd, World, block_on, vp, write_file};
+use crate::harness::{
+    Backend, Child, ChildEnd, JOB, World, block_on, crash_at, resume, vp, write_file,
+};
 use crate::left_deletes::{ANOTHER, CHANGED, delete, replace, run, run_on, skipped, waited};
 use crate::model::{Tree, real};
 use crate::scenarios::Scenario;
@@ -567,6 +569,100 @@ fn data_safety_a_folder_stays_with_what_was_not_found_in_it() {
             assert_eq!(plan.steps.len(), 2, "{now:?} {nth}");
         }
     }
+}
+
+/// Found by the audit: a file was chosen through a link, with the link and its real
+/// folder, and replaced. The job was killed when the link had gone: by its path the file
+/// was not found any more, and the resumed job trashed the folder with the new one in it.
+#[test]
+fn data_safety_a_resumed_trashing_knows_what_was_chosen_through_a_link() {
+    for link_is_relative in [false, true] {
+        for point in ["step.after_effect@3", "step.before_effect@4"] {
+            let what = format!("relative {link_is_relative}, {point}");
+            let world = World::new();
+            let folder = world.root.join("A");
+            let link = world.root.join("la");
+            write_file(&folder.join("h"), b"old");
+            let to = match link_is_relative {
+                true => PathBuf::from("A"),
+                false => folder.clone(),
+            };
+            std::os::unix::fs::symlink(to, &link).unwrap();
+            let file = link.join("h");
+            let targets = [&link, &folder, &file].map(|at| vp(at));
+            let mode = duet_ops::DeleteMode::Trash {
+                data_home: vp(&world.root.join("data")),
+            };
+            let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+            let plan = plan_delete(&LocalFs, &targets, mode, options, &cancel);
+            let plan = block_on(plan).unwrap();
+            // (A note and a move of each: the file, the link, the folder.)
+            assert_eq!(plan.steps.len(), 6);
+            replace(&file);
+            let kind = JobKind::Delete { permanent: false };
+            let mut spec = Scenario::planned(kind, plan).spec(&world, Backend::Local);
+            spec.concurrency = 1;
+            crash_at(&world, &spec, point);
+            assert!(
+                link.symlink_metadata().is_err() && folder.exists(),
+                "{what}"
+            );
+
+            let left = world.scan(JOB).unwrap();
+            let report = resume(&world, Backend::Local, &left).report.unwrap();
+            assert!(folder.join("h").exists(), "{what}: {report:?}");
+            let named: Vec<_> = report.skipped.iter().map(|s| real(&s.path)).collect();
+            assert!(named.contains(&folder), "{what}: {report:?}");
+        }
+    }
+}
+
+/// A plan that waits may be saved and read again: what it knew of links has to come
+/// along.
+#[test]
+fn data_safety_a_plan_that_was_saved_still_knows_the_folders() {
+    for permanent in [true, false] {
+        let world = World::new();
+        let folder = world.root.join("outer/folder");
+        let link = world.root.join("link");
+        write_file(&folder.join("f"), b"old");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        let outer = folder.parent().unwrap().to_path_buf();
+        let targets = [&outer, &folder, &link.join("f")].map(|at| vp(at));
+        let mode = match permanent {
+            true => duet_ops::DeleteMode::Permanent,
+            false => duet_ops::DeleteMode::Trash {
+                data_home: vp(&world.root.join("data")),
+            },
+        };
+        let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+        let plan = plan_delete(&LocalFs, &targets, mode, options, &cancel);
+        let plan = block_on(plan).unwrap();
+        let text = serde_json::to_string(&plan).unwrap();
+        let saved: Plan = serde_json::from_str(&text).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        // Not found by its path, but still there.
+        let kind = JobKind::Delete { permanent };
+        let report = run(&world, kind, &saved);
+        assert_eq!(report.errors.len(), 1, "{report:?}");
+        assert!(folder.join("f").exists(), "{report:?}");
+        // Also in a re-run of what was read, saved once more.
+        let again = plan_from_report(&saved, &report);
+        let text = serde_json::to_string(&again).unwrap();
+        let report = run(&world, kind, &serde_json::from_str(&text).unwrap());
+        assert!(folder.join("f").exists(), "{report:?}");
+    }
+}
+
+/// What is only in others by its path needs nothing in the journal.
+#[test]
+fn a_plan_without_links_saves_nothing_of_its_folders() {
+    let world = World::new();
+    let folder = world.root.canonicalize().unwrap().join("folder");
+    write_file(&folder.join("f"), b"old");
+    let plan = delete(&[folder.clone(), folder.join("f")]);
+    let saved = serde_json::to_value(&plan).unwrap();
+    assert!(saved.get("inside").is_none(), "{saved}");
 }
 
 /// Nor does it go to the trash with it.

@@ -102,6 +102,8 @@ use duet_types::{ErrorKind, UnixPathBuf, VPath};
 use duet_vfs::FileSystem;
 use duet_vfs::local::local_path;
 
+use serde::{Deserialize, Serialize};
+
 use crate::chosen::Chosen;
 use crate::conflict::ConflictPolicy;
 use crate::plan::{Plan, PlanOptions};
@@ -356,7 +358,8 @@ async fn inner_first(
     cancel: &CancelToken,
 ) -> Result<(Vec<VPath>, Inside), PlannerError> {
     if targets.len() < 2 {
-        return Ok((targets.to_vec(), Inside::default()));
+        let inside = Inside::of(HashMap::new(), Vec::new());
+        return Ok((targets.to_vec(), inside));
     }
     let (targets, cancel) = (targets.to_vec(), cancel.clone());
     let sorted = tokio::task::spawn_blocking(move || sort_inner_first(targets, &cancel));
@@ -371,6 +374,15 @@ async fn inner_first(
 /// `None`: cancelled. Blocking.
 fn sort_inner_first(targets: Vec<VPath>, cancel: &CancelToken) -> Option<(Vec<VPath>, Inside)> {
     let real = real_places(&targets, cancel)?;
+    sort_by_places(&targets, &real, cancel)
+}
+
+/// The same, with the places known. No I/O.
+fn sort_by_places(
+    targets: &[VPath],
+    real: &[Option<PathBuf>],
+    cancel: &CancelToken,
+) -> Option<(Vec<VPath>, Inside)> {
     let written = targets.iter().map(|target| match local_path(target) {
         Ok(path) => sort_key(path.as_os_str().as_bytes()),
         Err(_) => sort_key(target.to_string().as_bytes()),
@@ -418,8 +430,20 @@ fn sort_inner_first(targets: Vec<VPath>, cancel: &CancelToken) -> Option<(Vec<VP
         };
         inside.insert(targets[index].clone(), is_in);
     }
+    // What can't be found out again once a link has gone.
+    let mut matters = vec![false; targets.len()];
+    for (index, above) in is_in.iter().enumerate() {
+        matters[index] |= !above.is_empty();
+        above.iter().for_each(|&above| matters[above] = true);
+    }
+    let matter = (0..targets.len()).filter(|&index| matters[index]);
+    let by_links = matter.filter_map(|index| {
+        let real = VPath::local(UnixPathBuf::new(real[index].as_ref()?.to_str()?).ok()?);
+        (real != targets[index]).then(|| (targets[index].clone(), real))
+    });
+    let inside = Inside::of(inside, by_links.collect());
     let ordered = ordered.map(|&index| targets[index].clone());
-    Some((ordered.collect(), Arc::new(inside)))
+    Some((ordered.collect(), inside))
 }
 
 /// `path` so that what is in a folder comes right after it, before what only begins with
@@ -550,7 +574,58 @@ pub(crate) fn add_with_theirs(
 }
 
 /// Of each chosen item that is in others, which those are (`Plan::inside`).
-pub(crate) type Inside = Arc<HashMap<VPath, IsIn>>;
+///
+/// Saved is only where the items really are that are chosen through links: by the time
+/// the job goes on, it may have taken the links away itself. [`Inside::worked_out`] finds
+/// the rest again.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct Inside {
+    /// `(as chosen, really)`, of those that are in others, or have others in them.
+    by_links: Arc<Vec<(VPath, VPath)>>,
+    /// `None` in a plan that was read back.
+    #[serde(skip)]
+    known: Option<Arc<HashMap<VPath, IsIn>>>,
+}
+
+impl Inside {
+    fn of(known: HashMap<VPath, IsIn>, by_links: Vec<(VPath, VPath)>) -> Inside {
+        Inside {
+            by_links: Arc::new(by_links),
+            known: Some(Arc::new(known)),
+        }
+    }
+
+    pub(crate) fn get(&self, item: &VPath) -> Option<&IsIn> {
+        self.known.as_ref()?.get(item)
+    }
+
+    /// Nothing to save.
+    pub(crate) fn is_without_links(&self) -> bool {
+        self.by_links.is_empty()
+    }
+
+    /// For the items `steps` take away, if it was read back. No I/O.
+    pub(crate) fn worked_out(&self, steps: &[Step]) -> Inside {
+        if self.known.is_some() {
+            return self.clone();
+        }
+        let targets = steps.iter().filter_map(|step| match step {
+            Step::Remove { target, .. } | Step::Rename { source: target, .. } => Some(target),
+            _ => None,
+        });
+        let targets: Vec<VPath> = targets.cloned().collect();
+        let by_links: HashMap<&VPath, &VPath> = self.by_links.iter().map(|(a, b)| (a, b)).collect();
+        let place = |target| local_path(by_links.get(target).copied().unwrap_or(target)).ok();
+        let real: Vec<_> = targets.iter().map(place).collect();
+        let sorted = sort_by_places(&targets, &real, &CancelToken::new());
+        let known = sorted.and_then(|(_, inside)| inside.known);
+        Inside {
+            by_links: Arc::clone(&self.by_links),
+            known,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct IsIn {

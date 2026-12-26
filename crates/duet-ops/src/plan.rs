@@ -219,8 +219,15 @@ pub struct Plan {
     /// Of a delete: which of the chosen items each is in
     /// ([`Plan::folders_that_stay_with`]): for the question about write-protected files,
     /// and for the job, which keeps a folder with what it could not take away in it.
-    /// Not in a journal: an interrupted delete for good goes no further.
-    #[serde(skip)]
+    ///
+    /// Whatever saves a plan and reads it again, or builds one from another, has to carry
+    /// this along: a job without it can take a folder with an item in it that was to
+    /// stay. Serialized, it is as little as is needed to find it again
+    /// (`Inside::worked_out`, by the executor). Missing in older journals.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::deleter::Inside::is_without_links"
+    )]
     pub(crate) inside: crate::deleter::Inside,
     /// The interrupted job this one goes on with, which it therefore takes the
     /// place of from its `JobStarted` on, also if Duet ends before that job's

@@ -2847,6 +2847,9 @@ async fn run_job(
     // after planning) is recorded now: from here on it must stay the
     // folder it is.
     plan.record_root_identities(fs.as_ref()).await;
+    if matches!(kind, JobKind::Delete { .. }) {
+        plan.inside = plan.inside.worked_out(&plan.steps);
+    }
     let fs = plan.confined(fs.as_ref()).unwrap_or(fs);
     // Whatever writes or flushes from here on, a failure is remembered.
     let fs: Arc<dyn FileSystem> = Arc::new(Watched::new(
