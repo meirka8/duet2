@@ -21,7 +21,7 @@ use duet_config::{HotlistEntry, SessionTab};
 use duet_ops::{
     ConflictPolicy, ConflictResolver, JobEvent, JobId, JobKind, JobOutcome, JobReport,
     JournalReader, MountScan, PlanOptions, ProgressSnapshot, QueueManager, RecoveryReport,
-    list_trash_with_mounts, plan_copy, plan_move,
+    ShownFolder, Target, list_trash_with_mounts, plan_copy, plan_move,
 };
 use duet_platform::clipboard::CutMarkerConvention;
 use duet_types::VPath;
@@ -3084,7 +3084,13 @@ impl Workspace {
         } else {
             JobKind::Copy
         };
+        let dest = (dest, self.shown_folder(side, &dest_dir, cx));
         self.start_paste(kind, files, sources, dest, window, cx);
+    }
+
+    /// Which folder `side` shows as `dir`, by its listing.
+    fn shown_folder(&self, side: PanelSide, dir: &Path, cx: &App) -> Option<ShownFolder> {
+        self.table_on(side, cx).read(cx).shown_folder(dir)
     }
 
     /// T-5.3.4: the files "Open"/"Open With" act on in the focused
@@ -4046,6 +4052,7 @@ impl Workspace {
         let conflict_resolver: Arc<dyn ConflictResolver> = self.conflict_resolver.clone();
         let conflict_choice = self.default_conflict_choice;
         let flat = crate::flat_source::FlatSource::of(source_table.read(cx));
+        let dest_shown = self.shown_folder(dest_side, &dest_dir, cx);
         let state = cx.new(|cx| {
             let mut state = CopyMoveDialogState::new(
                 kind,
@@ -4063,6 +4070,10 @@ impl Workspace {
             state.set_flat_source(flat);
             state.set_why(chosen.why());
             state.set_shown(shown);
+            state.set_shown_folder(dest_shown);
+            state.set_one_folder(
+                matches!(&chosen.files[..], [only] if only.kind == duet_types::EntryKind::Directory),
+            );
             state
         });
         self.show_dialog(|ws| &mut ws.copy_move_dialog, state, cx);
@@ -8608,6 +8619,7 @@ mod tests {
     mod exactly_what_was_chosen;
     mod fast_keys;
     mod focus_after_clicks;
+    mod gone_destination;
     mod line_breaks;
     mod look_alikes;
     mod path_bar_leaves;
@@ -13532,6 +13544,36 @@ mod tests {
             });
 
             assert_eq!(std::fs::read(&dest_file).unwrap(), b"hello world");
+        });
+    }
+
+    /// The `/` at the end of the field decides, and only the dialog sees it.
+    #[gpui::test]
+    fn f5_with_one_file_takes_a_new_name_or_makes_a_folder(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            std::fs::write(from.path().join("hello.txt"), b"hello world").unwrap();
+            let table =
+                workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_table().clone());
+            navigate_panel_to(vcx, &table, from.path().to_path_buf());
+            for (typed, at) in [("new.txt", "new.txt"), ("folder/", "folder/hello.txt")] {
+                let left = workspace
+                    .read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
+                vcx.update(|window, _cx| window.focus(&left));
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                vcx.dispatch_action(CopyDialog);
+                let dialog = workspace.read_with(vcx, |ws, _| ws.copy_move_dialog.clone().unwrap());
+                let text = format!("{}/{typed}", to.path().display());
+                vcx.update(|window, cx| {
+                    dialog.update(cx, |dialog, cx| dialog.set_destination(&text, window, cx));
+                });
+                vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+                wait_until(vcx, |vcx| {
+                    to.path().join(at).is_file()
+                        && workspace.read_with(vcx, |ws, _| ws.copy_move_dialog.is_none())
+                });
+                assert_eq!(std::fs::read(to.path().join(at)).unwrap(), b"hello world");
+            }
         });
     }
 

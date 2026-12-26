@@ -15,7 +15,9 @@ use tokio::sync::oneshot;
 
 use super::*;
 use crate::as_shown::{Act, AsShown, Replaced};
-use crate::dialog_job::{Handover, SAID_AFTER, checked, prepare, prepare_and_queue, stop_late};
+use crate::dialog_job::{
+    Handover, NoPlan, SAID_AFTER, checked, prepare, prepare_and_queue, stop_late,
+};
 
 pub(super) struct StartingPaste {
     seq: u64,
@@ -75,7 +77,10 @@ fn cancelled(pastes: &[JobKind], all: bool) -> Option<String> {
 
 /// Why nothing is pasted.
 struct NotPasted {
+    /// Without what could not be done.
     message: String,
+    /// Or `message` is all there is to say.
+    whole: bool,
     /// Files that were cut are not the ones that are there.
     replaced: bool,
 }
@@ -84,7 +89,21 @@ impl From<String> for NotPasted {
     fn from(message: String) -> Self {
         Self {
             message,
+            whole: false,
             replaced: false,
+        }
+    }
+}
+
+impl From<NoPlan> for NotPasted {
+    fn from(why: NoPlan) -> Self {
+        match why {
+            NoPlan::Because(why) => why.into(),
+            NoPlan::Whole(message) => Self {
+                message,
+                whole: true,
+                replaced: false,
+            },
         }
     }
 }
@@ -93,6 +112,7 @@ impl From<Replaced> for NotPasted {
     fn from(Replaced(message): Replaced) -> Self {
         Self {
             message,
+            whole: false,
             replaced: true,
         }
     }
@@ -100,14 +120,14 @@ impl From<Replaced> for NotPasted {
 
 impl Workspace {
     /// Copies or moves `sources`, those of the clipboard's `files` that are
-    /// not there yet, into `dest`: prepared off the UI thread and then put in
+    /// not there yet, into `dest`, the folder the panel shows: prepared off the UI thread and then put in
     /// the queue, as the copy/move dialog does.
     pub(super) fn start_paste(
         &mut self,
         kind: JobKind,
         files: FileClipboard,
         sources: Vec<VPath>,
-        dest: VPath,
+        (dest, dest_shown): (VPath, Option<ShownFolder>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -151,14 +171,13 @@ impl Workspace {
             let cancel = handover.token().clone();
             let (sources, dest) = (sources.clone(), dest.clone());
             let work = prepare(kind, state_dir, resolver, None, move |fs| async move {
+                let to = Target::from(&dest).starting_from(&dest, dest_shown);
                 match kind {
-                    JobKind::Move => {
-                        plan_move(fs.as_ref(), &sources, &dest, options, &cancel).await
-                    }
-                    _ => plan_copy(fs.as_ref(), &sources, &dest, options, &cancel).await,
+                    JobKind::Move => plan_move(fs.as_ref(), &sources, to, options, &cancel).await,
+                    _ => plan_copy(fs.as_ref(), &sources, to, options, &cancel).await,
                 }
             });
-            checked::<NotPasted>(shown, work, handover.token().clone())
+            checked::<NotPasted, _>(shown, work, handover.token().clone())
         };
         let (wanted, given_up) = oneshot::channel();
         self.dialogs_prepared += 1;
@@ -202,7 +221,11 @@ impl Workspace {
                 let job = match outcome {
                     Ok(Ok(job)) => job,
                     Ok(Err(why)) => {
-                        let message = format!("Couldn't paste: {}", why.message);
+                        let message = if why.whole {
+                            why.message
+                        } else {
+                            format!("Couldn't paste: {}", why.message)
+                        };
                         this.push_pending_notice(NoticeLevel::Error, message, cx);
                         if why.replaced {
                             // Nor compared with a later cut of the same path,

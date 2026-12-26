@@ -66,7 +66,8 @@
 //!
 //! # Items with the same name
 //!
-//! Every top-level source goes into `dest_dir` under its own name. From a
+//! Every top-level source goes into `dest_dir` under its own name (but for a
+//! single one that is given a new name, [`Target`]). From a
 //! panel listing one folder the names are distinct; from a flat list --
 //! Find Files results fed to a panel, the branch view -- they need not be:
 //! `a/mod.rs`, `b/mod.rs` and `c/mod.rs` all want `dest_dir/mod.rs`.
@@ -112,6 +113,9 @@ use duet_vfs::{FileSystem, ListFields, ListOpts};
 use futures_util::StreamExt;
 
 use crate::anchor::AnchorBuilder;
+use crate::conflict::ConflictPolicy;
+use crate::destination::{Destination, Target};
+use crate::job::JobKind;
 use crate::plan::{Plan, PlanOptions, SameNameRename};
 use crate::step::{Step, VerifyAlgorithm};
 
@@ -178,6 +182,17 @@ pub enum PlannerError {
         source: Box<VPath>,
         dest: Box<VPath>,
     },
+    /// The folder `folder` is to go to `dest`, which is that folder or in it
+    /// (`crate::destination`).
+    IntoItself {
+        folder: Box<VPath>,
+        dest: Box<VPath>,
+    },
+    /// The destination, or the folder it was to be made in, was there when the
+    /// user chose it and is not now ([`crate::Target::starting_from`]).
+    /// `replaced`: there is another one at its path, as when its drive was taken
+    /// out and that is the empty folder it was mounted on.
+    DestinationGone { folder: Box<VPath>, replaced: bool },
 }
 
 /// Refuses to plan `source` onto `dest` when both name the same inode --
@@ -190,9 +205,9 @@ pub enum PlannerError {
 /// both sides: a destination that is a symlink *to* the source is
 /// replaced, not followed, by an overwrite.
 ///
-/// On a drive that does not number its files the folders decide, since both
-/// entries have the same name; if they cannot be told apart either, the plan
-/// is refused too.
+/// On a drive that does not number its files the folders decide: in one folder
+/// only two names that are both listed are two entries. If the folders cannot be
+/// told apart either, the plan is refused too.
 pub(crate) async fn refuse_same_file(
     fs: &dyn FileSystem,
     source: &VPath,
@@ -212,7 +227,7 @@ pub(crate) async fn refuse_same_file(
             Some(false) if dev != dest_meta.dev => return Ok(()),
             Some(false) => {}
             Some(true) => return Err(same_file()),
-            None => return without_numbers(source, dest, same_file),
+            None => return without_numbers(fs, source, dest, same_file).await,
         }
         // FAT and exFAT give an entry another number when it is loaded
         // again, which can happen between the two answers. Two numbers are
@@ -238,12 +253,44 @@ pub(crate) async fn refuse_same_file(
     )))
 }
 
+/// Whether `path` is in its folder written exactly so. `None`: the folder cannot
+/// be listed.
+async fn is_listed(fs: &dyn FileSystem, path: &VPath) -> Option<bool> {
+    let (dir, name) = (path.parent()?, path.inner().file_name()?);
+    let found = crate::recovery::siblings(fs, &dir, |n| n == name).await;
+    Some(!found.ok()?.is_empty())
+}
+
+/// Whether `dest` is the entry `source` itself, in the same folder and written
+/// in other case: where case does not count, a rename to it replaces nothing.
+/// `false` if in doubt. (The number alone does not tell: a second hard link has
+/// it too, and some drives give one to all files.)
+async fn is_only_respelled(
+    fs: &dyn FileSystem,
+    source: &VPath,
+    source_meta: &Metadata,
+    dest: &VPath,
+) -> bool {
+    let (Some(old), Some(new)) = (source.inner().file_name(), dest.inner().file_name()) else {
+        return false;
+    };
+    if old == new || old.to_lowercase() != new.to_lowercase() {
+        return false;
+    }
+    let folders = source.parent().zip(dest.parent());
+    !is_another(fs, (source, source_meta), dest, false).await
+        && folders.and_then(|(a, b)| duet_vfs::local::same_folder(&a, &b)) == Some(true)
+        && is_listed(fs, source).await == Some(true)
+        && is_listed(fs, dest).await == Some(false)
+}
+
 /// How often [`refuse_same_file`] asks again because the source's number
 /// changed while it compared.
 const SAME_FILE_TRIES: usize = 16;
 
 /// [`refuse_same_file`] where a number is missing: the folders decide.
-fn without_numbers(
+async fn without_numbers(
+    fs: &dyn FileSystem,
     source: &VPath,
     dest: &VPath,
     same_file: impl Fn() -> PlannerError,
@@ -254,8 +301,14 @@ fn without_numbers(
     let folders = source.parent().zip(dest.parent());
     match folders.and_then(|(a, b)| duet_vfs::local::same_folder(&a, &b)) {
         Some(false) => Ok(()),
-        Some(true) => Err(same_file()),
-        None => {
+        Some(true) if source.inner().file_name() == dest.inner().file_name() => Err(same_file()),
+        Some(true)
+            if is_listed(fs, source).await == Some(true)
+                && is_listed(fs, dest).await == Some(true) =>
+        {
+            Ok(())
+        }
+        _ => {
             let message = format!(
                 "this drive does not number its files, so it cannot be told whether {source} is \
                  the same file; nothing was done. Remove or rename one of the two first"
@@ -266,10 +319,48 @@ fn without_numbers(
     }
 }
 
+/// Whether what is at `b` is certainly not `a`, which looked like `a_meta` a
+/// moment ago, or is not there. `follow`: what a link leads to. As in
+/// [`refuse_same_file`] two numbers count only if `a` still has its own.
+pub(crate) async fn is_another(
+    fs: &dyn FileSystem,
+    (a, a_meta): (&VPath, &Metadata),
+    b: &VPath,
+    follow: bool,
+) -> bool {
+    let (dev, mut ino) = numbers(a_meta);
+    for _ in 0..SAME_FILE_TRIES {
+        let Ok(there) = fs.stat(b, follow).await else {
+            return true;
+        };
+        if same_inode((dev, ino), numbers(&there)) != Some(false) {
+            return false;
+        }
+        if dev != there.dev {
+            return true;
+        }
+        let Ok(now) = fs.stat(a, follow).await else {
+            return false;
+        };
+        if now.ino == ino {
+            return true;
+        }
+        ino = now.ino;
+    }
+    false
+}
+
+pub(crate) fn numbers(meta: &Metadata) -> (Option<u64>, Option<u64>) {
+    (meta.dev, meta.ino)
+}
+
 /// Whether two entries, given as device and number, are the same inode.
 /// `None`: a number is missing (some FUSE drivers, a backend that reports
 /// none), and nothing says that they are not.
-fn same_inode(a: (Option<u64>, Option<u64>), b: (Option<u64>, Option<u64>)) -> Option<bool> {
+pub(crate) fn same_inode(
+    a: (Option<u64>, Option<u64>),
+    b: (Option<u64>, Option<u64>),
+) -> Option<bool> {
     let same = |a: Option<u64>, b: Option<u64>| Some(a? == b?);
     match (same(a.0, b.0), same(a.1, b.1)) {
         (Some(false), _) => Some(false),
@@ -289,11 +380,12 @@ pub(crate) struct TopLevel {
     /// before the job gets there, the item moves on to the next free name
     /// rather than replace that -- whatever the job's policy. `None` (the
     /// job's policy) for an item that keeps its own name.
-    pub(crate) conflict: Option<crate::conflict::ConflictPolicy>,
+    pub(crate) conflict: Option<ConflictPolicy>,
 }
 
 /// Gives every top-level source of a copy or move its destination in
-/// `dest_dir`: its own name, unless an earlier source of the job already
+/// the destination: its own name (the only one can have been given another,
+/// [`Destination::name`]), unless an earlier source of the job already
 /// takes that name, in which case the next free `name (N).ext` (see the
 /// module doc comment, "Items with the same name"). `verb` ("copied",
 /// "moved") words the report's note for each renamed item.
@@ -311,14 +403,20 @@ pub(crate) struct TopLevel {
 ///   source's *own* name first, exactly as before renaming existed: a
 ///   source that already sits in `dest_dir` refuses the plan rather than
 ///   being renamed, so no destination of the job is ever one of its
-///   sources.
+///   sources. So does a folder that would go into itself
+///   ([`Destination::refuse_into_itself`]).
 pub(crate) async fn top_level_destinations(
     fs: &dyn FileSystem,
     sources: &[VPath],
-    dest_dir: &VPath,
-    verb: &str,
+    destination: &Destination,
+    kind: JobKind,
     cancel: &CancelToken,
 ) -> Result<(Vec<TopLevel>, Vec<SameNameRename>), PlannerError> {
+    let dest_dir = &destination.dir;
+    let verb = match kind {
+        JobKind::Move => "moved",
+        _ => "copied",
+    };
     let reserved: HashSet<&str> = sources
         .iter()
         .filter_map(|source| source.inner().file_name())
@@ -341,11 +439,17 @@ pub(crate) async fn top_level_destinations(
             .inner()
             .file_name()
             .ok_or_else(|| PlannerError::NoFileName(source.clone()))?;
+        let name = destination.name.as_deref().unwrap_or(name);
         let requested = dest_dir
             .join(name)
             .map_err(|_| PlannerError::NoFileName(source.clone()))?;
         let meta = fs.stat(source, false).await.map_err(PlannerError::Vfs)?;
-        refuse_same_file(fs, source, &meta, &requested).await?;
+        let is_respelled =
+            kind == JobKind::Move && is_only_respelled(fs, source, &meta, &requested).await;
+        if !is_respelled {
+            refuse_same_file(fs, source, &meta, &requested).await?;
+        }
+        destination.refuse_into_itself(fs, source, &meta).await?;
         let keeps_own_name = !taken.contains(name);
         let dest = if taken.insert(name.to_string()) {
             requested
@@ -364,11 +468,17 @@ pub(crate) async fn top_level_destinations(
             });
             dest
         };
+        let conflict = match (is_respelled, keeps_own_name) {
+            // It only meets itself: nothing to ask, nothing to lose.
+            (true, _) => Some(ConflictPolicy::Overwrite),
+            (_, false) => Some(ConflictPolicy::AutoRename),
+            _ => None,
+        };
         top_level.push(TopLevel {
             source: source.clone(),
             dest,
             meta,
-            conflict: (!keeps_own_name).then_some(crate::conflict::ConflictPolicy::AutoRename),
+            conflict,
         });
     }
     Ok((top_level, renamed))
@@ -647,7 +757,8 @@ impl HardlinkGraph {
     }
 }
 
-/// Walks `sources` (each copied as a child of `dest_dir`, keeping its own
+/// Walks `sources` (each copied as a child of `dest`, or the only one to the
+/// new name it is ([`Target`]); else keeping its own
 /// basename -- exactly what F5 does with a panel's current selection) and
 /// returns the materialised, totalled [`Plan`] a `JobKind::Copy` job would
 /// run. Async and cancellable per design.md §9.3 -- see [`CancelToken`].
@@ -662,15 +773,17 @@ impl HardlinkGraph {
 pub async fn plan_copy(
     fs: &dyn FileSystem,
     sources: &[VPath],
-    dest_dir: &VPath,
+    dest: impl Into<Target<'_>>,
     options: PlanOptions,
     cancel: &CancelToken,
 ) -> Result<Plan, PlannerError> {
     // Nothing writes into another mount yet, and a job that cannot run
     // should not be journalled. This line goes when something does (B10).
-    duet_vfs::local::local_path(dest_dir).map_err(PlannerError::Vfs)?;
+    let dest = dest.into();
+    duet_vfs::local::local_path(dest.path).map_err(PlannerError::Vfs)?;
+    let destination = Destination::new(fs, sources, dest, cancel).await?;
 
-    let mut steps = Vec::new();
+    let mut steps = destination.steps();
     let mut queue: VecDeque<PendingDir> = VecDeque::new();
     // T-5.1.6: every entry's own `SetMeta` is deferred to the very end of
     // the plan -- see `DeferredMeta`'s own doc comment for why.
@@ -696,12 +809,12 @@ pub async fn plan_copy(
     // The folders this job works in and their devices, so the executor
     // can stop it if one is unmounted underneath it (`crate::anchor`).
     let mut anchors = AnchorBuilder::default();
-    anchors.destination(fs, dest_dir).await;
+    anchors.destination(fs, &destination.there).await;
 
     // Every top-level item's destination, with items of the same name
     // renamed apart (module doc comment, "Items with the same name").
     let (top_level, renamed) =
-        top_level_destinations(fs, sources, dest_dir, "copied", cancel).await?;
+        top_level_destinations(fs, sources, &destination, JobKind::Copy, cancel).await?;
     for TopLevel {
         source,
         dest,
@@ -882,12 +995,14 @@ pub async fn plan_copy(
         });
     }
 
-    Ok(Plan::new(steps, options)
+    let plan = Plan::new(steps, options)
         .with_anchors(anchors.finish())
-        .with_roots(crate::plan::roots_of(sources, Some(dest_dir)))
+        .with_roots(crate::plan::roots_of(sources, Some(&destination.there)))
+        .with_first_made(destination.makes_first())
         .with_renamed(renamed)
         .with_recorded_roots(fs)
-        .await)
+        .await;
+    destination.confirm(plan)
 }
 
 #[cfg(test)]

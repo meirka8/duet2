@@ -868,22 +868,65 @@ and what is left:
   every copy or move within a drive without file numbers is refused if its
   destination has an entry of that name already, whatever is chosen for
   conflicts. Remove or rename that entry first.
-- **Duplicating a file in its own directory is refused.** F5 with both
+- **Duplicating a file in its own directory needs a new name.** F5 with both
   panels on one directory used to reach the conflict prompt, where
-  Auto-rename made a copy named `a (2).txt`; it is now an error. TC
-  duplicates in place by typing a new *file* name in the F5 field, which
-  Duet's destination (a directory only) cannot take yet.
+  Auto-rename made a copy named `a (2).txt`; it is an error unless a new
+  name is typed in the F5 field, as in TC. A folder cannot be duplicated this
+  way: the path typed for it is always the folder it goes into.
 - **Only top-level sources are checked.** Below them, an entry and its
   destination are the same inode only if their parents already were (and
   the plan was refused), or if a second hardlink of a file in the source
   tree already sits at exactly the matching destination path. That last
   case is not guarded.
-- **A directory copied or moved into its own subtree is not refused
-  here.** That is a separate guard (TC: "cannot copy a directory into
-  itself"), not yet built.
+- **A folder into itself or one of its own folders** is refused too
+  (2026-12-25, `crates/duet-ops/src/destination.rs`), and with it the whole
+  job, before anything is touched: also through a link, a bind mount or
+  another spelling of the path. What is left:
+  - On a drive that gives all its folders one number, two folders with the same
+    time count as one, so a copy can be refused that would have been possible.
+  - One storage mounted twice under two device numbers (sshfs or rclone twice)
+    is not recognised here, nor is a folder that comes to be inside the source
+    after the job was planned. A rename fails then ("Invalid argument"); a copy
+    ends, because its list of files is made first, but leaves a copy inside the
+    folder.
+  - The folders above the destination are looked at under every mount of its
+    drive. If one of those paths leads through a network mount that hangs, so
+    does the check, and a cancel takes effect only once the drive answers.
+- **A destination that is not there is made** (2026-12-25), without a question.
+  The folders stay if the job is cancelled. For a single file (or a link) the
+  last part of the path is the file's new name instead, unless there is a folder
+  of that name or the path ends in `/`; the folders above it are made. The
+  dialog says so under the field ("A new path is a file's new name. End it with
+  / to make a folder."; for a folder and for several items "A missing folder
+  will be created."); it does not look on the disk to say which of the two it
+  will be. Only what was typed is made: the folder the field starts with, and the
+  one of a paste, has to be there still and to be the one the panel shows, or
+  nothing is done and the message says so. `..` after a folder that is not there
+  is refused; spaces and line breaks around a typed path are left out, and `~` is
+  the home folder. What is left:
+  - A path typed instead of the one in the field is made whatever was there
+    before: `/run/media/me/stick/new`, typed when the stick is out, is made on
+    the system's drive if that can be written to. There is no warning, although
+    a panel, the hotlist or the drive list may know that a drive was there.
+  - If a network or cloud folder was mounted again since the panel listed it, it
+    counts as another one. Reload the panel (Ctrl+R) and open the dialog again.
+  - The top folder of a FAT32 stick has no number of its own and no time of
+    birth. If a stick is taken out and another one put in at the same path and
+    under the same device number after the panel listed the first, but before the
+    job is planned, the second counts as the first. (Later the job knows it by
+    its mount.)
+  - A path that ends in a link that leads nowhere is refused: the link can be to
+    a folder on a drive that is away.
+  - A new name that differs only in case changes nothing where case does not
+    count (FAT, exFAT, a case-ignoring folder on ext4 or tmpfs): Linux takes the
+    two for one name, for Shift+F6 as well. The job reports the file as skipped
+    and says to rename it to another name first.
+  - Between two mounts of one network or cloud storage a move to a new name in
+    the same folder is refused like any other move onto that folder. If the
+    folder there has the same file under its *old* name and "Overwrite" is
+    chosen, the move can be refused too, naming that file.
 
-**To close this out:** accept a file name in the F5/F6 destination for an
-in-place duplicate; add the into-its-own-subtree guard.
+**To close this out:** let a single folder take a new name in F5/F6 too.
 
 ## FR-OPS-04: items of the same name from a flat list are renamed, and the dialog does not say so yet
 
