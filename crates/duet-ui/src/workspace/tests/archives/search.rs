@@ -1222,13 +1222,24 @@ fn a_key_after_a_click_on_a_row_folds_the_form(cx: &mut TestAppContext) {
             vcx.simulate_keystrokes(key);
             assert!(folded(vcx), "{key}");
         }
-        // The row the cursor went to is in sight in the higher list.
-        let last = dialog.read_with(vcx, |d, _| d.results()[29].shown().into_owned());
-        let last = last.file_name().unwrap().to_str().unwrap().to_string();
-        let row = vcx.debug_bounds(format!("search-path-{last}").leak());
-        let (row, list) = (row.expect("drawn"), vcx.debug_bounds("search-results"));
-        let list = list.expect("drawn");
-        assert!(row.top() >= list.top() && row.bottom() <= list.bottom());
+        // The row the cursor went to is in sight in the higher list, and still
+        // when the form takes room from the list again.
+        // (Not by the bounds of the row: those of one that is no longer drawn
+        // stay.)
+        let last = |vcx: &mut VisualTestContext| dialog.read_with(vcx, |d, _| d.cursor_in_sight());
+        assert_eq!(last(vcx), (true, 29));
+        for tab in [false, true] {
+            if tab {
+                vcx.simulate_keystrokes("tab");
+            } else {
+                let line = vcx.debug_bounds("search-folded").expect("drawn").center();
+                vcx.simulate_click(line, gpui::Modifiers::none());
+            }
+            assert!(!folded(vcx));
+            assert_eq!(last(vcx), (true, 29), "Tab: {tab}");
+            vcx.simulate_keystrokes("shift-tab end");
+            assert!(folded(vcx));
+        }
     });
 }
 

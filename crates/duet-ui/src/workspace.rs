@@ -6731,7 +6731,10 @@ impl Render for Workspace {
         let fg = theme.foreground;
         let viewport_height = window.viewport_size().height;
         #[cfg(test)]
-        RENDERS.set(RENDERS.get() + 1);
+        {
+            RENDERS.set(RENDERS.get() + 1);
+            std::thread::sleep(SLOW_DRAWS.get());
+        }
         self.sync_window_title(window, cx);
 
         // T-5.2.1: the one deferred close path with no live `Window` --
@@ -8193,11 +8196,13 @@ fn panel_chrome(
     } else {
         tokens.color.border_default
     };
+    // Neither line says `w_full()`: they are stretched. A percentage counts as
+    // the width of the content where the panel is measured first, and taffy
+    // keeps that layout if the panel comes out as wide as its content.
     v_flex()
         .size_full()
         .child(
             gpui::div()
-                .w_full()
                 .px_2()
                 .py_1()
                 .text_size(px(crate::path_bar::HEADER_TEXT_SIZE))
@@ -8211,7 +8216,6 @@ fn panel_chrome(
         .child(gpui::div().flex_1().min_h(px(0.)).child(body))
         .child(
             gpui::div()
-                .w_full()
                 .px_2()
                 .py_1()
                 .text_size(px(11.))
@@ -8228,6 +8232,14 @@ fn panel_chrome(
 thread_local! {
     /// How often a [`Workspace`] was drawn.
     static RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How much longer every draw of a [`Workspace`] takes, as on a slow or
+    /// busy machine: `DUET_TEST_SLOW_DRAWS_MS` for all tests of a run.
+    static SLOW_DRAWS: std::cell::Cell<Duration> = std::cell::Cell::new(Duration::from_millis(
+        std::env::var("DUET_TEST_SLOW_DRAWS_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .unwrap_or(0),
+    ));
     /// What the footer of each table said when it was last drawn.
     static DRAWN_FOOTER: std::cell::RefCell<std::collections::HashMap<gpui::EntityId, SharedString>> =
         std::cell::RefCell::default();
@@ -9494,6 +9506,32 @@ mod tests {
                         table.read_with(vcx, |table, cx| panel_footer_text_as(form, table, cx));
                     assert_eq!(text.contains("free"), shown, "{text}");
                 }
+            }
+        });
+    }
+
+    /// In a window of any width a footer is as wide as its panel. (It was
+    /// as narrow as its text in a panel that happened to be exactly as wide as
+    /// the path above it, and said only "\u{2026}".)
+    #[gpui::test]
+    fn a_footer_is_as_wide_as_its_panel_at_every_width(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let root = tempfile::tempdir().unwrap();
+            // Long enough to be shortened to about the width there is.
+            let dir = root
+                .path()
+                .join("a/quite/long/path/to/the/place/where/files/are/and/more");
+            std::fs::create_dir_all(&dir).unwrap();
+            for ix in 0..40 {
+                std::fs::write(dir.join(format!("f{ix:02}.txt")), "x").unwrap();
+            }
+            focus_left_panel_at(&workspace, vcx, &dir);
+            for width in (640..=860).step_by(2) {
+                vcx.simulate_resize(gpui::size(px(width as f32), px(500.)));
+                let panel = vcx.debug_bounds("workspace-left-panel").expect("drawn");
+                let footer = vcx.debug_bounds("panel-footer-left").expect("drawn");
+                let narrower = panel.size.width - footer.size.width;
+                assert!(narrower < px(4.), "{width}: {footer:?} {panel:?}");
             }
         });
     }
@@ -14125,9 +14163,18 @@ mod tests {
     /// time it opens the manager and drives Pause/Resume through it -- a
     /// real (fast, tmpfs-backed) copy of a couple of small files finishes
     /// too quickly for that window to be reliably observable otherwise.
+    ///
+    /// A delay is over when it is over, however long the test took to look:
+    /// what must be seen while the job runs is seen under [`hold_file`].
     struct SlowLocalFs {
         inner: LocalFs,
         delay: Duration,
+    }
+
+    /// A job reading `file` through a [`SlowLocalFs`] does not get past it
+    /// until this is dropped, so it is running until then.
+    fn hold_file(file: &Path) -> crate::file_table::listing_gate::Held {
+        crate::file_table::listing_gate::hold(file)
     }
 
     #[async_trait::async_trait]
@@ -14161,6 +14208,10 @@ mod tests {
         ) -> duet_types::Result<Box<dyn duet_vfs::AsyncReadSeek>> {
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
+            }
+            // Until the test lets go of the file (`hold_file`).
+            if let Ok(file) = duet_vfs::local::local_path(p) {
+                crate::file_table::listing_gate::pass(&file).await;
             }
             self.inner.open_read(p).await
         }
@@ -14253,7 +14304,7 @@ mod tests {
             let id = queue.enqueue(JobKind::Copy, plan, 0, fs_for_plan, state_dir, 1, None);
             let _ = tx.send(id);
         });
-        rx.recv_timeout(Duration::from_secs(5))
+        rx.recv_timeout(WAIT_UNTIL_DEADLINE)
             .expect("plan_copy + enqueue must complete quickly even with a slowed FileSystem")
     }
 
@@ -14613,6 +14664,7 @@ mod tests {
             let source_dir = tempfile::tempdir().unwrap();
             let dest_dir = tempfile::tempdir().unwrap();
             std::fs::write(source_dir.path().join("a.bin"), vec![0u8; 256]).unwrap();
+            let held = hold_file(&source_dir.path().join("a.bin"));
 
             let (queue, state_dir, tokio_handle) = workspace.read_with(vcx, |ws, _| {
                 (
@@ -14625,7 +14677,7 @@ mod tests {
             });
             let fs: Arc<dyn FileSystem> = Arc::new(SlowLocalFs {
                 inner: LocalFs,
-                delay: Duration::from_millis(200),
+                delay: Duration::ZERO,
             });
             let src = crate::file_table::local_vpath(source_dir.path()).unwrap();
             let dst = crate::file_table::local_vpath(dest_dir.path()).unwrap();
@@ -14634,6 +14686,7 @@ mod tests {
             wait_until(vcx, |vcx| {
                 workspace.read_with(vcx, |ws, _| ws.operations_tray_text(true).is_some())
             });
+            drop(held);
 
             wait_until(vcx, |_vcx| {
                 matches!(
@@ -14752,13 +14805,14 @@ mod tests {
 
             let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
             std::fs::write(dirs[0].path().join("a.bin"), vec![0u8; 256]).unwrap();
+            let _held = hold_file(&dirs[0].path().join("a.bin"));
             let (queue, state_dir, tokio_handle) = workspace.read_with(vcx, |ws, _| {
                 let state_dir = ws.state_dir.clone().expect("a test has one");
                 (ws.queue.clone(), state_dir, ws.tokio_handle.clone())
             });
             let fs: Arc<dyn FileSystem> = Arc::new(SlowLocalFs {
                 inner: LocalFs,
-                delay: Duration::from_millis(1500),
+                delay: Duration::ZERO,
             });
             let [src, dst] =
                 [0, 1].map(|n| crate::file_table::local_vpath(dirs[n].path()).unwrap());
@@ -14795,6 +14849,54 @@ mod tests {
             workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
         vcx.update(|window, _cx| window.focus(&left_handle));
         let _ = vcx.update(|window, cx| window.draw(cx));
+    }
+
+    /// On a machine that draws slower than a running job reports its progress
+    /// (every 100 ms), a key pressed in a test still returns while the job
+    /// runs: gpui's test executor has always something to do then, and does
+    /// not wait for it to end.
+    #[gpui::test]
+    fn slow_draws_do_not_keep_a_key_until_the_job_is_over(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            let file = dirs[0].path().join("a.bin");
+            std::fs::write(&file, vec![0u8; 256]).unwrap();
+            let held = hold_file(&file);
+            // Rather a wrong answer than a hang.
+            let (let_go, wanted) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                let _ = wanted.recv_timeout(Duration::from_secs(40));
+                drop(held);
+            });
+            let (queue, state_dir, tokio_handle) = workspace.read_with(vcx, |ws, _| {
+                let state_dir = ws.state_dir.clone().expect("a test has one");
+                (ws.queue.clone(), state_dir, ws.tokio_handle.clone())
+            });
+            let fs: Arc<dyn FileSystem> = Arc::new(SlowLocalFs {
+                inner: LocalFs,
+                delay: Duration::ZERO,
+            });
+            let [src, dst] =
+                [0, 1].map(|n| crate::file_table::local_vpath(dirs[n].path()).unwrap());
+            focus_left_panel(&workspace, vcx);
+            let id = enqueue_slow_copy(&tokio_handle, queue.clone(), fs, src, dst, state_dir);
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.job_progress_snapshot(id).is_some())
+            });
+            SLOW_DRAWS.set(Duration::from_millis(150));
+            for _ in 0..3 {
+                vcx.dispatch_action(OpenOperationManager);
+                vcx.run_until_parked();
+            }
+            let state = queue.job(id).expect("listed").state;
+            assert!(matches!(state, JobState::Running { .. }), "{state:?}");
+            assert!(workspace.read_with(vcx, |ws, _| ws.operation_manager.is_some()));
+            // What is only left for later is done later.
+            let_go.send(()).unwrap();
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.operations_tray_text(true).is_none())
+            });
+        });
     }
 
     /// (b) `Ctrl+O` opens the manager, and it lists a real job from
@@ -14972,6 +15074,7 @@ mod tests {
                 std::fs::write(source_dir.path().join(format!("f{i}.bin")), vec![0u8; 4096])
                     .unwrap();
             }
+            let held = [0, 1, 2].map(|i| hold_file(&source_dir.path().join(format!("f{i}.bin"))));
 
             let (queue, state_dir, tokio_handle) = workspace.read_with(vcx, |ws, _| {
                 (
@@ -14984,12 +15087,7 @@ mod tests {
             });
             let fs: Arc<dyn FileSystem> = Arc::new(SlowLocalFs {
                 inner: LocalFs,
-                // Wide enough that a draw or two on a slow machine cannot
-                // eat the whole first file's delay before the manager gets
-                // to observe `Running`; small enough that the Pause/Resume
-                // round trip (resume restarts the interrupted file) still
-                // finishes well inside the 5s `wait_until` deadlines.
-                delay: Duration::from_millis(700),
+                delay: Duration::ZERO,
             });
             let src = crate::file_table::local_vpath(source_dir.path()).unwrap();
             let dst = crate::file_table::local_vpath(dest_dir.path()).unwrap();
@@ -15000,15 +15098,6 @@ mod tests {
             let state = workspace
                 .read_with(vcx, |ws, _| ws.operation_manager.clone())
                 .expect("Ctrl+O must open the manager");
-            // Enqueue only now, with the manager already open: everything
-            // above draws at least twice, and on a slow machine (a 4-core
-            // CI runner; this workstation pinned to 4 cores) those draws
-            // alone take longer than the fixture's whole artificial
-            // delay, so a job enqueued first was already `Terminal` by the
-            // first check below (instrumented 2026-09-04: `Completed, 3
-            // files` at t=75ms). The manager reads the live queue snapshot
-            // on every render, so a job that appears after it opened is
-            // observed exactly the same way.
             let job_id = enqueue_slow_copy(&tokio_handle, queue.clone(), fs, src, dst, state_dir);
 
             // The manager must observe the job actually `Running` ...
@@ -15029,6 +15118,8 @@ mod tests {
             // Pause via the manager's own keyboard control -- the cursor
             // defaults to row 0, and this is the only job in the queue.
             vcx.dispatch_action(OperationManagerPauseSelected);
+            // (It pauses after the files in hand.)
+            drop(held);
             wait_until(vcx, |_vcx| {
                 matches!(
                     queue.job(job_id).map(|j| j.state),
@@ -15200,7 +15291,7 @@ mod tests {
             );
             let _ = tx.send(id);
         });
-        rx.recv_timeout(Duration::from_secs(5))
+        rx.recv_timeout(WAIT_UNTIL_DEADLINE)
             .expect("plan_copy + enqueue must complete quickly")
     }
 
@@ -17889,7 +17980,7 @@ mod tests {
             );
             let _ = tx.send(id);
         });
-        rx.recv_timeout(Duration::from_secs(5))
+        rx.recv_timeout(WAIT_UNTIL_DEADLINE)
             .expect("plan_delete + enqueue must complete quickly")
     }
 
@@ -17922,7 +18013,7 @@ mod tests {
             let id = queue.enqueue(JobKind::Copy, plan, 0, fs, state_dir, 1, None);
             let _ = tx.send(id);
         });
-        rx.recv_timeout(Duration::from_secs(5))
+        rx.recv_timeout(WAIT_UNTIL_DEADLINE)
             .expect("plan_copy + enqueue must complete quickly")
     }
 
