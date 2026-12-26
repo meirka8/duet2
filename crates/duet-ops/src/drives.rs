@@ -100,6 +100,9 @@ pub struct Drives {
     /// an interrupted one: as they were when it was made ([`cut::is_as_prepared`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) written: Option<Vec<cut::WrittenTo>>,
+    /// In that plan: what the user had answered about those drives until then.
+    #[serde(skip)]
+    pub(crate) checked: Vec<CutDrive>,
 }
 
 impl Drives {
@@ -121,6 +124,7 @@ impl Drives {
             failed: drives.failed.clone(),
             // As it finds them when it begins.
             written: None,
+            checked: Vec::new(),
         }
     }
 }

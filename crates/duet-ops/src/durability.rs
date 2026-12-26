@@ -1880,7 +1880,7 @@ async fn settle_one_by_one(
 
 /// What `ask` says, which can be given up at any time; `None` if `cancelled` says so
 /// first.
-async fn unless_cancelled<T>(
+pub(crate) async fn unless_cancelled<T>(
     cancelled: &(dyn Fn() -> bool + Send + Sync),
     ask: impl Future<Output = T>,
 ) -> Option<T> {

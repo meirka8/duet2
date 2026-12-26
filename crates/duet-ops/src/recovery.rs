@@ -84,6 +84,7 @@ use crate::anchor::AnchorRole;
 use crate::conflict::ConflictPolicy;
 use crate::destination::file_in_the_way;
 use crate::drives::cut::{self, CutDrive, Unchecked};
+use crate::drives::held::Known;
 use crate::drives::{Patience, Watched};
 use crate::executor::sources::{Asked, Look, Looks};
 use crate::job::JobKind;
@@ -260,6 +261,19 @@ impl Interrupted {
         decide(&fs, report, &self.state_dir(), cut::at_its_place()).await
     }
 
+    /// The same once its drives were checked, for which they were unmounted: `known`
+    /// says which those are.
+    pub(crate) async fn prepare_again(
+        &self,
+        fs: &dyn FileSystem,
+        known: &Known,
+    ) -> std::result::Result<ResumePlan, ResumeError> {
+        let mut report = self.report().clone();
+        report.plan = known.as_mounted_now(fs, report.plan).await;
+        let fs = watched(fs, &report, self.tell_of_drives());
+        decide(&fs, &report, &self.state_dir(), cut::at_its_place()).await
+    }
+
     /// Removes every scratch file the interrupted job left behind -- the whole
     /// of the "discard" action's filesystem work, and the first thing a resume
     /// does. Two kinds:
@@ -324,7 +338,7 @@ pub(crate) async fn decide(
         ..report.clone()
     };
     roots_are_there(fs, report).await?;
-    let unchecked = Unchecked::now(fs, state_dir, Some(report)).await;
+    let unchecked = Unchecked::now(fs, state_dir, Some(report), &drives_before).await;
     let unchecked = unchecked.map_err(ResumeError::Unread)?;
     let drives = unchecked.of_a_job(fs, report.kind, &report.plan).await;
     if !drives.is_empty() {
@@ -802,7 +816,10 @@ pub(crate) async fn decide(
     }
     let drives = cut::written_by(fs, report.kind, &plan).await;
     // (Or one was mounted again in the middle of this.)
-    let stayed = drives.iter().all(|drive| drives_before.contains(drive));
+    let stayed = cut::all_among(&drives, &drives_before);
+    // (Its own flush says nothing against what it found.)
+    plan.drives.checked = unchecked.answers_about(&drives);
+    plan.drives.checked.append(&mut cleared.answered);
     plan.drives.written = stayed.then_some(drives);
     Ok(ResumePlan {
         plan,
@@ -1188,7 +1205,8 @@ pub(crate) async fn discard(
     state_dir: &Path,
     places: Arc<dyn FileSystem>,
 ) -> Result<Discarded> {
-    let unchecked = Unchecked::now(fs, state_dir, Some(report)).await?;
+    let written = cut::written_by(fs, report.kind, &report.plan).await;
+    let unchecked = Unchecked::now(fs, state_dir, Some(report), &written).await?;
     let patience = Patience::of(cut::LONGEST);
     let cleared = clear_up_and_flush(fs, report, &unchecked, state_dir, places, &patience).await?;
     let mut unseen: Vec<VPath> = cleared.unseen.into_iter().map(|(dir, _)| dir).collect();
@@ -1252,6 +1270,8 @@ pub(crate) struct Cleared {
     /// Partial files that stay: their drive was cut off since, and they are not
     /// the beginning of their source.
     not_of_its_source: Vec<VPath>,
+    /// The cuts that were noted for it alone and answered for by its own flush.
+    answered: Vec<CutDrive>,
 }
 
 /// Why nothing is to be done at `path`: the job's folder above it is not there
@@ -1320,8 +1340,9 @@ async fn clear_up_and_flush(
     let longest = patience.left().unwrap_or(cut::LONGEST);
     let flushed = clearing.done(longest).await;
     patience.spend(began.elapsed());
-    let cleared = cleared?;
-    flushed.map(|()| cleared)
+    let mut cleared = cleared?;
+    cleared.answered = flushed?;
+    Ok(cleared)
 }
 
 /// Where something may be removed.
@@ -1576,6 +1597,7 @@ async fn settle_set_aside(
         gone: Vec::new(),
         finished: BTreeSet::new(),
         not_of_its_source: Vec::new(),
+        answered: Vec::new(),
     };
     let mut listed: HashMap<VPath, Vec<VPath>> = HashMap::new();
     let landed = landings(&report.plan);

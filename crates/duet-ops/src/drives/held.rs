@@ -21,11 +21,12 @@ use duet_vfs::mount::container_stamp;
 use duet_vfs::{DeviceIdentity, Drive, FileSystem, OnDrive};
 use serde::{Deserialize, Serialize};
 
-use super::cut::{CutDrive, Unchecked, WrittenTo, name, written_by};
+use super::Mount;
+use super::cut::{CutDrive, Unchecked, WrittenTo, is_as_prepared, name, written_by};
 use crate::job::JobKind;
 use crate::journal::Interrupted;
-use crate::plan::Plan;
-use crate::recovery::ResumeError;
+use crate::plan::{JobRoot, NO_MOUNT_IDS, Plan};
+use crate::recovery::{ResumeError, ResumePlan};
 
 /// Why a job is held.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,7 +92,7 @@ pub(crate) async fn at_the_start(
     if written.is_empty() {
         return None;
     }
-    let why = match Unchecked::now(fs, state_dir, None).await {
+    let why = match Unchecked::now(fs, state_dir, None, &written).await {
         Ok(unchecked) if unchecked.is_empty() => return None,
         Ok(unchecked) => {
             let cut = unchecked.among(&written);
@@ -123,8 +124,16 @@ pub(crate) enum Found {
     Free(Box<Plan>),
     /// Where its folders were, if nobody knew yet.
     Waits(HeldFor, Option<Stood>),
-    /// It cannot be gone on with. Why.
+    /// It cannot be gone on with. Why, for the user.
     Over(String),
+}
+
+fn not_worked_out(why: &str) -> String {
+    format!(
+        "what is left of the interrupted operation could not be worked out again after its \
+         drive had been cut off or mounted again: {why}. It was not gone on with. Duet \
+         offers it again the next time it is started."
+    )
 }
 
 impl Held<'_> {
@@ -136,27 +145,59 @@ impl Held<'_> {
                 Err(why) => return Found::Waits(why, None),
             },
             None => match at_the_start(fs, state_dir, kind, plan, self.anyway).await {
-                Some((why, stood)) => return Found::Waits(why, Some(stood)),
+                Some((why, stood)) => {
+                    return match cannot_go_on_after(&why, plan) {
+                        Some(why) => Found::Over(why),
+                        None => Found::Waits(why, Some(stood)),
+                    };
+                }
                 None => plan.clone(),
             },
         };
         let Some(interrupted) = self.interrupted else {
             return Found::Free(Box::new(free));
         };
-        let why = match interrupted.prepare_resume(fs).await {
-            Ok(resume) => {
-                let mut plan = resume.plan;
-                plan.goes_on_with = Some(interrupted.report().job_id);
-                return Found::Free(Box::new(plan));
+        // (Its journal knows its folders as they were when it began.)
+        let known = Known::by(&[&interrupted.report().plan, plan], self.stood);
+        let mut resume = interrupted.prepare_again(fs, &known).await;
+        for is_last in [false, true] {
+            let Ok(ResumePlan { plan, .. }) = &mut resume else {
+                break;
+            };
+            plan.goes_on_with = Some(interrupted.report().job_id);
+            // Something can have changed in the middle of it. If it always has, that
+            // must not go on for ever.
+            if is_as_prepared(fs, state_dir, kind, plan).await {
+                break;
             }
-            Err(ResumeError::Unchecked(cut)) => HeldFor::Check(cut),
+            if is_last {
+                return Found::Over(not_worked_out("its drive does not stay the same"));
+            }
+            resume = interrupted.prepare_again(fs, &known).await;
+        }
+        let why = match resume {
+            Ok(resume) => return Found::Free(Box::new(resume.plan)),
+            Err(ResumeError::Unchecked(cut)) => {
+                let why = HeldFor::Check(cut);
+                if let Some(why) = cannot_go_on_after(&why, plan) {
+                    return Found::Over(why);
+                }
+                why
+            }
             Err(ResumeError::Unread(e)) => HeldFor::Notes(e.to_string()),
             Err(e) => match self.stood {
                 // It went again meanwhile.
                 Some(stood) if !stood.away(fs).await.is_empty() => {
                     HeldFor::Drive(stood.away(fs).await)
                 }
-                _ => return Found::Over(e.to_string()),
+                _ if matches!(e, ResumeError::NeverAgain { .. }) => {
+                    return Found::Over(format!(
+                        "what is left of the interrupted operation cannot be gone on with any \
+                         more: {e}. It can only be discarded, which Duet offers the next time \
+                         it is started."
+                    ));
+                }
+                _ => return Found::Over(not_worked_out(&e.to_string())),
             },
         };
         let stood = match self.stood {
@@ -179,7 +220,7 @@ async fn look_again(
     stood: &Stood,
     anyway: bool,
 ) -> Result<Plan, HeldFor> {
-    match Unchecked::now(fs, state_dir, None).await {
+    match Unchecked::now(fs, state_dir, None, &stood.written).await {
         Ok(unchecked) => {
             // (By what it stood on: while that is unmounted, its folders are
             // somewhere else or nowhere.)
@@ -195,7 +236,8 @@ async fn look_again(
     if !away.is_empty() {
         return Err(HeldFor::Drive(away));
     }
-    Ok(stood.as_mounted_now(fs, plan.clone()).await)
+    let known = Known::by(&[], Some(stood));
+    Ok(known.as_mounted_now(fs, plan.clone()).await)
 }
 
 impl Stood {
@@ -226,48 +268,112 @@ impl Stood {
         }
         away
     }
+}
 
-    /// With the numbers its folders have now, as far as they are on the drives they
-    /// were on, which were mounted again.
-    async fn as_mounted_now(&self, fs: &dyn FileSystem, mut plan: Plan) -> Plan {
-        for place in &self.places {
-            let Ok(Drive::Is(now)) = fs.drive_of(&place.at).await else {
-                continue;
-            };
-            if now.mount == place.on.mount || !place.is_surely_on(&now) {
-                continue;
+/// Which drives mounts were of, by volume ID and size; `None`: that is not known.
+pub(crate) struct Known(Vec<(Mount, Option<Name>)>);
+
+type Name = (String, u64);
+
+impl Known {
+    /// By what `plans` have recorded, and the look when the job was held.
+    pub(super) fn by(plans: &[&Plan], stood: Option<&Stood>) -> Known {
+        let written = plans.iter().filter_map(|plan| plan.drives.written.as_ref());
+        let written = written.flatten().map(WrittenTo::known);
+        let places = stood.into_iter().flat_map(|stood| &stood.places);
+        let places = places.map(|place| (Mount::from(place.on.mount), name(place.on.id.clone())));
+        Known(written.chain(places).collect())
+    }
+
+    fn of<'a>(&'a self, mount: &'a Mount) -> impl Iterator<Item = &'a Option<Name>> {
+        let is_it = |one: &Mount| one.dev.is_some() && one.dev == mount.dev && one.may_be(mount);
+        self.0
+            .iter()
+            .filter(move |(one, _)| is_it(one))
+            .map(|(_, name)| name)
+    }
+
+    /// If what is at `at` now is the drive that was mounted as `then`, and is mounted
+    /// otherwise: how.
+    async fn mounted_again(
+        &self,
+        fs: &dyn FileSystem,
+        at: &VPath,
+        then: &Mount,
+    ) -> Option<DeviceIdentity> {
+        let mut names = self.of(then).flatten();
+        let known = names.next()?;
+        // (Before Linux 6.8 two can have had the same numbers.)
+        if names.any(|other| other != known) {
+            return None;
+        }
+        let Ok(Drive::Is(now)) = fs.drive_of(at).await else {
+            return None;
+        };
+        let is_same = Mount::from(now.mount) == *then;
+        (!is_same && name(now.id).as_ref() == Some(known)).then_some(now.mount)
+    }
+
+    /// `plan` with the numbers its folders have now, as far as they are on the drives
+    /// they were on, which were mounted again. (Any other one is refused.)
+    pub(crate) async fn as_mounted_now(&self, fs: &dyn FileSystem, mut plan: Plan) -> Plan {
+        for anchor in &mut plan.anchors {
+            let then = mount(anchor.dev, anchor.mount_id);
+            if let Some(now) = self.mounted_again(fs, &anchor.path, &then).await {
+                (anchor.dev, anchor.mount_id) = (now.dev, now.mount_id);
             }
-            // (One that was not on the drive of the plan even then is refused.)
-            let was_there = |dev: Option<u64>, id: Option<u64>| {
-                let then = place.on.mount;
-                dev == then.dev && (id.is_none() || then.mount_id.is_none() || id == then.mount_id)
-            };
-            for anchor in &mut plan.anchors {
-                if anchor.path == place.at
-                    && anchor.dev.is_some()
-                    && was_there(anchor.dev, anchor.mount_id)
-                {
-                    let DeviceIdentity { dev, mount_id } = now.mount;
-                    (anchor.dev, anchor.mount_id) = (dev, mount_id);
-                }
+        }
+        for root in &mut plan.roots {
+            let then = mount_of(root);
+            if self.mounted_again(fs, &root.path, &then).await.is_some() {
+                root.know_again(fs).await;
             }
-            for root in &mut plan.roots {
-                let dev = root.identity.map(|(dev, _)| dev);
-                if root.path == place.at
-                    && dev.is_some()
-                    && was_there(dev, root.mount.as_ref().map(|mount| mount.id))
-                {
-                    root.know_again(fs).await;
-                }
-            }
-            for archive in &mut plan.containers {
-                if archive.path == place.at && was_there(archive.dev, None) {
-                    know_again(archive, fs).await;
-                }
+        }
+        for archive in &mut plan.containers {
+            let then = mount(archive.dev, None);
+            if self.mounted_again(fs, &archive.path, &then).await.is_some() {
+                know_again(archive, fs).await;
             }
         }
         plan
     }
+}
+
+fn mount(dev: Option<u64>, id: Option<u64>) -> Mount {
+    Mount::from(DeviceIdentity { dev, mount_id: id })
+}
+
+fn mount_of(root: &JobRoot) -> Mount {
+    let id = root.mount.as_ref().map(|mount| mount.id);
+    let dev = root.identity.map(|(dev, _)| dev);
+    let mut then = mount(dev, id.filter(|id| *id != NO_MOUNT_IDS));
+    if let Some(on) = &root.mount {
+        then.boot.clone_from(&on.boot);
+    }
+    then
+}
+
+/// Why the rest of an interrupted job with this plan can never go on after what it
+/// has to wait for, if that is a check: that needs the drive unmounted, and nothing tells the
+/// folders of this one again then. To be said before the user checks it for nothing.
+pub(crate) fn cannot_go_on_after(why: &HeldFor, plan: &Plan) -> Option<String> {
+    let HeldFor::Check(_) = why else {
+        return None;
+    };
+    plan.goes_on_with?;
+    let written = Known::by(&[plan], None);
+    let is_lost = |root: &JobRoot| {
+        let is_lent = root.mount.as_ref().is_some_and(|mount| mount.lent);
+        let then = mount_of(root);
+        is_lent && written.of(&then).next().is_some() && written.of(&then).all(Option::is_none)
+    };
+    plan.roots.iter().any(is_lost).then(|| {
+        "its drive has to be checked for errors first, and has no volume ID, so that Duet \
+         cannot tell it again once it was unmounted for that. What is left of the \
+         interrupted operation cannot be gone on with, only discarded, which Duet offers the \
+         next time it is started. Nothing was done."
+            .to_string()
+    })
 }
 
 /// An archive a job reads from, on a drive that was mounted again: the numbers it has
@@ -313,5 +419,49 @@ impl Place {
 
     fn is_surely_on(&self, now: &OnDrive) -> bool {
         self.on.id.is_some() && name(now.id.clone()) == name(self.on.id.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use duet_types::UnixPathBuf;
+
+    use super::*;
+    use crate::anchor::AnchorRole;
+    use crate::job::JobId;
+    use crate::plan::{PlanOptions, RootMount};
+
+    /// Whether the user is asked to check a drive that could not be told again after it.
+    #[tokio::test]
+    async fn the_rest_of_a_job_that_no_check_can_help_is_not_asked_about() {
+        let at = VPath::local(UnixPathBuf::new("/stick").unwrap());
+        for (lent, id, resumed, is_lost) in [
+            (true, None, true, true),
+            (true, Some(("ABCD", 1)), true, false),
+            (false, None, true, false),
+            (true, None, false, false),
+        ] {
+            let mut plan = Plan::new(Vec::new(), PlanOptions::default());
+            plan.goes_on_with = resumed.then_some(JobId(1));
+            plan.roots = vec![JobRoot {
+                path: at.clone(),
+                identity: Some((7, 8)),
+                born: None,
+                mount: Some(RootMount {
+                    id: 9,
+                    boot: super::super::boot_id().to_string(),
+                    lent,
+                }),
+                role: AnchorRole::Destination,
+            }];
+            let id = id.map(|(uuid, size): (&str, u64)| (uuid.to_string(), size));
+            plan.drives.written =
+                Some(vec![WrittenTo::of_a_test(&at, mount(Some(7), Some(9)), id)]);
+            let check = HeldFor::Check(Vec::new());
+            assert_eq!(cannot_go_on_after(&check, &plan).is_some(), is_lost);
+            for other in [HeldFor::Notes(String::new()), HeldFor::Drive(Vec::new())] {
+                assert_eq!(cannot_go_on_after(&other, &plan), None);
+            }
+        }
     }
 }

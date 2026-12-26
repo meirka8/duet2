@@ -359,10 +359,19 @@ fn what_is_left_of_a_job_is_worked_out_again_after_a_check() {
     let kinds = [JobKind::Copy, JobKind::Move];
     for (i, (kind, by)) in kinds
         .iter()
-        .flat_map(|k| [(*k, "it"), (*k, "another job")])
+        .flat_map(|k| {
+            let old = "another job, before Linux 6.8";
+            [(*k, "it"), (*k, "another job"), (*k, old)]
+        })
         .enumerate()
     {
-        let drive = stick(76_000 + 100 * i as u64);
+        // There it gets the numbers again it had.
+        let old_linux = by.ends_with("6.8");
+        let drive = Drive {
+            old_linux,
+            attached: stick(0).attached.filter(|_| !old_linux),
+            ..stick(76_000 + 100 * i as u64)
+        };
         let moved = Moved::new();
         let src = moved.world.root.join("src");
         let to = real(&moved.to).join("src");
@@ -381,9 +390,29 @@ fn what_is_left_of_a_job_is_worked_out_again_after_a_check() {
             let queue = QueueManager::new(1, sender);
             let fs = Arc::new(DriveFs::new(drive));
             let taken = Interrupted::take(JobId(JOB), &state).unwrap();
+            if old_linux {
+                // (It cannot be told that Duet was only killed.)
+                let plan = taken.report().plan.clone();
+                let cut = duet_ops::unchecked_drives(&*fs, &state, kind, &plan).await;
+                duet_ops::drives_checked(&state, &cut.unwrap()).unwrap();
+            }
             let plan = taken.prepare_resume(&*fs).await.unwrap().plan;
 
-            fs.again.fetch_add(1, Ordering::SeqCst);
+            if old_linux {
+                let new = moved.world.root.join("new");
+                write_file(&new, b"of the other job");
+                let spec = crate::harness::ChildSpec {
+                    plan: copy_to(&*fs, &new, &moved.to).await,
+                    kind: JobKind::Copy,
+                    job_id: 900,
+                    ..spec.clone()
+                };
+                tokio::task::block_in_place(|| {
+                    crate::harness::crash_at(&moved.world, &spec, "step.after_effect@0");
+                });
+            } else {
+                fs.again.fetch_add(1, Ordering::SeqCst);
+            }
             let mut damaged = Vec::new();
             for name in ["a.bin", "d/b.bin", "e/c.bin"] {
                 let at = to.join(name);
@@ -396,9 +425,11 @@ fn what_is_left_of_a_job_is_worked_out_again_after_a_check() {
                 damaged.push(name);
             }
             assert!(damaged.len() > 1, "{damaged:?}");
-            if by == "another job" {
+            if by != "it" {
                 let cut = duet_ops::unchecked_drives(&*fs, &state, kind, &plan).await;
-                duet_ops::drives_checked(&state, &cut.unwrap()).unwrap();
+                let cut = cut.unwrap();
+                assert!(!cut.is_empty());
+                duet_ops::drives_checked(&state, &cut).unwrap();
             }
             let (id, closed) =
                 queue.enqueue_resumed(taken, plan, 0, fs.clone(), state.clone(), 1, None);
@@ -423,6 +454,159 @@ fn what_is_left_of_a_job_is_worked_out_again_after_a_check() {
             }
         });
     }
+}
+
+/// The journal of an older Duet names no folders: then the first entry of what is left
+/// says which drive it is, and that is another one than of the whole job.
+#[test]
+fn the_rest_of_a_job_without_folders_is_worked_out_once() {
+    let drive = stick(82_000);
+    let moved = Moved::new();
+    let mut spec = moved.spec(drive);
+    spec.plan.roots.clear();
+    spec.plan.anchors.clear();
+    let last = spec.plan.steps.len() - 1;
+    crate::harness::crash_at(&moved.world, &spec, &format!("step.before_effect@{last}"));
+    moved.world.scan(JOB);
+    run(async {
+        let state = moved.world.state.clone();
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let queue = QueueManager::new(1, sender);
+        let fs = Arc::new(DriveFs::new(plugged_in_again(drive)));
+        let taken = Interrupted::take(JobId(JOB), &state).unwrap();
+        let plan = taken.report().plan.clone();
+        let (id, _closed) = queue.enqueue_resumed(taken, plan, 0, fs, state, 1, None);
+        let cut = cuts(held(&mut events, id).await);
+        queue.drives_checked(id, cut).await.unwrap().unwrap();
+        let mut released = 0;
+        let end = async {
+            loop {
+                match events.recv().await.unwrap() {
+                    JobEvent::Released { .. } => released += 1,
+                    JobEvent::Finished { .. } => return released,
+                    _ => {}
+                }
+                assert!(released < 2, "again and again");
+            }
+        };
+        let end = tokio::time::timeout(Duration::from_secs(60), end).await;
+        assert_eq!(end.unwrap(), 1);
+    });
+}
+
+/// Nor for ever if the drive is never the same twice.
+#[test]
+fn the_rest_of_a_job_on_a_drive_that_comes_and_goes_is_given_up() {
+    run(async {
+        let mut on = Held::new(stick(83_000)).await;
+        let state = on.moved.world.state.clone();
+        let taken = Interrupted::take(JobId(JOB), &state).unwrap();
+        let (plan, fs) = (taken.report().plan.clone(), Arc::clone(&on.fs));
+        let resumed = on
+            .queue
+            .enqueue_resumed(taken, plan, 0, fs, state.clone(), 1, None);
+        let (id, closed) = resumed;
+        let cut = cuts(held(&mut on.events, id).await);
+        on.fs.restless.store(true, Ordering::SeqCst);
+        on.queue.drives_checked(id, cut).await.unwrap().unwrap();
+        let (outcome, report) = finished(&mut on.events, id).await;
+        assert_eq!(outcome, JobOutcome::Failed, "{report:?}");
+        assert!(
+            report.errors[0].message.contains("does not stay the same"),
+            "{report:?}"
+        );
+        closed.await.unwrap_err();
+        assert!(Interrupted::take(JobId(JOB), &state).is_ok());
+    });
+}
+
+/// On FAT without a volume ID nothing tells the drive again after the check: that is
+/// said before anybody is asked for it, whoever looks.
+#[test]
+fn the_rest_of_a_job_that_a_check_would_end_is_not_held_for_one() {
+    for held_first in [false, true] {
+        let drive = Drive {
+            lent: true,
+            id: Some(0),
+            ..stick(85_000)
+        };
+        let moved = Moved::new();
+        let mut spec = moved.spec(drive);
+        spec.kind = JobKind::Move;
+        let is_content = |step: &duet_ops::Step| matches!(step, duet_ops::Step::CopyFile { dest, .. } if dest.to_string().ends_with(".bin"));
+        let last = spec.plan.steps.iter().rposition(is_content).unwrap();
+        crate::harness::crash_at(&moved.world, &spec, &format!("copy.before_publish@{last}"));
+        moved.world.scan(JOB);
+        run(async {
+            let state = moved.world.state.clone();
+            let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let queue = QueueManager::new(1, sender);
+            let fs = Arc::new(DriveFs::new(plugged_in_again(drive)));
+            let taken = Interrupted::take(JobId(JOB), &state).unwrap();
+            let plan = taken.report().plan.clone();
+            if held_first {
+                let new = moved.world.root.join("new");
+                write_file(&new, b"new");
+                let plan = copy_to(&*fs, &new, &moved.to).await;
+                let id = queue.enqueue(JobKind::Copy, plan, 0, fs.clone(), state.clone(), 1, None);
+                cuts(held(&mut events, id).await);
+            }
+            let (id, closed) = queue.enqueue_resumed(taken, plan, 0, fs, state.clone(), 1, None);
+            let end = |event: &JobEvent| match event {
+                JobEvent::Held { why, .. } => panic!("{why:?}"),
+                JobEvent::Finished { report, .. } => Some(report.clone()),
+                _ => None,
+            };
+            let report = next(&mut events, id, end).await;
+            assert!(report.started_at.is_none());
+            let why = &report.errors[0].message;
+            assert!(
+                why.contains("no volume ID") && why.contains("only discarded"),
+                "{why}"
+            );
+            closed.await.unwrap_err();
+            assert!(Interrupted::take(JobId(JOB), &state).is_ok());
+        });
+    }
+}
+
+/// Nobody waits for the look then: neither the turn nor the interrupted job is lost.
+#[test]
+fn a_look_that_panics_ends_only_its_job() {
+    run(async {
+        let mut on = Held::new(stick(84_000)).await;
+        let state = on.moved.world.state.clone();
+        let first = on.copy("first", true).await;
+        held(&mut on.events, first).await;
+        let taken = Interrupted::take(JobId(JOB), &state).unwrap();
+        let (plan, fs) = (taken.report().plan.clone(), Arc::clone(&on.fs));
+        let resumed = on
+            .queue
+            .enqueue_resumed(taken, plan, 0, fs, state.clone(), 1, None);
+        let (held_one, closed) = resumed;
+        held(&mut on.events, held_one).await;
+        on.queue.cancel(first).unwrap();
+        let panics = || -> Option<crate::drives::Happens> { Some(Box::new(|| panic!("a test's"))) };
+
+        *on.fs.when_asked.lock().unwrap() = panics();
+        on.queue.look_again();
+        let (outcome, _) = finished(&mut on.events, held_one).await;
+        assert_eq!(outcome, JobOutcome::Failed);
+        closed.await.unwrap_err();
+        assert!(Interrupted::take(JobId(JOB), &state).is_ok());
+
+        let root = on.moved.world.root.join("new/now");
+        write_file(&root, b"now");
+        let plan = copy_to(&*on.fs, &root, &on.moved.to).await;
+        *on.fs.when_asked.lock().unwrap() = panics();
+        let id = on.enqueue(plan);
+        let (outcome, _) = finished(&mut on.events, id).await;
+        assert_eq!(outcome, JobOutcome::Failed);
+
+        let other = on.copy("other", false).await;
+        let end = finished(&mut on.events, other).await.0;
+        assert_eq!(end, JobOutcome::Completed);
+    });
 }
 
 /// If that cannot be done, the job has not begun, and the interrupted one is there as
@@ -538,10 +722,20 @@ fn a_job_whose_drive_hangs_says_so_and_gives_its_turn_away() {
         let cut = cuts(held(&mut on.events, first).await);
         let root = on.moved.world.root.join("new/hangs");
         write_file(&root, b"hangs");
-        let plans = [0, 1].map(|_| copy_to(&*on.fs, &root, &on.moved.to));
-        let [one, two] = plans;
-        let (one, two) = (one.await, two.await);
+        let plans = [0, 1, 2].map(|_| copy_to(&*on.fs, &root, &on.moved.to));
+        let [one, two, three] = plans;
+        let (one, two, three) = (one.await, two.await, three.await);
         on.fs.hangs.store(true, Ordering::SeqCst);
+        // A cancel does not wait for the look.
+        let id = on.enqueue(three);
+        while on.fs.asking.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let began = std::time::Instant::now();
+        on.queue.cancel(id).unwrap();
+        let end = finished(&mut on.events, id).await.0;
+        assert_eq!(end, JobOutcome::Cancelled);
+        assert!(began.elapsed() < Duration::from_secs(4));
         let (hangs, cancelled) = (on.enqueue(one), on.enqueue(two));
         let other = on.copy("other", false).await;
         for id in [hangs, cancelled] {

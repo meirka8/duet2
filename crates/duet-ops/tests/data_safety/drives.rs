@@ -80,6 +80,8 @@ pub struct Drive {
     /// How often a device was plugged in.
     pub attached: Option<u64>,
     pub at_the_end: AtTheEnd,
+    /// Folders on it have but a lent number (FAT, exFAT).
+    pub lent: bool,
 }
 
 /// What it does when all of it is to be written out.
@@ -132,6 +134,7 @@ impl Drive {
             id: None,
             attached: None,
             at_the_end: AtTheEnd::Flush,
+            lent: false,
         }
     }
 
@@ -210,6 +213,8 @@ pub struct DriveFs {
     pub nameless: AtomicBool,
     /// While set, it does not answer that at all.
     pub hangs: AtomicBool,
+    /// It is mounted anew each time.
+    pub restless: AtomicBool,
     /// So many ms it needs for that; how many ask it now, and did at most.
     pub slow: AtomicU64,
     pub asking: AtomicU64,
@@ -253,6 +258,7 @@ impl DriveFs {
             another: AtomicBool::new(false),
             nameless: AtomicBool::new(false),
             hangs: AtomicBool::new(false),
+            restless: AtomicBool::new(false),
             slow: AtomicU64::new(0),
             asking: AtomicU64::new(0),
             asked_at_once: AtomicU64::new(0),
@@ -567,6 +573,9 @@ impl FileSystem for DriveFs {
         }
         self.drive.journal || !on_drive(p)
     }
+    async fn numbers_are_lent(&self, p: &VPath) -> bool {
+        self.drive.lent && on_drive(p) || LocalFs.numbers_are_lent(p).await
+    }
     async fn drive_of(&self, p: &VPath) -> VfsResult<duet_vfs::Drive> {
         let less = |left: u64| left.checked_sub(1);
         if on_drive(p)
@@ -574,17 +583,24 @@ impl FileSystem for DriveFs {
                 .not_when_asked
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, less)
                 .is_err()
-            && let Some(happens) = self.when_asked.lock().unwrap().take()
         {
-            happens();
+            // (It can panic, not under the lock.)
+            let happens = self.when_asked.lock().unwrap().take();
+            if let Some(happens) = happens {
+                happens();
+            }
         }
         if on_drive(p) {
+            if self.restless.load(Ordering::SeqCst) {
+                self.again.fetch_add(1, Ordering::SeqCst);
+            }
             let asking = self.asking.fetch_add(1, Ordering::SeqCst) + 1;
             self.asked_at_once.fetch_max(asking, Ordering::SeqCst);
             let ms = self.slow.load(Ordering::SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
             while self.hangs.load(Ordering::SeqCst) {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                // As the system calls of `LocalFs` do, which block the thread.
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             self.asking.fetch_sub(1, Ordering::SeqCst);
         }
@@ -2061,7 +2077,10 @@ fn a_job_killed_while_a_group_is_flushed_is_gone_on_with() {
             assert!(new || now == format!("the user's file {i}").as_bytes());
             new
         };
-        assert!((0..40).filter(|i| is_new(*i)).count() > 0, "step {step}");
+        // (In the order the folder lists them the first can be the one that replaces
+        // nothing.)
+        let first = into.join("a first").exists();
+        assert!(first || (0..40).any(is_new), "step {step}");
         let report = world.scan(JOB).expect("a journal was written");
         let resumed = resume(&world, backend, &report).report;
         let resumed = resumed.expect("work was left");

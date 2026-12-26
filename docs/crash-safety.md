@@ -422,7 +422,9 @@ cut is remembered until the user says that the drive was checked
   and exFAT). A drive without a volume ID is not known again that surely: there the
   guards can refuse the job, which has to be planned anew. Before it starts it is
   looked at once more. A look that takes longer than 5 seconds holds the job too
-  (`HeldFor::Look`) and goes on, so that a drive that hangs takes no turn. One look at
+  (`HeldFor::Look`) and goes on, so that a drive that hangs takes no turn. Each look
+  has a thread of its own, as the system calls of `LocalFs` block it, and only drives
+  that can be the job's are asked. A look that panics ends its job, unstarted. One look at
   a time is made for a job, and one more if something changed meanwhile. If `cut-drives` cannot be read, a job is held too, unless none
   of its drives can be harmed; the user can let a new one go on, not what is left of
   an interrupted one. A copy out of an archive is held like any other, resumed or not,
@@ -434,15 +436,25 @@ cut is remembered until the user says that the drive was checked
   (`Held::look` calls `prepare_resume`): its plan leaves out what had been found
   finished, and the cut or the check can have damaged that since. So it is also if the
   job was never held, but a drive it writes to is not mounted as it was when its plan
-  was made (`cut::is_as_prepared`): another job can have asked meanwhile. If it cannot
-  be worked out, the job ends without having begun and says why, and the interrupted
+  was made, or was said to be checked since (`cut::is_as_prepared`; what its own clearing-up
+  answered for is no such answer): another job can
+  have asked meanwhile, and before Linux 6.8 a mount can have the numbers of an
+  earlier one. If it cannot be worked out, or its drive has changed again after the
+  second time, the job ends without having begun and says why, and the interrupted
   one is offered again.
+  For that its folders are known again by the volume ID and size of the drives in its
+  journal and its plan (`held::Known`), as those of any held job, also on FAT and exFAT.
+  Without a volume ID they cannot be there: then the job ends before anybody is asked to
+  check the drive for nothing, and says that it can only be discarded. (A resume that
+  was never prepared, after Duet was started again say, is still refused on FAT and exFAT
+  once the drive was mounted again: `ResumeError::NeverAgain`.)
 - **Clearing up touches only drives that were noted before it** (`Clearing::forbids`).
   What is on one that was mounted after that stays, and is named.
 - **A line of `cut-drives` counts as torn** only if it is the beginning of a record, or
   zeros, at the end of the file. The next record after such a line begins with `Torn`,
-  which says so from then on. Any other line that cannot be read makes the file one
-  that cannot be read: it can have been a cut.
+  which says so from then on, also of several such lines: it can be cut off itself.
+  Any other line that cannot be read makes the file one that cannot be read: it can
+  have been a cut.
 - **A resume waits 10 seconds in all for the flushes of others**, on the drive it
   cleared up and before it calls a copy durable (`drives::Patience`). A copy it cannot
   be sure of by then is made again.
@@ -469,7 +481,7 @@ cut is remembered until the user says that the drive was checked
 | The drive does not say which one it is when it is to be written out | `Cut`, `JobFinished` | It was not flushed: it is asked about. | `drives::cut::tests::a_drive_that_could_not_be_flushed_is_asked_about` |
 | A discard is repeated on the same mount, after the first was flushed and answered for | `Cut`, `Checked`, `Cut` | The second counts on its own. | `drives::cut::tests::a_second_discard_is_noted_like_the_first` |
 | A job is held, or was when Duet ended | None of its own; an interrupted one it goes on with is open as before | Nothing was done. It is not offered again, but the interrupted one is, and the question is asked again. | `held::a_held_job_leaves_the_others_their_turn_and_nothing_on_the_disk`, `held::notes_that_cannot_be_read_hold_a_job_until_they_can_or_it_goes_on_anyway` |
-| The rest of an interrupted job is held, and was prepared before the drive was cut off and checked | Open until the new job has its journal | What had arrived is compared again, and what the check damaged is named, not called done. | `held::what_is_left_of_a_job_is_worked_out_again_after_a_check`, `held::a_rest_that_cannot_be_worked_out_again_leaves_the_interrupted_job` |
+| The rest of an interrupted job is held, and was prepared before the drive was cut off and checked | Open until the new job has its journal | What had arrived is compared again, and what the check damaged is named, not called done. | `held::what_is_left_of_a_job_is_worked_out_again_after_a_check`, `held::a_rest_that_cannot_be_worked_out_again_leaves_the_interrupted_job`, `held::the_rest_of_a_job_without_folders_is_worked_out_once`, `held::the_rest_of_a_job_on_a_drive_that_comes_and_goes_is_given_up`, `held::a_look_that_panics_ends_only_its_job`, `privileged::dm_flakey_the_rest_of_a_job_goes_on_once_its_stick_was_checked_and_mounted_again` |
 | Killed while that is worked out again | Open; perhaps `Cut` for the clearing up | As in any resume. | the rows for a discard or resume below |
 | The answer is fsync'd, the held jobs not started | `Checked` | As after any answer. One given in the moment a job is held counts for it too. | `held::an_answer_a_cancel_or_a_pause_in_the_moment_a_job_is_held_is_not_lost` |
 | All is done and written out, and `JobFinished` cannot be written | Open | It counts as interrupted: a cut after that is asked about. | `drives::cut::tests::a_job_whose_end_cannot_be_written_stays_one_that_can_be_cut_off` |
@@ -478,7 +490,7 @@ cut is remembered until the user says that the drive was checked
 | Pulled out after `JobFinished` | Finished | All of the job is on the drive, and so is what is used: the next job writes over nothing. | `privileged::dm_flakey_a_stick_pulled_out_after_a_move_keeps_its_files_through_the_next`, and the finished moves in `power_cut` |
 | Killed while `cut-drives` is shortened (failpoint `drives.cut.shortened`) | As before | The old file is whole and counts; the new one is replaced the next time. | `cut::a_kill_while_the_notes_are_shortened_loses_none` |
 | Killed while `Cut` or `Checked` is written | | A torn line does not count: the journal is still open, or the question is asked again. | the same, `drives::cut::tests::a_damaged_line_of_the_notes_is_no_torn_one` |
-| Killed while `Torn` is written | | It is torn itself, and the line before it counts as damaged: held jobs wait with `HeldFor::Notes`. (Both are one write of a few bytes.) | none |
+| Killed while `Torn` is written | | It is torn itself, and the next one says so of both. | `drives::cut::tests::a_damaged_line_of_the_notes_is_no_torn_one` |
 | A drive is mounted between the note and the removal of partial files | As before | Nothing is removed from it, and it is named. | `drives::cut::tests::nothing_is_removed_from_a_drive_that_was_mounted_after_the_note` |
 | The answer is fsync'd, the resume has not begun | As before | The resume compares: whether the drive was mounted again is told by the journal, not by the answer. | `cut::a_resume_waits_for_the_check_and_then_compares_what_was_finished` |
 

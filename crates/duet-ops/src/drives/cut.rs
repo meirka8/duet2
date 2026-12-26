@@ -78,12 +78,32 @@ impl WrittenTo {
         &self.at
     }
 
+    #[cfg(test)]
+    pub(super) fn of_a_test(at: &VPath, mount: Mount, name: Option<(String, u64)>) -> Self {
+        WrittenTo {
+            name,
+            mount,
+            attached: None,
+            at: at.clone(),
+        }
+    }
+
+    /// Which drive its mount is of.
+    pub(super) fn known(&self) -> (Mount, Option<(String, u64)>) {
+        (self.mount.clone(), self.name.clone())
+    }
+
     /// Whether it can be the same drive.
     fn may_be(&self, other: &WrittenTo) -> bool {
         match (&self.name, &other.name) {
             (Some(a), Some(b)) => a == b,
             _ => true,
         }
+    }
+
+    /// Whether it is the same drive, mounted as it was.
+    fn is_as(&self, other: &WrittenTo) -> bool {
+        self.name == other.name && self.mount == other.mount && self.attached == other.attached
     }
 
     /// Whether it is mounted still, as it was: here, or in another place. In doubt
@@ -184,6 +204,12 @@ impl WrittenTo {
             (_, None) => name(now.id.clone()) == self.name,
         }
     }
+}
+
+/// Whether each of `drives` is one of `known`, mounted as it was then.
+pub(crate) fn all_among(drives: &[WrittenTo], known: &[WrittenTo]) -> bool {
+    let is_known = |drive: &WrittenTo| known.iter().any(|one| one.is_as(drive));
+    drives.iter().all(is_known)
 }
 
 pub(super) fn name(id: Option<DriveId>) -> Option<(String, u64)> {
@@ -317,11 +343,12 @@ impl Open {
         found
     }
 
-    /// The drives it was cut off from.
-    async fn cut(&self, fs: &dyn FileSystem) -> Vec<CutDrive> {
+    /// The drives it was cut off from. Only those are asked that can be one of
+    /// `wanted`; of the others it is not known.
+    async fn cut(&self, fs: &dyn FileSystem, wanted: Option<&[WrittenTo]>) -> Vec<CutDrive> {
         let mut cut = Vec::new();
         for drive in self.drives(fs).await {
-            if !drive.is_still_mounted(fs, self.runs).await {
+            if !can_be_one(&drive, wanted) || !drive.is_still_mounted(fs, self.runs).await {
                 cut.push(self.cut_from(drive));
             }
         }
@@ -345,6 +372,11 @@ impl Open {
         };
         drives.into_iter().map(cut).collect()
     }
+}
+
+/// Whether `drive` can be one of `wanted` (`None`: any).
+fn can_be_one(drive: &WrittenTo, wanted: Option<&[WrittenTo]>) -> bool {
+    wanted.is_none_or(|wanted| wanted.iter().any(|one| one.may_be(drive)))
 }
 
 impl Folder {
@@ -450,13 +482,35 @@ async fn written_to(fs: &dyn FileSystem, at: &VPath) -> Option<WrittenTo> {
 }
 
 /// Whether `plan`, the rest of an interrupted job, was made with its drives mounted as
-/// they are now. If not, what it found finished can be damaged by now: by the cut, or
-/// by the check after it. In doubt it was not.
-pub(crate) async fn is_as_prepared(fs: &dyn FileSystem, kind: JobKind, plan: &Plan) -> bool {
-    match &plan.drives.written {
-        Some(then) => written_by(fs, kind, plan).await == *then,
-        None => false,
+/// they are now, and nobody has said since that one was checked. If not, what it found
+/// finished can be damaged by now: by the cut, or by the check after it. In doubt it was
+/// not.
+///
+/// (The answers, since the mounts do not say enough before Linux 6.8: there the numbers
+/// of a mount are given out again. The answers themselves and not how many, since those
+/// that are not needed any more are left out of the notes.)
+pub(crate) async fn is_as_prepared(
+    fs: &dyn FileSystem,
+    state_dir: &Path,
+    kind: JobKind,
+    plan: &Plan,
+) -> bool {
+    let Some(then) = &plan.drives.written else {
+        return false;
+    };
+    let now = written_by(fs, kind, plan).await;
+    if !all_among(&now, then) || !all_among(then, &now) {
+        return false;
     }
+    let state_dir = state_dir.to_path_buf();
+    let notes = tokio::task::spawn_blocking(move || Notes::read(&state_dir)).await;
+    let Ok(Ok(Notes { checked, .. })) = notes else {
+        return false;
+    };
+    let is_new = |answer: &CutDrive| {
+        can_be_one(&answer.drive, Some(&now)) && !plan.drives.checked.contains(answer)
+    };
+    !checked.iter().any(is_new)
 }
 
 /// `plan` as the journal of a job of `kind` has it that began now, for a report a
@@ -827,15 +881,18 @@ impl Clearing {
     }
 
     /// What could be removed is: the drives are flushed as at the end of a job, and
-    /// those that have everything are not cut off.
+    /// those that have everything are not cut off. Returns these: they are answered for
+    /// in the notes, though not by the user.
     ///
     /// # Errors
     /// As [`ends`].
-    pub(crate) async fn done(self, longest: Duration) -> Result<()> {
+    pub(crate) async fn done(self, longest: Duration) -> Result<Vec<CutDrive>> {
         // Crash point: removed, not flushed.
         duet_vfs::failpoint::hit("drives.clearing.removed", 0);
         let sound = finish(&self.fs, &self.state_dir, self.drives, true, longest).await?;
-        in_the_notes(&self.state_dir, move |at| drives_checked(at, &sound)).await
+        let answers = sound.clone();
+        in_the_notes(&self.state_dir, move |at| drives_checked(at, &answers)).await?;
+        Ok(sound)
     }
 }
 
@@ -879,7 +936,7 @@ pub(crate) fn before_closing(state_dir: &Path, report: &RecoveryReport) -> Resul
     // (`LocalFs` answers all of that when it is asked: system calls. On a thread that
     // is none of the runtime's nothing is given to another one either.)
     let job = Open::of(report, state_dir);
-    let ask = || job.cut(&LocalFs).now_or_never();
+    let ask = || job.cut(&LocalFs, None).now_or_never();
     let cut = std::thread::scope(|scope| scope.spawn(ask).join().ok().flatten())
         .ok_or_else(|| Box::new(VfsError::new(ErrorKind::Fatal, "a drive does not answer")))?;
     note(state_dir, &cut)
@@ -915,6 +972,14 @@ fn is_cut_off(line: &[u8]) -> bool {
         || matches!(serde_json::from_slice::<serde_json::Value>(written), Err(e) if e.is_eof())
 }
 
+/// Whether nothing was written after a line that was cut off but what comes `after`
+/// it now: other ones like it, up to the one that says so ([`Note::Torn`]) or the end.
+/// (That one can have been cut off too.)
+fn was_at_the_end<'a>(mut after: impl Iterator<Item = &'a [u8]>) -> bool {
+    let next = after.find(|line| !(line.is_empty() || !is_note(line) && is_cut_off(line)));
+    next.is_none_or(|next| matches!(serde_json::from_slice(next), Ok(Note::Torn)))
+}
+
 fn is_note(line: &[u8]) -> bool {
     serde_json::from_slice::<Note>(line).is_ok()
 }
@@ -943,7 +1008,7 @@ impl Notes {
             Err(e) => return Err(error(&at, e)),
         };
         let mut notes = Notes::default();
-        let mut lines = text.split(|byte| *byte == b'\n').peekable();
+        let mut lines = text.split(|byte| *byte == b'\n');
         while let Some(line) = lines.next() {
             match serde_json::from_slice(line) {
                 Ok(Note::Cut(cut)) => notes.cut.push(cut),
@@ -955,12 +1020,7 @@ impl Notes {
                     return Err(error(&at, Error::new(IoKind::InvalidData, why)));
                 }
                 Err(_) if line.is_empty() => {}
-                // At the end, or where it was the end.
-                Err(_)
-                    if is_cut_off(line)
-                        && lines.peek().is_none_or(|next| {
-                            matches!(serde_json::from_slice(next), Ok(Note::Torn))
-                        }) => {}
+                Err(_) if is_cut_off(line) && was_at_the_end(lines.clone()) => {}
                 // It can have been a cut.
                 Err(_) => {
                     let why = "a line of it is damaged";
@@ -1032,10 +1092,8 @@ fn append(state_dir: &Path, notes: &[Note]) -> Result<()> {
     let mut text = Vec::new();
     // From now on it is not at the end any more.
     let there = learned::content(&at).unwrap_or_default();
-    let last = there
-        .rsplit(|byte| *byte == b'\n')
-        .next()
-        .unwrap_or_default();
+    let mut lines = there.rsplit(|byte| *byte == b'\n');
+    let last = lines.find(|line| !line.is_empty()).unwrap_or_default();
     let torn = !last.is_empty() && !is_note(last) && is_cut_off(last);
     for note in torn.then_some(&Note::Torn).into_iter().chain(notes) {
         // A line of its own also after one that a crash cut off.
@@ -1066,10 +1124,15 @@ pub(crate) struct Unchecked {
     drives: Vec<CutDrive>,
     /// Those the interrupted job was cut off from, checked or not.
     of_the_job: Vec<WrittenTo>,
+    /// What was answered.
+    checked: Vec<CutDrive>,
 }
 
 impl Unchecked {
-    /// `also`: the job that is to be gone on with or discarded.
+    /// `also`: the job that is to be gone on with or discarded. `written`: what the
+    /// job writes to that this is asked for. No other drives are asked, as one that
+    /// hangs must not hold up a job it has nothing to do with; they count as not
+    /// checked.
     ///
     /// # Errors
     /// What is noted cannot be read, or the folder with the journals.
@@ -1077,6 +1140,7 @@ impl Unchecked {
         fs: &dyn FileSystem,
         state_dir: &Path,
         also: Option<&RecoveryReport>,
+        written: &[WrittenTo],
     ) -> Result<Unchecked> {
         // Another Duet can have been cut off since the last look. (Before the notes:
         // it writes them before it closes a journal.)
@@ -1100,17 +1164,18 @@ impl Unchecked {
         }
         if let Some(report) = also.filter(|report| report.was_interrupted()) {
             let job = Open::of(report, state_dir);
-            of_the_job.extend(job.cut(fs).await.into_iter().map(|cut| cut.drive));
+            of_the_job.extend(job.cut(fs, None).await.into_iter().map(|cut| cut.drive));
             jobs.push(job);
         }
         for job in jobs {
-            cut.extend(job.cut(fs).await);
+            cut.extend(job.cut(fs, Some(written)).await);
         }
         let mut unchecked: Vec<CutDrive> = Vec::new();
         for cut in cut {
             if !checked.contains(&cut)
                 && !unchecked.contains(&cut)
-                && !cut.drive.is_still_mounted(fs, false).await
+                && (!can_be_one(&cut.drive, Some(written))
+                    || !cut.drive.is_still_mounted(fs, false).await)
             {
                 unchecked.push(cut);
             }
@@ -1118,6 +1183,7 @@ impl Unchecked {
         Ok(Unchecked {
             drives: unchecked,
             of_the_job,
+            checked,
         })
     }
 
@@ -1129,6 +1195,12 @@ impl Unchecked {
     pub(super) fn among(&self, drives: &[WrittenTo]) -> Vec<CutDrive> {
         let is_one = |cut: &&CutDrive| drives.iter().any(|drive| drive.may_be(&cut.drive));
         self.drives.iter().filter(is_one).cloned().collect()
+    }
+
+    /// The answers about `drives`, for [`is_as_prepared`].
+    pub(crate) fn answers_about(&self, drives: &[WrittenTo]) -> Vec<CutDrive> {
+        let is_one = |cut: &&CutDrive| can_be_one(&cut.drive, Some(drives));
+        self.checked.iter().filter(is_one).cloned().collect()
     }
 
     /// Those a job of `kind` with this plan would write to.
@@ -1190,8 +1262,9 @@ pub async fn unchecked_drives(
     kind: JobKind,
     plan: &Plan,
 ) -> Result<Vec<CutDrive>> {
-    let unchecked = Unchecked::now(fs, state_dir, None).await?;
-    Ok(unchecked.of_a_job(fs, kind, plan).await)
+    let written = written_by(fs, kind, plan).await;
+    let unchecked = Unchecked::now(fs, state_dir, None, &written).await?;
+    Ok(unchecked.among(&written))
 }
 
 /// The user has checked `drives` for errors: they are not asked about again
@@ -1236,6 +1309,8 @@ mod tests {
         /// While set, a flush does not return.
         hold: AtomicBool,
         flushes: AtomicU64,
+        /// How often it was asked which one it is.
+        asked: AtomicU64,
         /// So often it does not say which one it is.
         silent: AtomicU64,
         /// What happens when the files to be removed are looked for: whether that
@@ -1251,7 +1326,7 @@ mod tests {
         longest: Duration,
     ) -> Result<()> {
         let clearing = before_clearing(Arc::clone(fs), state_dir, report).await?;
-        clearing.done(longest).await
+        clearing.done(longest).await.map(drop)
     }
 
     /// The cuts that were not answered for.
@@ -1272,12 +1347,14 @@ mod tests {
                 fails: AtomicBool::new(false),
                 hold: AtomicBool::new(false),
                 flushes: AtomicU64::new(0),
+                asked: AtomicU64::new(0),
                 silent: AtomicU64::new(0),
                 on_look: Mutex::default(),
             })
         }
 
         fn drive(&self) -> VfsResult<Drive> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
             let mounted = self.mounted.load(Ordering::SeqCst);
             let less = |silent: u64| silent.checked_sub(1);
             let is_silent = self
@@ -1464,7 +1541,9 @@ mod tests {
             report.incomplete_steps = vec![0];
             report.orphaned_partials = vec![(0, ".duet-partial-1-file".to_string())];
             let fs: Arc<dyn FileSystem> = stick.clone();
-            let unchecked = Unchecked::now(&*stick, dir.path(), None).await.unwrap();
+            let written = written_by(&*stick, report.kind, &report.plan).await;
+            let unchecked = Unchecked::now(&*stick, dir.path(), None, &written);
+            let unchecked = unchecked.await.unwrap();
             assert!(unchecked.is_empty());
             stick.mounted.store(mounted, Ordering::SeqCst);
             let clearing = before_clearing(fs, dir.path(), &report).await.unwrap();
@@ -1520,6 +1599,17 @@ mod tests {
                 assert_eq!(jobs(), Some(vec![1, 2, 3]), "{len}, {zeros}");
             }
         }
+        // The line that says so is cut off itself, once or again and again.
+        let half = [&first[..], &line[..line.len() / 2]].concat();
+        let next = b"\n\"Torn\"\n\n{\"Cut\":";
+        for len in 0..=next.len() {
+            for times in 1..4 {
+                std::fs::write(&at, [&half, &next[..len].repeat(times)[..]].concat()).unwrap();
+                assert_eq!(jobs(), Some(vec![1]), "{len}, {times}");
+                note(dir.path(), &[cut(2)]).unwrap();
+                assert_eq!(jobs(), Some(vec![1, 2]), "{len}, {times}");
+            }
+        }
         let mut wrong = line.to_vec();
         wrong[6] = b';';
         let half = &line[..line.len() / 2];
@@ -1530,7 +1620,6 @@ mod tests {
             middle(&[0; 9]),
             middle(&[&[0; 9], line].concat()),
             [&first, &wrong[..]].concat(),
-            [&first, half, b"\n"].concat(),
             vec![0xff; 40],
         ] {
             std::fs::write(&at, &text).unwrap();
@@ -1540,6 +1629,90 @@ mod tests {
             assert!(std::fs::read(&at).unwrap().len() > text.len());
             assert_eq!(jobs(), None);
         }
+    }
+
+    /// The rest of a job is worked out while nothing is wrong with its drive: that the
+    /// flush after its clearing-up answers for itself does not make it an old one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_answers_of_others_make_a_plan_an_old_one() {
+        let (dir, stick) = (TempDir::new().unwrap(), Stick::new());
+        let report = stick.interrupted(dir.path()).await;
+        for _ in 0..3 {
+            let places: Arc<dyn FileSystem> = stick.clone();
+            let resume = crate::recovery::decide(&*stick, &report, dir.path(), places).await;
+            let plan = resume.unwrap().plan;
+            let is_as_prepared = async || {
+                let kind = report.kind;
+                super::is_as_prepared(&*stick, dir.path(), kind, &plan).await
+            };
+            assert!(is_as_prepared().await);
+            let its = written_by(&*stick, report.kind, &plan).await;
+            let cut = CutDrive {
+                job: JobId(7),
+                kind: JobKind::Copy,
+                drive: its[0].clone(),
+                number: Some(next_number()),
+            };
+            drives_checked(dir.path(), &[cut]).unwrap();
+            assert!(!is_as_prepared().await);
+        }
+        assert!(stick.flushes.load(Ordering::SeqCst) >= 3);
+    }
+
+    /// By its volume ID and size alone; what is on any other one stays as it was, and
+    /// is refused.
+    #[tokio::test]
+    async fn the_folders_of_a_job_are_known_again_on_its_own_drive_only() {
+        for (is_its_own, mounted) in [(true, 2), (false, 2), (true, 1)] {
+            let (dir, stick) = (TempDir::new().unwrap(), Stick::new());
+            let mut plan = stick.interrupted(dir.path()).await.plan;
+            plan.anchors = vec![crate::anchor::DeviceAnchor {
+                path: VPath::local(UnixPathBuf::new("/stick").unwrap()),
+                role: crate::anchor::AnchorRole::Destination,
+                dev: Some(stick.dev),
+                mount_id: Some(FIRST_UNIQUE + 1),
+                mount_root: true,
+            }];
+            if !is_its_own {
+                let written = plan.drives.written.as_mut().unwrap();
+                written[0].name = Some(("another".to_string(), 1 << 30));
+            }
+            stick.mounted.store(mounted, Ordering::SeqCst);
+            let known = super::super::held::Known::by(&[&plan], None);
+            let now = known.as_mounted_now(&*stick, plan).await;
+            let expected = FIRST_UNIQUE + if is_its_own { mounted } else { 1 };
+            assert_eq!(now.anchors[0].mount_id, Some(expected));
+        }
+    }
+
+    /// What hangs or not is nothing to a job that writes to another drive.
+    #[tokio::test]
+    async fn only_drives_that_can_be_the_jobs_are_asked() {
+        let (dir, stick) = (TempDir::new().unwrap(), Stick::new());
+        let report = stick.interrupted(dir.path()).await;
+        let its = written_by(&*stick, report.kind, &report.plan).await;
+        note(
+            dir.path(),
+            &[CutDrive {
+                job: JobId(7),
+                kind: JobKind::Copy,
+                drive: its[0].clone(),
+                number: None,
+            }],
+        )
+        .unwrap();
+        let other = WrittenTo {
+            name: Some(("another".to_string(), 1)),
+            ..its[0].clone()
+        };
+        let asked = async |written: &[WrittenTo]| {
+            stick.asked.store(0, Ordering::SeqCst);
+            let unchecked = Unchecked::now(&*stick, dir.path(), None, written).await;
+            assert_eq!(unchecked.unwrap().among(written), []);
+            stick.asked.load(Ordering::SeqCst)
+        };
+        assert_eq!(asked(&[other]).await, 0);
+        assert!(asked(&its).await > 1);
     }
 
     /// The flush took longer than the job waited, and succeeded.
@@ -1738,7 +1911,7 @@ mod tests {
             let at = dir.path().to_path_buf();
             let discard = tokio::spawn(async move {
                 match begun {
-                    Some(begun) => begun.done(LONGEST).await,
+                    Some(begun) => begun.done(LONGEST).await.map(drop),
                     None => cleared(&fs, &at, &report, LONGEST).await,
                 }
             });

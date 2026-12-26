@@ -3523,6 +3523,96 @@ fn dm_flakey_a_held_job_goes_on_once_its_stick_was_checked_and_mounted_again() {
     }
 }
 
+/// So does what is left of an interrupted job, whose folders are known by its journal.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_flakey_the_rest_of_a_job_goes_on_once_its_stick_was_checked_and_mounted_again() {
+    use crate::held::{cuts, finished, held};
+    let has_udev = std::fs::read_dir("/run/udev/data").is_ok_and(|mut all| all.next().is_some());
+    if !has_udev {
+        eprintln!("skipped: without udev no drive has a name");
+        return;
+    }
+    // Pulled out while it waits, and mounted again before its turn or only after it.
+    let makes: [fn(u32) -> FlakeyFs; 3] = [FlakeyFs::ext2, FlakeyFs::vfat, FlakeyFs::exfat];
+    for (make, kind) in makes
+        .into_iter()
+        .flat_map(|make| [(make, JobKind::Copy), (make, JobKind::Move)])
+    {
+        let fs = make(64);
+        let world = World::new();
+        let src = world.root.join("src");
+        for i in 0..6 {
+            write_file(&src.join(format!("f{i}")), &pattern(i, 9000));
+        }
+        let to = fs.mnt.join("deep/dst");
+        std::fs::create_dir_all(&to).unwrap();
+        let (from, cancel) = ([vp(&src)], CancelToken::new());
+        let plan = match kind {
+            JobKind::Copy => copy_of(&src, &to),
+            _ => {
+                let options = PlanOptions::default();
+                block_on(duet_ops::plan_move(
+                    &LocalFs,
+                    &from,
+                    &vp(&to),
+                    options,
+                    &cancel,
+                ))
+                .unwrap()
+            }
+        };
+        let is_copy = |step: &duet_ops::Step| matches!(step, duet_ops::Step::CopyFile { .. });
+        let last = plan.steps.iter().rposition(is_copy).unwrap();
+        let spec = ChildSpec {
+            plan,
+            kind,
+            job_id: JOB,
+            state_dir: world.state.clone(),
+            concurrency: 1,
+            backend: Backend::Local,
+            linger: false,
+        };
+        crash_at(&world, &spec, &format!("copy.before_publish@{last}"));
+        world.scan(JOB).unwrap();
+        let mut runtime = tokio::runtime::Builder::new_multi_thread();
+        let runtime = runtime.worker_threads(3).enable_all().build().unwrap();
+        runtime.block_on(async {
+            let context = format!("{}, {kind:?}", fs.kind);
+            let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let queue = duet_ops::QueueManager::new(1, sender);
+            let state = world.state.clone();
+            let taken = duet_ops::Interrupted::take(duet_ops::JobId(JOB), &state).unwrap();
+            let plan = taken.prepare_resume(&LocalFs).await.unwrap().plan;
+            write_out(&fs.mnt);
+            fs.plugged_in_again();
+            let local = std::sync::Arc::new(LocalFs);
+            let (id, closed) = queue.enqueue_resumed(taken, plan, 0, local, state, 1, None);
+            let cut = cuts(held(&mut events, id).await);
+            fs.plugged_in_again();
+            queue.drives_checked(id, cut).await.unwrap().unwrap();
+            let (outcome, report) = finished(&mut events, id).await;
+            assert!(report.errors.is_empty(), "{context}: {report:?}");
+            closed.await.unwrap().unwrap();
+            for i in 0..6 {
+                let there = std::fs::read(to.join(format!("src/f{i}")));
+                assert_eq!(
+                    there.unwrap(),
+                    pattern(i, 9000),
+                    "{context}: f{i}, {report:?}"
+                );
+            }
+            if kind == JobKind::Copy {
+                assert_eq!(
+                    outcome,
+                    duet_ops::JobOutcome::Completed,
+                    "{context}: {report:?}"
+                );
+            }
+        });
+    }
+}
+
 /// The journal of [`JOB`] as if its drive had no volume ID.
 fn without_the_name(state_dir: &Path) {
     fn forget(value: &mut serde_json::Value) {

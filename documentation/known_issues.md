@@ -247,7 +247,8 @@ What stays so:
   repair such a drive.
 - A held job goes on by itself once the drive was checked and mounted again. On a
   FAT or exFAT drive without a volume ID (rare) it fails then, and has to be started
-  anew: nothing tells that drive from another one.
+  anew: nothing tells that drive from another one. The rest of an interrupted job is not
+  held there but ends at once, and can only be discarded.
 - The rest of an interrupted job is worked out again first, which compares files and
   can take long. It cannot be stopped: if the job is cancelled meanwhile, the
   interrupted one counts as in use until that is done.
