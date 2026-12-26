@@ -650,6 +650,9 @@ impl FileSystem for BufferedOnly {
     fn caps(&self) -> Caps {
         LocalFs.caps()
     }
+    fn caps_for(&self, p: &VPath) -> Caps {
+        LocalFs.caps_for(p)
+    }
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, VfsResult<Vec<DirEntry>>> {
         LocalFs.read_dir(p, opts)
     }
@@ -741,6 +744,9 @@ impl FileSystem for Interloper {
     }
     fn caps(&self) -> Caps {
         LocalFs.caps()
+    }
+    fn caps_for(&self, p: &VPath) -> Caps {
+        LocalFs.caps_for(p)
     }
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, VfsResult<Vec<DirEntry>>> {
         LocalFs.read_dir(p, opts)

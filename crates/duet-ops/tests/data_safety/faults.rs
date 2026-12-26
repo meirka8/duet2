@@ -127,6 +127,12 @@ pub enum Drive {
     /// from it makes a mark in the source's folder too
     /// (`executor::one_folder`).
     Remembers,
+    /// An entry there is only a name. (After a failure nothing is replaced on
+    /// the others, in no other run of the test either.)
+    Names,
+    /// The same, and it swaps two entries in one call, where the filesystem below
+    /// does.
+    Swaps,
 }
 
 /// `LocalFs` with faults.
@@ -311,6 +317,9 @@ impl FileSystem for FaultFs {
     fn caps(&self) -> Caps {
         LocalFs.caps()
     }
+    fn caps_for(&self, p: &VPath) -> Caps {
+        LocalFs.caps_for(p)
+    }
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, VfsResult<Vec<DirEntry>>> {
         LocalFs.read_dir(p, opts)
     }
@@ -432,6 +441,12 @@ impl FileSystem for FaultFs {
             ));
         }
         LocalFs.sync_fs(p).await
+    }
+    async fn entry_is_only_a_name(&self, _: &VPath) -> bool {
+        matches!(self.drive, Drive::Names | Drive::Swaps)
+    }
+    async fn exchange_replace_supported(&self, p: &VPath) -> bool {
+        self.drive == Drive::Swaps && LocalFs.exchange_replace_supported(p).await
     }
     async fn journal_is_certain(&self, p: &VPath) -> bool {
         self.has_a_journal && LocalFs.journal_is_certain(p).await
@@ -710,6 +725,51 @@ fn copy(world: &World) -> Scenario {
 
 fn cross_device_move(world: &World) -> Scenario {
     scenarios::move_tree_across_devices(world, true)
+}
+
+/// A link that replaces an entry, with one call or that and all later ones
+/// failing: at every one of them the old entry or the link has the name, and
+/// whatever is left with a scratch name is what was replaced or the link, and is
+/// named in the report if it can be seen that it is there.
+#[test]
+fn a_link_over_an_entry_survives_an_io_error_at_every_backend_call() {
+    let mut fired = 0;
+    for drive in [Drive::Names, Drive::Swaps] {
+        for (symbolic, over_symlink) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            for for_good in [false, true] {
+                for k in 0.. {
+                    let context = format!("{drive:?} {symbolic} {over_symlink} {for_good} at {k}");
+                    let world = World::new();
+                    let scenario = scenarios::replacing(&world, symbolic, over_symlink, "");
+                    let before = world.capture();
+                    let fault = match for_good {
+                        true => Fault::GoneFrom { from: k },
+                        false => Fault::ErrorAt { at: k },
+                    };
+                    let fs = FaultFs::new(fault, drive);
+                    let report = run_with(&world, &scenario, Arc::clone(&fs), JOB);
+                    if !fs.fired() {
+                        assert!(report.errors.is_empty(), "{context}: {report:?}");
+                        break;
+                    }
+                    fired += 1;
+                    remove_marks_left_behind(&world, &before);
+                    let plan = &scenario.plan;
+                    let after = check_after_fault(&world, &scenario, &before, plan, JOB, &context);
+                    let dest = world.root.join("dst/a.link");
+                    assert!(after.get(&dest).is_some(), "{context}: {report:?}");
+                    for partial in after.partials() {
+                        let name = partial.file_name().unwrap().to_str().unwrap();
+                        let named = report.errors.iter().any(|e| e.message.contains(name));
+                        assert!(for_good || named, "{context}: {report:?}");
+                    }
+                    assert_clean_report_means_finished(&report, &before, plan, &after, &context);
+                }
+            }
+        }
+    }
+    assert!(fired > 100, "{fired}");
 }
 
 #[test]

@@ -193,6 +193,7 @@ with_these_names! {
         press_enter(vcx);
         wait_until(vcx, |vcx| ws.read_with(vcx, |ws, _| ws.conflict_dialog.is_some()));
         draw(vcx);
+        questions_take_keys(vcx);
         vcx.dispatch_action(ConflictRename);
         draw(vcx);
         vcx.dispatch_action(duet_widgets::input::MoveEnd);
@@ -594,6 +595,7 @@ fn edit_undo_and_enter(cx: &mut TestAppContext, dialogs: &[&str]) {
                 wait_until(vcx, |vcx| {
                     workspace.read_with(vcx, |ws, _| ws.conflict_dialog.is_some())
                 });
+                questions_take_keys(vcx);
                 vcx.dispatch_action(ConflictRename);
                 draw(vcx);
             }

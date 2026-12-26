@@ -1688,6 +1688,7 @@ dependencies = [
  "duet-types",
  "duet-ui",
  "duet-vfs",
+ "log",
  "tempfile",
  "tracing",
  "tracing-subscriber",
@@ -1705,6 +1706,7 @@ dependencies = [
  "criterion",
  "ctr",
  "deflate64",
+ "duet-ops",
  "duet-types",
  "duet-vfs",
  "flate2",
@@ -1721,6 +1723,7 @@ dependencies = [
  "proptest",
  "rustix 1.1.6",
  "seccompiler",
+ "serde_json",
  "sevenz-rust2",
  "sha1",
  "sha2 0.11.0",
@@ -1820,6 +1823,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1910,6 +1914,7 @@ dependencies = [
  "nucleo-matcher",
  "resvg",
  "rustix 1.1.6",
+ "sevenz-rust2",
  "tempfile",
  "tokio",
  "tracing",
@@ -1943,6 +1948,7 @@ dependencies = [
  "gpui-component",
  "resvg",
  "unicode-segmentation",
+ "zeroize",
 ]
 
 [[package]]

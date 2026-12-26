@@ -2339,6 +2339,99 @@ fn dm_flakey_a_stick_that_fails_writes_mid_copy_names_every_damaged_file() {
     }
 }
 
+/// A stick that takes no writes for a moment while a move replaces files on it:
+/// those not replaced by then keep what they had, although it works again, and
+/// every source is still there or moved in one piece. (While it takes none, each
+/// file fails by its content, before it replaces anything.)
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_flakey_a_stick_that_fails_writes_costs_no_file_that_was_still_to_be_replaced() {
+    const FILES: u64 = 600;
+    let mut in_time = 0;
+    // (Every file can have failed before the stick works again: tried more than
+    // once.)
+    for (make, at_once) in [
+        ((|| FlakeyFs::vfat(64)) as fn() -> FlakeyFs, 1),
+        (|| FlakeyFs::vfat(64), 4),
+        (|| FlakeyFs::exfat(64), 1),
+        (|| FlakeyFs::exfat(64), 4),
+    ]
+    .repeat(3)
+    {
+        let fs = make();
+        let world = World::new();
+        let (src, into) = (world.root.join("src"), fs.mnt.join("into"));
+        let old = |i: u64| format!("the user's file {i}").into_bytes();
+        for i in 0..FILES {
+            write_file(&src.join(format!("n{i:03}")), &pattern(i, 20_000));
+            write_file(&into.join(format!("src/n{i:03}")), &old(i));
+        }
+        let options = PlanOptions {
+            default_conflict: duet_ops::ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let cancel = duet_ops::CancelToken::new();
+        let (from, to) = ([vp(&src)], vp(&into));
+        let plan = duet_ops::plan_move(&LocalFs, &from, &to, options, &cancel);
+        let plan = block_on(plan).unwrap();
+        block_on(LocalFs.sync_fs(&vp(&into))).unwrap();
+        let spec = ChildSpec {
+            plan,
+            kind: JobKind::Move,
+            job_id: JOB,
+            state_dir: world.state.clone(),
+            concurrency: at_once,
+            backend: Backend::Local,
+            linger: false,
+        };
+        let child = Child::spawn(&world, &spec, None);
+        wait_for_journal(&world.state, 24);
+        fs.mode("error_writes");
+        let journal = world.state.join(format!("jobs/{JOB}.journal"));
+        let started = std::time::Instant::now();
+        let knows = || {
+            std::fs::read_to_string(&journal)
+                .unwrap()
+                .contains("DriveFailed")
+        };
+        while !knows() && started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        fs.mode("allow");
+        let ChildEnd::Finished(report) = child.wait() else {
+            panic!("the child was killed");
+        };
+        fs.remount();
+        let (mut kept, mut replaced, mut neither) = (0, 0, 0);
+        for i in 0..FILES {
+            let name = format!("n{i:03}");
+            let now = std::fs::read(into.join("src").join(&name)).ok();
+            let moved = now.as_ref() == Some(&pattern(i, 20_000));
+            match now == Some(old(i)) {
+                true => kept += 1,
+                false if moved => replaced += 1,
+                false => neither += 1,
+            }
+            let has_source = std::fs::read(src.join(&name)).ok() == Some(pattern(i, 20_000));
+            assert!(moved || has_source, "{name}: {report:?}");
+        }
+        let refused = |e: &&duet_ops::StepFailure| e.message.starts_with("not replaced");
+        let refused = report.errors.iter().filter(refused).count();
+        eprintln!(
+            "{} {at_once} at once: {kept} old files kept, {replaced} replaced, {neither} neither; \
+             {refused} refused",
+            fs.kind
+        );
+        in_time += refused;
+        assert!(kept >= refused, "{report:?}");
+        assert!(neither <= at_once, "{report:?}");
+    }
+    assert!(
+        in_time > 0,
+        "the stick never worked again in time: this proves nothing"
+    );
+}
+
 /// A rename on FAT writes the new name into another sector than the old one
 /// was in, or not, depending on what else is in the folder. Whichever it
 /// is: once `LocalFs` calls the name durable, a stick pulled out has the

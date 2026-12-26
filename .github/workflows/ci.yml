@@ -197,6 +197,16 @@ jobs:
       - name: Fail if a VPath becomes an OS path other than through local_path
         run: ./scripts/check-local-path.sh
 
+  ops-backend-agnostic-lint:
+    name: backend-agnostic operation engine lint (T-6.1.10)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the lint itself
+        run: ./scripts/check-ops-backend-agnostic.sh --self-test
+      - name: Fail if duet-ops asks which backend it has, or a wrapper hides what one can do
+        run: ./scripts/check-ops-backend-agnostic.sh
+
   perf-gate:
     name: performance regression gate (T-3.3.5, advisory until CI-recorded baselines exist)
     runs-on: ubuntu-latest

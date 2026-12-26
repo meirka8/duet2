@@ -209,7 +209,7 @@ impl Render for ViewerState {
         let status: Option<SharedString> = match (&self.status, self.search_progress) {
             (Some(s), _) => Some(s.clone().into()),
             (None, Some(p)) => Some(format!("Searching… {:.0}%", p * 100.0).into()),
-            _ => None,
+            (None, None) => self.unproven.map(|why| why.message().into()),
         };
 
         let placeholder = self.placeholder.clone();
@@ -383,6 +383,11 @@ impl Render for ViewerState {
                     this.close_bar(window, cx);
                 } else {
                     this.close(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &super::ViewerPassword, _w, cx| {
+                if this.bar == Bar::None {
+                    this.ask_password(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &super::ViewerPageDown, _w, cx| this.page_down(cx)))

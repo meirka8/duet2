@@ -209,7 +209,7 @@ mod held_key;
 
 #[cfg(test)]
 mod held_key_tests {
-    use super::held_key::HeldKey;
+    use super::held_key::{HeldKey, put_off};
 
     const F8: u8 = 74;
     const ENTER: u8 = 36;
@@ -223,6 +223,26 @@ mod held_key_tests {
                 None => keys.release(key, at),
             }
         }
+    }
+
+    /// Y and Alt let go of at once, read in one batch: both releases arrive,
+    /// and the next Y is a press.
+    #[test]
+    fn no_release_of_a_batch_is_lost() {
+        const Y: u8 = 29;
+        const ALT: u8 = 64;
+        let (mut waiting, mut events) = (None, Vec::new());
+        put_off(&mut waiting, (Y, 80), &mut events);
+        assert_eq!((waiting, events.len()), (Some((Y, 80)), 0));
+        put_off(&mut waiting, (ALT, 82), &mut events);
+        events.extend(waiting);
+        assert_eq!(events, [(Y, 80), (ALT, 82)]);
+        let mut keys = HeldKey::default();
+        assert!(!keys.press(Y, 0));
+        for (key, at) in events {
+            keys.release(key, at);
+        }
+        assert!(!keys.press(Y, 600));
     }
 
     #[test]

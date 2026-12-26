@@ -328,6 +328,7 @@ use crate::durability::{
     folders_with_copies, settle, settle_entries,
 };
 use crate::event::{JobEvent, ProgressSnapshot};
+use crate::groups::{Groups, Member};
 use crate::job::{JobId, JobKind, JobOutcome, JobReport, StepFailure};
 use crate::journal::{Journal, JournalRecord, StepOutcome};
 use crate::plan::{Durability, Plan, is_within};
@@ -642,6 +643,13 @@ struct OwnOutputs {
     /// kernel older than the filesystem's support for it): their copies are
     /// renamed over the entry instead, still under its turn.
     no_exchange: Mutex<HashSet<u64>>,
+    /// How many entries may be given up for new ones that are not on disk yet,
+    /// and the running steps that have a place there ([`enter_group`]).
+    groups: Arc<Groups>,
+    in_group: Mutex<HashMap<u32, Member>>,
+    /// Steps that left what was there because a write failed before
+    /// ([`not_given_up`]).
+    left_alone: Mutex<HashSet<u32>>,
     /// Every entry this run created, by [`own_key`]: the step that
     /// created it at its planned destination. Inode numbers are not always
     /// stable (vfat and exFAT number an inode when it is loaded, so one
@@ -678,6 +686,10 @@ struct OwnOutputs {
 }
 
 impl OwnOutputs {
+    fn is_in_group(&self, step_index: u32) -> bool {
+        self.in_group.lock().unwrap().contains_key(&step_index)
+    }
+
     fn record_alternate(&self, step_index: u32, path: &VPath) {
         self.landed.lock().unwrap().insert(step_index, path.clone());
         self.journaled_landing.lock().unwrap().insert(step_index);
@@ -948,8 +960,9 @@ fn did_nothing(e: &VfsError) -> bool {
 }
 
 /// Runs `replace` -- a call that removes whatever is at `dest` and creates
-/// this step's entry there (the overwrite path of a `CreateDir`) -- holding `dest`'s replace turn ([`replace_turn`]), after
-/// checking again under it that what is at `dest` is not the job's own.
+/// this step's entry there (the overwrite path of a `CreateDir`) -- holding
+/// `dest`'s replace turn ([`replace_turn`]), after checking again under it that
+/// what is at `dest` is not the job's own.
 /// Two items that a filesystem folds onto one name and that both meet a
 /// file that was already there are serialised here: the first replaces it
 /// (its `publishing` records the new entry), the second's re-check then
@@ -959,20 +972,119 @@ fn did_nothing(e: &VfsError) -> bool {
 /// `replace` is told whether anything was there: when nothing was (it went
 /// away since the conflict), there is nothing to remove, and the create --
 /// which never replaces -- runs on its own.
-async fn replacing<F, Fut>(ctx: &ExecutorContext, dest: &VPath, replace: F) -> Result<StepAttempt>
+async fn replacing<F, Fut>(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    dest: &VPath,
+    replace: F,
+) -> Result<StepAttempt>
 where
     F: FnOnce(bool) -> Fut,
     Fut: std::future::Future<Output = Result<StepAttempt>>,
 {
-    let turn = replace_turn(ctx, dest).await?;
-    if let Some(own) = owned_under(ctx, dest, &turn).await? {
-        return Err(own_output_conflict(dest, &own));
+    loop {
+        let turn = replace_turn(ctx, dest).await?;
+        if let Some(own) = owned_under(ctx, dest, &turn).await? {
+            return Err(own_output_conflict(dest, &own));
+        }
+        let occupied = !matches!(turn, Turn::Vacant);
+        if occupied && let Some(refused) = not_given_up(ctx, step_index, dest).await {
+            return Ok(refused);
+        }
+        if occupied && needs_group(ctx, step_index, dest).await {
+            drop(turn);
+            if let Some(ended) = enter_group(ctx, step_index, dest).await? {
+                return Ok(ended);
+            }
+            continue;
+        }
+        let attempt = replace(occupied).await;
+        drop(turn);
+        return attempt;
     }
-    let occupied = !matches!(turn, Turn::Vacant);
-    let attempt = replace(occupied).await;
-    drop(turn);
-    attempt
 }
+
+/// How a replace of `dest` ends where a write to the drive failed before: what is
+/// there stays. The new entry could not be confirmed to be on disk, and might be
+/// taken away again ([`withdraw`]) when the old one is gone already. Asked just
+/// before, under the replace's turn, and in the same words for every entry.
+async fn not_given_up(ctx: &ExecutorContext, step_index: u32, dest: &VPath) -> Option<StepAttempt> {
+    let folder = dest.parent()?;
+    let is_refused = ctx.folders.is_in_vain(&*ctx.fs, &ctx.plan, dest).await
+        || drives::is_broken(&*ctx.fs, &folder).await;
+    is_refused.then(|| {
+        ctx.own.left_alone.lock().unwrap().insert(step_index);
+        StepAttempt::Refused(StepFailure {
+            step_index,
+            path: Some(dest.clone()),
+            kind: ErrorKind::Fatal,
+            message: NOT_GIVEN_UP.to_string(),
+        })
+    })
+}
+
+/// Whether `step_index`, about to replace what is at `dest`, has to
+/// [`enter_group`] first: a failed flush may take the new entry away again, and
+/// the step has no place yet.
+async fn needs_group(ctx: &ExecutorContext, step_index: u32, dest: &VPath) -> bool {
+    let is_flushed = ctx.durable_publish || ctx.plan.options.durability != Durability::None;
+    is_flushed
+        && !ctx.own.is_in_group(step_index)
+        && match dest.parent() {
+            Some(folder) => !ctx.fs.entry_is_only_a_name(&folder).await,
+            None => false,
+        }
+}
+
+/// Waits for a place among the few that may replace something on `dest`'s drive
+/// at once ([`crate::groups`]); the step has it until its attempt ends
+/// ([`dispatch`]). Never with a replace turn held: those in the group need it.
+/// `Some`: the job was cancelled first. While it is paused nobody gets a place.
+async fn enter_group(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    dest: &VPath,
+) -> Result<Option<StepAttempt>> {
+    let folder = dest.parent().unwrap_or_else(|| dest.clone());
+    let drive = ctx.fs.device_of(&folder).await?.dev;
+    let step = ctx.plan.steps.get(step_index as usize);
+    let bytes = step.map_or(0, Step::planned_bytes);
+    let mut has_waited = false;
+    let member = loop {
+        has_waited |= ctx.control.state() != ControlState::Running;
+        if wait_out_pause(ctx).await == ControlState::Cancelled {
+            return Ok(Some(StepAttempt::Interrupted));
+        }
+        if let Some(member) = ctx.own.groups.enter(drive, bytes) {
+            break member;
+        }
+        has_waited = true;
+        // Waiting for the disk.
+        let _awaiting_sync = ActiveGuard::new(&ctx.counters.awaiting_sync);
+        ctx.own.groups.wait().await;
+    };
+    ctx.own.in_group.lock().unwrap().insert(step_index, member);
+    // Both folders must still be on their drives, as before any publish.
+    if has_waited {
+        let mut paths = vec![dest];
+        if let Some(
+            Step::CopyFile { source, .. }
+            | Step::Reflink { source, .. }
+            | Step::Rename { source, .. },
+        ) = step
+        {
+            paths.push(source);
+        }
+        ctx.guard
+            .check_paths(&*ctx.fs, &paths, Freshness::Now)
+            .await?;
+    }
+    Ok(None)
+}
+
+const NOT_GIVEN_UP: &str = "not replaced, and what was there is still there: a write to this \
+     drive failed before, so the new one could be lost. Unmount the drive and mount it again \
+     (unplug a USB drive), then try again";
 
 /// The turn a replace of `dest` holds ([`replace_turn`]).
 enum Turn<'a> {
@@ -1229,14 +1341,17 @@ async fn is_still_ours(ctx: &ExecutorContext, published: &VPath) -> Result<()> {
 /// run -- and is not retried, since a redo would only collide with the link
 /// just made.
 ///
-/// Nothing to do in a job that removes nothing (`durable_publish`).
+/// Otherwise (`needed` is false) it is done only for a link or folder that took
+/// the place of something else ([`enter_group`]).
 async fn flush_created(
     ctx: &ExecutorContext,
     step_index: u32,
     planned: &VPath,
     attempt: StepAttempt,
+    needed: bool,
 ) -> StepAttempt {
-    if !ctx.durable_publish || !matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
+    let needed = needed || ctx.own.is_in_group(step_index);
+    if !needed || !matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
         return attempt;
     }
     let at = ctx
@@ -1252,7 +1367,10 @@ async fn flush_created(
     let made = make_published_durable(ctx, &at).await;
     ctx.folders.published(&*ctx.fs, &at, None, &made).await;
     match made {
-        Ok(()) => attempt,
+        Ok(()) => {
+            ctx.folders.keep_answer(&at, &made);
+            attempt
+        }
         Err(e) => StepAttempt::Done(StepOutcome::Failed(StepFailure {
             step_index,
             path: Some(at.clone()),
@@ -1666,9 +1784,9 @@ fn own_output_conflict(dest: &VPath, owned: &VPath) -> Box<VfsError> {
         )
     } else {
         format!(
-            "{dest} is the entry this job already wrote as {owned} (the destination does not tell \
-             the two names apart); it was not overwritten. Rename one of the two and carry this \
-             one over again"
+            "{dest} was left out: the destination takes that name for the same as {owned}, which \
+             this job had just written, and one would have replaced the other. To have both, \
+             put this one into another folder, or rename one of the two"
         )
     };
     Box::new(VfsError::new(ErrorKind::Conflict, message).with_path(dest.clone()))
@@ -3633,7 +3751,10 @@ fn step_primary_path(step: &Step) -> Option<VPath> {
 /// What a drive shows that had no space for `step`, if that would be enough:
 /// for the step, and for the copies made at the same time, which may have
 /// given theirs back since. What the attempt left as `staged` is about to go,
-/// and has the space already.
+/// and has the space already: its length is taken for that, since a backend does
+/// not say how much is allocated. A file that is long and has no blocks yet makes
+/// a drive that is really full look as if it had room; it is called broken for
+/// that only if a write to it failed before, too.
 async fn room_all_the_same(
     ctx: &ExecutorContext,
     step: &Step,
@@ -3714,7 +3835,8 @@ fn dependency_block_reason(ctx: &ExecutorContext, step: &Step) -> Option<Blocked
                 "prerequisite step {dep} failed ({}), refusing to proceed",
                 failure.message
             ),
-            follows_skip: false,
+            // Said once for each file, not again for its time or its source.
+            follows_skip: ctx.own.left_alone.lock().unwrap().contains(&dep),
         }),
         Some(StepOutcome::Skipped { reason }) => Some(Blocked {
             reason: format!(
@@ -3823,9 +3945,10 @@ fn partial_file_name(original: &str) -> String {
         .unwrap_or(0);
     let counter = PARTIAL_COUNTER.fetch_add(1, Ordering::Relaxed);
     // A name of 255 bytes, the most there is, has to fit with this before it,
-    // and with what a buffered write puts before that. Cut, it only reads less
-    // well: nothing goes by it.
-    let original = &original[..original.floor_char_boundary(150)];
+    // and with what a buffered write puts before that (some 48 bytes each): also
+    // in the 143 bytes that eCryptfs allows. Cut, it only reads less well:
+    // nothing goes by it.
+    let original = &original[..original.floor_char_boundary(40)];
     format!(".duet-partial-{pid}-{nanos}-{counter}-{original}")
 }
 
@@ -3847,6 +3970,19 @@ enum StepAttempt {
     Interrupted,
 }
 
+/// Takes a step out of its group ([`enter_group`]) however its attempt ends, by a
+/// panic too: the others would wait for it for ever.
+struct LeavesGroup<'a>(&'a OwnOutputs, u32);
+
+impl Drop for LeavesGroup<'_> {
+    fn drop(&mut self) {
+        let mut in_group = self.0.in_group.lock().unwrap_or_else(|e| e.into_inner());
+        let member = in_group.remove(&self.1);
+        drop(in_group);
+        drop(member);
+    }
+}
+
 /// Runs one attempt of `step`. An alternate name the attempt chose stays
 /// reserved only if the attempt succeeded (module doc comment, "A job never
 /// overwrites its own output").
@@ -3857,7 +3993,12 @@ async fn dispatch(
     partial_name: Option<&str>,
     lane: Option<&CopyLane>,
 ) -> Result<StepAttempt> {
-    let attempt = dispatch_step(ctx, step_index, step, partial_name, lane).await;
+    let attempt = {
+        // At its end it is flushed, and a failure remembered; or nothing was
+        // replaced. (A `Rename` step's is not flushed at all.)
+        let _leaves = LeavesGroup(&ctx.own, step_index);
+        dispatch_step(ctx, step_index, step, partial_name, lane).await
+    };
     if !matches!(attempt, Ok(StepAttempt::Done(StepOutcome::Succeeded))) {
         ctx.own.forget_alternate(step_index);
     } else if ctx.own.landed_then_came_home(step_index)
@@ -3887,7 +4028,10 @@ async fn dispatch_step(
     lane: Option<&CopyLane>,
 ) -> Result<StepAttempt> {
     match step {
-        Step::CreateDir { dest, mode } => create_dir_step(ctx, step_index, dest, *mode).await,
+        Step::CreateDir { dest, mode } => {
+            let attempt = create_dir_step(ctx, step_index, dest, *mode).await?;
+            Ok(flush_created(ctx, step_index, dest, attempt, false).await)
+        }
         Step::CopyFile {
             source,
             dest,
@@ -4097,7 +4241,7 @@ async fn apply_create_dir_conflict_resolution(
             ))
         }
         ConflictPolicy::Overwrite => {
-            replacing(ctx, dest, |occupied| async move {
+            replacing(ctx, step_index, dest, |occupied| async move {
                 if occupied {
                     ctx.fs.remove(dest, RemoveKind::File).await?;
                 }
@@ -4331,10 +4475,36 @@ async fn replace_rename(
     dest: &VPath,
     staged: bool,
 ) -> Result<StepAttempt> {
+    let (attempt, _) = replace_and_say_how(ctx, step_index, from, dest, staged).await?;
+    Ok(attempt)
+}
+
+/// [`replace_rename`], and whether `from` was simply renamed over what was at
+/// `dest`: if both were names of one file, that did nothing (`rename(2)`), and
+/// `from` is still there.
+async fn replace_and_say_how(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    from: &VPath,
+    dest: &VPath,
+    staged: bool,
+) -> Result<(StepAttempt, bool)> {
     for _ in 0..REPLACE_ROUNDS {
         let turn = replace_turn(ctx, dest).await?;
         if let Some(own) = owned_under(ctx, dest, &turn).await? {
             return Err(own_output_conflict(dest, &own));
+        }
+        if !matches!(turn, Turn::Vacant)
+            && let Some(refused) = not_given_up(ctx, step_index, dest).await
+        {
+            return Ok((refused, false));
+        }
+        if !matches!(turn, Turn::Vacant) && needs_group(ctx, step_index, dest).await {
+            drop(turn);
+            if let Some(ended) = enter_group(ctx, step_index, dest).await? {
+                return Ok((ended, false));
+            }
+            continue;
         }
         let flags = match &turn {
             Turn::Vacant => RenameFlags::NO_REPLACE,
@@ -4346,7 +4516,7 @@ async fn replace_rename(
                     && !ctx.own.no_exchange.lock().unwrap().contains(&entry.key.0) =>
             {
                 match exchange_in(ctx, step_index, from, dest, entry.key).await? {
-                    Some(attempt) => return Ok(attempt),
+                    Some(attempt) => return Ok((attempt, false)),
                     // What came out was not what the turn was taken for:
                     // it is back, look again.
                     None => continue,
@@ -4364,12 +4534,13 @@ async fn replace_rename(
         {
             Ok(()) if !staged && flags.is_empty() => {
                 let numbers_tell = matches!(turn, Turn::Entry(_));
-                return Ok(match did_not_move(ctx, from, dest, numbers_tell).await {
+                let attempt = match did_not_move(ctx, from, dest, numbers_tell).await {
                     Some(why) => skip_attempt(dest, why),
                     None => StepAttempt::Done(StepOutcome::Succeeded),
-                });
+                };
+                return Ok((attempt, true));
             }
-            Ok(()) => return Ok(StepAttempt::Done(StepOutcome::Succeeded)),
+            Ok(()) => return Ok((StepAttempt::Done(StepOutcome::Succeeded), flags.is_empty())),
             Err(e) if flags == RenameFlags::NO_REPLACE && e.kind() == ErrorKind::Conflict => {}
             // (The kernel's words name the staged copy.)
             Err(e) if e.kind() == ErrorKind::Conflict => {
@@ -4991,7 +5162,7 @@ async fn link_step(
         Err(e) => return Err(e),
     };
     // A move removes this name's source on the strength of this step.
-    Ok(flush_created(ctx, step_index, dest, attempt).await)
+    Ok(flush_created(ctx, step_index, dest, attempt, ctx.durable_publish).await)
 }
 
 async fn apply_link_conflict_resolution(
@@ -5103,16 +5274,36 @@ where
                 .with_path(dest.clone()),
         ));
     };
-    make(partial.clone()).await?;
+    // (Not in the name of the scratch file, which the user never asked for.)
+    let made = make(partial.clone()).await;
+    made.map_err(|e| Box::new((*e).with_path(dest.clone())))?;
     // Crash point: the link has the scratch name, `dest` is as it was.
     duet_vfs::failpoint::hit("link.replace.staged", u64::from(step_index));
-    let attempt = replace_rename(ctx, step_index, &partial, dest, true).await?;
-    if !matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
+    let replaced = replace_and_say_how(ctx, step_index, &partial, dest, true).await;
+    let (attempt, renamed_over) = match replaced {
+        // A folder that was in the way is said already ([`folder_in_the_way`]).
+        // Something else failed here, and the kernel names the scratch file.
+        Err(e)
+            if e.kind() != ErrorKind::Conflict
+                && ctx.fs.stat(dest, false).await.is_ok_and(|it| it.is_dir()) =>
+        {
+            let message = format!(
+                "{dest} is a folder, and a file does not replace one; it was left as it is ({})",
+                e.message()
+            );
+            return Err(Box::new(
+                VfsError::new(ErrorKind::Conflict, message).with_path(dest.clone()),
+            ));
+        }
+        replaced => replaced?,
+    };
+    if !renamed_over || !matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
         return Ok(attempt);
     }
     // A rename of one name of a file over another one of it succeeds and does
     // nothing (`rename(2)`): the scratch name is still there then. Where files
-    // have numbers such a `dest` was refused before.
+    // have numbers such a `dest` was refused before. (After a swap the name was
+    // free, and what has it now is somebody else's.)
     match ctx.fs.remove(&partial, RemoveKind::File).await {
         Err(e) if e.kind() != ErrorKind::NotFound && ctx.fs.stat(&partial, false).await.is_ok() => {
             Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {
@@ -5245,7 +5436,9 @@ async fn symlink_step(
         }
         Err(e) => return Err(e),
     };
-    // On disk only once `settle_made_entry` says so, which a cross-device
+    let attempt = flush_created(ctx, step_index, link_path, attempt, false).await;
+    // On disk only once `settle_made_entry` says so (unless it replaced
+    // something, above), which a cross-device
     // move asks before it removes the source link (FR-OPS-01; `mover`'s
     // phase 3).
     if matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
@@ -5662,7 +5855,9 @@ fn partial_collision(partial: &VPath) -> StepOutcome {
 /// - `Batched`: the task gives its staging slot back and parks the staged
 ///   file in the job's [`SyncWindow`]; once the window's flush answers,
 ///   it renames (in a `publish` slot, see [`CopyLane`]), then parks the
-///   destination's directory and waits for the next flush. Only then is
+///   destination's directory and waits for the next flush. (A copy that
+///   replaced a file where an entry is more than a name waits in a smaller
+///   window instead: [`crate::groups`].) Only then is
 ///   the step `Succeeded`, so a `Completion` is never journaled for a
 ///   rename that is not durable. A failed flush removes the staged file
 ///   and returns the error, as a failed copy would; a cancel while
@@ -5703,6 +5898,12 @@ async fn copy_file_step(
     let partial = parent.join(partial_name).map_err(|e| {
         Box::new(VfsError::new(ErrorKind::Fatal, e.to_string()).with_path(dest.clone()))
     })?;
+
+    // A write to the drive that fails from here on can be one of this copy's.
+    let began = drives::now();
+    if let Some(participant) = lane.and_then(|lane| lane.participant.as_ref()) {
+        participant.began(began);
+    }
 
     // The accelerated path now reports real incremental byte counts of its
     // own (T-5.1.4's ladder rungs each call `on_progress` as they go -- see
@@ -5992,6 +6193,7 @@ async fn copy_file_step(
     // durable. See this function's doc comment.
     let batched = lane.and_then(|lane| lane.participant.as_ref().map(|p| (lane, p)));
     let mut publish_slot = None;
+    let mut coming = None;
     if let Some((lane, participant)) = batched {
         // Nothing is being copied while this task waits: the slot goes to
         // the next file, and the progress estimate stops counting this
@@ -6054,6 +6256,16 @@ async fn copy_file_step(
         // T-10.2.1 crash point: the staged content is durable and not yet
         // renamed onto the destination.
         duet_vfs::failpoint::hit("copy.data_synced", u64::from(step_index));
+        // It may replace something: those that wait for a flush after they did
+        // wait for it, too, for a moment.
+        if let (Some(window), Some(folder)) = (&ctx.sync_window, dest.parent())
+            && !ctx.fs.entry_is_only_a_name(&folder).await
+        {
+            coming = ctx.own.groups.join(&ctx.fs, window);
+            if let Some(coming) = &coming {
+                coming.began(began);
+            }
+        }
         publish_slot = Some(
             Arc::clone(&lane.publish)
                 .acquire_owned()
@@ -6105,6 +6317,8 @@ async fn copy_file_step(
         }
     };
     drop(publish_slot);
+    // Flushed with its group, if it had to enter one.
+    let its_group = coming.filter(|_| ctx.own.is_in_group(step_index));
     if let Some((_, participant)) = batched
         && matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded))
     {
@@ -6119,7 +6333,8 @@ async fn copy_file_step(
                     folders,
                     known: Arc::clone(&ctx.folders),
                 });
-                let durable = participant.park(target, 0, None);
+                let waits_in = its_group.as_ref().unwrap_or(participant);
+                let durable = waits_in.park(target, 0, None);
                 // T-10.2.1 crash point: renamed into place, the directory
                 // entry not yet known durable.
                 duet_vfs::failpoint::hit("copy.awaiting_entry_sync", u64::from(step_index));
@@ -6167,7 +6382,11 @@ async fn copy_file_step(
         && let Err(e) = {
             // Writing, not stalled, for the progress estimate.
             let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
-            let made = make_published_durable(ctx, &published_at).await;
+            let made = match make_published_durable(ctx, &published_at).await {
+                // One of those flushed beside it may have been told instead.
+                Ok(()) => drives::none_failed_since(&*ctx.fs, &published_at, began).await,
+                made => made,
+            };
             let on = answers_for;
             ctx.folders
                 .published(&*ctx.fs, &published_at, on, &made)
@@ -6990,6 +7209,9 @@ mod tests {
         fn caps(&self) -> duet_types::Caps {
             self.inner.caps()
         }
+        fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+            self.inner.caps_for(p)
+        }
         fn read_dir(
             &self,
             p: &VPath,
@@ -7123,6 +7345,9 @@ mod tests {
         fn caps(&self) -> duet_types::Caps {
             self.inner.caps()
         }
+        fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+            self.inner.caps_for(p)
+        }
         fn read_dir(
             &self,
             p: &VPath,
@@ -7229,6 +7454,9 @@ mod tests {
         fn caps(&self) -> duet_types::Caps {
             self.inner.caps()
         }
+        fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+            self.inner.caps_for(p)
+        }
         fn read_dir(
             &self,
             p: &VPath,
@@ -7333,6 +7561,9 @@ mod tests {
         }
         fn caps(&self) -> duet_types::Caps {
             self.inner.caps()
+        }
+        fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+            self.inner.caps_for(p)
         }
         fn read_dir(
             &self,
@@ -9381,6 +9612,9 @@ mod tests {
             }
             fn caps(&self) -> duet_types::Caps {
                 self.inner.caps()
+            }
+            fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+                self.inner.caps_for(p)
             }
             fn read_dir(
                 &self,
@@ -11516,6 +11750,9 @@ mod tests {
         fn caps(&self) -> duet_types::Caps {
             LocalFs.caps()
         }
+        fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+            LocalFs.caps_for(p)
+        }
         fn read_dir(
             &self,
             p: &VPath,
@@ -12456,6 +12693,9 @@ mod tests {
         fn caps(&self) -> duet_types::Caps {
             LocalFs.caps()
         }
+        fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+            LocalFs.caps_for(p)
+        }
         fn read_dir(
             &self,
             p: &VPath,
@@ -12699,6 +12939,19 @@ mod tests {
             assert!(!same.unwrap());
             assert_eq!(read.load(Ordering::SeqCst), readings);
         }
+    }
+
+    /// `README` and `readme` on a drive that ignores case: said plainly, for a
+    /// user who has only seen a list of files.
+    #[test]
+    fn a_name_the_drive_takes_for_another_is_explained() {
+        let at = |p: &str| p.parse::<VPath>().unwrap();
+        let (one, other) = (at("file:///usb/README"), at("file:///usb/readme"));
+        let e = own_output_conflict(&other, &one);
+        assert_eq!(e.kind(), ErrorKind::Conflict);
+        assert!(e.message().contains("readme was left out"), "{e}");
+        assert!(e.message().contains("the same as"), "{e}");
+        assert!(e.message().contains("rename one of the two"), "{e}");
     }
 
     /// A missing number on either side is no proof that two names are two
@@ -13118,6 +13371,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_entry_with_the_longest_name_is_replaced() {
         for name in ["n".repeat(255), "\u{e4}".repeat(127)] {
+            assert!(partial_file_name(&name).len() <= 143 - 48);
             for kind in 0..4 {
                 let (src, dst, state) = (
                     TempDir::new().unwrap(),

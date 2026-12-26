@@ -259,6 +259,9 @@ impl FileSystem for FoldCaseFs {
     fn caps(&self) -> Caps {
         LocalFs.caps()
     }
+    fn caps_for(&self, p: &VPath) -> Caps {
+        LocalFs.caps_for(p)
+    }
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, VfsResult<Vec<DirEntry>>> {
         use futures_util::StreamExt;
         let shown = |mut entries: Vec<DirEntry>| {
@@ -528,6 +531,9 @@ impl FileSystem for FailReadsOf {
     }
     fn caps(&self) -> Caps {
         LocalFs.caps()
+    }
+    fn caps_for(&self, p: &VPath) -> Caps {
+        LocalFs.caps_for(p)
     }
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, VfsResult<Vec<DirEntry>>> {
         LocalFs.read_dir(p, opts)
@@ -2064,6 +2070,9 @@ impl FileSystem for CountingFs {
     fn caps(&self) -> Caps {
         LocalFs.caps()
     }
+    fn caps_for(&self, p: &VPath) -> Caps {
+        LocalFs.caps_for(p)
+    }
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, VfsResult<Vec<DirEntry>>> {
         LocalFs.read_dir(p, opts)
     }
@@ -2148,6 +2157,9 @@ impl FileSystem for FirstAlternateFails {
     }
     fn caps(&self) -> Caps {
         LocalFs.caps()
+    }
+    fn caps_for(&self, p: &VPath) -> Caps {
+        LocalFs.caps_for(p)
     }
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, VfsResult<Vec<DirEntry>>> {
         LocalFs.read_dir(p, opts)
@@ -2978,6 +2990,9 @@ fn what_another_program_puts_in_the_place_of_a_link_is_treated_as_for_a_copy() {
             assert!(partials_in(dest.parent().unwrap()).is_empty(), "{what}");
             if outsider == Outsider::Dir {
                 assert_eq!(report.errors.len(), 1, "{what}");
+                let said = &report.errors[0].message;
+                assert!(said.contains("a.txt is a folder, and a file does not replace one"));
+                assert!(!said.contains(".duet-partial-"), "{what}");
                 let precious = std::fs::read(dest.join("precious.txt")).unwrap();
                 assert_eq!(precious, b"precious", "{what}");
             } else {

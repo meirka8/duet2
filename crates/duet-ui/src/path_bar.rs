@@ -519,18 +519,28 @@ impl PathBarState {
         });
     }
 
+    /// Where what is typed leads.
+    fn target(&self, cx: &App) -> Option<PathBuf> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let base = self.current.typed_base();
+        let target = expand_path(&self.value(cx), &base, home.as_deref())?;
+        Some(self.current.as_meant(target))
+    }
+
+    /// Whether the keyboard is here with nothing typed since Enter, whose
+    /// path is still on its way.
+    pub(crate) fn only_waits(&self, window: &Window, cx: &App) -> bool {
+        self.awaiting.is_some() && self.awaiting == self.target(cx) && self.is_focused(window, cx)
+    }
+
     /// `Enter`: resolve what was typed ([`expand_path`]), check off the UI
     /// thread that it is a directory, then navigate the panel and close --
     /// or keep the bar open with a notice saying why not.
     pub(crate) fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let typed = self.value(cx);
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let base = self.current.typed_base();
-        let Some(target) = expand_path(&typed, &base, home.as_deref()) else {
+        let Some(target) = self.target(cx) else {
             self.cancel(window, cx);
             return;
         };
-        let target = self.current.as_meant(target);
 
         if self.awaiting.as_ref() == Some(&target) {
             return;
@@ -867,6 +877,8 @@ pub(crate) fn breadcrumb_header(
     let accent = tokens.color.accent;
     let muted = tokens.color.statusbar_fg;
     let hover_bg = tokens.color.tab_active_bg;
+    // `accent` and `header_fg` are too faint on it.
+    let hover_fg = tokens.color.panel_fg_active;
     let count = crumbs.shown.len();
     let elided = crumbs.elided;
     let on_edit_for_bar = on_edit.clone();
@@ -898,7 +910,7 @@ pub(crate) fn breadcrumb_header(
                         .rounded_sm()
                         .cursor_pointer()
                         .when(is_last, |this| this.text_color(accent))
-                        .hover(move |style| style.bg(hover_bg))
+                        .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             on_segment(&all.shown[i].target, window, cx);
@@ -916,7 +928,7 @@ pub(crate) fn breadcrumb_header(
                     .ml_2()
                     .rounded_sm()
                     .bg(hover_bg)
-                    .text_color(accent)
+                    .text_color(hover_fg)
                     .child(badge),
             )
         })
@@ -929,7 +941,7 @@ pub(crate) fn breadcrumb_header(
                 .px_1()
                 .text_color(muted)
                 .cursor_pointer()
-                .hover(move |style| style.bg(hover_bg))
+                .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     on_edit(window, cx);

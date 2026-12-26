@@ -244,6 +244,54 @@ What stays so:
 **To close this out:** ask before the next job writes to that drive, with "I've
 checked it" as the way on.
 
+## FR-OPS-07: files already replaced when a drive fails a flush are gone
+
+**Found during:** the safety audit of the journal lock, 2026-12-25.
+
+**Behavior:** on drives where a name on disk does not prove that the file is
+whole (FAT, exFAT, NTFS, FUSE, network), a new copy that can't be confirmed is
+removed again. If it had replaced an older file, that one is gone; the source is
+still there. After the first failure Duet replaces nothing more on that drive
+until it is mounted again, and says so for each file. **What can still be lost:**
+if such a drive fails while files on it are being replaced, the older versions
+of up to eight files that were being replaced at that moment can be gone; the
+new versions are still where they were copied from. To keep it at eight, files
+that replace others there are flushed in groups of eight, which makes replacing
+many small files on a USB stick slower than copying new ones
+(`docs/perf-baseline.md`). If the job pauses because the drive is full, the
+copies that wait for their group keep the space their unfinished files take
+until the job goes on or is cancelled.
+
+There are four cases where more can be lost, or more is refused than needed:
+
+- `ext2`, and `ext4` made without a journal, have no groups: if such a drive
+  fails, every older file the copy has replaced since its last flush can be gone.
+  Each is named in the report.
+- If another drive is mounted inside the destination folder, a failure of the
+  outer one can also cost up to eight older files on the inner one.
+- A network drive that didn't answer in time (`ETIMEDOUT`) counts as one that
+  failed. Files on it aren't replaced until it is mounted again, even if it
+  answers by then.
+- So does a drive that is switched to read-only as a whole
+  (`mount -o remount,ro`) while Duet is asked to write to it: to Duet that looks
+  like what Linux does to a drive that failed. After it is writable again, files
+  on it aren't replaced until it is mounted again. (A second, read-only bind mount
+  of a drive doesn't count against it.)
+
+A failed write is noted when a program is told of it, and the system tells only
+one. Duet flushes such a drive one window at a time, and believes no flush if a
+write of its own failed there meanwhile. It can't know of one that only another
+program was told of, or of one that a flush it had stopped waiting for is told of
+later.
+This goes for the content of copies: a link or an empty folder made on
+such a drive at that moment can still count as made. If a link replaced an old
+file just then, that file can be gone without the report naming it. (A move looks for a failed
+drive again before it removes a source.)
+
+**To close this out:** keep the old file under a private name until the new one
+is confirmed. That needs a journal record, room for both, and recovery that puts
+it back.
+
 ## T-5.1.10: a drive that says it is full, but isn't, can still be waited for
 
 **Found during:** the safety audit, 2026-12-24 (a move to `ntfs3` still
@@ -266,8 +314,15 @@ The other way round, a drive that only ran out of space while something was
 flushed counts as failed after Duet was restarted, because the journal does not
 say why it was noted: "no space" from it then fails the step if it shows room.
 
-Nothing hangs and nothing is lost: resuming tries again, cancelling ends the
-job with its sources in place.
+Also, a drive that is full and to which a write failed before can be called
+broken: of a file that has its length but not all its blocks, Duet counts the
+length as space the drive gives back.
+
+Resuming tries again, cancelling ends the job with its sources in place, and
+nothing is lost. But a drive that does not answer at all holds up the job: Duet
+asks it what is free before it pauses, and the pause or a cancel takes effect
+only when that call (`stat`, `statvfs`) returns. A time limit would need these
+calls on a thread of their own that can be left behind.
 
 **Why deferred:** without a known failure it can as well be a quota or a FAT
 top folder that takes no more names, and there waiting is right.
@@ -1128,7 +1183,9 @@ keeps its source. What is left:
   - A job in the journal of an older Duet has no mount recorded and is
     refused on such a drive, for good. (The same is said of one that was on
     another kind of drive, if a FAT one with that drive's device number is in
-    its place now.)
+    its place now.) If the stick comes back under another device number, it is
+    said to be away instead, although the job can't go on there either; it can
+    still be discarded.
   - While the drive stays mounted, a folder in the job's place that is another
     one is taken for something to put right (the old one renamed, say), and
     the user is told that the job can be resumed later. If it is the right
@@ -1172,8 +1229,9 @@ keeps its source. What is left:
   the step is reported failed), and a crash or a failing drive in between
   leaves neither. A copy, a hard link and a symlink replace in one atomic
   rename. (An older Duet that resumes or discards a job killed while it
-  replaced something by a symlink does not remove the symlink's
-  `.duet-partial-*` name, nor does it name it.)
+  replaced something by a symlink does not remove what has the
+  `.duet-partial-*` name there, nor does it name it. After a swap that is the
+  user's old file, whole.)
 - **A failed rename whose effect is unknown keeps its entry protected.** A
   rename (or hard link) that fails with an error that does not prove
   nothing happened -- an I/O error, a timeout, a retryable error, as from
@@ -2336,10 +2394,17 @@ A name too long for its column keeps its extension and the end of its stem.
 In the Thumbnails view it does not yet. In the search dialog's list a long
 path is cut among its folders, and only then in its name.
 For a result in an archive the archive's name stays in sight beside it.
+A search dialog too low for its whole form shows one line in its place while
+the keyboard is in the results; Tab, Shift+Tab or a switch's key brings it back.
+A click on a result leaves the form as it is, for a double click; the next
+key that moves the cursor folds it. A search that ends moves the keyboard to
+its results, unless something was typed in a field since it began.
 Two such names can still look the same ("IMG_2025…_holid.jpeg"). While
 nothing is selected, the footer therefore shows the whole name under the
 cursor, in the place of the counts, when its row had no room for it (a name
-wider than the panel is cut in the middle there too). Not in the Thumbnails
+wider than the panel is cut in the middle there too). Where the two don't fit
+together, the free space and "sorted by ..." give way to the name; "polling for
+changes" and "auto-refresh off" stay. Not in the Thumbnails
 view.
 
 At the bottom of a narrow window the last function keys are left out; the
@@ -2651,9 +2716,8 @@ that does not do yet is the next section.
   the viewer: the member is decompressed again from its start.
 - **After a restart a tab that was in an archive shows the folder the
   archive is in.**
-- **Password-protected members cannot be opened yet,** and say so: there is
-  no password dialog. PKWARE strong encryption is not supported at all, and
-  has its own message.
+- **PKWARE strong encryption is not supported,** and has its own message.
+  Other encrypted archives ask for their password (T-6.1.5, below).
 - **An archive that is being written is reopened at growing intervals**
   (eight times what the last opening took, up to a minute). F2 does not
   wait.
@@ -2687,6 +2751,31 @@ that does not do yet is the next section.
   owner of the file alone keeps the marks.
 - **A notification can cover the right edge of a dialog in a narrow
   window.** Clicking it, or Esc once the dialog is closed, takes it down.
+
+## FR-VFS-06 / T-6.1.10: what a copy out of an archive leaves out
+
+(Planned and tested; the copy command does not offer it yet.)
+
+- **Symbolic links that lead out of what is copied, or could,** are not made,
+  and the report names them: they would lead to something else at the
+  destination. So a link in `bin` to `../lib` is left out if only `bin` is
+  copied. One that goes down and up again (`a/../b`) is left out too, also where
+  it is harmless: where it leads depends on whether `a` is a link then.
+- **Files whose password is not known** are left out and counted. After 16 files
+  in a row that the given password does not open, the rest of that archive counts
+  as not to be opened with it.
+- **If files in a read-only folder could not be copied,** "re-run failed" ends
+  with "permission denied" for them: the folder is read-only by then. Make it
+  writable first.
+- **Two names that a drive takes for one** (`README` and `readme` on FAT or
+  exFAT): the first is copied, the second is reported as left out. That is not
+  known before the copy.
+- **Owner, group, extended attributes and setuid, setgid and sticky bits** are
+  not taken over; the other permissions are, as far as the umask allows.
+  A folder nobody may enter gets the right to for its owner.
+- **Hard links in a tar or rpm** become files of their own, each with the full
+  size.
+- **Nothing is moved out of an archive.** Copy instead.
 
 ## FR-NAV-10 / T-6.1.13: what the branch view does not do yet
 
@@ -2874,10 +2963,6 @@ listings add at planning; forward `confined` through the test wrappers.
 **Found during:** T-6.1.3 read half (branch `feature/phase-6-zip-read`,
 2026-12-24, Phase 6 plan B6). Browsable in the panels since B5. Writing into zip archives is B12.
 
-- **Encrypted members: there is no password prompt yet.** Duet can decrypt
-  ZipCrypto and WinZip AES members, but nothing in the app asks for the
-  password so far; opening one fails with `NeedsPassword`. The dialog comes
-  in a later PR.
 - **Encrypted members: what stays limited.**
   - PKWARE strong encryption and archives with an encrypted central
     directory do not open.
@@ -2889,7 +2974,9 @@ listings add at planning; forward `confined` through the test wrappers.
     old Windows tool does not match.
   - Data read from the middle of a member is not checked yet; the verdict
     comes with its last bytes. A wrong ZipCrypto password passes the quick
-    check 1 time in 256 and shows garbage until then.
+    check 1 time in 256. The viewer therefore reads up to 16 MiB before it
+    shows anything; in a larger file garbage can be seen while the viewer
+    reads on to the end, and it says so (more on that under 7z below).
 - **An archive inside an encrypted member is read in full first.** Every
   time it is opened, the whole member is read and checked before anything
   is shown, which takes time for a large one.
@@ -3029,9 +3116,48 @@ listings add at planning; forward `confined` through the test wrappers.
 `feature/phase-6-7z-rar-read`, 2026-12-25, Phase 6 plan B8). RAR is the
 second half; writing 7z is B13.
 
-- **There is no password prompt yet,** as for zip. An archive whose names
-  are encrypted (`7z -mhe=on`) does not open at all and says it is
-  password-protected; in the others, the encrypted files do.
+- **When the password is asked for.** An archive whose names are encrypted
+  (`7z -mhe=on`) asks on entering it; in the others, and in a zip, F3 on an
+  encrypted file does. Nothing asks unless a key was pressed for it: the
+  quick view says that F3 asks, a search leaves such files out and counts
+  them, and an archive that took long to open while you went on to something
+  else (the command line, the path bar, another panel) only says how to be
+  asked: Enter on it, or the path entered again. If the question goes by itself, because the drive is let go of, what
+  is typed on goes nowhere until a pause of 0.7 seconds, and the keyboard is
+  in the panel then, also when the path was typed into the command line or
+  the path bar. After a start no tab is in an archive, so none asks. A changed archive that needs another password stays as it was
+  on the screen; leave it and enter it again.
+- **What a password's secrecy covers.** It is kept in memory until Duet
+  quits, for its archive's path only, and wiped then (work on a 7z key that
+  was given up holds it until it is done, a minute at most, or Duet ends);
+  it is in no file, log
+  or message, and cannot be copied out of the field or brought back with
+  undo. An archive put in the place of another one is tried with the same
+  password. `session.json` and the log name no file out of an archive with
+  encrypted names, only the archive itself. (The names in a zip can be read
+  without the password, also where its files are encrypted, and
+  `session.json` may have the one the cursor was on.) So an error about something in
+  any archive is logged without its path and text. Below `info`, nothing is
+  kept of what the libraries for text, X11 input methods and Wayland log,
+  whatever `DUET_LOG` says: lines on the screen and typed text are in it. Not
+  covered: `WAYLAND_DEBUG=1`, with which the system's Wayland library prints
+  what is typed to the terminal; what the desktop and the toolkit keep of each
+  key pressed and of a pasted text; the text once "Show the password" was on;
+  swap, hibernation, and another program that may read Duet's memory.
+- **A password has at most 512 bytes** (in UTF-8). A longer one cannot be
+  typed or pasted, and the dialog says so; archives made with one do not
+  open. With 7z the work of trying a password grows with its length. Two
+  passwords are worked on at a time, those given up with Esc included; a
+  third one waits, and the dialog says that it is being checked.
+- **A password for a file over 16 MiB may turn out wrong later.** Duet reads
+  up to 16 MiB before it says that a password fits, and before the viewer
+  shows an encrypted file, so F3 on one takes a moment longer each time. A wrong ZipCrypto one
+  that passes the quick check (1 in 256), or a 7z one with no small file to
+  try it on, shows garbage at first. The viewer says in its bottom line that
+  the password is not confirmed yet, and reads on to the end of the file by
+  itself; a wrong one is then found out, the garbage goes, and it asks again.
+  A file over 1 GiB is read to its end only if it is text (whose lines are
+  counted), and the quick view reads no file further: the line stays there.
 - **Files compressed with Deflate, Deflate64, Brotli or LZ4 do not open.**
   They are listed, and opening one names the method. 7-Zip uses these in a
   7z only when told to (Brotli and LZ4 come from modified versions). The
@@ -3055,9 +3181,13 @@ second half; writing 7z is B13.
   out of archives (T-6.1.10, Phase 6 plan B10) has to sort by it.
 - **What a hostile archive can still cost** (after the safety audit of
   2026-12-25). Leaving an archive while it opens stops the work within
-  64 KiB of unpacked data, except for two things that run to their end:
-  making a key from the password (under a second), and parsing a table of
-  contents that is already unpacked (about a second for a million files).
+  64 KiB of unpacked data, except for parsing a table of contents that is
+  already unpacked (about a second for a million files). Making a key from
+  the password cannot be stopped either: under a second for an ordinary
+  password, but the longest one against the highest work factor hashes
+  17 GB, some 10 seconds to a minute of one processor core. Nobody waits
+  for that: Esc and quitting take effect at once, and the work goes on
+  beside them or ends with Duet.
   A file nobody reads any more stops as soon, or after another 1 MiB of the
   archive when nothing comes out of it. A block or table of contents that
   passes through more than 8 methods, needs more than one key made from the

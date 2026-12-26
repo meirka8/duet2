@@ -651,6 +651,22 @@ fn a_job_whose_journal_is_held_is_not_forgotten() {
     assert_eq!(asked_now(&moved, again, JobKind::Move, &plan).len(), 1);
 }
 
+/// A copy somebody made of a journal says nothing, also while a program holds it.
+#[test]
+fn a_held_copy_of_a_journal_raises_no_question() {
+    let drive = stick(69_000);
+    let moved = cut_in_the_middle(drive);
+    let jobs = moved.world.state.join("jobs");
+    let plan = moved.plan(drive);
+    // (Its own is not there any more: that would say the same.)
+    let own = jobs.join(format!("{JOB}.journal"));
+    std::fs::rename(own, jobs.join("77.journal")).unwrap();
+    let held = duet_ops::Journal::open(JobId(77), &moved.world.state).unwrap();
+    let again = plugged_in_again(drive);
+    assert_eq!(asked_now(&moved, again, JobKind::Move, &plan), []);
+    drop(held);
+}
+
 /// What a killed trashing and a killed rename on the drive leave there. The drive
 /// had been cut off before that job, or was during it.
 #[test]

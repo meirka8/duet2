@@ -12,6 +12,7 @@ use sevenz_rust2::{Archive, BlockDecoder, Error, Password};
 use tokio::runtime::Handle;
 
 use super::block::{BlockInfo, SIGNATURE_HEADER};
+use super::key::KeyedPassword;
 use super::password::utf16;
 use super::source::{ContainerError, Windowed};
 use super::table::is_sound;
@@ -320,9 +321,13 @@ impl<R: Read + Seek> Opening<'_, R> {
         archive: &Archive,
         index: usize,
         block: &BlockInfo,
-        password: &Password,
+        password: &KeyedPassword,
         mut each: impl FnMut(&mut dyn Read) -> Result<bool, Stop>,
     ) -> Result<(), Stop> {
+        // Before the memory is taken: it can last, and wait for others.
+        if !block.prepare_key(password, self.cancelled) {
+            return Err(Stop::Open(BlockingSource::cancelled_error()));
+        }
         let charge = self.budget.charge(block.memory, Some(self.cancelled));
         let _charge = charge.map_err(|e| {
             Stop::Open(if (self.cancelled)() {
@@ -416,7 +421,7 @@ pub(super) fn read_links<R: Read + Seek>(
         };
         budget -= cost(last);
         let mut file = info.archive.stream_map.block_first_file_index[index];
-        let done = open.unpack(&info.archive, index, b, &Password::empty(), |data| {
+        let done = open.unpack(&info.archive, index, b, &KeyedPassword::default(), |data| {
             let this = file;
             file += 1;
             let f = &info.files[this];
@@ -475,6 +480,30 @@ fn parse<L>(
     }
 }
 
+/// An archive of one file that says to be 16 bytes of AES and nothing else,
+/// with these properties of the coder.
+pub(super) fn empty_archive_of(aes: &[u8]) -> Option<Archive> {
+    const SIZE: u8 = 16;
+    let mut all = vec![0u8; HEAD];
+    all.extend([HEADER, MAIN_STREAMS]);
+    // One packed stream, at 0, and its size.
+    all.extend([6, 0, 1, 9, SIZE, 0]);
+    // One block, described here, of one method with properties.
+    all.extend([7, 11, 1, 0, 1, 0x20 | 4]);
+    all.extend(sevenz_rust2::EncoderMethod::ID_AES256_SHA256);
+    all.push(u8::try_from(aes.len()).ok().filter(|n| *n < 0x80)?);
+    all.extend(aes);
+    // What it unpacks to.
+    all.extend([12, SIZE, 0]);
+    all.extend([SUB_STREAMS, 0]);
+    all.extend([0, FILES, 1, 0, 0]);
+    set_head(&HEAD_OF_7Z, &mut all);
+    Archive::read_with_memory_limit(&mut Cursor::new(all), &Password::empty(), 4 << 10).ok()
+}
+
+/// How a 7z starts: the signature, and the version 7-Zip writes.
+const HEAD_OF_7Z: [u8; 8] = [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, 0, 4];
+
 /// A packed table of contents: an archive of a single file, that table.
 struct PackedContents {
     archive: Archive,
@@ -527,7 +556,7 @@ impl PackedContents {
     fn unpack<R: Read + Seek, L>(
         &self,
         open: &mut Opening<'_, R>,
-        password: &Password,
+        password: &KeyedPassword,
         out: &mut IndexBuilder<L>,
     ) -> Result<Vec<u8>, Stop> {
         let cancelled = open.cancelled;
@@ -651,7 +680,7 @@ pub(super) fn read_archive<R: Read + Seek, L>(
     }
     let src = open.src;
     // Unpacks and parses it. `Bad`: the password is wrong, if there is one.
-    let mut read = |password: &Password| -> Result<Archive, Stop> {
+    let mut read = |password: &KeyedPassword| -> Result<Archive, Stop> {
         let table = packed.unpack(open, password, out)?;
         if table.get(HEAD) != Some(&HEADER) {
             return Err(Stop::Bad);
@@ -665,7 +694,7 @@ pub(super) fn read_archive<R: Read + Seek, L>(
         }
     };
     if !packed.block.encrypted {
-        return match read(&Password::empty()) {
+        return match read(&KeyedPassword::default()) {
             Ok(a) => Ok((a, false)),
             Err(Stop::Bad) => Err(damaged()),
             Err(Stop::Open(e)) => Err(e),
@@ -817,6 +846,61 @@ mod tests {
         assert!(asked >= 20 * MIB / CANCEL_GRAIN);
         let (r, _) = open_cancelled(&chain(MIB, true), usize::MAX);
         assert!(r.unwrap_err().message().contains("damaged"));
+    }
+
+    /// A key can take a minute, and wait for others before: the memory for
+    /// the decoder is charged only once it is there.
+    #[test]
+    fn no_memory_is_held_while_a_key_is_made() {
+        use sevenz_rust2::encoder_options::AesEncoderOptions;
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter, Password};
+        let mut w = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        let mut aes = AesEncoderOptions::new(Password::new("right"));
+        aes.num_cycles_power = 24;
+        w.set_content_methods(vec![aes.into()]);
+        w.set_encrypt_header(false);
+        let data = Cursor::new(vec![1; 100]);
+        w.push_archive_entry(ArchiveEntry::new_file("f"), Some(data))
+            .unwrap();
+        let bytes = w.finish().unwrap().into_inner();
+
+        let src = MountSource {
+            id: MountId::local(),
+            fs: Arc::new(MemFs::new()),
+            path: VPath::local(UnixPathBuf::root()),
+            size: bytes.len() as u64,
+            spilled: false,
+            confidential: false,
+            options: MountOptions::default(),
+        };
+        let failed = ContainerError::default();
+        let mut input = Windowed::new(Cursor::new(&bytes[..]), src.size, failed.clone());
+        let contents = locate(&mut input, &src).unwrap();
+        let budget = MemBudget::new(1 << 30);
+        let (armed, asked) = (Cell::new(false), Cell::new(0));
+        let mut open = Opening {
+            src: &src,
+            input: &mut input,
+            failed: &failed,
+            limits: ArchiveLimits::DEFAULT,
+            budget: budget.clone(),
+            cancelled: &|| {
+                if armed.get() {
+                    assert_eq!(budget.used(), 0);
+                    asked.set(asked.get() + 1);
+                }
+                asked.get() > 5
+            },
+        };
+        let mut out: IndexBuilder<()> =
+            IndexBuilder::new(ArchiveLimits::DEFAULT, NameOptions::UNIX, src.size);
+        let (mut a, _) = read_archive(&mut open, &contents, &mut out).unwrap();
+        let info = lay_out(&mut a, false, contents.at, &ArchiveLimits::DEFAULT).unwrap();
+        armed.set(true);
+        let password = Password::new(&"w".repeat(512)).into();
+        let unpacked = open.unpack(&info.archive, 0, &info.blocks[0], &password, |_| Ok(false));
+        assert!(matches!(unpacked, Err(Stop::Open(_))));
+        assert_eq!(asked.get(), 6);
     }
 
     /// 40 MiB through eight coders are more than the 256 allowed.

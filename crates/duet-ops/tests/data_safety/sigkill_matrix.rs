@@ -1572,11 +1572,22 @@ fn swapping_or_not() -> [(&'static str, Backend); 2] {
     [("", Backend::Local), ("duet-drive/", Backend::Drive(drive))]
 }
 
+/// Runs `row` for a link of the kind over a file and over a symlink, where
+/// entries are swapped and where not.
+fn over_each(symbolic: bool, row: impl Fn(&dyn Fn(&World) -> Scenario, Backend, &str, bool)) {
+    for over_symlink in [false, true] {
+        for (into, backend) in swapping_or_not() {
+            let setup = |w: &World| scenarios::replacing(w, symbolic, over_symlink, into);
+            row(&setup, backend, into, over_symlink);
+        }
+    }
+}
+
 fn staged_link_row(symbolic: bool) {
-    for (into, backend) in swapping_or_not() {
+    over_each(symbolic, |setup, backend, into, _| {
         let dest = format!("dst/{into}a.link");
         row_then(
-            |w| scenarios::replacing(w, symbolic, into),
+            setup,
             backend,
             "link.replace.staged@0",
             |c| {
@@ -1597,7 +1608,7 @@ fn staged_link_row(symbolic: bool) {
                 assert_eq!(report.skipped.len(), 1, "{report:?}");
             },
         );
-    }
+    });
 }
 
 #[test]
@@ -1614,22 +1625,32 @@ fn swapped_link_row(symbolic: bool) {
     if !worlds_exchange() {
         return;
     }
-    row_then(
-        |w| scenarios::replacing(w, symbolic, ""),
-        Backend::Local,
-        "copy.replace.exchanged@0",
-        |c| {
-            c.assert_status(0, "in-flight");
-            assert_made(c, "dst/a.link");
-            c.assert_unchanged("src/a.bin");
-            let [partial] = &c.partials()[..] else {
-                panic!("{:?}", c.partials());
-            };
-            assert_eq!(c.report().orphaned_partials.len(), 1);
-            assert_eq!(std::fs::read(partial).unwrap(), scenarios::replaced());
-        },
-        inferred_done,
-    );
+    over_each(symbolic, |setup, backend, into, over_symlink| {
+        if !into.is_empty() {
+            return;
+        }
+        row_then(
+            setup,
+            backend,
+            "copy.replace.exchanged@0",
+            |c| {
+                c.assert_status(0, "in-flight");
+                assert_made(c, "dst/a.link");
+                c.assert_unchanged("src/a.bin");
+                let [partial] = &c.partials()[..] else {
+                    panic!("{:?}", c.partials());
+                };
+                assert_eq!(c.report().orphaned_partials.len(), 1);
+                if over_symlink {
+                    let target = std::fs::read_link(partial).unwrap();
+                    assert_eq!(target, Path::new(scenarios::REPLACED_TARGET));
+                } else {
+                    assert_eq!(std::fs::read(partial).unwrap(), scenarios::replaced());
+                }
+            },
+            inferred_done,
+        );
+    });
 }
 
 #[test]
@@ -1643,9 +1664,9 @@ fn symlink_sigkill_after_the_swap_dest_is_the_link_and_the_partial_the_file() {
 }
 
 fn replaced_by_a_link_row(symbolic: bool) {
-    for (into, backend) in swapping_or_not() {
+    over_each(symbolic, |setup, backend, into, _| {
         row_then(
-            |w| scenarios::replacing(w, symbolic, into),
+            setup,
             backend,
             "step.after_effect@0",
             |c| {
@@ -1655,7 +1676,7 @@ fn replaced_by_a_link_row(symbolic: bool) {
             },
             inferred_done,
         );
-    }
+    });
 }
 
 #[test]

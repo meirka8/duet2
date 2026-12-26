@@ -77,3 +77,10 @@ impl HeldKey {
         }
     }
 }
+
+/// Puts `release` off until the next event shows whether it is the first half
+/// of a repeat. Only the last release can be: the one that waited so far is an
+/// event of its own (two keys of a chord let go of at once).
+pub(crate) fn put_off<E>(waiting: &mut Option<E>, release: E, events: &mut Vec<E>) {
+    events.extend(waiting.replace(release));
+}

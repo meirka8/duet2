@@ -188,6 +188,24 @@ pub enum JournalRecord {
     },
 }
 
+/// What `records` are, for the log: nothing of their content, since that names
+/// files, and a file in an archive with encrypted names is nobody's business.
+fn kinds(records: &[JournalRecord]) -> String {
+    let kinds: Vec<&str> = records
+        .iter()
+        .map(|record| match record {
+            JournalRecord::JobStarted { .. } => "JobStarted",
+            JournalRecord::Intent { .. } => "Intent",
+            JournalRecord::Completion { .. } => "Completion",
+            JournalRecord::Landed { .. } => "Landed",
+            JournalRecord::Withdrawing { .. } => "Withdrawing",
+            JournalRecord::DriveFailed { .. } => "DriveFailed",
+            JournalRecord::JobFinished { .. } => "JobFinished",
+        })
+        .collect();
+    kinds.join(", ")
+}
+
 /// How a journaled step ended, recorded in its [`JournalRecord::Completion`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StepOutcome {
@@ -552,8 +570,9 @@ impl Journal {
         if let Err(e) = &written {
             tracing::warn!(
                 "{:?}: what came after the end of the job could not be written, and is forgotten \
-                 when Duet is closed: {records:?}: {e}",
-                self.path
+                 when Duet is closed: {}: {e}",
+                self.path,
+                kinds(records)
             );
         }
         written
@@ -614,6 +633,7 @@ impl Journal {
     /// # Errors
     /// As for [`Journal::append`]; `NotFound` if there is no such journal: one
     /// that began with this record could not be read.
+    #[cfg(any(test, feature = "failpoints"))]
     pub(crate) fn drive_failed(
         job_id: JobId,
         state_dir: &Path,
@@ -1120,13 +1140,19 @@ impl JournalReader {
                 (Of::Unknown, Err(e)) if can_go_on => unclear = Some((path.clone(), e.to_string())),
                 _ => {}
             }
+            // Not a copy somebody made of a journal: the job would be offered twice,
+            // and once more after it was closed. Nor does it say, while a program
+            // holds it, that a drive the job wrote to was cut off.
+            let is_its_own = |report: &RecoveryReport| {
+                entry.file_name() == *format!("{}.journal", report.job_id.0)
+            };
             match read {
                 read if running => {
                     held.extend(job);
-                    held_and_read.extend(read.ok().flatten());
+                    held_and_read.extend(read.ok().flatten().filter(is_its_own));
                     scanned.running.push(path);
                 }
-                Ok(report) => scanned.reports.extend(report),
+                Ok(report) => scanned.reports.extend(report.filter(is_its_own)),
                 Err(e) => scanned.unreadable.push((path, e)),
             }
         }
@@ -2021,6 +2047,45 @@ mod tests {
         }
     }
 
+    /// A copy of a journal, under whatever name, is not a second job, and does
+    /// not bring one back that was closed.
+    #[test]
+    fn a_copy_of_a_journal_is_no_journal() {
+        for name in [
+            "1 (copy).journal",
+            "0.journal",
+            "77.journal",
+            "01.journal",
+            "+1.journal",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let mut journal = Journal::open(JobId(1), dir.path()).unwrap();
+            let mut plan = Plan::new(Vec::new(), PlanOptions::default());
+            plan.steps.push(Step::Skip {
+                path: test_vpath(1),
+                reason: String::new(),
+            });
+            let record = JournalRecord::JobStarted {
+                job_id: JobId(1),
+                started_at: Timestamp::EPOCH,
+                plan,
+                kind: JobKind::Copy,
+            };
+            journal.append(&record).unwrap();
+            std::fs::copy(journal.path(), dir.path().join("jobs").join(name)).unwrap();
+            drop(journal);
+            let scanned = JournalReader::scan_each(dir.path()).unwrap();
+            assert_eq!(scanned.reports.len(), 1, "{name}");
+            assert!(scanned.unreadable.is_empty(), "{name}");
+            let taken = Interrupted::take(JobId(1), dir.path()).unwrap();
+            taken.resolve("discarded").unwrap();
+            let again = Interrupted::take(JobId(1), dir.path());
+            assert!(matches!(again, Err(NotTaken::Closed)), "{name}: {again:?}");
+            let scanned = JournalReader::scan_each(dir.path()).unwrap();
+            assert!(!scanned.reports[0].needs_attention(), "{name}");
+        }
+    }
+
     /// Opening a pipe would wait until somebody writes to it.
     #[test]
     fn what_is_not_a_regular_file_is_no_journal() {
@@ -2091,6 +2156,44 @@ mod tests {
         drop(other);
         let report = JournalReader::scan(dir.path()).unwrap().remove(0);
         assert_eq!(report.last_outcome, Some(JobOutcome::Cancelled));
+    }
+
+    /// The log is kept, and read by others when something is wrong: names of
+    /// files, which an archive may keep secret, are not in it.
+    #[test]
+    fn a_record_that_cannot_be_written_is_logged_without_its_content() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = TempDir::new().unwrap();
+        let mut journal = Journal::open(JobId(1), dir.path()).unwrap();
+        journal.append(&started(1)).unwrap();
+        journal.let_go();
+        let _other = Journal::open(JobId(1), dir.path()).unwrap();
+        let log = Log::default();
+        let sink = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        let landed = JournalRecord::Landed {
+            step_index: 0,
+            dest: "file:///home/a-secret-name".parse().unwrap(),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            journal.note(&[landed, finished()]).unwrap_err();
+        });
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("Landed, JobFinished"), "{log}");
+        assert!(!log.contains("secret"), "{log}");
     }
 
     #[test]

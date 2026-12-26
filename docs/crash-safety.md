@@ -687,6 +687,12 @@ was first run, and each is now pinned by the test named:
 | 75 | The destination was looked at when planning began and recorded, as the folder the job is confined to, when it ended: a drive taken out or a folder replaced in between (minutes, for a big tree) was recorded as if it had been meant. | No loss; files in the empty folder below the drive, or in the new folder. Never released (safety audit). What was recorded is compared with what was looked at: device, mount, number where that is certain, time of birth (`Destination::confirm`); after that the guard of the job (`Plan::roots`) refuses. | `while_planned::a_folder_replaced_while_the_job_is_planned_is_not_filled`, `while_planned::a_drive_taken_out_while_the_job_is_planned_is_not_replaced` |
 | 76 | "Overwrite" with a hard link or a symlink removed what was there and then made the link. | **Data loss** if the link could not be made: on a drive that had failed or was full, every old entry a link was to replace went, one after the other, with nothing in its place. (Safety audit.) | `drives::files_that_links_cannot_replace_stay`, `same_name::what_another_program_puts_in_the_place_of_a_link_is_treated_as_for_a_copy`, `same_name::every_failure_of_a_links_swap_keeps_what_it_took_out` |
 | 77 | A scratch name was the whole name with some 45 bytes before it. | No loss: an entry with a name of more than about 205 bytes could not be copied. The name is cut now. | `executor::tests::an_entry_with_the_longest_name_is_replaced` |
+| 78 | After a failed flush a job went on replacing files on that drive, and each new copy was then taken away again as not confirmed (`CopyFile` 6b). | **Data loss** on FAT, exFAT, NTFS, FUSE and network drives: one failed flush cost every older file that was still to be replaced, 40 of 40 in the audit. (The sources stayed.) | `drives::after_a_failed_flush_nothing_more_is_replaced`, `drives::a_window_whose_content_was_not_flushed_replaces_nothing`, `drives::a_later_job_replaces_nothing_until_the_drive_is_mounted_again`, `drives::a_file_stays_where_a_folder_should_go_after_a_failed_write`, `privileged::dm_flakey_a_stick_that_fails_writes_costs_no_file_that_was_still_to_be_replaced` |
+| 79 | A copy somebody made of a journal (`1 (copy).journal`) was read as a job of its own. | Job 1 was offered twice, and could be resumed or discarded again after it was closed. | `journal::tests::a_copy_of_a_journal_is_no_journal` |
+| 80 | A plain copy replaced up to a whole window of files (4096) before the flush of their names answered; so did the links of a copy, a move's symbolic links, and folders in the place of files. | **Data loss** on the drives of 78: one failed flush of the folder cost every older file of that window. (The sources stayed.) | `drives::after_a_failed_flush_nothing_more_is_replaced`, `drives::new_files_between_those_that_replace_one_change_nothing`, `drives::a_failed_flush_costs_one_file_that_a_folder_replaced`, `drives::a_cancel_or_pause_does_not_wait_for_everything_that_is_staged`, `drives::a_job_killed_while_a_group_is_flushed_is_gone_on_with`, `groups::tests` |
+| 81 | Two flushes of one drive at the same time (the window of a job's groups beside its own, those of two jobs, or two files of a move) hid a failed write from each other: the kernel tells only one of them. | **Data loss when the originals are deleted by hand**: on `ntfs3`, up to 28 new files of a copy whose drive failed were reported as done and were empty or missing after it was mounted again (9 of 72 rounds in one run, 20 of 72 in another). Now one window flushes such a drive at a time in the whole process (`drives::flush_turn`), and nothing on it is called durable if a write to it was noted as failed since its copy began (`drives::failed_since`), whatever its own flush said. Drives with a journal that is certain are as before. No new journal record: such a copy fails like one whose own flush did. | `durability::tests::windows_on_one_drive_do_not_hide_a_failed_write_from_each_other`, `drives::a_failed_write_another_job_was_told_of_counts_for_a_copy_under_way`; `ntfs3` and exFAT on a device that fails in a virtual machine, by hand |
+| 82 | A copy out of an archive into the folder the archive is in could replace the archive by one of its own members, or one of the archives around it. (Found while the planner for it was written; nothing calls that yet.) | **Data loss** with "overwrite": everything that was not copied yet would be gone. The plan is refused (`PlannerError::OverItsArchive`), also where the destination is another hard link of the archive, written in other case, or below a symlink. Known by its number, or by name and folder where the drive has no numbers. What is moved there after planning is the executor's to refuse (T-6.1.10, step 4). | `duet-archive` `plan_copy::data_safety_an_archive_is_never_replaced_by_its_own_member`, `plan_copy::data_safety_an_archive_around_it_is_not_replaced_either`, `plan_copy::data_safety_on_a_drive_that_ignores_case_the_archive_is_known_all_the_same` |
+| 83 | A symlink out of an archive was made although it led out of the copy: the planner followed the links on its way as the archive has them, but another entry had that name in other case, or the destination had a folder there. (Found by the audit of the planner; nothing calls that yet.) | A hostile archive could have a program write to, or read, a file beside the copy through a link that looks like part of it. No link is followed any more: one is made only if its text alone keeps it within what is copied. | `duet-archive` `plan_copy::data_safety_what_a_link_goes_through_is_not_relied_on`, `plan_copy::data_safety_no_link_that_is_made_leads_out` |
 
 ### What recovery does with a row's journal state
 
@@ -950,6 +956,27 @@ there:
   else's once it has the scratch name gets its own name back; if that fails,
   or the copy cannot be removed, the report names the scratch file, which no
   journal record does once the step is finished.
+
+  Such a copy may have replaced a file by then. So once a flush of the run has
+  failed, nothing more is replaced on that drive: every replace, by a copy, a
+  link, a rename or a folder, asks just before it acts (`executor::not_given_up`)
+  and leaves what is there. Not on a drive where an entry is only a name, unless the
+  flush of a folder's name above it has failed: another flush can succeed there. (A
+  folder no flush of its own has reached is no reason: were its name not on disk,
+  the old file would be lost with it as well.) Where an entry is
+  more than a name, a write that failed in an earlier job counts too, until the
+  drive is mounted again. What was replaced before the failure and not flushed yet
+  is not covered. Where an entry is more than a name that is at most eight files,
+  or 64 MiB if that is less (a larger file is alone), for each job and drive
+  (`crates/duet-ops/src/groups.rs`). A step enters a group just before it replaces
+  something, and leaves it when its flush has answered and a failure is
+  remembered; the next group begins when all have left. The copies of a group are
+  flushed together: they wait with their content in the big window, with their
+  name in a small one, 20 ms at most for others. The copies of a move are flushed
+  one by one, and links and folders are made one after another, so there it is one
+  for each made at once. A crash in between leaves what row 6a says. New files
+  still share a flush by the thousand (`documentation/known_issues.md`; what it
+  costs: `docs/perf-baseline.md`).
 
   Not covered: the metadata applied afterwards (`SetMeta`), so a
   timestamp may be missing after a power cut; and a power cut after the
