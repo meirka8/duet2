@@ -13,6 +13,12 @@
 //! Run with: `cargo run -p duet-ui --release --example bench_file_table`
 //! (release matters here -- see the printed report's note on why).
 //!
+//! `DUET_BENCH_LONG_NAMES=1` makes every name longer than its column, and
+//! `DUET_BENCH_WIDTH=480` the window narrower than its 1000 px. The CPU time
+//! of the UI thread is reported beside the frame time: it leaves out the
+//! drawing, and on a machine without a free GPU, or a busy one, only it means
+//! something.
+//!
 //! # What this does and does not verify
 //!
 //! This sandbox has no 120Hz display, so "scrolls at monitor refresh" in
@@ -71,6 +77,11 @@ struct BenchState {
     frame_ix: usize,
     last_instant: Instant,
     samples: Vec<Duration>,
+    last_cpu: Duration,
+    cpu_samples: Vec<Duration>,
+    /// How often the window was drawn while scrolling: a frame of a slow
+    /// machine can have two draws, or none.
+    draws: u32,
     scroll_y: f32,
     rss_after_load_kb: u64,
     rss_after_first_paint_kb: u64,
@@ -93,6 +104,9 @@ impl RootView {
         let now = Instant::now();
         let delta = now.duration_since(self.bench.last_instant);
         self.bench.last_instant = now;
+        let cpu = thread_cpu_time();
+        let cpu_delta = cpu.saturating_sub(self.bench.last_cpu);
+        self.bench.last_cpu = cpu;
 
         match self.bench.phase {
             Phase::Warmup => {
@@ -110,6 +124,7 @@ impl RootView {
                     // Skip the very first delta -- it includes warmup->scroll
                     // transition work, not steady-state scroll cost.
                     self.bench.samples.push(delta);
+                    self.bench.cpu_samples.push(cpu_delta);
                 }
                 self.bench.scroll_y -= SCROLL_PX_PER_FRAME;
                 self.table.update(cx, |state, cx| {
@@ -220,6 +235,21 @@ impl RootView {
             sorted.len(),
             100.0 * over_budget as f64 / sorted.len().max(1) as f64
         );
+        let mut cpu = b.cpu_samples.clone();
+        cpu.sort_unstable();
+        println!(
+            "  CPU time of the UI thread: p50 {:?}, p99 {:?}, mean {:?}",
+            percentile(&cpu, 0.50),
+            percentile(&cpu, 0.99),
+            cpu.iter().sum::<Duration>() / cpu.len().max(1) as u32
+        );
+        let draws = b.draws.max(1);
+        let allocations = b.alloc_snapshot_during_scroll.map_or(0, |s| s.alloc_count);
+        println!(
+            "  per draw ({draws} draws): CPU {:?}, allocations {}",
+            cpu.iter().sum::<Duration>() / draws,
+            allocations / u64::from(draws)
+        );
         println!();
         if let Some(snap) = b.alloc_snapshot_during_scroll {
             println!(
@@ -259,6 +289,12 @@ impl RootView {
     }
 }
 
+/// The CPU time this thread has used.
+fn thread_cpu_time() -> Duration {
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
 fn percentile(sorted: &[Duration], p: f64) -> Duration {
     if sorted.is_empty() {
         return Duration::default();
@@ -291,12 +327,18 @@ fn set_vertical_offset(
 fn build_synthetic_model(scale: CorpusScale, seed: u64) -> (DirectoryModel, Duration, usize) {
     let start = Instant::now();
     let plan = corpus::plan(scale, seed);
+    let long_names = std::env::var_os("DUET_BENCH_LONG_NAMES").is_some();
 
     let mut model = DirectoryModel::new();
     {
         let entries = model.entries_mut();
         for entry in &plan.entries {
-            entries.push(&entry.name, &entry.metadata);
+            if long_names {
+                let name = format!("{} {} {0}", entry.name, "a long name ".repeat(5));
+                entries.push(&name, &entry.metadata);
+            } else {
+                entries.push(&entry.name, &entry.metadata);
+            }
         }
     }
     // `entries_mut()`'s own doc comment: callers must call `sort_by`
@@ -352,7 +394,11 @@ fn main() {
 
         let rss_after_load_kb = alloc_track::rss_kb();
 
-        let bounds = Bounds::centered(None, size(px(1000.0), px(700.0)), cx);
+        let width = std::env::var("DUET_BENCH_WIDTH")
+            .ok()
+            .and_then(|width| width.parse().ok())
+            .unwrap_or(1000.0);
+        let bounds = Bounds::centered(None, size(px(width), px(700.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -383,6 +429,9 @@ fn main() {
                         frame_ix: 0,
                         last_instant: Instant::now(),
                         samples: Vec::with_capacity(SCROLL_FRAMES),
+                        last_cpu: thread_cpu_time(),
+                        cpu_samples: Vec::with_capacity(SCROLL_FRAMES),
+                        draws: 0,
                         scroll_y: 0.0,
                         rss_after_load_kb,
                         rss_after_first_paint_kb: 0,
@@ -409,6 +458,9 @@ fn main() {
 
 impl Render for RootView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if self.bench.phase == Phase::Scrolling {
+            self.bench.draws += 1;
+        }
         gpui::div()
             .size_full()
             .bg(gpui::rgb(0x1e1e1e))

@@ -112,9 +112,19 @@ That is a 100–200× improvement where it mattered, and it puts the whole per-f
 - **All of it runs on the UI thread.** A header click, a sort key (Ctrl+F3..F7) or a settings change re-sorts synchronously in `FileTableDelegate::apply_sort`, so a 1M-entry directory freezes the window for roughly the time above; 100k entries take under ~40 ms (about five frames at 120 Hz). Moving the re-sort to the core runtime, as the listing already is, is the fix; not done here. A settings change re-sorts only the visible tab of each panel, hidden tabs when shown.
 - `sort::tests::one_million_entry_sort_completes_within_budget`, before and after the change: 65–80 ms on `main`, 59–69 ms on the branch (several earlier runs read 210–330 ms during a load spike and are discarded).
 
-### T-4.2.1 / NFR-05 — 1M-row table at 120 Hz, zero allocations per frame: **not measurable headlessly**
+### T-4.2.1 / NFR-05 — 1M-row table at 120 Hz, zero allocations per frame: **allocations not met; 120 Hz not measurable headlessly**
 
 `cargo run -p duet-ui --release --example bench_file_table` opens a real GPUI window and samples frame times from the compositor's frame callbacks. Run from a headless shell the window receives no frames and the benchmark parks forever (18 minutes at 2% CPU in `epoll_wait` on 2026-09-06); it needs to be run from a desktop session with the window visible, which the author must do. What it printed before parking: 1 000 000 synthetic rows generated, pushed into `EntryStore` and sorted in **754 ms**, ~**66 MB** (NFR-06's ≤ 120 MB for 1M entries holds for the model); GPUI framework baseline RSS 248 MB before any data.
+
+**Measured 2026-12-25,** before and after rows cut their names themselves (`duet_widgets::cut`), on Xvfb with software rendering, where the window does get frames. The benchmark now reports the CPU time of the UI thread, which leaves out the drawing; `DUET_BENCH_LONG_NAMES=1` makes every name wider than its column, `DUET_BENCH_WIDTH` sets the window's width. 420 px a frame, so about 13 new rows each time; two runs each, alternating, gpui without `test-support`, on a busy 24-thread machine (compare the columns, not other days):
+
+| Names, window | CPU per draw, before | after | Allocations per draw, before | after |
+| --- | --- | --- | --- | --- |
+| short, 1000 px | 4.76–4.88 ms | 4.86–4.95 ms | 7 261 | 7 661 |
+| long, 1000 px | 11.5–11.7 ms | 5.7–5.8 ms | 14 895 | 8 763 |
+| long, 480 px | 10.8–11.0 ms | 5.6 ms | 14 895 | 8 763 |
+
+So the "zero allocations per frame" of the AC is not met, and was not before. Where the allocations are made was not measured; gpui builds the elements of all visible rows anew for every draw.
 
 ### T-5.2.2 — progress redraw ≤ 0.5 ms/frame: **not measured**
 

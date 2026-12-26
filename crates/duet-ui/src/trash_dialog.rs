@@ -855,7 +855,10 @@ fn render_entry_row(
         .gap_2()
         .px_2()
         .py_1()
-        .when(selected, |this| this.bg(tokens.color.selection_bg))
+        .when(selected, |this| {
+            this.bg(tokens.color.selection_bg)
+                .text_color(tokens.color.selection_fg)
+        })
         .child(div().text_size(px(11.)).child(marker))
         .child(
             div()

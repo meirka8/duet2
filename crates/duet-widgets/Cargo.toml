@@ -32,6 +32,8 @@ workspace = true
 # call site.
 gpui = "0.2.2"
 gpui-component = "0.5.1"
+# Where a text may be cut (`cut.rs`); the version gpui builds already.
+unicode-segmentation = "1"
 
 [dev-dependencies]
 # T-5.2.1 (post-UAT): the hover-suppression global (`theme.rs`'s

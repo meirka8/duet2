@@ -247,7 +247,7 @@ fn a_line_typed_anew_is_no_input_for_a_waiting_command(cx: &mut TestAppContext) 
             } else {
                 drop(slow);
                 t.wait_at("sub");
-                assert!(t.waiting_text().starts_with("Before this line"));
+                assert!(t.waiting_text().starts_with("Enter: these run first"));
                 t.vcx.simulate_keystrokes("backspace");
             }
             t.settle();
@@ -310,6 +310,7 @@ fn nothing_runs_after_a_cd_that_fails(cx: &mut TestAppContext) {
         for line in ["./say C", "./say B", "cd sub", "./say A"] {
             t.vcx.simulate_keystrokes("up");
             assert_eq!(t.field(), line);
+            assert_eq!(t.not_run(), "", "it has been brought back");
         }
         // Recalled, seen and entered: that is the user's word.
         t.vcx.simulate_keystrokes("enter");

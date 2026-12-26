@@ -56,11 +56,12 @@ use duet_meta::EntryClass;
 use duet_search::NameMask;
 use duet_types::{EntryId, EntryKind, Timestamp, UnixPathBuf, VPath};
 use duet_vfs::{DirEntry, FileSystem, ListFields, ListOpts, LocalFs};
+use duet_widgets::cut::{self, Keep};
 use duet_widgets::layout::WindowExt as _;
 use duet_widgets::layout::{h_flex, v_flex};
 use duet_widgets::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use duet_widgets::table::{
-    Column, ColumnSort, Table, TableDelegate, TableEvent, TableRow, TableState,
+    CELL_PADDING, Column, ColumnSort, Table, TableDelegate, TableEvent, TableRow, TableState,
 };
 use duet_widgets::theme::{TokenPalette, suppress_row_hover, unsuppress_row_hover};
 use duet_widgets::toast;
@@ -80,7 +81,7 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::archives::ArchiveStamp;
 use crate::clipboard::CutMarks;
-use crate::columns::{ColumnKind, ColumnLayout, ColumnLayoutStore, write_mode};
+use crate::columns::{ColumnEntry, ColumnKind, ColumnLayout, ColumnLayoutStore, write_mode};
 use crate::entry_key::{entry_key, is_lossy, key_of, listed_name, top_of};
 use crate::icons::{ICON_PX, IconCache, IconId, IconTables};
 use crate::launcher::{self, LaunchSettings, OpenTarget};
@@ -132,6 +133,53 @@ fn icon_key_for_name<'a>(name: &'a str, tables: &IconTables) -> &'a str {
         Some(ix) => &name[start + ix + 1..],
         None if tables.is_literal_name(name) => name,
         None => "",
+    }
+}
+
+/// `gap_1`, between a row's icon and its name.
+const ICON_GAP: f32 = 4.;
+
+/// `text` with `ranges` of it in bold.
+fn marked_text(text: SharedString, ranges: Option<Vec<std::ops::Range<usize>>>) -> AnyElement {
+    let Some(ranges) = ranges else {
+        return text.into_any_element();
+    };
+    let highlight = HighlightStyle {
+        font_weight: Some(FontWeight::BOLD),
+        ..Default::default()
+    };
+    StyledText::new(text)
+        .with_highlights(ranges.into_iter().map(|range| (range, highlight)))
+        .into_any_element()
+}
+
+/// [`marked_text`], cut to `room` px if it is wider, and whether it was. Must
+/// be called where the text style is the one it is drawn in.
+fn fitted_text(
+    text: SharedString,
+    keep: Keep,
+    room: f32,
+    ranges: Option<Vec<std::ops::Range<usize>>>,
+    window: &Window,
+) -> (AnyElement, bool) {
+    let style = window.text_style();
+    let size = style.font_size.to_pixels(window.rem_size());
+    // Room for all of it in bold, the widest it gets, if some of it is.
+    let mut font = style.font();
+    if ranges.as_ref().is_some_and(|ranges| !ranges.is_empty()) {
+        font.weight = FontWeight::BOLD;
+    }
+    match cut::fit(&text, keep, px(room), font, size, window) {
+        None => (marked_text(text, ranges), false),
+        Some(cut) => {
+            let ranges = ranges.map(|r| r.into_iter().flat_map(|r| cut.place(r)).collect());
+            let shown = cut.text.clone();
+            let element = div()
+                .debug_selector(move || format!("file-text-{shown}"))
+                .child(marked_text(cut.text, ranges))
+                .into_any_element();
+            (element, true)
+        }
     }
 }
 
@@ -220,10 +268,9 @@ fn icon_slot_for(
 const TABLE_CHROME_RESERVE: f32 = 20.0;
 
 /// Derives the table widget's column definitions from a [`ColumnLayout`]
-/// (T-4.2.4): header text, order and the widget's own flags from the
-/// layout, widths from `widths` (the layout's responsive answer for the
-/// current panel width -- Name elastic, the rest fixed, see
-/// `columns.rs`), and the sort indicator from `sort` (the model's actual
+/// (T-4.2.4): header text, order, widths and the widget's own flags from
+/// `shown` (what [`ColumnLayout::fitted`] draws at the current panel width),
+/// and the sort indicator from `sort` (the model's actual
 /// sort state), so the header can never show a column, an order or a
 /// sort arrow the table isn't really using. Name is `resizable(false)`:
 /// it is the elastic column, and a user drag on it would be undone by
@@ -233,14 +280,12 @@ const TABLE_CHROME_RESERVE: f32 = 20.0;
 /// The one place `FileTableDelegate::columns` is ever built; every path
 /// that changes the layout, the width or the sort goes through
 /// [`FileTableDelegate::rebuild_columns`].
-fn build_columns(layout: &ColumnLayout, widths: &[f32], sort: (SortColumn, bool)) -> Vec<Column> {
-    layout
-        .columns()
+fn build_columns(shown: &[ColumnEntry], sort: (SortColumn, bool)) -> Vec<Column> {
+    shown
         .iter()
-        .zip(widths)
-        .map(|(entry, &width)| {
+        .map(|entry| {
             let mut column = Column::new(entry.kind.key(), entry.kind.title())
-                .width(px(width))
+                .width(px(entry.width))
                 .sortable();
             if entry.kind == ColumnKind::Name {
                 column = column.resizable(false);
@@ -327,10 +372,22 @@ fn column_menu(
         Some(handle) => menu.action_context(handle),
         None => menu,
     };
+    let state = table.upgrade();
+    let drawn = |kind: ColumnKind| {
+        state
+            .as_ref()
+            .is_none_or(|state| state.read(cx).delegate().is_drawn(kind))
+    };
     for kind in ColumnKind::ALL {
         let table = table.clone();
+        // Chosen, but left out while the panel is this narrow.
+        let title = if layout.contains(kind) && !drawn(kind) {
+            SharedString::from(format!("{} (no room)", kind.title()))
+        } else {
+            SharedString::from(kind.title())
+        };
         menu = menu.item(
-            PopupMenuItem::new(kind.title())
+            PopupMenuItem::new(title)
                 .checked(layout.contains(kind))
                 .disabled(!kind.removable())
                 .on_click(move |_, _window, app| {
@@ -402,6 +459,16 @@ pub(crate) fn inactive_cursor_frame(color: gpui::Hsla) -> gpui::Div {
     div().absolute().inset_0().border_2().border_color(color)
 }
 
+/// The fill of the active cursor's row or of a marked one: under the cells and
+/// over the row's background, which the widget replaces under the mouse.
+fn row_fill(name: &'static str, color: gpui::Hsla) -> gpui::Div {
+    div()
+        .debug_selector(|| name.into())
+        .absolute()
+        .inset_0()
+        .bg(color)
+}
+
 /// `duet_widgets::table::TableDelegate` (gpui-component's `TableDelegate`,
 /// reached only through the façade -- R-G7) over a real
 /// `duet_index::DirectoryModel`. Reads `order`/`EntryStore` columns by
@@ -421,6 +488,9 @@ pub struct FileTableDelegate {
     /// delegates built outside a `FileTable` (unit tests, the row
     /// benchmark), where a change stays local.
     layout_store: Option<WeakEntity<ColumnLayoutStore>>,
+    /// The columns of `layout` that fit the panel, as drawn: the widget's
+    /// column indices are indices into this, not into `layout`.
+    shown: Vec<ColumnEntry>,
     /// The widget-facing column definitions, always derived -- see
     /// [`build_columns`].
     columns: Vec<Column>,
@@ -429,12 +499,15 @@ pub struct FileTableDelegate {
     /// that would follow) when the measured width hasn't materially
     /// changed since the last frame.
     last_available_width: Option<f32>,
+    /// The model row that was the cursor's when it was last drawn, if its
+    /// name was cut then: the footer shows it whole.
+    cut_at_cursor: Cell<Option<usize>>,
     /// `row_text[row_ix]` corresponds to `model.order()[row_ix]` as of
     /// `cached_generation`. See the module doc comment.
     row_text: Vec<RowText>,
     cached_generation: u64,
     /// Sum of `entries.size(id)` over every non-directory entry currently
-    /// in view (T-4.2.3, `workspace::status_bar_row`'s "N of M items
+    /// in view (T-4.2.3, the panel footer's "N of M items
     /// selected, X of Y bytes" -- FR-SEL-05), plus the computed size of
     /// every directory in view Space has sized (FR-SEL-02, as TC adds
     /// them). A directory's raw stored size is its inode's, not a
@@ -684,7 +757,7 @@ impl FileTableDelegate {
     /// Builds a delegate over `model` (which may be empty -- see
     /// `loading`'s doc comment for the "still populating" case).
     pub fn new(model: DirectoryModel) -> Self {
-        // Starts at the layout's narrowest answer (`responsive_widths(0.0)`
+        // Starts at the layout's narrowest answer (`fitted(None)`
         // -- Name at its floor), not its ideal: `duet_widgets::resizable`'s
         // `ResizablePanel` treats a panel with no stored size yet as
         // non-shrinkable on its very first render (`flex_none()` in
@@ -697,17 +770,16 @@ impl FileTableDelegate {
         // `columns` to the real available width within a frame or two,
         // same as any other resize.
         let layout = ColumnLayout::default();
-        let columns = build_columns(
-            &layout,
-            &layout.responsive_widths(0.0),
-            (SortColumn::Name, true),
-        );
+        let shown = layout.fitted(None);
+        let columns = build_columns(&shown, (SortColumn::Name, true));
         let mut delegate = Self {
             model,
             layout,
             layout_store: None,
+            shown,
             columns,
             last_available_width: None,
+            cut_at_cursor: Cell::new(None),
             row_text: Vec::new(),
             cached_generation: u64::MAX, // guarantees the first rebuild runs
             total_bytes_in_view: 0,
@@ -779,13 +851,24 @@ impl FileTableDelegate {
     /// the model's sort state -- see [`build_columns`]. Cheap (a handful
     /// of small clones), and the only writer of `columns`.
     fn rebuild_columns(&mut self) {
-        let usable = self
-            .last_available_width
-            .map(|available| (available - TABLE_CHROME_RESERVE).max(0.0))
-            .unwrap_or(0.0);
-        let widths = self.layout.responsive_widths(usable);
+        self.shown = self.layout.fitted(self.usable_width());
         let options = self.model.sort_options();
-        self.columns = build_columns(&self.layout, &widths, (options.column, options.ascending));
+        self.columns = build_columns(&self.shown, (options.column, options.ascending));
+    }
+
+    /// The panel's width for columns, once it is measured.
+    fn usable_width(&self) -> Option<f32> {
+        self.last_available_width
+            .map(|available| (available - TABLE_CHROME_RESERVE).max(0.0))
+    }
+
+    fn is_drawn(&self, kind: ColumnKind) -> bool {
+        self.shown.iter().any(|c| c.kind == kind)
+    }
+
+    /// What the widget's column `col_ix` shows.
+    fn kind_at(&self, col_ix: usize) -> Option<ColumnKind> {
+        self.shown.get(col_ix).map(|c| c.kind)
     }
 
     /// Re-sorts the listing with `options` and re-derives everything that
@@ -898,14 +981,37 @@ impl FileTableDelegate {
     }
 
     /// `TableEvent::ColumnWidthsChanged`: the widths the widget settled on
-    /// after a drag-resize, one per column in display order.
+    /// after a drag-resize, one per drawn column. Only the one the user
+    /// dragged is recorded: the others may be narrower than their own width
+    /// for want of room. Nor is it made so wide that a column, itself even,
+    /// would have to go: it could not be dragged back. The columns are then
+    /// fitted again.
     pub(crate) fn record_column_widths(
         &mut self,
         widths: &[f32],
         cx: &mut Context<TableState<Self>>,
     ) {
+        if widths.len() != self.shown.len() {
+            return;
+        }
         let mut layout = self.layout.clone();
-        if layout.set_widths(widths) && self.apply_layout(layout) {
+        let mut dragged = false;
+        for (drawn, &width) in self.shown.iter().zip(widths) {
+            if drawn.kind != ColumnKind::Name && (drawn.width - width).abs() >= 1.0 {
+                dragged = true;
+                let widest = self.usable_width().map_or(f32::INFINITY, |usable| {
+                    ColumnLayout::widest(&self.shown, drawn.kind, usable)
+                });
+                // Wider than it is, but there was no room to: as it was set.
+                if width < drawn.width || widest >= drawn.width + 1.0 {
+                    layout.set_width(drawn.kind, width.min(widest));
+                }
+            }
+        }
+        if dragged {
+            // Also when the layout is the same: the widget has to go back to
+            // the widths that fit.
+            self.apply_layout(layout);
             self.publish_layout(cx);
         }
     }
@@ -2602,6 +2708,22 @@ impl FileTableDelegate {
         (is_cursor, selected)
     }
 
+    /// Remembers whether `model_row`'s name was cut, if the cursor is on it.
+    fn note_cut(&self, model_row: usize, cut: bool) {
+        if !self.cursor_on_parent && self.cursor_row == Some(model_row) {
+            self.cut_at_cursor.set(cut.then_some(model_row));
+        }
+    }
+
+    /// The whole name under the cursor, as rows show it, if its row had no
+    /// room for it when it was last drawn.
+    pub(crate) fn cut_name_at_cursor(&self) -> Option<SharedString> {
+        let row = self.cut_at_cursor.get()?;
+        let is_there = !self.cursor_on_parent && self.cursor_row == Some(row);
+        let text = is_there.then(|| self.row_text.get(row)).flatten()?;
+        Some(text.name.clone())
+    }
+
     /// The icon slot of a display row (the ".." row's folder included).
     fn display_icon_slot(&mut self, row_ix: usize) -> u32 {
         if self.has_parent_row && row_ix == 0 {
@@ -2614,7 +2736,8 @@ impl FileTableDelegate {
 
     /// The name of a display row with the active quick-search match
     /// bolded -- the same rule `render_td` applies to the Name column.
-    fn name_text_element(&self, row_ix: usize) -> AnyElement {
+    /// `room`: the width to cut it to; the element is not to be wider.
+    fn name_text_element(&self, row_ix: usize, room: Option<f32>, window: &Window) -> AnyElement {
         if self.has_parent_row && row_ix == 0 {
             return SharedString::from("..").into_any_element();
         }
@@ -2637,18 +2760,34 @@ impl FileTableDelegate {
                 }
             }
         })();
-        match ranges {
-            Some(ranges) => {
-                let highlight = HighlightStyle {
-                    font_weight: Some(FontWeight::BOLD),
-                    ..Default::default()
-                };
-                StyledText::new(text)
-                    .with_highlights(ranges.into_iter().map(|range| (range, highlight)))
-                    .into_any_element()
+        match room {
+            Some(room) => {
+                let keep = self.keep_of_name(model_row, &text);
+                let (element, cut) = fitted_text(text, keep, room, ranges, window);
+                self.note_cut(model_row, cut);
+                element
             }
-            None => text.into_any_element(),
+            None => {
+                self.note_cut(model_row, false);
+                marked_text(text, ranges)
+            }
         }
+    }
+
+    /// What of `text`, the name in `model_row` as shown, stays when it is
+    /// cut: a file's extension, and the end of any name.
+    fn keep_of_name(&self, model_row: usize, text: &str) -> Keep {
+        let is_file =
+            self.model.order().get(model_row).is_some_and(|ix| {
+                self.model.entries().kind(EntryId::new(*ix)) != EntryKind::Directory
+            });
+        let base = base_name(text);
+        let extension = if is_file {
+            base.len() - name_stem(base).len()
+        } else {
+            0
+        };
+        Keep::Name { extension }
     }
 
     /// One Brief or Thumbnails cell for a display row (T-4.2.5): icon and
@@ -2662,13 +2801,13 @@ impl FileTableDelegate {
         window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> gpui::Stateful<gpui::Div> {
-        let (cursor_bg, cursor_fg, cursor_inactive, selection_bg, disabled_fg) = {
+        let (cursor_bg, cursor_fg, cursor_inactive, selection, disabled_fg) = {
             let tokens = TokenPalette::current(cx);
             (
                 tokens.color.cursor_bg,
                 tokens.color.cursor_fg,
                 tokens.color.cursor_inactive,
-                tokens.color.selection_bg,
+                (tokens.color.selection_bg, tokens.color.selection_fg),
                 tokens.color.disabled_fg,
             )
         };
@@ -2676,7 +2815,11 @@ impl FileTableDelegate {
         let paint = CursorPaint::for_row(is_cursor, self.panel_active);
         let slot = self.display_icon_slot(row_ix);
         let icons_on = slot != ICON_NONE;
-        let name = self.name_text_element(row_ix);
+        let room = (style == CellStyle::Brief).then(|| {
+            let icon = if icons_on { ICON_PX + ICON_GAP } else { 0. };
+            BRIEF_COLUMN_WIDTH - f32::from(window.rem_size()) - icon
+        });
+        let name = self.name_text_element(row_ix, room, window);
         let mut cell =
             match style {
                 CellStyle::Brief => {
@@ -2738,7 +2881,7 @@ impl FileTableDelegate {
         if paint == CursorPaint::Filled {
             cell = cell.bg(cursor_bg).text_color(cursor_fg);
         } else if selected {
-            cell = cell.bg(selection_bg);
+            cell = cell.bg(selection.0).text_color(selection.1);
         }
         if paint == CursorPaint::Frame {
             let frame = inactive_cursor_frame(cursor_inactive);
@@ -2887,7 +3030,7 @@ impl TableDelegate for FileTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
-        let Some(kind) = self.layout.kind_at(col_ix) else {
+        let Some(kind) = self.kind_at(col_ix) else {
             return;
         };
         let options = self.model.sort_options();
@@ -2914,8 +3057,13 @@ impl TableDelegate for FileTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
+        // Past the columns left out for want of room, too.
+        let index = |ix| self.layout.index_of(self.kind_at(ix)?);
+        let (Some(from), Some(to)) = (index(col_ix), index(to_ix)) else {
+            return;
+        };
         let mut layout = self.layout.clone();
-        if layout.move_column(col_ix, to_ix) && self.apply_layout(layout) {
+        if layout.move_column(from, to) && self.apply_layout(layout) {
             self.publish_layout(cx);
         }
     }
@@ -2929,11 +3077,7 @@ impl TableDelegate for FileTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let title = self
-            .layout
-            .kind_at(col_ix)
-            .map(ColumnKind::title)
-            .unwrap_or("");
+        let title = self.kind_at(col_ix).map(ColumnKind::title).unwrap_or("");
         let layout = self.layout.clone();
         let table = cx.weak_entity();
         let state_id = cx.entity_id();
@@ -2968,10 +3112,18 @@ impl TableDelegate for FileTableDelegate {
         let paint = CursorPaint::for_row(is_cursor, self.panel_active);
 
         let row = match paint {
+            // `cursor_fg` is only readable on this.
             CursorPaint::Filled => row
-                .bg(tokens.color.cursor_bg)
-                .text_color(tokens.color.cursor_fg),
-            CursorPaint::None | CursorPaint::Frame if selected => row.bg(tokens.color.selection_bg),
+                .relative()
+                .text_color(tokens.color.cursor_fg)
+                .child(row_fill("file-table-cursor-fill", tokens.color.cursor_bg)),
+            CursorPaint::None | CursorPaint::Frame if selected => row
+                .relative()
+                .text_color(tokens.color.selection_fg)
+                .child(row_fill(
+                    "file-table-marked-fill",
+                    tokens.color.selection_bg,
+                )),
             CursorPaint::None | CursorPaint::Frame => row,
         };
         // FR-NAV-02: the inactive panel's cursor is a frame over the
@@ -3021,7 +3173,7 @@ impl TableDelegate for FileTableDelegate {
         // The synthetic ".." row (T-4.3.1) has no `row_text` entry -- it
         // isn't a model row at all -- so it's rendered directly here
         // instead of going through the `row_text` lookup below.
-        let kind = self.layout.kind_at(col_ix);
+        let kind = self.kind_at(col_ix);
         let text = if self.has_parent_row && row_ix == 0 {
             match kind {
                 Some(ColumnKind::Name) => SharedString::from(".."),
@@ -3042,13 +3194,8 @@ impl TableDelegate for FileTableDelegate {
                 .unwrap_or_default()
         };
 
-        // `.truncate()` (overflow-hidden + nowrap + ellipsis) matters most
-        // for Name, the one column that shrinks (see the `responsive`
-        // module doc comment) -- a long filename in a narrow panel gets a
-        // "…" instead of being clipped mid-glyph or forcing overflow.
-        // Size/Modified are short, fixed-width strings this never
-        // actually triggers for, so applying it unconditionally is simpler
-        // than a per-column special case.
+        // A text wider than its column is cut by `fitted_text`: once for a
+        // text and a width, not on every frame.
         //
         // Right-alignment can't come from `Column::text_right()` --
         // `duet_widgets::table::Column::align` is set by that call but
@@ -3060,11 +3207,22 @@ impl TableDelegate for FileTableDelegate {
         // element's own text-alignment style -- is what actually works.
         // `w_full()` first so there's room within the cell to align into
         // (this div would otherwise shrink-wrap to the text's own width).
+        // The column without the widget's padding, and the text's part of it
+        // (without `px_2`).
+        let width = self.shown.get(col_ix).map_or(0., |c| c.width) - CELL_PADDING;
+        let room = width - f32::from(window.rem_size());
         let mut cell = div()
             .id(("file-cell", row_ix as u64 * 8 + col_ix as u64))
-            .w_full()
             .px_2()
-            .truncate();
+            .overflow_hidden()
+            .whitespace_nowrap();
+        // Name's is given, as its text was cut to it; the others follow the
+        // column while it is dragged.
+        cell = if kind == Some(ColumnKind::Name) {
+            cell.w(px(width))
+        } else {
+            cell.w_full()
+        };
         if kind.is_some_and(ColumnKind::right_aligned) {
             cell = cell.text_right();
         }
@@ -3113,18 +3271,6 @@ impl TableDelegate for FileTableDelegate {
                     }
                 }
             });
-            let content: AnyElement = match ranges {
-                Some(ranges) => {
-                    let highlight = HighlightStyle {
-                        font_weight: Some(FontWeight::BOLD),
-                        ..Default::default()
-                    };
-                    StyledText::new(text)
-                        .with_highlights(ranges.into_iter().map(|range| (range, highlight)))
-                        .into_any_element()
-                }
-                None => text.into_any_element(),
-            };
             // T-4.2.6: a fixed 16 px icon slot ahead of the name -- always
             // present once icons are on (empty while the icon loads, or
             // when the theme has none), so the text never shifts. The
@@ -3136,6 +3282,17 @@ impl TableDelegate for FileTableDelegate {
                     .and_then(|row| self.row_text.get(row))
                     .map_or(ICON_NONE, |row| row.icon)
             };
+            let keep = model_row.map_or(Keep::Start, |row| self.keep_of_name(row, &text));
+            let icon = if slot == ICON_NONE {
+                0.
+            } else {
+                ICON_PX + ICON_GAP
+            };
+            let room = room - icon;
+            let (content, cut) = fitted_text(text, keep, room, ranges, window);
+            if let Some(model_row) = model_row {
+                self.note_cut(model_row, cut);
+            }
             if slot == ICON_NONE {
                 return cell.child(content);
             }
@@ -3153,9 +3310,15 @@ impl TableDelegate for FileTableDelegate {
                             slot.child(img(ImageSource::Render(image)).size_full())
                         }),
                 )
-                .child(div().flex_1().min_w_0().truncate().child(content));
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(room))
+                        .overflow_hidden()
+                        .child(content),
+                );
         }
-        cell.child(text)
+        cell.child(fitted_text(text, Keep::Start, room, None, window).0)
     }
 
     fn loading(&self, _cx: &App) -> bool {
@@ -3538,8 +3701,8 @@ fn write_entry_size(
     write_size(out, kind, bytes);
 }
 
-/// The byte-count half of [`write_size`]: `workspace::status_bar_row`'s "N
-/// items, X bytes selected" (T-4.2.3) can format a *sum* of bytes the same way.
+/// The byte-count half of [`write_size`]: the panel footer's "N items,
+/// X bytes selected" (T-4.2.3) can format a *sum* of bytes the same way.
 pub(crate) use duet_types::write_byte_count;
 
 /// Unix-seconds -> `YYYY-MM-DD HH:MM`, via Howard Hinnant's `civil_from_days`
@@ -3868,10 +4031,7 @@ pub fn bind_file_table_keys(cx: &mut App) {
 /// The real virtualised directory-table view: a thin `Render` wrapper
 /// around `duet_widgets::table::TableState<FileTableDelegate>`, populated
 /// from a real local directory listing via the core Tokio runtime --
-/// design.md §8.2's "main thread does no I/O, ever", the same
-/// executor-wiring pattern `workspace.rs`'s own T-4.1.1 demo
-/// (`count_current_dir_entries`/`spawn_entry_count_demo`) already
-/// established.
+/// design.md §8.2's "main thread does no I/O, ever".
 pub struct FileTable {
     state: Entity<TableState<FileTableDelegate>>,
     focus_handle: FocusHandle,
@@ -4955,17 +5115,14 @@ impl FileTable {
         )
     }
 
-    /// Called after the body painted (the measuring canvas): if the
+    /// Asked after the body painted (the measuring canvas): whether the
     /// cursor row now sits somewhere other than where the open menu was
-    /// anchored, render again so the menu follows it.
-    fn recheck_menu_anchor(&mut self, cx: &mut Context<Self>) {
-        let Some(keyboard_menu) = &self.keyboard_menu else {
-            return;
-        };
+    /// anchored, which takes another frame for the menu to follow it.
+    fn menu_anchor_moved(&self, cx: &App) -> bool {
         let probed = self.state.read(cx).delegate().cursor_bounds.get();
-        if probed != keyboard_menu.anchored_to {
-            cx.notify();
-        }
+        self.keyboard_menu
+            .as_ref()
+            .is_some_and(|menu| probed != menu.anchored_to)
     }
 
     /// The open keyboard menu, if any.
@@ -4986,17 +5143,18 @@ impl FileTable {
         self.state.read(cx).delegate().cursor_bounds.get()
     }
 
-    /// The measuring canvas's report -- see the `viewport` field.
-    fn record_viewport(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+    /// The measuring canvas's report -- see the `viewport` field. Whether the
+    /// size is a new one.
+    fn record_viewport(&mut self, bounds: Bounds<Pixels>) -> bool {
         self.viewport_origin = bounds.origin;
         let size = bounds.size;
-        if (self.viewport.width - size.width).abs() >= px(1.0)
-            || (self.viewport.height - size.height).abs() >= px(1.0)
-        {
+        let is_new = (self.viewport.width - size.width).abs() >= px(1.0)
+            || (self.viewport.height - size.height).abs() >= px(1.0);
+        if is_new {
             self.viewport = size;
             self.grid_scrolled_cursor = None;
-            cx.notify();
         }
+        is_new
     }
 
     fn brief_geometry(&self, cx: &App) -> BriefGeometry {
@@ -5346,6 +5504,19 @@ impl FileTable {
         self.state.read(cx).delegate().panel_active
     }
 
+    /// The columns as drawn: key and width.
+    #[cfg(test)]
+    pub(crate) fn drawn_columns(&self, cx: &App) -> Vec<(&'static str, f32)> {
+        let shown = &self.state.read(cx).delegate().shown;
+        shown.iter().map(|c| (c.kind.key(), c.width)).collect()
+    }
+
+    /// The columns as the user set them.
+    #[cfg(test)]
+    pub(crate) fn column_layout(&self, cx: &App) -> ColumnLayout {
+        self.state.read(cx).delegate().layout().clone()
+    }
+
     /// See `FileTableDelegate::responsive_seed`.
     pub(crate) fn responsive_seed(&self, cx: &App) -> Option<f32> {
         self.state.read(cx).delegate().responsive_seed()
@@ -5508,15 +5679,15 @@ impl FileTable {
 
     /// The order of the listing in words, for the footer, when no column
     /// header has the arrow: its column is not shown (Ext and Attr are not
-    /// by default), there is none (Ctrl+F7), or the view has no headers.
+    /// by default) or left out for want of room, there is none (Ctrl+F7), or the view has no headers.
     /// By name, A to Z, there is nothing to say.
     pub(crate) fn unseen_order_text(&self, cx: &App) -> Option<&'static str> {
         let delegate = self.state.read(cx).delegate();
         let options = delegate.model().sort_options();
         let order = (options.column, options.ascending);
-        let columns = delegate.layout.columns();
+        let drawn = &delegate.shown;
         let has_arrow = self.view_mode == ViewMode::Full
-            && columns.iter().any(|c| c.kind.sort_column() == order.0);
+            && drawn.iter().any(|c| c.kind.sort_column() == order.0);
         if has_arrow || self.view_mode == ViewMode::Tree {
             return None;
         }
@@ -8151,8 +8322,10 @@ impl Render for FileTable {
                 // `adjust_to_container_size`, see
                 // `gpui-component-0.5.1/src/resizable/panel.rs`) and feeds
                 // it to `FileTableDelegate::apply_responsive_widths`. A
-                // width change takes effect on the next frame, via
-                // `TableState::refresh` -- not just `cx.notify()`, which
+                // width change takes effect on the next frame, which it has
+                // to ask for once this one is done: gpui drops a
+                // `cx.notify()` made while it draws. It also takes
+                // `TableState::refresh`: another frame alone
                 // only repaints with whatever `col_groups` already holds.
                 // `TableState` computes `col_groups` (the column layout it
                 // actually renders from) once at construction and caches
@@ -8165,18 +8338,23 @@ impl Render for FileTable {
                 // updating correctly all along, but the table kept
                 // painting whatever `columns` looked like at construction.
                 gpui::canvas(
-                    move |bounds, _window, cx| {
+                    move |bounds, window, cx| {
                         // T-4.2.5: the grid views size themselves from this.
-                        let _ = this.update(cx, |this, cx| {
-                            this.record_viewport(bounds, cx);
-                            this.recheck_menu_anchor(cx);
+                        let is_new = this.update(cx, |this, cx| {
+                            this.record_viewport(bounds) | this.menu_anchor_moved(cx)
                         });
-                        state.update(cx, |state, cx| {
-                            let delegate = state.delegate_mut();
-                            if delegate.apply_responsive_widths(f32::from(bounds.size.width)) {
+                        let refits = state.update(cx, |state, cx| {
+                            let width = f32::from(bounds.size.width);
+                            let refits = state.delegate_mut().apply_responsive_widths(width);
+                            if refits {
                                 state.refresh(cx);
                             }
+                            refits
                         });
+                        // Also for the path above, which has the same width.
+                        if refits || is_new.unwrap_or(false) {
+                            window.defer(cx, |window, _| window.refresh());
+                        }
                     },
                     |_, _, _, _| {},
                 )
@@ -10288,7 +10466,7 @@ mod tests {
     fn apply_responsive_widths_updates_columns_and_dedupes_repeat_calls() {
         let mut delegate = FileTableDelegate::new(sample_model());
         assert!(delegate.apply_responsive_widths(500.0));
-        assert_eq!(delegate.columns.len(), 3, "column count never changes");
+        assert_eq!(delegate.columns.len(), 3, "room for all three");
         let narrow_name = delegate.columns[0].width;
 
         assert!(
@@ -10314,6 +10492,76 @@ mod tests {
             1000.0 - TABLE_CHROME_RESERVE,
             "Name takes exactly what the fixed columns leave"
         );
+    }
+
+    fn drawn_columns(delegate: &FileTableDelegate) -> Vec<(ColumnKind, f32)> {
+        delegate.shown.iter().map(|c| (c.kind, c.width)).collect()
+    }
+
+    /// In a narrow panel the widget's indices and widths are those of the
+    /// drawn columns, not the layout's.
+    #[gpui::test]
+    fn dragging_a_header_in_a_narrow_panel_leaves_the_other_columns_as_set(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use ColumnKind::*;
+        cx.update(duet_widgets::init);
+        let (state, vcx) = cx.add_window_view(|window, cx| {
+            let mut delegate = FileTableDelegate::new(sample_model());
+            delegate.apply_layout(ColumnLayout::from_kinds([Attributes, Name, Modified, Size]));
+            delegate.seed_available_width(425.0 + TABLE_CHROME_RESERVE);
+            TableState::new(delegate, window, cx)
+        });
+        let width_of = |delegate: &FileTableDelegate, kind| {
+            let layout = delegate.layout();
+            layout.columns()[layout.index_of(kind).unwrap()].width
+        };
+        state.update_in(vcx, |state, window, cx| {
+            let delegate = state.delegate_mut();
+            assert_eq!(
+                drawn_columns(delegate),
+                [(Name, 160.0), (Modified, 155.0), (Size, 110.0)]
+            );
+            assert!(!delegate.is_drawn(Attributes), "left out, not removed");
+
+            // The narrowed date is not what the user dragged.
+            delegate.record_column_widths(&[160.0, 155.0, 105.0], cx);
+            assert_eq!(width_of(delegate, Size), 105.0);
+            assert_eq!(width_of(delegate, Modified), 170.0);
+            assert_eq!(width_of(delegate, Attributes), 110.0);
+            // Now 160 px, all there is: no wider, and still as the user set it.
+            assert_eq!(delegate.shown[1].width, 160.0);
+            delegate.record_column_widths(&[160.0, 230.0, 105.0], cx);
+            assert_eq!(width_of(delegate, Modified), 170.0);
+            // 55 px more for Size: as far as nothing has to go, and back.
+            delegate.record_column_widths(&[160.0, 160.0, 160.0], cx);
+            assert_eq!(width_of(delegate, Size), 115.0);
+            assert_eq!(
+                drawn_columns(delegate),
+                [(Name, 160.0), (Modified, 150.0), (Size, 115.0)]
+            );
+            // No narrower than their usual values are.
+            delegate.record_column_widths(&[160.0, 150.0, 40.0], cx);
+            assert_eq!(width_of(delegate, Size), 104.0);
+            assert_eq!(delegate.shown[1].width, 161.0);
+            delegate.record_column_widths(&[160.0, 45.0, 104.0], cx);
+            assert_eq!(width_of(delegate, Modified), 150.0);
+
+            // Where only Size is left beside the name, too.
+            delegate.seed_available_width(290.0 + TABLE_CHROME_RESERVE);
+            assert_eq!(drawn_columns(delegate), [(Name, 186.0), (Size, 104.0)]);
+            delegate.record_column_widths(&[186.0, 150.0], cx);
+            assert_eq!(drawn_columns(delegate), [(Name, 160.0), (Size, 130.0)]);
+            delegate.record_column_widths(&[160.0, 110.0], cx);
+            assert_eq!(drawn_columns(delegate), [(Name, 180.0), (Size, 110.0)]);
+            delegate.seed_available_width(425.0 + TABLE_CHROME_RESERVE);
+
+            delegate.move_column(2, 1, window, cx);
+            let kinds: Vec<_> = delegate.layout().columns().iter().map(|c| c.kind).collect();
+            assert_eq!(kinds, [Attributes, Name, Size, Modified]);
+            delegate.seed_available_width(1000.0);
+            assert_eq!(delegate.shown.len(), 4);
+        });
     }
 
     fn column_keys(delegate: &FileTableDelegate) -> Vec<String> {
@@ -10443,8 +10691,8 @@ mod tests {
     #[test]
     fn built_columns_carry_the_models_sort_arrow_and_name_is_not_resizable() {
         let layout = ColumnLayout::from_kinds(ColumnKind::ALL);
-        let widths = layout.responsive_widths(1000.0);
-        let columns = build_columns(&layout, &widths, (SortColumn::Size, false));
+        let shown = layout.fitted(Some(1000.0));
+        let columns = build_columns(&shown, (SortColumn::Size, false));
         assert_eq!(columns[2].key.as_ref(), "size");
         assert_eq!(columns[2].sort, Some(ColumnSort::Descending));
         assert!(
@@ -10458,7 +10706,7 @@ mod tests {
         assert!(!columns[0].resizable, "Name is elastic, not draggable");
         assert!(columns[1..].iter().all(|c| c.resizable));
 
-        let ascending = build_columns(&layout, &widths, (SortColumn::Extension, true));
+        let ascending = build_columns(&shown, (SortColumn::Extension, true));
         assert_eq!(ascending[1].sort, Some(ColumnSort::Ascending));
     }
 
