@@ -36,7 +36,7 @@ Between the write and the `Completion` sits the step's durability (FR-OPS-07 und
 | 2 | After `Intent` fsync'd, before the partial file is created | `Intent` present, no `Completion` | `dest` unchanged from before the job; no partial file yet. Recovery re-attempts the step from position zero. | `copyfile_sigkill_after_intent_before_partial_created_dest_untouched` |
 | 3 | Mid-write (partial file created, partially written) | `Intent` present (with `partial_name`), no `Completion` | The pre-existing `dest` (if any) is byte-for-byte identical to before the job — it was never touched. `.duet-partial-<rand>` exists, is non-empty, and is shorter than or equal to the planned size; it is never mistaken for a valid destination (wrong name, and `Intent.partial_name` confirms it's this step's orphan). | `copyfile_sigkill_mid_write_leaves_source_intact_and_partial_marked` |
 | 4 | After the write completes, before it is handed to the sync window or `rename(2)` is issued | `Intent` present, no `Completion` | Same as #3: `dest` untouched, `.duet-partial-<rand>` now holds the *complete* copied content (this is the one state where the partial file is actually valid data, just not yet named correctly). Recovery can offer "resume" as a rename-only step, not a re-copy. | `copyfile_sigkill_after_write_before_rename_partial_is_complete_and_resumable` |
-| 4a | Staged and waiting in the sync window, the window's flush not yet returned (`Batched`, accelerated path; the buffered path `fsync`s as it commits and never waits here) | `Intent` present, no `Completion` | Same as #4. Nothing under `dest`'s name depends on the flush: the rename is not issued until it returns. After a power cut here the partial may be short or absent, which is harmless for the same reason -- it carries the marked name and recovery removes it. | `copyfile_sigkill_staged_waiting_in_the_sync_window_partial_is_complete_dest_untouched` |
+| 4a | Staged and waiting in the sync window, the window's flush not yet returned (`Batched`; the buffered path too, which copies out of archives and between mounts and leaves its flush to the window: `WriteOpts::flushed_later`) | `Intent` present, no `Completion` | Same as #4. Nothing under `dest`'s name depends on the flush: the rename is not issued until it returns. After a power cut here the partial may be short or absent, which is harmless for the same reason -- it carries the marked name and recovery removes it. | `copyfile_sigkill_staged_waiting_in_the_sync_window_partial_is_complete_dest_untouched` |
 | 4b | The window has made the staged content durable, before `rename(2)` is issued | `Intent` present, no `Completion` | Same as #4, and the partial's content is now on stable storage: a power cut here leaves it complete. | `copyfile_sigkill_after_data_sync_before_rename_partial_is_durable_and_resumable` |
 | 5 | Mid-`rename(2)` (kernel-atomic; see method point 4) | `Intent` present, no `Completion` (recovery cannot yet tell, from the journal alone, which side of the rename it landed on) | `dest` is in **exactly one** of two states: the pre-job file (rename didn't happen) or the fully-copied content under the final name (rename happened) — never a truncated or mixed-content file, and never both a `.duet-partial-*` orphan *and* a renamed `dest` simultaneously. Recovery's job here is to `stat()` both paths and infer which; the *filesystem's* job (already discharged by atomicity) is to guarantee there is a clean answer to find. | `copyfile_sigkill_mid_rename_dest_is_old_or_new_never_mixed` |
 | 5a | On a filesystem that refuses `renameat2`'s flags, where a copy is published by `linkat` and `unlinkat`: between the two | `Intent` present, no `Completion` | `dest` holds the complete copy; its partial name is a second link to it. Recovery removes the partial name, as any orphaned partial, and finds the copy done by its content. | `copyfile_sigkill_between_link_and_unlink_dest_is_whole_and_partial_is_cleaned_up` |
@@ -377,6 +377,28 @@ The same for a resume or discard that was given up on (`Interrupted` dropped).
 
 Not covered: a Duet from before the lock, which neither takes nor asks for it,
 and a filesystem without locks (`documentation/known_issues.md`).
+
+## A source in an archive (not a step kind)
+
+A copy out of an archive is an ordinary `CopyFile` by the buffered path: every row
+of its table holds. (The kills of the table use that path on local files; one that
+kills a job that reads an archive, and goes on with it, is still to be written with
+the resume.) What is different is the source:
+
+- **A member is published only after the reader said "end".** Until then nothing
+  vouches for the bytes: only at the end are a checksum compared and the archive
+  looked at again (`ContentTraits::checked_at_end`, `mount::ArchiveChanged`). A
+  damaged member, or one of an archive that changed, leaves nothing, and what was at
+  the destination stays (`run_copy::data_safety_a_damaged_member_leaves_nothing`,
+  `run_copy::data_safety_nothing_is_published_before_the_end_was_read`).
+- **Once the archive is another one, nothing more is read.** The step that finds out
+  fails, the others that would read a file are reported as not attempted. Those read
+  to their end before are whole: they are published and get their time and mode
+  (`run_copy::data_safety_a_changed_archive_ends_the_job_once`: replaced, written in
+  place, deleted, `chmod`; between two members and in the middle of one). The same
+  after four tries without enough memory.
+- **A read that does not come is given up** on a cancel or pause within 20 ms, and
+  what was staged for it removed (`run_copy::a_member_that_does_not_come_is_given_up`).
 
 ## Table coverage summary
 

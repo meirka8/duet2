@@ -511,8 +511,7 @@ fn copy_rows_before_publish(opts: fn() -> CopyOpts) {
 
 /// The partial holds the whole file and nothing has been renamed: right
 /// after staging (`copy.before_publish`), while waiting in the sync window
-/// (`copy.awaiting_data_sync`, the accelerated path only -- the buffered
-/// one `fsync`s as it commits), and once the window has made it durable
+/// (`copy.awaiting_data_sync`), and once the window has made it durable
 /// (`copy.data_synced`). Under `SIGKILL` the three look the same on disk;
 /// they differ in what a power cut would keep, which `privileged::` tests.
 fn copy_rows_staged_not_renamed(opts: fn() -> CopyOpts, failpoint: &str, backends: &[Backend]) {
@@ -694,7 +693,7 @@ fn copyfile_sigkill_staged_waiting_in_the_sync_window_partial_is_complete_dest_u
     copy_rows_staged_not_renamed(
         CopyOpts::small,
         "copy.awaiting_data_sync@0",
-        &[Backend::Local],
+        &[Backend::Local, Backend::Buffered],
     );
 }
 
