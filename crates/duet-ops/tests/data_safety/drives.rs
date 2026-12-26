@@ -171,6 +171,10 @@ pub struct DriveFs {
     failed_at: Mutex<Option<VPath>>,
     /// What happens when a file or folder with this in its path is flushed.
     meanwhile: Mutex<Option<(&'static str, Happens)>>,
+    /// What happens once something has this name in the place of what was there.
+    replaced: Mutex<Option<(std::path::PathBuf, Happens)>>,
+    /// What happens when the first file is copied.
+    copying: Mutex<Option<Happens>>,
     /// The copy that gets this name panics then.
     panics_at: Option<&'static str>,
 }
@@ -197,6 +201,8 @@ impl DriveFs {
             gone_too_late: Mutex::default(),
             failed_at: Mutex::default(),
             meanwhile: Mutex::default(),
+            copying: Mutex::default(),
+            replaced: Mutex::default(),
             panics_at: None,
         }
     }
@@ -368,7 +374,14 @@ impl FileSystem for DriveFs {
         }
         self.reached(Fails::Rename, to)?;
         self.room(To::Rename, to)?;
-        LocalFs.rename(from, to, flags).await
+        LocalFs.rename(from, to, flags).await?;
+        let mut replaced = self.replaced.lock().unwrap();
+        let happens = replaced.take_if(|(at, _)| vp(at) == *to);
+        drop(replaced);
+        if let Some((_, happens)) = happens {
+            happens();
+        }
+        Ok(())
     }
     async fn link(&self, source: &VPath, dest: &VPath) -> VfsResult<()> {
         // (Like the kernel, which first looks whether the name is taken.)
@@ -395,6 +408,10 @@ impl FileSystem for DriveFs {
         to: &VPath,
         on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
     ) -> VfsResult<CopyOutcome> {
+        let copying = self.copying.lock().unwrap().take_if(|_| on_drive(to));
+        if let Some(happens) = copying {
+            happens();
+        }
         if self.drive.fails == Fails::Write
             || self.drive.full.is_some_and(|full| full.to == To::Write)
         {
@@ -2144,6 +2161,150 @@ fn a_failed_write_another_job_was_told_of_counts_for_a_copy_under_way() {
             assert!(report.errors.is_empty(), "{what}: {report:?}");
         }
     }
+}
+
+/// What happens while a job is under way: another one fails to write to the same
+/// drive, and is the only one that is told.
+fn another_job_fails(world: &World, mounted: u64) -> Happens {
+    let from = world.root.join("other");
+    write_file(&from.join("n"), b"other");
+    let state = world.root.join("other state");
+    std::fs::create_dir(&state).unwrap();
+    let drive = Drive {
+        failing: Some(1),
+        fails: Fails::Write,
+        ..Drive::sound(mounted)
+    };
+    let (from, to) = ([vp(&from)], vp(&world.far().join(MARKER)));
+    Box::new(move || {
+        let other = std::thread::spawn(move || {
+            let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+            let fs = Arc::new(DriveFs::new(drive));
+            let plan = block_on(plan_copy(&*fs, &from, &to, options, &cancel)).unwrap();
+            run_job(fs, &state, 771, JobKind::Copy, plan, 1)
+        });
+        assert_eq!(other.join().unwrap().errors.len(), 1);
+    })
+}
+
+/// A plan for what is in `<root>/src`, onto the drive.
+fn overwriting(world: &World, mounted: u64) -> Plan {
+    let options = PlanOptions {
+        default_conflict: ConflictPolicy::Overwrite,
+        ..PlanOptions::default()
+    };
+    let (from, to) = ([vp(&world.root.join("src"))], vp(&world.far().join(MARKER)));
+    std::fs::create_dir_all(real(&to)).unwrap();
+    let sound = DriveFs::new(Drive::sound(mounted));
+    block_on(plan_copy(&sound, &from, &to, options, &CancelToken::new())).unwrap()
+}
+
+/// So it does for a link that took the place of a file.
+#[test]
+fn a_link_that_replaced_a_file_is_not_believed_after_a_failed_write_either() {
+    for (mounted, hard) in [(775_000, false), (775_001, true)] {
+        let world = World::with_second_device();
+        let src = world.root.join("src");
+        write_file(&src.join("a"), b"content");
+        match hard {
+            true => std::fs::hard_link(src.join("a"), src.join("n")).unwrap(),
+            false => std::os::unix::fs::symlink("a", src.join("n")).unwrap(),
+        }
+        let into = world.far().join(MARKER).join("src");
+        write_file(&into.join("n"), b"old");
+        let plan = overwriting(&world, mounted);
+        let fs = DriveFs::new(Drive::sound(mounted));
+        let fails = another_job_fails(&world, mounted);
+        // (Once the link is there: before, the old file stays.)
+        let n = into.join("n");
+        let fs = Arc::new(fs);
+        *fs.replaced.lock().unwrap() = Some((n, fails));
+        let report = run_job(fs.clone(), &world.state, JOB, JobKind::Copy, plan, 1);
+        assert!(fs.replaced.lock().unwrap().is_none(), "hard: {hard}");
+        let [error] = &report.errors[..] else {
+            panic!("hard: {hard}: {report:?}");
+        };
+        assert!(error.message.contains("failed meanwhile"), "{report:?}");
+        assert_eq!(error.path, Some(vp(&into.join("n"))));
+    }
+}
+
+/// Copies of one job that begin after a write failed are believed: only the one
+/// that was under way is not.
+#[test]
+fn a_failed_write_counts_only_for_the_copies_that_had_begun() {
+    let world = World::with_second_device();
+    let mounted = 776_000;
+    for i in 0..5 {
+        write_file(&world.root.join(format!("src/n{i}")), b"new");
+    }
+    let plan = overwriting(&world, mounted);
+    let fs = Arc::new(DriveFs::new(Drive::sound(mounted)));
+    *fs.copying.lock().unwrap() = Some(another_job_fails(&world, mounted));
+    let report = run_job(fs.clone(), &world.state, JOB, JobKind::Copy, plan, 1);
+    assert!(fs.copying.lock().unwrap().is_none());
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert!(mentions(&report, "failed meanwhile"), "{report:?}");
+    assert_eq!(report.files_completed, 4, "{report:?}");
+}
+
+/// A drive hangs while one job flushes it. Another one that waits for its turn
+/// can be cancelled all the same.
+#[test]
+fn a_job_that_waits_for_another_ones_flush_can_be_cancelled() {
+    let world = World::with_second_device();
+    let mounted = 777_000;
+    write_file(&world.root.join("src/n"), b"new");
+    let plan = overwriting(&world, mounted);
+    let (other, other_state) = (plan.clone(), world.root.join("other state"));
+    std::fs::create_dir(&other_state).unwrap();
+    let (hangs, is_hanging) = std::sync::mpsc::channel();
+    let (goes_on, waits) = std::sync::mpsc::channel::<()>();
+    let fs = DriveFs::new(Drive::sound(mounted));
+    let hang = Box::new(move || {
+        hangs.send(()).unwrap();
+        waits.recv().unwrap();
+    });
+    *fs.meanwhile.lock().unwrap() = Some(("src/n", hang));
+    std::thread::scope(|threads| {
+        let state = &world.state;
+        let first = threads.spawn(|| run_job(Arc::new(fs), state, JOB, JobKind::Copy, plan, 1));
+        is_hanging.recv().unwrap();
+        let (ended, end) = std::sync::mpsc::channel();
+        threads.spawn(move || {
+            let journal = Journal::create(JobId(771), &other_state).unwrap();
+            let (events, _told) = tokio::sync::mpsc::unbounded_channel();
+            let control = ExecutionControl::new();
+            let report = block_on(async {
+                let job = duet_ops::execute(
+                    Arc::new(DriveFs::new(Drive::sound(mounted))),
+                    JobId(771),
+                    JobKind::Copy,
+                    other,
+                    journal,
+                    1,
+                    events,
+                    control.clone(),
+                    None,
+                );
+                let cancels = async {
+                    // (By then it waits for the turn.)
+                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                    control.cancel();
+                };
+                tokio::join!(job, cancels).0
+            });
+            ended.send(report).unwrap();
+        });
+        let report = end.recv_timeout(std::time::Duration::from_secs(20));
+        goes_on.send(()).unwrap();
+        let report = report.expect("it ends while the first one hangs");
+        assert_eq!(report.files_completed, 0, "{report:?}");
+        assert!(report.errors.is_empty(), "{report:?}");
+        let first = first.join().unwrap();
+        assert!(first.errors.is_empty(), "{first:?}");
+    });
+    assert!(world.capture().partials().is_empty());
 }
 
 /// Nor is a file given up for a folder.

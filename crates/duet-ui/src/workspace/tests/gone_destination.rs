@@ -124,6 +124,36 @@ fn the_dialog_tells_another_folder_at_the_same_path(cx: &mut TestAppContext) {
     });
 }
 
+/// The panel reads the folder again by itself, and shows a third one by the time
+/// of the Enter: nobody was told of that.
+#[gpui::test]
+fn enter_goes_only_into_the_folder_that_was_told_of(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        for key in ["f5", "f6"] {
+            let (_dir, photos) = panels(&workspace, vcx);
+            vcx.simulate_keystrokes(key);
+            // (The one before is told of, each time.)
+            for _ in 0..3 {
+                replace(&photos);
+                workspace.update(vcx, |ws, cx| ws.request_panel_refresh(cx));
+                wait_for_the_panel(&workspace, vcx, &photos);
+                let said = refused(&workspace, vcx);
+                assert!(said.contains("is not the one that was shown"), "{said}");
+                nothing_happened(&photos, &["photos"]);
+                assert_eq!(std::fs::read_dir(&photos).unwrap().count(), 0);
+                wait_for_the_panel(&workspace, vcx, &photos);
+                vcx.executor()
+                    .advance_clock(crate::delete_dialog::ENTER_HELD);
+            }
+            vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+            wait_until(vcx, |_| photos.join("a").exists());
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.copy_move_dialog.is_none())
+            });
+        }
+    });
+}
+
 /// That the panel knows already is not enough: the user has to be told.
 #[gpui::test]
 fn the_dialog_tells_another_folder_the_panel_shows_already(cx: &mut TestAppContext) {
@@ -227,11 +257,54 @@ fn a_paste_does_not_fill_a_folder_that_took_the_place(cx: &mut TestAppContext) {
         let from = photos.parent().unwrap().with_file_name("from");
         assert!(from.join("a").exists());
         wait_for_the_panel(&workspace, vcx, &photos);
+        vcx.executor()
+            .advance_clock(crate::delete_dialog::ENTER_HELD);
         workspace.update_in(vcx, |ws, window, cx| {
             ws.paste_files_from_clipboard(PanelSide::Right, window, cx);
         });
         wait_until(vcx, |_| photos.join("a").exists());
         wait_until(vcx, |_| !from.join("a").exists());
+    });
+}
+
+/// Ctrl+V is still held down when the refusal comes and the panel shows the other
+/// folder: nothing goes there until the key is pressed again.
+#[gpui::test]
+fn a_held_paste_does_not_go_into_the_folder_it_was_refused_for(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, photos) = panels(&workspace, vcx);
+        vcx.dispatch_action(CopyFiles);
+        told(&workspace, vcx);
+        focus_right_panel(&workspace, vcx);
+        let press = |vcx: &mut VisualTestContext, is_held| {
+            vcx.simulate_event(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("ctrl-v").unwrap(),
+                is_held,
+            });
+            vcx.run_until_parked();
+        };
+        replace(&photos);
+        press(vcx, false);
+        let said = wait_for_a_notice(&workspace, vcx);
+        assert!(
+            said[0].contains("is not the one that was shown"),
+            "{said:?}"
+        );
+        wait_for_the_panel(&workspace, vcx, &photos);
+        let is_quiet = |vcx: &mut VisualTestContext| {
+            assert!(workspace.read_with(vcx, |ws, _| ws.starting_pastes.is_empty()));
+            assert_eq!(told(&workspace, vcx), Vec::<String>::new());
+            assert_eq!(std::fs::read_dir(&photos).unwrap().count(), 0);
+        };
+        // (The other half of a double press.)
+        press(vcx, false);
+        is_quiet(vcx);
+        vcx.executor()
+            .advance_clock(crate::delete_dialog::ENTER_HELD);
+        press(vcx, true);
+        is_quiet(vcx);
+        press(vcx, false);
+        wait_until(vcx, |_| photos.join("a").exists());
     });
 }
 

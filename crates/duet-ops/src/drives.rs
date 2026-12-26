@@ -558,6 +558,55 @@ pub(crate) struct ShowsRoom {
     /// A write to it failed before, so that it is not believed; without that
     /// there can be a quota, or a folder that takes no more names.
     pub(crate) is_broken: bool,
+    /// What helps then.
+    pub(crate) mend: Mend,
+}
+
+/// What a user can do about a drive on which writes fail.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mend {
+    /// The kernel has found errors in the filesystem.
+    pub is_damaged: bool,
+    /// The system runs from it, so it cannot be unmounted.
+    pub is_system: bool,
+}
+
+impl Mend {
+    /// Of the drive `at` is on.
+    pub(crate) async fn of(at: &VPath) -> Mend {
+        let at = at.clone();
+        let ask = tokio::task::spawn_blocking(move || {
+            let mount = place::mount_point_of(&at)?;
+            Some(Mend::of_mount(&mount))
+        });
+        ask.await.ok().flatten().unwrap_or_default()
+    }
+
+    /// Of the drive mounted at `mount`. Blocking.
+    #[must_use]
+    pub fn of_mount(mount: &Path) -> Mend {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        Mend {
+            is_damaged: duet_vfs::local::is_damaged(mount),
+            is_system: is_system(mount, home.as_deref()),
+        }
+    }
+
+    /// As the beginning of a sentence.
+    pub(crate) fn said(self) -> &'static str {
+        match (self.is_damaged, self.is_system) {
+            (false, false) => "Unmount it and mount it again (unplug a USB drive)",
+            (true, false) => "Unmount it, check it with fsck and mount it again",
+            (false, true) => "Restart the computer",
+            (true, true) => "Check it with fsck when the system starts",
+        }
+    }
+}
+
+fn is_system(mount: &Path, home: Option<&Path>) -> bool {
+    let parts = ["/", "/home", "/usr", "/var", "/boot", "/boot/efi"];
+    parts.iter().any(|part| mount == Path::new(part))
+        || home.is_some_and(|home| home.starts_with(mount))
 }
 
 /// Room to spare for what a filesystem needs besides the content.
@@ -595,6 +644,10 @@ pub(crate) async fn says_full(
     is_enough.then_some(ShowsRoom {
         bytes: shows.available_bytes,
         is_broken,
+        mend: match is_broken {
+            true => Mend::of(&folder).await,
+            false => Mend::default(),
+        },
     })
 }
 
@@ -635,9 +688,10 @@ pub(crate) async fn why_kept(
             ));
         }
         if failed.is_some() {
+            let mend = Mend::of(at).await.said();
             return Some(format!(
                 "a write to the drive {at} is on failed, and Duet can't tell whether more is \
-                 missing there. Unmount it and mount it again (unplug a USB drive), then move again"
+                 missing there. {mend}, then move again"
             ));
         }
         if let Some(began_on) = began_on
@@ -656,6 +710,30 @@ pub(crate) async fn why_kept(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_helps_can_be_done_with_the_drive() {
+        let home = Some(Path::new("/data/me"));
+        for (mount, system) in [
+            ("/", true),
+            ("/home", true),
+            ("/data", true),
+            ("/data/me/stick", false),
+            ("/mnt/home", false),
+        ] {
+            assert_eq!(is_system(Path::new(mount), home), system, "{mount}");
+            for is_damaged in [false, true] {
+                let is_system = system;
+                let mend = Mend {
+                    is_damaged,
+                    is_system,
+                };
+                assert_eq!(mend.said().contains("nmount"), !system, "{mount}");
+                assert_eq!(mend.said().contains("fsck"), is_damaged, "{mount}");
+            }
+        }
+        assert!(!is_system(Path::new("/mnt"), None));
+    }
 
     fn mount(dev: u64, ids: &[u64]) -> Mount {
         Mount {

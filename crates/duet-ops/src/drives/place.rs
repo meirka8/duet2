@@ -99,6 +99,12 @@ pub(super) struct ReadOnly {
     pub(super) drive: bool,
 }
 
+/// Where the drive `at` is on is mounted.
+pub(super) fn mount_point_of(at: &VPath) -> Option<PathBuf> {
+    let there = open(&local_path(at).ok()?).ok()?;
+    Some(entry_of(&there)?.mount_point)
+}
+
 pub(super) fn read_only(at: &VPath) -> Option<ReadOnly> {
     let there = open(&local_path(at).ok()?).ok()?;
     Some(ReadOnly::of(&entry_of(&there)?))
@@ -107,9 +113,12 @@ pub(super) fn read_only(at: &VPath) -> Option<ReadOnly> {
 impl ReadOnly {
     fn of(entry: &MountEntry) -> ReadOnly {
         let has = |options: &str| options.split(',').any(|option| option == "ro");
+        let mut options = entry.super_options.split(',');
+        let emergency = options.any(|option| option == "emergency_ro");
         ReadOnly {
             mount: has(&entry.mount_options),
-            drive: has(&entry.super_options),
+            // (ext4 says the second one since Linux 6.15.)
+            drive: has(&entry.super_options) || emergency,
         }
     }
 }
@@ -204,15 +213,22 @@ mod tests {
         let table = b"20 1 8:1 / /made rw - ext4 a rw\n\
             21 1 8:2 / /asked ro,noatime - vfat b ro\n\
             22 1 8:1 / /bind nosuid,ro - vfat a rw\n\
-            23 1 8:3 / /failed rw,nosuid - vfat c ro,errors=remount-ro\n";
+            23 1 8:3 / /failed rw,nosuid - vfat c ro,errors=remount-ro\n\
+            24 1 8:4 / /shut ro - ext4 d rw,emergency_ro\n";
         let table = mountinfo::parse_mountinfo(table);
         let read_only = |i: usize| {
             let is = ReadOnly::of(&table[i]);
             (is.mount, is.drive)
         };
         assert_eq!(
-            [0, 1, 2, 3].map(read_only),
-            [(false, false), (true, true), (true, false), (false, true)]
+            [0, 1, 2, 3, 4].map(read_only),
+            [
+                (false, false),
+                (true, true),
+                (true, false),
+                (false, true),
+                (true, true)
+            ]
         );
         assert!(super::read_only(&path(Path::new("/proc/self"))).is_some());
     }

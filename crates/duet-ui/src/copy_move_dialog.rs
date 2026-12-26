@@ -140,7 +140,7 @@ use crate::dialog_job::{
 use crate::file_table::local_vpath;
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, single_name};
 use crate::location::{name_for_title, title_line};
-use crate::workspace::{PanelSide, Workspace};
+use crate::workspace::Workspace;
 
 // This dialog's own options -- see the module doc comment's "Catching
 // Enter/Escape/Tab" section for why Enter/Escape/Tab themselves need no
@@ -321,14 +321,10 @@ pub(crate) struct CopyMoveDialogState {
     why: Vec<String>,
     /// What the field started with.
     initial: String,
-    /// The folder that is, and which one it was: as the other
-    /// panel shows it. Only what is typed after it is made.
+    /// The folder that is, and which one it was: as the other panel shows it,
+    /// or the one that was there when the user was told that it is another.
+    /// Only what is typed after it is made.
     starts_in: Option<(VPath, Option<ShownFolder>)>,
-    /// The panel that shows that folder.
-    dest_side: Option<PanelSide>,
-    /// The user was told that another folder is there: the next Enter is about
-    /// the one the panel shows by then.
-    other_destination: bool,
     /// The only source is a folder, as its panel shows it.
     one_folder: bool,
     /// Keeps `destination`'s `PressEnter` subscription alive for as long
@@ -342,8 +338,12 @@ impl Plans for CopyMoveDialogState {
         &mut self.planning
     }
 
-    fn destination_was_replaced(&mut self, cx: &mut Context<Self>) {
-        self.other_destination = true;
+    /// (One that takes the place of `now` is refused again, whether the panel
+    /// shows it by then or not: nobody was told of it.)
+    fn destination_was_replaced(&mut self, now: Option<ShownFolder>, cx: &mut Context<Self>) {
+        if let (Some(now), Some((_, which))) = (now, &mut self.starts_in) {
+            *which = Some(now);
+        }
         let _ = self
             .workspace
             .update(cx, |workspace, cx| workspace.request_panel_refresh(cx));
@@ -389,8 +389,6 @@ impl CopyMoveDialogState {
             shown: None,
             panel: None,
             why: Vec::new(),
-            dest_side: None,
-            other_destination: false,
             starts_in: local_vpath(Path::new(&initial_destination))
                 .ok()
                 .map(|folder| (folder, None)),
@@ -427,28 +425,9 @@ impl CopyMoveDialogState {
     }
 
     /// Which folder the one the field started with is.
-    /// `side`: the panel that shows it.
-    pub(crate) fn set_shown_folder(&mut self, side: PanelSide, which: Option<ShownFolder>) {
-        self.dest_side = Some(side);
+    pub(crate) fn set_shown_folder(&mut self, which: Option<ShownFolder>) {
         if let Some((_, shown)) = &mut self.starts_in {
             *shown = which;
-        }
-    }
-
-    /// After the user was told that the folder was replaced, it is the one the
-    /// panel shows now. (Until that has read it again, it is refused once more.)
-    fn take_the_other_destination(&mut self, cx: &App) {
-        if !std::mem::take(&mut self.other_destination) {
-            return;
-        }
-        if let (Some(workspace), Some(side), Some((folder, which))) = (
-            self.workspace.upgrade(),
-            self.dest_side,
-            &mut self.starts_in,
-        ) && let Ok(dir) = duet_vfs::local::local_path(folder)
-            && let Some(now) = workspace.read(cx).shown_folder(side, &dir, cx)
-        {
-            *which = Some(now);
         }
     }
 
@@ -633,7 +612,6 @@ impl CopyMoveDialogState {
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
         let flat = self.flat.clone();
         let moved = self.sources.clone();
-        self.take_the_other_destination(cx);
         let starts_in = self.starts_in.clone();
 
         let handover = Handover::new().of_panel(self.panel);
@@ -651,7 +629,10 @@ impl CopyMoveDialogState {
                     "the copy/move dialog only ever plans JobKind::Copy/Move, got {other:?}"
                 ),
             };
-            let mut plan = plan_result.map_err(|err| NoPlan::of(kind, &err))?;
+            let mut plan = plan_result.map_err(|err| {
+                let shown = starts_in.as_ref().map(|(folder, _)| folder);
+                NoPlan::of_typed(kind, &err, shown)
+            })?;
             crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref()).await;
             Ok::<_, NoPlan>(Prepared {
                 kind,
@@ -901,7 +882,9 @@ pub(crate) fn describe_planner_error(err: &PlannerError) -> String {
             "the folder {folder} can\u{2019}t be copied or moved into itself, and {dest} is that \
              folder or in it. Nothing was changed"
         ),
-        PlannerError::DestinationGone { folder, replaced } => {
+        PlannerError::DestinationGone {
+            folder, replaced, ..
+        } => {
             let folder = crate::location::escape_for_display(folder.inner().as_str());
             if *replaced {
                 format!(
@@ -926,6 +909,39 @@ mod tests {
         m.size = size;
         m.modified = Some(Timestamp::new(0, 0));
         m
+    }
+
+    /// Another folder than the one the panel shows was typed: the panel has
+    /// nothing to do with it, nor what Enter is about.
+    #[test]
+    fn a_typed_folder_that_was_replaced_is_not_the_one_the_panel_shows() {
+        let at = |path| VPath::local(duet_types::UnixPathBuf::new(path).unwrap());
+        let now = ShownFolder {
+            dev: 1,
+            ino: 2,
+            created: None,
+        };
+        let gone = |path| PlannerError::DestinationGone {
+            folder: Box::new(at(path)),
+            replaced: true,
+            now: Some(Box::new(now)),
+        };
+        let shown = at("/to/photos");
+        for (path, is_shown) in [("/to/photos", true), ("/to/photos/x", false), ("/y", false)] {
+            let why = NoPlan::of_typed(JobKind::Move, &gone(path), Some(&shown));
+            let NotPrepared {
+                message,
+                other_destination,
+            } = why.into();
+            assert_eq!(other_destination, is_shown.then_some(Some(now)), "{path}");
+            assert_eq!(message.contains("shown"), is_shown, "{message}");
+            assert_eq!(message.contains("the panel"), is_shown, "{message}");
+            let end = match is_shown {
+                true => "Press Enter to move into the one the panel shows now, Esc to cancel.",
+                false => "Nothing was moved. Press Enter to try again, Esc to cancel.",
+            };
+            assert!(message.ends_with(end), "{message}");
+        }
     }
 
     #[test]

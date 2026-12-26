@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::as_shown::{Act, AsShown, Replaced};
 use crate::dialog_job::{
-    Handover, NoPlan, SAID_AFTER, checked, prepare, prepare_and_queue, stop_late,
+    Gone, Handover, NoPlan, SAID_AFTER, checked, prepare, prepare_and_queue, stop_late,
 };
 
 pub(super) struct StartingPaste {
@@ -102,11 +102,8 @@ impl From<NoPlan> for NotPasted {
     fn from(why: NoPlan) -> Self {
         match why {
             NoPlan::Because(why) => why.into(),
-            NoPlan::DestinationGone {
-                why,
-                kind,
-                replaced,
-            } => {
+            NoPlan::DestinationGone { why, kind, gone } => {
+                let replaced = !matches!(gone, Gone::Nothing);
                 let done = match kind {
                     JobKind::Move => "moved",
                     _ => "copied",
@@ -248,6 +245,8 @@ impl Workspace {
                         };
                         this.push_pending_notice(NoticeLevel::Error, message, cx);
                         if why.other_destination {
+                            this.paste_refused_until =
+                                Some(cx.background_executor().now() + ENTER_HELD);
                             this.request_panel_refresh(cx);
                         }
                         if why.replaced {

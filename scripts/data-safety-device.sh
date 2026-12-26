@@ -13,7 +13,8 @@
 #       otherwise land in the middle of a test).
 #   loop-down   <mountpoint>
 #   ext4-error  <mountpoint>
-#       Makes the kernel count an error in that ext4 filesystem (loop-up).
+#       Makes the kernel count an error in that ext4 filesystem (loop-up,
+#       flakey-up).
 #   ntfs-up     <image> <mountpoint> <size-mb> [no-owner]
 #       A small NTFS filesystem in an image file, mounted with ntfs-3g (a
 #       FUSE driver) for the caller. Taken down with loop-down.
@@ -121,7 +122,8 @@ loop-up)
     ;;
 ext4-error)
     dev=$(findmnt -n -o SOURCE --mountpoint "$1")
-    [[ "$dev" =~ ^/dev/loop[0-9]+$ ]] || die "refusing '$dev'"
+    [[ "$dev" =~ ^/dev/(loop[0-9]+|mapper/duet-ds-[a-z0-9-]+)$ ]] || die "refusing '$dev'"
+    dev=$(readlink -f "$dev")
     echo "made by the data-safety suite" > "/sys/fs/ext4/${dev#/dev/}/trigger_fs_error"
     ;;
 ntfs-up)

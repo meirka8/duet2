@@ -1012,15 +1012,19 @@ async fn not_given_up(ctx: &ExecutorContext, step_index: u32, dest: &VPath) -> O
     let folder = dest.parent()?;
     let is_refused = ctx.folders.is_in_vain(&*ctx.fs, &ctx.plan, dest).await
         || drives::is_broken(&*ctx.fs, &folder).await;
-    is_refused.then(|| {
-        ctx.own.left_alone.lock().unwrap().insert(step_index);
-        StepAttempt::Refused(StepFailure {
-            step_index,
-            path: Some(dest.clone()),
-            kind: ErrorKind::Fatal,
-            message: NOT_GIVEN_UP.to_string(),
-        })
-    })
+    if !is_refused {
+        return None;
+    }
+    ctx.own.left_alone.lock().unwrap().insert(step_index);
+    let mend = drives::Mend::of(&folder).await.said();
+    let mend = mend.replacen(" it", " the drive", 1);
+    let not_given_up = format!("{NOT_GIVEN_UP}. {mend}, then try again");
+    Some(StepAttempt::Refused(StepFailure {
+        step_index,
+        path: Some(dest.clone()),
+        kind: ErrorKind::Fatal,
+        message: not_given_up,
+    }))
 }
 
 /// Whether `step_index`, about to replace what is at `dest`, has to
@@ -1083,8 +1087,7 @@ async fn enter_group(
 }
 
 const NOT_GIVEN_UP: &str = "not replaced, and what was there is still there: a write to this \
-     drive failed before, so the new one could be lost. Unmount the drive and mount it again \
-     (unplug a USB drive), then try again";
+     drive failed before, so the new one could be lost";
 
 /// The turn a replace of `dest` holds ([`replace_turn`]).
 enum Turn<'a> {
@@ -1342,13 +1345,14 @@ async fn is_still_ours(ctx: &ExecutorContext, published: &VPath) -> Result<()> {
 /// just made.
 ///
 /// Otherwise (`needed` is false) it is done only for a link or folder that took
-/// the place of something else ([`enter_group`]).
+/// the place of something else ([`enter_group`]). `began`: before it was made.
 async fn flush_created(
     ctx: &ExecutorContext,
     step_index: u32,
     planned: &VPath,
     attempt: StepAttempt,
     needed: bool,
+    began: drives::Moment,
 ) -> StepAttempt {
     let needed = needed || ctx.own.is_in_group(step_index);
     if !needed || !matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
@@ -1364,7 +1368,11 @@ async fn flush_created(
         .unwrap_or_else(|| planned.clone());
     // Writing, not stalled, for the progress estimate.
     let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
-    let made = make_published_durable(ctx, &at).await;
+    let made = match make_published_durable(ctx, &at).await {
+        // One of those flushed beside it may have been told instead.
+        Ok(()) => drives::none_failed_since(&*ctx.fs, &at, began).await,
+        made => made,
+    };
     ctx.folders.published(&*ctx.fs, &at, None, &made).await;
     match made {
         Ok(()) => {
@@ -3436,10 +3444,10 @@ async fn run_step_with_retry(
                         // freed helps.
                         let mut free = String::new();
                         duet_types::write_byte_count(&mut free, room.bytes);
+                        let mend = room.mend.said();
                         let message = format!(
                             "{e}. But the drive shows {free} free, and a write to it failed \
-                             before: it can no longer tell what is free. Unmount it and mount it \
-                             again (unplug a USB drive), then try again"
+                             before: it can no longer tell what is free. {mend}, then try again"
                         );
                         StepOutcome::Failed(StepFailure {
                             step_index,
@@ -4006,8 +4014,9 @@ async fn dispatch_step(
 ) -> Result<StepAttempt> {
     match step {
         Step::CreateDir { dest, mode } => {
+            let began = drives::now();
             let attempt = create_dir_step(ctx, step_index, dest, *mode).await?;
-            Ok(flush_created(ctx, step_index, dest, attempt, false).await)
+            Ok(flush_created(ctx, step_index, dest, attempt, false, began).await)
         }
         Step::CopyFile {
             source,
@@ -5119,6 +5128,7 @@ async fn link_step(
     dest: &VPath,
     partial_name: Option<&str>,
 ) -> Result<StepAttempt> {
+    let began = drives::now();
     let attempt = match publishing(
         ctx,
         step_index,
@@ -5139,7 +5149,7 @@ async fn link_step(
         Err(e) => return Err(e),
     };
     // A move removes this name's source on the strength of this step.
-    Ok(flush_created(ctx, step_index, dest, attempt, ctx.durable_publish).await)
+    Ok(flush_created(ctx, step_index, dest, attempt, ctx.durable_publish, began).await)
 }
 
 async fn apply_link_conflict_resolution(
@@ -5386,6 +5396,7 @@ async fn symlink_step(
     link_path: &VPath,
     partial_name: Option<&str>,
 ) -> Result<StepAttempt> {
+    let began = drives::now();
     let attempt = match publishing(
         ctx,
         step_index,
@@ -5412,7 +5423,7 @@ async fn symlink_step(
         }
         Err(e) => return Err(e),
     };
-    let attempt = flush_created(ctx, step_index, link_path, attempt, false).await;
+    let attempt = flush_created(ctx, step_index, link_path, attempt, false, began).await;
     // On disk only once `settle_made_entry` says so (unless it replaced
     // something, above), which a cross-device
     // move asks before it removes the source link (FR-OPS-01; `mover`'s

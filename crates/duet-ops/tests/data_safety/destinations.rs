@@ -818,11 +818,15 @@ fn refused_as_gone(from: &[PathBuf], folder: &Path, which: Option<ShownFolder>, 
                 let Err(PlannerError::DestinationGone {
                     folder,
                     replaced: r,
+                    now,
                 }) = planned
                 else {
                     panic!("{kind:?} {from:?}: {planned:?}");
                 };
                 assert_eq!((*folder, r), (shown.clone(), replaced));
+                let there = replaced
+                    .then(|| Box::new(crate::destinations::shown(&crate::model::real(&shown))));
+                assert_eq!(now, there);
             }
         }
     }

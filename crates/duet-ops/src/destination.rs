@@ -53,6 +53,14 @@ pub struct ShownFolder {
 }
 
 impl ShownFolder {
+    fn of(now: &Metadata) -> Option<ShownFolder> {
+        Some(ShownFolder {
+            dev: now.dev?,
+            ino: now.ino?,
+            created: now.created,
+        })
+    }
+
     /// Whether the folder `path`, which looks like `now`, can be this one.
     async fn is(self, fs: &dyn FileSystem, path: &VPath, now: &Metadata) -> bool {
         let other_dev = differ(Some(self.dev), now.dev);
@@ -269,22 +277,25 @@ impl Destination {
             return Err(PlannerError::Vfs(Box::new(e)));
         }
         if let Some((folder, which)) = target.shown {
-            let gone = |replaced| PlannerError::DestinationGone {
-                folder: Box::new(folder.clone()),
-                replaced,
-            };
             if nearest.missing.iter().any(|made| is_within(folder, made)) {
-                return Err(gone(false));
+                return Err(PlannerError::DestinationGone {
+                    folder: Box::new(folder.clone()),
+                    replaced: false,
+                    now: None,
+                });
             }
             if let Some(which) = which {
-                let is_it = if *folder == nearest.at {
-                    which.is(fs, folder, &meta).await
+                let now = if *folder == nearest.at {
+                    meta.clone()
                 } else {
-                    let now = fs.stat(folder, true).await.map_err(PlannerError::Vfs)?;
-                    which.is(fs, folder, &now).await
+                    fs.stat(folder, true).await.map_err(PlannerError::Vfs)?
                 };
-                if !is_it {
-                    return Err(gone(true));
+                if !which.is(fs, folder, &now).await {
+                    return Err(PlannerError::DestinationGone {
+                        folder: Box::new(folder.clone()),
+                        replaced: true,
+                        now: ShownFolder::of(&now).map(Box::new),
+                    });
                 }
             }
         }
@@ -363,17 +374,26 @@ impl Destination {
     pub(crate) fn confirm(&self, plan: Plan) -> Result<Plan, PlannerError> {
         let mut roots = plan.roots.iter();
         let root = roots.find(|r| r.role == AnchorRole::Destination && r.path == self.there);
-        let gone = |replaced| PlannerError::DestinationGone {
-            folder: Box::new(self.there.clone()),
-            replaced,
+        // (`now`: another one is there.)
+        let gone = |now: Option<&JobRoot>| {
+            let which = now.and_then(|root| {
+                let (dev, ino) = root.identity?;
+                let created = root.born;
+                Some(Box::new(ShownFolder { dev, ino, created }))
+            });
+            PlannerError::DestinationGone {
+                folder: Box::new(self.there.clone()),
+                replaced: now.is_some(),
+                now: which,
+            }
         };
         if let Some(root) = root {
             // (Or the backend has no numbers.)
             if root.identity.is_none() && self.has_numbers {
-                return Err(gone(false));
+                return Err(gone(None));
             }
             if self.seen.is_not(root) {
-                return Err(gone(true));
+                return Err(gone(Some(root)));
             }
         }
         Ok(plan)

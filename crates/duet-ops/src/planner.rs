@@ -114,7 +114,7 @@ use futures_util::StreamExt;
 
 use crate::anchor::AnchorBuilder;
 use crate::conflict::ConflictPolicy;
-use crate::destination::{Destination, Target};
+use crate::destination::{Destination, ShownFolder, Target};
 use crate::job::JobKind;
 use crate::plan::{Plan, PlanOptions, SameNameRename};
 use crate::step::{Step, VerifyAlgorithm};
@@ -191,8 +191,13 @@ pub enum PlannerError {
     /// The destination, or the folder it was to be made in, was there when the
     /// user chose it and is not now ([`crate::Target::starting_from`]).
     /// `replaced`: there is another one at its path, as when its drive was taken
-    /// out and that is the empty folder it was mounted on.
-    DestinationGone { folder: Box<VPath>, replaced: bool },
+    /// out and that is the empty folder it was mounted on. `now`: which one, if
+    /// that is known.
+    DestinationGone {
+        folder: Box<VPath>,
+        replaced: bool,
+        now: Option<Box<ShownFolder>>,
+    },
 }
 
 /// Refuses to plan `source` onto `dest` when both name the same inode --

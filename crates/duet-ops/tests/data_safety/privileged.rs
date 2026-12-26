@@ -3259,3 +3259,13 @@ fn an_ext4_drive_with_errors_is_known_to_be_damaged() {
     device(&["ext4-error", fs.mnt.to_str().unwrap()]);
     assert!(duet_vfs::local::is_damaged(&fs.mnt));
 }
+
+/// So is one behind the device mapper (LVM, LUKS).
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn an_ext4_drive_behind_the_device_mapper_is_known_to_be_damaged() {
+    let fs = FlakeyFs::new(16);
+    assert!(!duet_vfs::local::is_damaged(&fs.mnt));
+    device(&["ext4-error", fs.mnt.to_str().unwrap()]);
+    assert!(duet_vfs::local::is_damaged(&fs.mnt));
+}

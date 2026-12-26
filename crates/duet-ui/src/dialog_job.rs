@@ -52,7 +52,7 @@ use std::time::{Duration, Instant};
 
 use duet_ops::{
     CancelToken, ConflictResolver, JobId, JobKind, JobOutcome, JobState, Plan, PlannerError,
-    QueueManager,
+    QueueManager, ShownFolder,
 };
 use duet_types::VPath;
 use duet_vfs::{FileSystem, LocalFs};
@@ -346,7 +346,7 @@ impl Planning {
     /// The same, where there is nothing to prepare yet: `why` is a whole
     /// sentence, and says what to do.
     pub(crate) fn refuse(&mut self, why: impl Into<String>, cx: &App) {
-        self.fail(NotPrepared(why.into()), cx);
+        self.fail(NotPrepared::new(why.into()), cx);
     }
 
     /// The user is typing: what the dialog said was about the text before.
@@ -434,8 +434,9 @@ impl Planning {
 pub(crate) trait Plans: Sized + 'static {
     fn planning(&mut self) -> &mut Planning;
 
-    /// The user is told that the folder the job goes to was replaced.
-    fn destination_was_replaced(&mut self, _cx: &mut Context<Self>) {}
+    /// The user is told that the folder the job was to go to was replaced, by
+    /// `now` if that is known: Enter is about that one from here on.
+    fn destination_was_replaced(&mut self, _now: Option<ShownFolder>, _cx: &mut Context<Self>) {}
 }
 
 /// Marks `dialog`'s job as being prepared; `handover` is what the worker asks
@@ -542,8 +543,8 @@ pub(crate) fn start_job<D: Plans, E: Into<NotPrepared> + Send + 'static>(
                     let other_destination = why.other_destination;
                     planning.fail(why, cx);
                     planning.pass_the_keyboard_on(window);
-                    if other_destination {
-                        this.destination_was_replaced(cx);
+                    if let Some(now) = other_destination {
+                        this.destination_was_replaced(now, cx);
                     }
                 }
             }
@@ -611,21 +612,57 @@ pub(crate) enum NoPlan {
     DestinationGone {
         why: String,
         kind: JobKind,
-        replaced: bool,
+        gone: Gone,
     },
+}
+
+/// What is at the path of the folder a job goes to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Gone {
+    Nothing,
+    /// Another folder than the one the panel shows: this one, if that is known.
+    Replaced(Option<ShownFolder>),
+    /// Another folder than when Duet began, of one that no panel shows.
+    ReplacedMeanwhile,
 }
 
 impl NoPlan {
     /// Of a job of this `kind`.
     pub(crate) fn of(kind: JobKind, err: &PlannerError) -> Self {
         let why = describe_planner_error(err);
-        match *err {
-            PlannerError::DestinationGone { replaced, .. } => Self::DestinationGone {
+        match err {
+            PlannerError::DestinationGone { replaced, now, .. } => Self::DestinationGone {
                 why,
                 kind,
-                replaced,
+                gone: match replaced {
+                    true => Gone::Replaced(now.as_deref().copied()),
+                    false => Gone::Nothing,
+                },
             },
             _ => Self::Because(why),
+        }
+    }
+
+    /// The same where only the folder `shown` is one a panel shows, and another
+    /// one can have been typed.
+    pub(crate) fn of_typed(kind: JobKind, err: &PlannerError, shown: Option<&VPath>) -> Self {
+        match err {
+            PlannerError::DestinationGone {
+                folder,
+                replaced: true,
+                ..
+            } if shown != Some(&**folder) => {
+                let folder = crate::location::escape_for_display(folder.inner().as_str());
+                Self::DestinationGone {
+                    why: format!(
+                        "The folder \u{201c}{folder}\u{201d} was replaced just now, or its drive \
+                         taken out or changed"
+                    ),
+                    kind,
+                    gone: Gone::ReplacedMeanwhile,
+                }
+            }
+            _ => Self::of(kind, err),
         }
     }
 }
@@ -638,17 +675,16 @@ impl From<String> for NoPlan {
 
 /// Why there is no job, as the user is told.
 pub(crate) struct NotPrepared {
-    message: String,
-    /// The folder it goes to was replaced: Enter is now about the one the panel
-    /// shows then.
-    other_destination: bool,
+    pub(crate) message: String,
+    /// The folder it was to go to was replaced, by this one if that is known.
+    pub(crate) other_destination: Option<Option<ShownFolder>>,
 }
 
 impl NotPrepared {
     fn new(message: String) -> Self {
         Self {
             message,
-            other_destination: false,
+            other_destination: None,
         }
     }
 }
@@ -663,24 +699,27 @@ impl From<NoPlan> for NotPrepared {
     fn from(why: NoPlan) -> Self {
         match why {
             NoPlan::Because(why) => why.into(),
-            NoPlan::DestinationGone {
-                why,
-                kind,
-                replaced,
-            } => {
+            NoPlan::DestinationGone { why, kind, gone } => {
                 let (done, act) = match kind {
                     JobKind::Move => ("moved", "move"),
                     _ => ("copied", "copy"),
                 };
                 let mut message = format!("{why}. Nothing was {done}.");
-                if replaced {
-                    message.push_str(&format!(
+                match gone {
+                    Gone::Nothing => {}
+                    Gone::Replaced(_) => message.push_str(&format!(
                         " Press Enter to {act} into the one the panel shows now, Esc to cancel."
-                    ));
+                    )),
+                    Gone::ReplacedMeanwhile => {
+                        message.push_str(" Press Enter to try again, Esc to cancel.");
+                    }
                 }
                 Self {
                     message,
-                    other_destination: replaced,
+                    other_destination: match gone {
+                        Gone::Replaced(now) => Some(now),
+                        _ => None,
+                    },
                 }
             }
         }

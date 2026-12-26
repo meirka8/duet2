@@ -44,6 +44,7 @@
 
 use std::path::{Path, PathBuf};
 
+use duet_ops::Mend;
 use duet_types::VPath;
 use duet_widgets::layout::WindowExt as _;
 use duet_widgets::toast;
@@ -68,8 +69,8 @@ pub(crate) struct SpacePause {
     filesystems: Vec<String>,
     /// Those of them that show enough free space all the same, and how much.
     showing_room: Vec<(String, u64)>,
-    /// Those of them that are damaged.
-    damaged: Vec<String>,
+    /// Those of them that are damaged, and whether the system runs from it.
+    damaged: Vec<(String, bool)>,
     /// The toast does not say what it should (or is not shown yet).
     outdated: bool,
     /// The toast was put up and not taken down since.
@@ -110,11 +111,11 @@ impl SpacePause {
         if !self.paused || generation != self.generation {
             return;
         }
-        let Some(FullDrive { name, is_damaged }) = drive else {
+        let Some(FullDrive { name, mend }) = drive else {
             return;
         };
-        if is_damaged && !self.damaged.contains(&name) {
-            self.damaged.push(name.clone());
+        if mend.is_damaged && !self.is_damaged(&name) {
+            self.damaged.push((name.clone(), mend.is_system));
             self.outdated = true;
         }
         if let Some(bytes) = shows_free
@@ -129,18 +130,36 @@ impl SpacePause {
         }
     }
 
+    fn is_damaged(&self, name: &str) -> bool {
+        self.damaged.iter().any(|(damaged, _)| damaged == name)
+    }
+
+    /// What the user does before Shift+R, and after.
+    fn what_first(&self) -> (&'static str, &'static str) {
+        let sound = self.filesystems.iter().any(|name| !self.is_damaged(name));
+        let unmounted = self.damaged.iter().any(|(_, is_system)| !is_system);
+        match (sound || self.filesystems.is_empty(), unmounted) {
+            (true, _) => ("free some space, then ", ""),
+            // (Freeing space would not help.)
+            (false, true) => ("", " afterwards"),
+            (false, false) => ("", ""),
+        }
+    }
+
     /// What to add to the names: for each drive that is damaged or has room.
     fn room_text(&self) -> String {
-        let damaged = self.damaged.iter().map(|name| {
+        let damaged = self.damaged.iter().map(|(name, is_system)| {
             let which = match &self.filesystems[..] {
                 [_] => "The drive",
                 _ => name,
             };
-            format!(
-                " {which} is damaged and may only seem full. Unmount it and check it with fsck."
-            )
+            let check = match is_system {
+                true => "Check it with fsck when the system starts.",
+                false => "Unmount it and check it with fsck.",
+            };
+            format!(" {which} is damaged and may only seem full. {check}")
         });
-        let is_sound = |(name, _): &&(String, u64)| !self.damaged.contains(name);
+        let is_sound = |(name, _): &&(String, u64)| !self.is_damaged(name);
         let room = self.showing_room.iter().filter(is_sound).map(|(name, bytes)| {
             let mut free = String::new();
             write_byte_count(&mut free, *bytes);
@@ -168,9 +187,10 @@ impl SpacePause {
              space, then press Shift+R in the operation manager (Ctrl+O) to resume them."
                 .to_string()
         } else {
+            let (first, then) = self.what_first();
             format!(
-                "No space left on {}.{} All operations are paused: free some space, then press \
-                 Shift+R in the operation manager (Ctrl+O) to resume them.",
+                "No space left on {}.{} All operations are paused: {first}press Shift+R in the \
+                 operation manager (Ctrl+O){then} to resume them.",
                 self.filesystems.join(", "),
                 self.room_text()
             )
@@ -188,9 +208,12 @@ impl SpacePause {
              Shift+R to resume the queue."
                 .to_string()
         } else {
+            let (first, then) = match self.what_first() {
+                ("", then) => ("Press", then),
+                (_, then) => ("Free some space, then press", then),
+            };
             format!(
-                "Paused: no space left on {}.{} Free some space, then press Shift+R to resume \
-                 the queue.",
+                "Paused: no space left on {}.{} {first} Shift+R{then} to resume the queue.",
                 self.filesystems.join(", "),
                 self.room_text()
             )
@@ -238,7 +261,7 @@ impl SpacePause {
 pub(crate) struct FullDrive {
     /// Its mount point for a local path, the address itself otherwise.
     pub(crate) name: String,
-    is_damaged: bool,
+    mend: Mend,
 }
 
 /// The one that holds `path`. Does blocking I/O (`stat` up the ancestor
@@ -249,12 +272,12 @@ pub(crate) fn full_drive(path: &VPath) -> FullDrive {
     {
         return FullDrive {
             name: mount.display().to_string(),
-            is_damaged: duet_vfs::local::is_damaged(&mount),
+            mend: Mend::of_mount(&mount),
         };
     }
     FullDrive {
         name: path.to_string(),
-        is_damaged: false,
+        mend: Mend::default(),
     }
 }
 
@@ -292,7 +315,7 @@ mod tests {
     fn sound(name: &str) -> Option<FullDrive> {
         Some(FullDrive {
             name: name.to_string(),
-            is_damaged: false,
+            mend: Mend::default(),
         })
     }
 
@@ -304,7 +327,10 @@ mod tests {
         assert_eq!(pause.notice_change(false), Some(true));
         let damaged = FullDrive {
             name: "/mnt/a".to_string(),
-            is_damaged: true,
+            mend: Mend {
+                is_damaged: true,
+                is_system: false,
+            },
         };
         pause.resolved(generation, Some(damaged), Some(40 << 20));
         assert_eq!(pause.notice_change(false), Some(true));
@@ -315,8 +341,12 @@ mod tests {
                 "{text}"
             );
             assert!(!text.contains("quota"), "{text}");
+            assert!(!text.to_lowercase().contains("free some"), "{text}");
+            assert!(text.contains(" afterwards to resume"), "{text}");
         }
         pause.resolved(generation, sound("/mnt/b"), None);
+        assert!(pause.notice_text().contains("free some space"));
+        assert!(pause.banner_text().unwrap().contains("Free some space"));
         assert!(
             pause
                 .notice_text()
@@ -325,6 +355,31 @@ mod tests {
         pause.clear();
         pause.begin();
         assert!(!pause.notice_text().contains("damaged"));
+    }
+
+    /// Nobody can unmount it.
+    #[test]
+    fn the_drive_of_the_system_is_to_be_checked_when_it_starts() {
+        let mut pause = SpacePause::default();
+        let generation = pause.begin();
+        let system = FullDrive {
+            name: "/".to_string(),
+            mend: Mend {
+                is_damaged: true,
+                is_system: true,
+            },
+        };
+        pause.resolved(generation, Some(system), None);
+        assert_eq!(
+            pause.banner_text().unwrap(),
+            "Paused: no space left on /. The drive is damaged and may only seem full. Check it \
+             with fsck when the system starts. Press Shift+R to resume the queue."
+        );
+        let text = pause.notice_text();
+        assert!(
+            !text.contains("nmount") && !text.contains("afterwards"),
+            "{text}"
+        );
     }
 
     #[test]
