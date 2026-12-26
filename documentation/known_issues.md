@@ -971,7 +971,7 @@ keeps its source. What is left:
   (`RENAME_EXCHANGE`, above): the same re-copy is 3–13% faster than
   before #118 and 25–46% faster than with the folder turn.
 - **Overwrite by exchange: a file another program moves into the way.**
-  A copy that overwrites by `RENAME_EXCHANGE` leaves what it replaced
+  A copy or link that overwrites by `RENAME_EXCHANGE` leaves what it replaced
   under its `.duet-partial-*` name for the instant before that entry is
   identified. The job's own replaces cannot put one of its outputs there
   (they wait for each other's turn), but another program that moves a
@@ -1010,7 +1010,8 @@ keeps its source. What is left:
     Duet does not look at a drive's own id (volume ID) yet, which could tell.
   - A job in the journal of an older Duet has no mount recorded and is
     refused on such a drive, for good. (The same is said of one that was on
-    another kind of drive, if a FAT one is in its place now.)
+    another kind of drive, if a FAT one with that drive's device number is in
+    its place now.)
   - While the drive stays mounted, a folder in the job's place that is another
     one is taken for something to put right (the old one renamed, say), and
     the user is told that the job can be resumed later. If it is the right
@@ -1022,7 +1023,9 @@ keeps its source. What is left:
     resume), and a job in a drive's *top* folder does not notice another
     stick in its place, unless it had already started: a delete, a copy with
     "overwrite", "Re-run failed" and a resume then act on that other stick
-    (seen on 6.6). Only the drive's volume ID could tell.
+    (seen on 6.6). Only the drive's volume ID could tell. And a job whose
+    folder on FAT was renamed, with an empty one made in its place, is said to
+    be lost for good, although it can be resumed once the name is put right.
   - A folder without a known time of birth (dated 1980-01-01 by a camera, or
     `mount -t msdos`) is refused once it has another number at the start.
   - FAT and exFAT keep that time to 10 ms. Two folders made by one program
@@ -1046,14 +1049,14 @@ keeps its source. What is left:
   table compares the container's inode number, so reading from an archive
   whose file was loaded anew can fail with "the archive changed since it was
   opened". Nothing is lost; opening it again helps. Not reproduced.
-- **Replacing a link, symlink or folder removes first.** Overwriting with a
-  hard link, a symlink or a folder removes what is there and then creates
-  the new entry -- two calls, so another program can create something in
-  between (the create then fails and the step is reported failed), and a
-  crash in between leaves neither. A file copy's overwrite is a single
-  atomic rename. Making the other three atomic (create at a temporary
-  sibling, rename over) needs a journaled temporary name so recovery can
-  clean it up; not done.
+- **Replacing a file by a folder removes first.** Overwriting with a folder
+  removes what is there and then creates the new entry -- two calls, so
+  another program can create something in between (the create then fails and
+  the step is reported failed), and a crash or a failing drive in between
+  leaves neither. A copy, a hard link and a symlink replace in one atomic
+  rename. (An older Duet that resumes or discards a job killed while it
+  replaced something by a symlink does not remove the symlink's
+  `.duet-partial-*` name, nor does it name it.)
 - **A failed rename whose effect is unknown keeps its entry protected.** A
   rename (or hard link) that fails with an error that does not prove
   nothing happened -- an I/O error, a timeout, a retryable error, as from
@@ -1409,7 +1412,10 @@ not. A step that fails for good, or is skipped, tries twice, and if the
 file is still there after that the job's report names it. But when the
 device is gone, not merely slow, nobody can say whether it is there, and it
 stays on that device. So does one that an earlier attempt of a step left, if
-the step then succeeds and it still cannot be removed. It is marked (`.duet-partial-*`), never under a real
+the step then succeeds, or the job is cancelled, and it still cannot be
+removed: then nothing names it. After write errors on the drive
+a discard can say that nothing is left, and a partial file is there all the
+same (12 of 40 discards on FAT, Linux 6.18). It is marked (`.duet-partial-*`), never under a real
 name, and holds a copy of its source or the beginning of one; nothing is lost. But the
 job has finished (with an error), so its journal no longer lists the
 file as an orphan and no later recovery pass offers to discard it.
