@@ -7151,7 +7151,11 @@ impl Render for Workspace {
                 this.child(Layer::Mkdir.over_all(mkdir_dialog_overlay(&state, cx)))
             })
             .when_some(self.password_dialog.clone(), |this, state| {
-                this.child(Layer::Password.over_all(password_dialog_overlay(&state, cx)))
+                this.child(Layer::Password.over_all(password_dialog_overlay(
+                    &state,
+                    window.viewport_size().height,
+                    cx,
+                )))
             })
             .when_some(self.mask_dialog.clone(), |this, state| {
                 this.child(Layer::Mask.over_all(mask_dialog_overlay(&state, cx)))
@@ -7559,6 +7563,7 @@ fn mkdir_dialog_overlay(
 /// what was typed on would go to the panel, and be on the screen.
 fn password_dialog_overlay(
     state: &Entity<PasswordDialogState>,
+    viewport_height: Pixels,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
     let tokens = TokenPalette::current(cx);
@@ -7575,8 +7580,13 @@ fn password_dialog_overlay(
         .child(
             gpui::div()
                 .id("password-dialog-card")
+                .debug_selector(|| "password-dialog-card".into())
                 .occlude()
                 .w(px(480.))
+                // Whole in the lowest window.
+                .max_h(viewport_height - px(96. + 8.))
+                .flex()
+                .flex_col()
                 .bg(tokens.color.panel_bg_active)
                 .border_1()
                 .border_color(tokens.color.border_focus)
@@ -8905,6 +8915,7 @@ mod tests {
 
     use super::*;
 
+    mod brief_columns;
     mod command_lines;
     mod cursor_nobody_placed;
     mod delete_question;
@@ -8983,6 +8994,15 @@ mod tests {
     /// environment it happens to run in. Same real-multi-thread-Tokio-
     /// runtime rationale as `panel.rs`'s `with_panel`: both panels'
     /// `FileTable`s spawn real background listing loads.
+    ///
+    /// # What the width of a text says here
+    ///
+    /// No font is loaded in a test: GPUI's stand-in gives every character
+    /// 0.6 em, in every font (1.2 em outside the BMP, as emoji are). The
+    /// interface's text on a real screen is narrower, so that a text of Latin
+    /// letters is about 40 % too wide here. If it fits in a test, it fits;
+    /// where a test sees it cut or wrapped, it may be whole on the screen.
+    /// CJK characters are 1 em wide on the screen: too narrow here.
     fn with_workspace(
         cx: &mut TestAppContext,
         f: impl FnOnce(Entity<Workspace>, &mut VisualTestContext),
@@ -14171,6 +14191,9 @@ mod tests {
         fn caps(&self) -> duet_types::Caps {
             self.inner.caps()
         }
+        fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+            self.inner.caps_for(p)
+        }
         fn read_dir(
             &self,
             p: &VPath,
@@ -14303,6 +14326,9 @@ mod tests {
         }
         fn caps(&self) -> duet_types::Caps {
             self.inner.caps()
+        }
+        fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+            self.inner.caps_for(p)
         }
         fn read_dir(
             &self,

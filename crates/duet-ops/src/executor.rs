@@ -1796,9 +1796,9 @@ fn own_output_conflict(dest: &VPath, owned: &VPath) -> Box<VfsError> {
         )
     } else {
         format!(
-            "{dest} is the entry this job already wrote as {owned} (the destination does not tell \
-             the two names apart); it was not overwritten. Rename one of the two and carry this \
-             one over again"
+            "{dest} was left out: the destination takes that name for the same as {owned}, which \
+             this job had just written, and one would have replaced the other. To have both, \
+             put this one into another folder, or rename one of the two"
         )
     };
     Box::new(VfsError::new(ErrorKind::Conflict, message).with_path(dest.clone()))
@@ -7221,6 +7221,9 @@ mod tests {
         fn caps(&self) -> duet_types::Caps {
             self.inner.caps()
         }
+        fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+            self.inner.caps_for(p)
+        }
         fn read_dir(
             &self,
             p: &VPath,
@@ -7354,6 +7357,9 @@ mod tests {
         fn caps(&self) -> duet_types::Caps {
             self.inner.caps()
         }
+        fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+            self.inner.caps_for(p)
+        }
         fn read_dir(
             &self,
             p: &VPath,
@@ -7460,6 +7466,9 @@ mod tests {
         fn caps(&self) -> duet_types::Caps {
             self.inner.caps()
         }
+        fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+            self.inner.caps_for(p)
+        }
         fn read_dir(
             &self,
             p: &VPath,
@@ -7564,6 +7573,9 @@ mod tests {
         }
         fn caps(&self) -> duet_types::Caps {
             self.inner.caps()
+        }
+        fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+            self.inner.caps_for(p)
         }
         fn read_dir(
             &self,
@@ -9612,6 +9624,9 @@ mod tests {
             }
             fn caps(&self) -> duet_types::Caps {
                 self.inner.caps()
+            }
+            fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+                self.inner.caps_for(p)
             }
             fn read_dir(
                 &self,
@@ -11747,6 +11762,9 @@ mod tests {
         fn caps(&self) -> duet_types::Caps {
             LocalFs.caps()
         }
+        fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+            LocalFs.caps_for(p)
+        }
         fn read_dir(
             &self,
             p: &VPath,
@@ -12687,6 +12705,9 @@ mod tests {
         fn caps(&self) -> duet_types::Caps {
             LocalFs.caps()
         }
+        fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+            LocalFs.caps_for(p)
+        }
         fn read_dir(
             &self,
             p: &VPath,
@@ -12930,6 +12951,19 @@ mod tests {
             assert!(!same.unwrap());
             assert_eq!(read.load(Ordering::SeqCst), readings);
         }
+    }
+
+    /// `README` and `readme` on a drive that ignores case: said plainly, for a
+    /// user who has only seen a list of files.
+    #[test]
+    fn a_name_the_drive_takes_for_another_is_explained() {
+        let at = |p: &str| p.parse::<VPath>().unwrap();
+        let (one, other) = (at("file:///usb/README"), at("file:///usb/readme"));
+        let e = own_output_conflict(&other, &one);
+        assert_eq!(e.kind(), ErrorKind::Conflict);
+        assert!(e.message().contains("readme was left out"), "{e}");
+        assert!(e.message().contains("the same as"), "{e}");
+        assert!(e.message().contains("rename one of the two"), "{e}");
     }
 
     /// A missing number on either side is no proof that two names are two

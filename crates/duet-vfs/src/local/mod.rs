@@ -24,6 +24,7 @@
 
 mod beneath;
 mod cachestat;
+mod close;
 mod fs;
 mod guard;
 mod meta;
@@ -35,9 +36,11 @@ mod rw;
 mod settle;
 mod statx;
 mod traverse;
+mod umask;
 mod writers;
 
 pub use beneath::NeverKnownAgain;
+pub use close::{close_written, was_not_kept};
 pub use fs::{LocalFs, raise_open_file_limit};
 pub use guard::{assert_not_ui_thread, is_ui_thread, mark_ui_thread, unmark_ui_thread};
 pub use norepl::{SCRATCH as LINK_NUMBERS_SCRATCH, set_aside_for};
@@ -45,3 +48,4 @@ pub use pathutil::{local_path, same_folder};
 pub use probe::{FsKind, FsProps, births_change, changes_may_bypass_inotify};
 pub use settle::{device_has_name, device_label, device_uuid, ext_has_a_journal, is_a_link};
 pub use statx::{device_is_mounted, mount_exists};
+pub use umask::umask;

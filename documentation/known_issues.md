@@ -77,6 +77,17 @@ although something can be missing, if
 After a failed write the safe way is to unplug the drive, or to restart the
 computer.
 
+**A mount that uploads later.** With a write cache of its own (`rclone mount
+--vfs-cache-mode writes` or `full`) a mount says that a file was written, flushed
+and closed before any of it was sent. If the upload then fails, or the computer is
+switched off before it, Duet cannot know: a copy is reported as done, and a move
+has removed its source. rclone tries again and says so in its log only. Before
+deleting originals, look in that log or at the remote itself, or use a mount
+without that cache. A driver that says it only to a flush of the same open file,
+and neither when that is closed nor to a later flush of the file, is not heard
+either; none is known. What a driver says when the file is closed (sshfs, NFS) is
+heard: that file is not published and no source removed.
+
 **Filesystems that cannot answer.** On FUSE (so NTFS through `ntfs-3g`)
 and network filesystems a read past the page cache is answered by the
 driver or the server from a cache of its own. Everything is flushed there
@@ -1519,7 +1530,8 @@ its last step; the sources stayed. Now:
 Tested on a real NTFS image with ntfs-3g (`data_safety::privileged`) and with
 the refusals simulated, once with links, once without, and once with an inode
 number per name, one for all files, or a new one at every look; and on a small
-libfuse driver of each of these kinds (`scripts/data-safety-fuse.sh`; not run
+libfuse driver of each of these kinds, and one that reports a failed write only
+when the file is closed (`scripts/data-safety-fuse.sh`; not run
 in CI). sshfs itself,
 NFS and SMB have not been tried.
 
@@ -2399,6 +2411,9 @@ path is cut among its folders, and only then in its name.
 For a result in an archive the archive's name stays in sight beside it.
 A search dialog too low for its whole form shows one line in its place while
 the keyboard is in the results; Tab, Shift+Tab or a switch's key brings it back.
+A click on a result leaves the form as it is, for a double click; the next
+key that moves the cursor folds it. A search that ends moves the keyboard to
+its results, unless something was typed in a field since it began.
 Two such names can still look the same ("IMG_2025…_holid.jpeg"). While
 nothing is selected, the footer therefore shows the whole name under the
 cursor, in the place of the counts, when its row had no room for it (a name
@@ -2752,6 +2767,31 @@ that does not do yet is the next section.
 - **A notification can cover the right edge of a dialog in a narrow
   window.** Clicking it, or Esc once the dialog is closed, takes it down.
 
+## FR-VFS-06 / T-6.1.10: what a copy out of an archive leaves out
+
+(Planned and tested; the copy command does not offer it yet.)
+
+- **Symbolic links that lead out of what is copied, or could,** are not made,
+  and the report names them: they would lead to something else at the
+  destination. So a link in `bin` to `../lib` is left out if only `bin` is
+  copied. One that goes down and up again (`a/../b`) is left out too, also where
+  it is harmless: where it leads depends on whether `a` is a link then.
+- **Files whose password is not known** are left out and counted. After 16 files
+  in a row that the given password does not open, the rest of that archive counts
+  as not to be opened with it.
+- **If files in a read-only folder could not be copied,** "re-run failed" ends
+  with "permission denied" for them: the folder is read-only by then. Make it
+  writable first.
+- **Two names that a drive takes for one** (`README` and `readme` on FAT or
+  exFAT): the first is copied, the second is reported as left out. That is not
+  known before the copy.
+- **Owner, group, extended attributes and setuid, setgid and sticky bits** are
+  not taken over; the other permissions are, as far as the umask allows.
+  A folder nobody may enter gets the right to for its owner.
+- **Hard links in a tar or rpm** become files of their own, each with the full
+  size.
+- **Nothing is moved out of an archive.** Copy instead.
+
 ## FR-NAV-10 / T-6.1.13: what the branch view does not do yet
 
 **Found during:** T-6.1.13 (branch view, Ctrl+B), 2026-12-24; review round
@@ -2950,8 +2990,8 @@ listings add at planning; forward `confined` through the test wrappers.
   - Data read from the middle of a member is not checked yet; the verdict
     comes with its last bytes. A wrong ZipCrypto password passes the quick
     check 1 time in 256. The viewer therefore reads up to 16 MiB before it
-    shows anything; in a larger file garbage can be seen until the end is
-    read, then the viewer takes it away and asks for the password.
+    shows anything; in a larger file garbage can be seen while the viewer
+    reads on to the end, and it says so (more on that under 7z below).
 - **An archive inside an encrypted member is read in full first.** Every
   time it is opened, the whole member is read and checked before anything
   is shown, which takes time for a large one.
@@ -3128,8 +3168,11 @@ second half; writing 7z is B13.
   up to 16 MiB before it says that a password fits, and before the viewer
   shows an encrypted file, so F3 on one takes a moment longer each time. A wrong ZipCrypto one
   that passes the quick check (1 in 256), or a 7z one with no small file to
-  try it on, shows garbage until the end of such a file; the viewer then
-  takes it away, says so and asks again.
+  try it on, shows garbage at first. The viewer says in its bottom line that
+  the password is not confirmed yet, and reads on to the end of the file by
+  itself; a wrong one is then found out, the garbage goes, and it asks again.
+  A file over 1 GiB is read to its end only if it is text (whose lines are
+  counted), and the quick view reads no file further: the line stays there.
 - **Files compressed with Deflate, Deflate64, Brotli or LZ4 do not open.**
   They are listed, and opening one names the method. 7-Zip uses these in a
   7z only when told to (Brotli and LZ4 come from modified versions). The

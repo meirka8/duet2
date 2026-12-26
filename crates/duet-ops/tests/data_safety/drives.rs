@@ -300,6 +300,9 @@ impl FileSystem for DriveFs {
     fn caps(&self) -> Caps {
         LocalFs.caps()
     }
+    fn caps_for(&self, p: &VPath) -> Caps {
+        LocalFs.caps_for(p)
+    }
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, VfsResult<Vec<DirEntry>>> {
         let dir = p.clone();
         Box::pin(LocalFs.read_dir(p, opts).map(move |chunk| {
