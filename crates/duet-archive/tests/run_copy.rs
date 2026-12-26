@@ -26,7 +26,7 @@ use duet_ops::{
     Journal, Plan, PlanOptions, Step, StepKind, execute, plan_copy,
 };
 use duet_types::{Caps, ErrorKind, MetaPatch, Metadata, Result, UnixPathBuf, VPath, VfsError};
-use duet_vfs::mount::{MountOptions, Vfs};
+use duet_vfs::mount::{MountLease, MountOptions, Vfs};
 use duet_vfs::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
     Mode, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle, VolumeStats, WriteOpts,
@@ -77,6 +77,10 @@ struct Seen {
     /// The first file to be flushed waits until the second one is read.
     reads_on: AtomicBool,
     read_on: tokio::sync::Notify,
+    /// Somebody does this once a file is read and before it gets its name.
+    before_flush: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The drive lends its files their numbers, and this one has another by now.
+    renumbered: Mutex<Option<PathBuf>>,
 }
 
 struct Hangs(Arc<Seen>);
@@ -167,7 +171,15 @@ impl FileSystem for Spy {
         self.fs.read_dir(p, o)
     }
     async fn stat(&self, p: &VPath, follow: bool) -> Result<Metadata> {
-        self.fs.stat(p, follow).await
+        let mut there = self.fs.stat(p, follow).await?;
+        let renumbered = self.seen.renumbered.lock().unwrap();
+        if renumbered.as_ref().is_some_and(|it| local(it) == *p) {
+            there.ino = there.ino.map(|n| n + 1_000_000);
+        }
+        Ok(there)
+    }
+    async fn numbers_are_lent(&self, _: &VPath) -> bool {
+        self.seen.renumbered.lock().unwrap().is_some()
     }
     async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
         self.fs.volume_stats(p).await
@@ -262,6 +274,10 @@ impl FileSystem for Spy {
         {
             self.seen.read_on.notified().await;
         }
+        let act = self.seen.before_flush.lock().unwrap().take();
+        if let Some(act) = act {
+            act();
+        }
         self.fs.sync_handle(p).await
     }
     fn sync_handles_supported(&self) -> bool {
@@ -277,6 +293,8 @@ struct Disk {
     seen: Arc<Seen>,
     /// Copies at a time.
     at_once: usize,
+    /// Somebody does this between planning and running.
+    meanwhile: Mutex<Option<Box<dyn FnOnce()>>>,
 }
 
 /// A job under way.
@@ -325,6 +343,7 @@ impl Disk {
             out,
             seen: Arc::default(),
             at_once: 4,
+            meanwhile: Mutex::default(),
         }
     }
 
@@ -358,7 +377,11 @@ impl Disk {
         });
         let (dest, cancel) = (local(&self.out), CancelToken::new());
         let plan = plan_copy(&*fs, &sources, &dest, options, &cancel);
-        let plan = plan.await.unwrap();
+        let stamps = fs.fs.pins().iter().filter_map(MountLease::container);
+        let plan = plan.await.unwrap().with_containers(stamps);
+        if let Some(act) = self.meanwhile.lock().unwrap().take() {
+            act();
+        }
         let (tell, events) = tokio::sync::mpsc::unbounded_channel();
         let control = ExecutionControl::new();
         let state = self.dir.join("state");
@@ -741,6 +764,67 @@ async fn data_safety_a_changed_archive_ends_the_job_once() {
             }
         }
     }
+}
+
+// ------------------------------------------------------- the archive itself
+
+/// The archive is moved to where one of its files, folders or links goes, after
+/// that was planned: it is not replaced, on a drive that swaps two names and on
+/// one that does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn data_safety_the_archive_itself_is_never_replaced() {
+    let no_flags = duet_vfs::failpoint::NO_RENAME_FLAGS;
+    for (folder, renumbers) in [("out", false), (no_flags, false), ("out", true)] {
+        for onto in ["f", "d", "l"] {
+            let mut d = Disk::new();
+            d.out = d.dir.join(folder);
+            std::fs::create_dir_all(&d.out).unwrap();
+            let mut t = TarW::new();
+            t.file("f", b"new").dir("d").symlink("l", "f");
+            let bytes = t.finish();
+            let root = d.put("t.tar", "tar", &bytes);
+            let (from, to) = (d.dir.join("t.tar"), d.out.join(onto));
+            if renumbers {
+                *d.seen.renumbered.lock().unwrap() = Some(to.clone());
+            }
+            let there = to.clone();
+            let moved = move || std::fs::rename(from, there).unwrap();
+            match onto {
+                // Read to its end, and about to get its name.
+                "f" => *d.seen.before_flush.lock().unwrap() = Some(Box::new(moved)),
+                _ => *d.meanwhile.lock().unwrap() = Some(Box::new(moved)),
+            }
+            let names = ["d", "f", "l"].map(String::from);
+            let job = d.start(all_of(&root, &names), options()).await;
+            let report = job.end().await;
+            let what = format!("{folder}, {renumbers}, {onto}: {report:?}");
+            assert_eq!(std::fs::read(&to).unwrap(), bytes, "{what}");
+            let said = |e: &duet_ops::StepFailure| {
+                e.path.as_ref() == Some(&local(&to)) && e.message.contains("being copied from")
+            };
+            assert!(report.errors.iter().any(said), "{what}");
+            let left = d.copies();
+            assert!(left.iter().all(|n| names.contains(n)), "{what}");
+        }
+    }
+}
+
+/// Any other file is, also one that looks like it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_of_the_archive_may_be_replaced() {
+    let names = numbered(2);
+    let d = Disk::new();
+    let bytes = tar_of(&names);
+    let root = d.put("t.tar", "tar", &bytes);
+    std::fs::write(d.out.join("f00"), &bytes).unwrap();
+    symlink(d.dir.join("t.tar"), d.out.join("f01")).unwrap();
+    let report = d.start(all_of(&root, &names), options()).await.end().await;
+    assert_eq!(report.errors, []);
+    for n in &names {
+        assert_eq!(std::fs::read(d.out.join(n)).unwrap(), content(n));
+        assert!(std::fs::symlink_metadata(d.out.join(n)).unwrap().is_file());
+    }
+    assert_eq!(std::fs::read(d.dir.join("t.tar")).unwrap(), bytes);
 }
 
 // ------------------------------------------------------- hostile archives

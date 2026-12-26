@@ -2829,9 +2829,22 @@ that does not do yet is the next section.
   destination. So a link in `bin` to `../lib` is left out if only `bin` is
   copied. One that goes down and up again (`a/../b`) is left out too, also where
   it is harmless: where it leads depends on whether `a` is a link then.
-- **Files whose password is not known** are left out and counted. After 16 files
-  in a row that the given password does not open, the rest of that archive counts
+- **A link can still lead out through one you already have there.** If the
+  destination has a link `A` that leads elsewhere, the archive's link `l` to `A/x`
+  leads there too. Nothing is written through it.
+- **With "skip" or "rename", a link can lead to a file of yours.** If `x` is there
+  already and is kept, the archive's link `l` to `x` leads to yours, not to the
+  archive's.
+- **Files whose password is not known** are left out and counted. If a password
+  opens none of the first 16 files it is tried on, the rest of that archive counts
   as not to be opened with it.
+- **A copy resumed after a restart does not know the password any more.** The files
+  that need it are left out and counted, also one that was copied but not finished
+  when Duet ended: it is there, without its time and mode.
+- **A copy is only resumed out of the same archive.** If it was changed, replaced,
+  moved or deleted since, the resume is refused; the job can be discarded. A
+  replacement of the same size with the old times back is noticed only by its
+  files' names, sizes and times.
 - **If files in a read-only folder could not be copied,** "re-run failed" ends
   with "permission denied" for them: the folder is read-only by then. Make it
   writable first.

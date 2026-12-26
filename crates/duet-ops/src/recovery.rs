@@ -90,7 +90,12 @@ use crate::job::JobKind;
 use crate::journal::Journal;
 use crate::journal::{Interrupted, RecoveryReport};
 use crate::plan::Plan;
+use crate::planner::{Passwords, left_out};
 use crate::step::{Step, StepKind};
+
+mod archives;
+
+pub use archives::pin_archives;
 
 /// Builds the "finish what was interrupted" plan for a `RecoveryReport`:
 /// every step named by `report.incomplete_steps`, cloned out of
@@ -145,6 +150,15 @@ pub enum ResumeError {
         role: AnchorRole,
         error: Box<VfsError>,
     },
+    /// An archive that the rest of the job is to be read from is another one by now
+    /// (it was changed or replaced), or is `gone`: deleted, moved, or on a drive
+    /// that is not connected. Nothing was touched.
+    Archive { archive: VPath, gone: bool },
+    /// Such an archive cannot be opened or listed. Nothing was touched.
+    Unopened {
+        archive: VPath,
+        error: Box<VfsError>,
+    },
     /// An orphaned partial could not be removed
     /// ([`discard_orphaned_partials`]). No step was run.
     Partial(Box<VfsError>),
@@ -170,7 +184,15 @@ impl std::fmt::Display for ResumeError {
             ResumeError::Away { error, .. }
             | ResumeError::NeverAgain { error, .. }
             | ResumeError::Partial(error)
+            | ResumeError::Unopened { error, .. }
             | ResumeError::Unseen { error, .. } => error.fmt(f),
+            ResumeError::Archive {
+                archive,
+                gone: true,
+            } => write!(f, "{archive} is not there"),
+            ResumeError::Archive { archive, .. } => {
+                write!(f, "{archive} is not the archive the job was copying from")
+            }
         }
     }
 }
@@ -198,6 +220,9 @@ impl Interrupted {
     /// This touches the filesystem (it removes the orphaned partials and
     /// `stat`s/reads the paths the dangling steps name), so it runs wherever
     /// the executor would -- never on a UI thread.
+    ///
+    /// `fs` has the archives the job reads from pinned ([`Self::pin`]), and is what
+    /// the resumed job is to run on.
     ///
     /// The caller still owns what comes after it: enqueueing
     /// [`ResumePlan::plan`] as a fresh job, which closes the interrupted one's
@@ -270,8 +295,12 @@ async fn decide(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
 ) -> std::result::Result<ResumePlan, ResumeError> {
+    // First: a folder in an archive that is gone is not there either.
+    let containers = archives::unchanged(fs, &report.plan, &archives::open_steps(report)).await?;
+    let mut plan = report.plan.clone().with_roots_as_numbered_now(fs).await;
+    plan.containers = containers;
     let report = &RecoveryReport {
-        plan: report.plan.clone().with_roots_as_numbered_now(fs).await,
+        plan,
         ..report.clone()
     };
     roots_are_there(fs, report).await?;
@@ -329,15 +358,19 @@ async fn decide(
             redo.insert(index);
         }
     }
-    let open: BTreeSet<u32> = [
-        &report.incomplete_steps,
-        &report.not_started_steps,
-        &report.unsuccessful_steps,
-    ]
-    .into_iter()
-    .flatten()
-    .copied()
-    .collect();
+    let open: BTreeSet<u32> = archives::open_steps(report).into_iter().collect();
+    // Files whose password is not known, or not any more: Duet keeps it only while
+    // it runs. As when a job is planned.
+    let mut passwords = Passwords::default();
+    let mut locked: BTreeMap<u32, &str> = BTreeMap::new();
+    for &index in &open {
+        if let Some(Step::CopyFile { source, .. }) = report.plan.steps.get(index as usize)
+            && fs.content_traits(source).encrypted
+            && let Some(why) = passwords.missing(fs, source).await
+        {
+            locked.insert(index, why);
+        }
+    }
     // The links and folders the job did finish: a job flushes those at its
     // very end (`executor::settle_what_no_file_settled`), which this one
     // never reached. One that a power cut took, or that cannot be flushed
@@ -583,6 +616,10 @@ async fn decide(
         let Some(step) = plan.steps.get_mut(index as usize) else {
             continue;
         };
+        if let (Some(why), Some(source)) = (locked.get(&index), step.reads()) {
+            *step = left_out(source, why);
+            continue;
+        }
         if started && !kept.contains_key(&index) {
             // Free when it was chosen: what is there now, the rename made
             // (`duet_vfs`' `local::norepl` links it first).
@@ -722,7 +759,8 @@ async fn roots_are_there(
     let guard = plan.confined(fs);
     let mut sources = Vec::new();
     for root in &plan.roots {
-        if out_of_reach(fs, &root.path) {
+        // (Archives are looked at before: `archives::unchanged`.)
+        if out_of_reach(fs, &root.path) || root.path.mount().parent().is_some() {
             continue;
         }
         let role = root.role;

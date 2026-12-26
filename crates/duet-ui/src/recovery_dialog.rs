@@ -1010,6 +1010,28 @@ fn not_resumed(job: &RecoveryReport, error: &ResumeError) -> String {
                  Nothing was changed; you can resume later."
             )
         }
+        ResumeError::Archive { archive, gone } => {
+            let archive = path_str(archive);
+            let why = match gone {
+                true => format!(
+                    "{archive} isn't there. If it's on a drive that isn't connected, connect it \
+                     and resume again"
+                ),
+                false => format!(
+                    "{archive} has changed since the job began, so its files could come from two \
+                     different versions"
+                ),
+            };
+            format!(
+                "Can't resume: {why}. Nothing was changed. You can also discard the job: files \
+                 that were already copied stay."
+            )
+        }
+        ResumeError::Unopened { archive, error } => format!(
+            "The job wasn't resumed: Duet couldn't open {} ({error}). Nothing was changed; you \
+             can resume later.",
+            path_str(archive)
+        ),
         ResumeError::Partial(error) => format!(
             "The job wasn't resumed: a partial file it left couldn't be removed ({error}). You \
              can try again later."

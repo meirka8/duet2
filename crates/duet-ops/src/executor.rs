@@ -336,6 +336,7 @@ use crate::plan::{Durability, Plan, is_within};
 use crate::step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 
 mod in_order;
+mod its_archive;
 pub(crate) mod one_folder;
 mod reading;
 pub(crate) mod sources;
@@ -996,6 +997,9 @@ where
         }
         let occupied = !matches!(turn, Turn::Vacant);
         if occupied && let Some(refused) = not_given_up(ctx, step_index, dest).await {
+            return Ok(refused);
+        }
+        if occupied && let Some(refused) = its_archive::refused(ctx, step_index, dest).await? {
             return Ok(refused);
         }
         if occupied && needs_group(ctx, step_index, dest).await {
@@ -4535,6 +4539,11 @@ async fn replace_and_say_how(
         }
         if !matches!(turn, Turn::Vacant)
             && let Some(refused) = not_given_up(ctx, step_index, dest).await
+        {
+            return Ok((refused, false));
+        }
+        if !matches!(turn, Turn::Vacant)
+            && let Some(refused) = its_archive::refused(ctx, step_index, dest).await?
         {
             return Ok((refused, false));
         }

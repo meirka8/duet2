@@ -221,7 +221,7 @@ pub enum PlannerError {
     },
 }
 
-pub(crate) use foreign::{PASSWORD_PROTECTED, refuse_move_out};
+pub(crate) use foreign::{PASSWORD_PROTECTED, Passwords, left_out, refuse_move_out};
 
 /// Refuses to remove `folders` with all in them if anything is mounted there,
 /// see [`PlannerError::MountedInside`]: nobody means to empty a drive by
