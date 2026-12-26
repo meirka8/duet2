@@ -210,6 +210,8 @@ pub(crate) struct DeleteDialogState {
     /// asks about them instead of confirming the delete. See the module
     /// doc comment's "Write-protected files" section.
     write_protected: Option<WriteProtectedPrompt>,
+    /// The write-protected files that the user said stay.
+    skipped: Vec<VPath>,
     /// T-6.1.13: the flat listing the targets come from, if any.
     flat: Option<FlatSource>,
     /// See [`crate::own_removals::started_from`].
@@ -349,6 +351,7 @@ impl DeleteDialogState {
             queue,
             state_dir,
             write_protected: None,
+            skipped: Vec::new(),
             flat: None,
             panel: None,
             why: Vec::new(),
@@ -396,6 +399,19 @@ impl DeleteDialogState {
                 said_full: self.known.said_full.as_ref().map(|_| self.said_full()),
                 ..self.known.clone()
             },
+            skipped: self.skipped.clone(),
+        }
+    }
+
+    /// The answer that Enter goes by when the delete is planned once more.
+    pub(crate) fn skipped_line(&self) -> Option<String> {
+        if !self.permanent {
+            return None;
+        }
+        match self.skipped.len() {
+            0 => None,
+            1 => Some("The write-protected file you skipped stays.".to_string()),
+            n => Some(format!("The {n} write-protected files you skipped stay.")),
         }
     }
 
@@ -809,6 +825,10 @@ impl DeleteDialogState {
         };
         let permanent = prompt.permanent;
         let asked = prompt.paths.clone();
+        // Also if this comes to nothing and Enter plans the delete again.
+        if choice == WriteProtectedChoice::Skip {
+            self.skipped.extend(asked.iter().cloned());
+        }
         let answer = if choice == WriteProtectedChoice::Skip {
             WriteProtectedAnswer::Skip(asked)
         } else {
@@ -862,7 +882,7 @@ fn enqueue_delete(
 /// set. Blocking: run it in `spawn_blocking`. See the module doc comment
 /// for what each answer does when the files changed in the meantime.
 pub(crate) fn check_and_enqueue(
-    queue: &QueueManager,
+    queue: &Arc<QueueManager>,
     permanent: bool,
     plan: Plan,
     state_dir: PathBuf,
@@ -904,7 +924,9 @@ pub(crate) fn check_and_enqueue(
     if !handover.hand_over() {
         return Ok(DeleteStart::Cancelled);
     }
-    let job = handover.queue(|| enqueue_delete(queue, permanent, plan, state_dir, checked));
+    let job = handover.queue(queue, || {
+        enqueue_delete(queue, permanent, plan, state_dir, checked)
+    });
     Ok(DeleteStart::Enqueued(job))
 }
 
@@ -956,6 +978,8 @@ pub(crate) struct DeleteRequest {
     pub(crate) flat: Option<FlatSource>,
     /// What the user chose, and was told about it.
     pub(crate) known: Known,
+    /// Files that stay, whether they are write-protected still or not.
+    pub(crate) skipped: Vec<VPath>,
 }
 
 /// What the user knows about the targets of a delete. What goes is exactly
@@ -1410,6 +1434,7 @@ impl Render for DeleteDialogState {
         let warnings = [
             replaced_line(&self.replaced),
             non_empty_warning(&self.non_empty_dir_names),
+            self.skipped_line(),
         ];
 
         div()
@@ -1565,6 +1590,10 @@ pub(crate) fn spawn_delete_job(
                     Ok(mut plan) => {
                         crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref())
                             .await;
+                        // Neither removed nor asked about again.
+                        if !request.skipped.is_empty() {
+                            plan = skip_write_protected(plan, &request.skipped);
+                        }
                         // Planning a large folder takes a while.
                         let checked = match not_as_asked(&request, &cancel).await {
                             Ok(checked) => checked,
@@ -1879,6 +1908,7 @@ mod tests {
                     seen: Some(seen),
                     ..Known::default()
                 },
+                skipped: Vec::new(),
             },
             queue.clone(),
             dir.path().join("state"),
@@ -1910,6 +1940,7 @@ mod tests {
                 listed: Arc::new(HashMap::from([(path, listed)])),
                 ..Known::default()
             },
+            skipped: Vec::new(),
         };
         let cancel = CancelToken::new();
         let asked = check_targets(&request, &cancel).await.unwrap();

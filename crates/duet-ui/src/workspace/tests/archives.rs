@@ -428,6 +428,7 @@ fn no_palette_command_reaches_a_real_file_from_an_archive(cx: &mut TestAppContex
                 ws.palette_target_panel = PanelSide::Left;
                 ws.last_active_side = PanelSide::Left;
                 ws.trash_dialog = None;
+                ws.operation_manager = None;
                 ws.drive_menu = None;
                 ws.hotlist = None;
                 ws.viewer = None;

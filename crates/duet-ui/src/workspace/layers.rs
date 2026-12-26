@@ -77,6 +77,10 @@ layers! {
     Trash: Dialog = trash_dialog;
 }
 
+/// The palette's answer to a command for the command line then.
+pub(super) const COMMAND_LINE_IS_COVERED: &str =
+    "The command line is hidden behind what is open. Close that first.";
+
 /// The key context entry that names a layer.
 const LAYER: &str = "layer";
 
@@ -172,6 +176,12 @@ impl Workspace {
     /// Whether anything lies over the panels: the command line takes no keys.
     pub(crate) fn is_covered(&self) -> bool {
         self.one_is_open(|_| true)
+    }
+
+    /// Whether anything else than `layer` does.
+    pub(super) fn is_covered_by_more_than(&self, layer: Layer) -> bool {
+        let mut all = Layer::ALL.iter();
+        all.any(|other| *other != layer && other.is_open(self))
     }
 
     /// The layer that has the keyboard, or else the one on top.

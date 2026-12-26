@@ -137,7 +137,9 @@ impl Workspace {
             default_conflict: ConflictPolicy::Skip,
             ..PlanOptions::default()
         };
-        let handover = Handover::new();
+        // As with F6, what goes is a surprise in every other panel.
+        let panel = files.cut.then(|| CutMarks::panel_of(cx, &sources));
+        let handover = Handover::new().of_panel(panel.flatten());
         // Another file of the name, put there since, was not cut.
         let shown = files.cut.then(|| {
             let listed = CutMarks::listed(cx);

@@ -744,9 +744,8 @@ pub fn run() {
                 // ancestor chain, and `Workspace`'s root div stays an
                 // ancestor of the left panel regardless of which of the
                 // two (or which tab within it) holds focus.
-                let left_panel = workspace.read(cx).left_panel.clone();
-                let handle = left_panel.read(cx).active_focus_handle(cx);
-                window.focus(&handle);
+                // Not from under a dialog that is open already, though.
+                workspace.update(cx, |ws, cx| ws.focus_at_start(window, cx));
 
                 spawn_window_chrome_cycle_if_requested(window, cx);
 
@@ -2512,7 +2511,15 @@ impl Workspace {
             PanelSide::Left => self.left_panel.clone(),
             PanelSide::Right => self.right_panel.clone(),
         };
+        let line_is_covered = self.is_covered_by_more_than(Layer::CommandPalette);
         let handled = match id.as_str() {
+            // Nobody sees the command line there, nor what is in it. Stopping
+            // what runs is no use of its text.
+            id if line_is_covered && id.starts_with("cmdline.") && id != "cmdline.interrupt" => {
+                let message = layers::COMMAND_LINE_IS_COVERED;
+                self.push_pending_notice(NoticeLevel::Warning, message, cx);
+                true
+            }
             // This one, `hotlist.open`, `tool.search` and `view.open` open
             // something that takes the keyboard. The palette closes, giving
             // the focus back, after this returns; they start after that, so
@@ -2540,13 +2547,13 @@ impl Workspace {
             "cmdline.insert_current_path" => {
                 let (side, _, _) = self.command_line_context(cx);
                 if let Some(dir) = self.require_local(side, LocalAction::InsertName, window, cx) {
-                    let Some(dir) = dir.to_str() else {
+                    if let Some(dir) = dir.to_str() {
+                        let quoted = crate::command_line::shell_quote(dir);
+                        self.command_line
+                            .update(cx, |cl, cx| cl.append_token(&quoted, window, cx));
+                    } else {
                         window.push_notification(toast::warning(NOT_UTF8), cx);
-                        return;
-                    };
-                    let quoted = crate::command_line::shell_quote(dir);
-                    self.command_line
-                        .update(cx, |cl, cx| cl.append_token(&quoted, window, cx));
+                    }
                 }
                 true
             }
@@ -2793,6 +2800,61 @@ impl Workspace {
                 self.drive_action_on_panel_volume(self.palette_target_panel, action, window, cx);
                 true
             }
+            // As their keys do, once the palette is closed: what they open
+            // takes the keyboard.
+            "ops.copy" | "ops.copy_prompt" => {
+                cx.defer_in(window, |this, window, cx| {
+                    this.open_copy_move_dialog(JobKind::Copy, window, cx);
+                });
+                true
+            }
+            "ops.move_or_rename" | "ops.move_prompt" => {
+                cx.defer_in(window, |this, window, cx| {
+                    this.open_copy_move_dialog(JobKind::Move, window, cx);
+                });
+                true
+            }
+            "ops.delete" | "ops.delete_permanent" => {
+                let permanent = id.as_str() == "ops.delete_permanent";
+                cx.defer_in(window, move |this, window, cx| {
+                    this.open_delete_dialog(permanent, window, cx);
+                });
+                true
+            }
+            "ops.mkdir" => {
+                cx.defer_in(window, Self::open_mkdir_dialog);
+                true
+            }
+            "ops.rename_in_place" => {
+                cx.defer_in(window, Self::open_rename_dialog);
+                true
+            }
+            "ops.create_symlink" | "ops.create_hardlink" => {
+                let kind = match id.as_str() {
+                    "ops.create_symlink" => LinkKind::Symlink,
+                    _ => LinkKind::Hardlink,
+                };
+                cx.defer_in(window, move |this, window, cx| {
+                    this.open_link_dialog(kind, window, cx);
+                });
+                true
+            }
+            "ops.queue.open_manager" => {
+                cx.defer_in(window, Self::open_operation_manager);
+                true
+            }
+            "nav.root" | "nav.parent" | "nav.home" | "nav.back" | "nav.forward" => {
+                let go = match id.as_str() {
+                    "nav.root" => FileTable::navigate_to_root,
+                    "nav.parent" => FileTable::navigate_to_parent,
+                    "nav.home" => FileTable::navigate_to_home,
+                    "nav.back" => FileTable::navigate_history_back,
+                    _ => FileTable::navigate_history_forward,
+                };
+                let table = panel.read(cx).active_table().clone();
+                table.update(cx, |table, cx| go(table, window, cx));
+                true
+            }
             "panel.reread" => {
                 let table = panel.read(cx).active_table().clone();
                 table.update(cx, |table, cx| table.reread_current_dir(true, cx));
@@ -2967,7 +3029,8 @@ impl Workspace {
         clipboard::write_files(cx, paths, cut);
         self.pasted_cuts.clear();
         if cut && let Some(dir) = table.read(cx).local_dir().map(Path::to_path_buf) {
-            CutMarks::set_listed(cx, crate::as_shown::listed(&chosen.files, &dir));
+            let panel = table.read(cx).state().entity_id();
+            CutMarks::set_listed(cx, crate::as_shown::listed(&chosen.files, &dir), panel);
         }
         let what = if count == 1 {
             "1 item".to_string()
@@ -2976,8 +3039,9 @@ impl Workspace {
         };
         let verb = if cut { "Cut" } else { "Copied" };
         let done = format!("{verb} {what} to the clipboard.");
-        let why = chosen.why();
-        if cut && !why.is_empty() {
+        let mut why = if cut { chosen.why_these() } else { Vec::new() };
+        why.extend(chosen.left_out());
+        if !why.is_empty() {
             let message = format!("{done} {}", why.join(" "));
             #[cfg(test)]
             self.told.push(message.clone());
@@ -2990,7 +3054,8 @@ impl Workspace {
 
     /// A command found no file to act on in `table`: says so with
     /// `otherwise` -- or, when that is because the folder is still being
-    /// read, with that. The key is not remembered for later.
+    /// read or the quick filter hides what is marked, with that. The key is
+    /// not remembered for later.
     fn notice_nothing_to_act_on(
         table: &Entity<FileTable>,
         otherwise: &'static str,
@@ -2998,6 +3063,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if table.update(cx, |table, cx| table.tell_still_reading(window, cx)) {
+            return;
+        }
+        if table.update(cx, |table, cx| table.tell_marks_left_out(window, cx)) {
             return;
         }
         window.push_notification(toast::info(otherwise).id::<NothingToActOnNotice>(), cx);
@@ -3048,7 +3116,16 @@ impl Workspace {
             text.push_str(&line);
         }
         clipboard::write_text(cx, text);
-        window.push_notification(toast::info(copied_text_notice(paths.len(), names_only)), cx);
+        let done = copied_text_notice(paths.len(), names_only);
+        let left_out = table.read(cx).file_targets(cx).left_out();
+        if left_out.is_empty() {
+            window.push_notification(toast::info(done), cx);
+        } else {
+            let message = format!("{done} {}", left_out.join(" "));
+            #[cfg(test)]
+            self.told.push(message.clone());
+            window.push_notification(toast::warning(message), cx);
+        }
         cx.notify();
     }
 
@@ -3153,6 +3230,9 @@ impl Workspace {
             return;
         }
         if table.update(cx, |t, cx| t.tell_lossy_names(false, window, cx)) {
+            return;
+        }
+        if table.update(cx, |table, cx| table.tell_marks_left_out(window, cx)) {
             return;
         }
         let paths = self.focused_open_targets(window, cx);
@@ -4363,6 +4443,7 @@ impl Workspace {
                     said_full: (!delete.full_unsaid).then(HashSet::new),
                     ..Known::default()
                 },
+                skipped: Vec::new(),
             },
             self.queue.clone(),
             state_dir,
@@ -4916,6 +4997,7 @@ impl Workspace {
         };
         let file = table.read(cx).cursor_target(cx);
         let why = table.read(cx).cursor_why(cx);
+        let panel = table.read(cx).state().entity_id();
         let listed = crate::as_shown::listed(&file, &dir);
         let shown = AsShown::new(Arc::new(listed), Act::Rename);
         // A fed search result is named by its relative path (T-5.3.7);
@@ -4947,6 +5029,7 @@ impl Workspace {
             state.set_flat_source(flat);
             state.set_shown(shown);
             state.set_why(why);
+            state.set_panel(panel);
             state
         });
         self.show_dialog(|ws| &mut ws.rename_dialog, state, cx);
@@ -5285,6 +5368,20 @@ impl Workspace {
             window.focus(&handle);
         }
         cx.notify();
+    }
+
+    /// Where the keyboard is when the window opens: in the left panel, or
+    /// in the dialog over it that says what the last run left unfinished,
+    /// which hands it to the panel when it closes.
+    pub(crate) fn focus_at_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = self.left_panel.read(cx).active_focus_handle(cx);
+        let Some(dialog) = &self.recovery_dialog else {
+            window.focus(&panel);
+            return;
+        };
+        let dialog = dialog.read(cx).focus_handle(cx);
+        self.recovery_dialog_previous_focus = Some(panel);
+        window.focus(&dialog);
     }
 
     /// `trash.open_browser` (`Alt+T`, or the palette): opens T-5.3.2
@@ -5928,6 +6025,7 @@ impl Workspace {
         let conflict_resolver: Arc<dyn ConflictResolver> = self.conflict_resolver.clone();
         let state = cx.new(|cx| {
             JobReportDialogState::new(
+                job.id,
                 job.kind,
                 job.plan,
                 report,
@@ -7760,6 +7858,13 @@ fn selection_footer_text(
     }
 }
 
+/// What the footer says instead while the quick filter hides some of the
+/// `selected` entries. The counts of the entries in view would only confuse,
+/// as if one of those were marked.
+fn hidden_marks_footer_text(selected: u64, hidden: u64) -> String {
+    format!("{selected} selected, {hidden} hidden by the filter")
+}
+
 /// CLDR plural categories English uses; the Fluent bundle (T-9.1.14)
 /// replaces this with the locale's own rules.
 enum PluralCategory {
@@ -7818,6 +7923,10 @@ fn panel_footer_text(table: &FileTable, cx: &App) -> SharedString {
     let (files, dirs) = delegate.entries_in_view();
     let mut text = match table.no_rows_text(cx) {
         Some(text) => text.to_string(),
+        None if delegate.model().selected_out_of_view() > 0 => hidden_marks_footer_text(
+            delegate.model().selection_stats().count,
+            delegate.model().selected_out_of_view(),
+        ),
         None => selection_footer_text(
             delegate.model().selection_stats(),
             files,
@@ -8376,8 +8485,8 @@ fn summarize_job_finished(
             let first = report
                 .errors
                 .first()
-                .map(|e| e.message.as_str())
-                .unwrap_or("unknown error");
+                .map(|e| crate::plain_errors::in_plain_words(&e.message, e.path.as_ref()))
+                .unwrap_or_else(|| "unknown error".to_string());
             let suffix = if report.errors.len() > 1 {
                 format!(" ({} errors total)", report.errors.len())
             } else {
@@ -8465,9 +8574,11 @@ mod tests {
     mod fast_keys;
     mod filter_and_cursor;
     mod focus_after_clicks;
+    mod keyboard_at_start;
     mod keyboard_stays;
     mod line_breaks;
     mod look_alikes;
+    mod marks_behind_a_filter;
     mod path_bar_leaves;
     mod prefilled_fields;
     mod stale_rows;
@@ -9239,6 +9350,7 @@ mod tests {
 
     // Notices drawn over the window.
     mod notices;
+    mod palette_file_commands;
     mod pastes;
 
     #[gpui::test]
@@ -9412,11 +9524,11 @@ mod tests {
             let notifications_before = vcx.update(|window, cx| window.notifications(cx).len());
 
             workspace.update_in(vcx, |ws, window, cx| {
-                // `ops.copy` is a real, registered catalogue command with
-                // no real implementation to dispatch to yet.
+                // `tool.multi_rename` is a real, registered catalogue
+                // command with no real implementation to dispatch to yet.
                 ws.dispatch_palette_command(
-                    &CommandId::new("ops.copy").unwrap(),
-                    "Copy selection to the target panel",
+                    &CommandId::new("tool.multi_rename").unwrap(),
+                    "Multi-rename",
                     window,
                     cx,
                 );
@@ -9563,6 +9675,11 @@ mod tests {
                     ws.search_dialog = None;
                     ws.open_with = None;
                     ws.operation_manager = None;
+                    ws.copy_move_dialog = None;
+                    ws.delete_dialog = None;
+                    ws.mkdir_dialog = None;
+                    ws.rename_dialog = None;
+                    ws.link_dialog = None;
                     ws.last_active_side = PanelSide::Left;
                     // Nothing runs in a folder that is not the test's own.
                     let table = ws.left_panel.read(cx).active_table().clone();
@@ -17127,8 +17244,8 @@ mod tests {
                         "each row must name its own path: {line}"
                     );
                     assert!(
-                        line.contains("permission denied"),
-                        "and classify it: {line}"
+                        line.contains("Duet isn\u{2019}t allowed to use"),
+                        "and say what is wrong: {line}"
                     );
                 }
                 assert!(state.skip_lines().is_empty());

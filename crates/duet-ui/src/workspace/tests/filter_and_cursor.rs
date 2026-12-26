@@ -109,12 +109,19 @@ fn a_click_in_a_filtered_list(cx: &mut TestAppContext) {
     });
 }
 
-/// Both panels on one folder: the left one's F8 or F6 takes the file under
+/// Both panels on one folder: the left one's F8, F6 or Ctrl+X takes the file under
 /// the right one's cursor. The left one's own is not asked about.
 #[gpui::test]
 fn the_other_panels_job_takes_the_file(cx: &mut TestAppContext) {
     with_policy(cx, "never", |workspace, vcx| {
-        for (key, asks) in [("f8", true), ("f8", false), ("f6", true)] {
+        let ways = [
+            ("f8", true),
+            ("f8", false),
+            ("f6", true),
+            ("ctrl-x", true),
+            ("ctrl-x", false),
+        ];
+        for (key, asks) in ways {
             let dir = folder();
             let elsewhere = tempfile::tempdir().unwrap();
             let right = workspace.read_with(vcx, |ws, cx| ws.table_on(PanelSide::Right, cx));
@@ -126,11 +133,19 @@ fn the_other_panels_job_takes_the_file(cx: &mut TestAppContext) {
                 vcx.simulate_keystrokes("ctrl-a");
                 vcx.simulate_input(elsewhere.path().to_str().unwrap());
                 press_enter(vcx);
+            } else if key == "ctrl-x" {
+                vcx.simulate_keystrokes("ctrl-x ctrl-t");
+                focus_left_panel_at(&workspace, vcx, elsewhere.path());
+                vcx.simulate_keystrokes("ctrl-v");
             } else {
                 vcx.simulate_keystrokes("f8");
             }
             wait_until(vcx, |_| !dir.path().join("mine.txt").exists());
             settle(vcx);
+            if key == "ctrl-x" {
+                vcx.simulate_keystrokes("ctrl-w");
+                settle(vcx);
+            }
             for table in [&left, &right] {
                 assert_eq!(cursor_of(vcx, table).as_deref(), Some("other.txt"));
             }
@@ -145,6 +160,55 @@ fn the_other_panels_job_takes_the_file(cx: &mut TestAppContext) {
                 vcx.simulate_keystrokes("escape");
             } else {
                 wait_until(vcx, |_| !dir.path().join("other.txt").exists());
+                assert!(dialogs(&workspace, vcx).is_empty());
+            }
+            settle(vcx);
+        }
+    });
+}
+
+/// The same when the left one's job, which failed, is run again from its
+/// report.
+#[gpui::test]
+fn the_other_panels_job_takes_the_file_when_it_is_run_again(cx: &mut TestAppContext) {
+    with_policy(cx, "never", |workspace, vcx| {
+        for asks in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let (dir, files) = locked_dir_with_files(root.path(), 3);
+            let right = workspace.read_with(vcx, |ws, cx| ws.table_on(PanelSide::Right, cx));
+            navigate_panel_to(vcx, &right, dir.clone());
+            right.update(vcx, |t, cx| t.select_file_by_name("doomed0.txt", cx));
+            let left = at(&workspace, vcx, &dir, "doomed0.txt");
+            let queue = workspace.read_with(vcx, |ws, _| ws.queue.clone());
+            let before = queue.snapshot();
+            vcx.simulate_keystrokes("f8");
+            let new = |job: &duet_ops::Job| before.iter().all(|old| old.id != job.id);
+            wait_until(vcx, |_| queue.snapshot().iter().any(new));
+            let job = queue.snapshot().into_iter().find(new).unwrap().id;
+            assert_eq!(wait_for_terminal(vcx, &queue, job), JobOutcome::Failed);
+            settle(vcx);
+            unlock_dir(&dir);
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.open_job_report_dialog(queue.job(job).unwrap(), window, cx);
+            });
+            settle(vcx);
+            vcx.simulate_keystrokes("r");
+            wait_until(vcx, |_| !files[0].exists());
+            settle(vcx);
+            for table in [&left, &right] {
+                assert_eq!(cursor_of(vcx, table).as_deref(), Some("doomed1.txt"));
+            }
+            if asks {
+                vcx.simulate_keystrokes("tab");
+            }
+            vcx.simulate_keystrokes("f8");
+            if asks {
+                wait_until(vcx, |vcx| !dialogs(&workspace, vcx).is_empty());
+                assert!(asked_about(&workspace, vcx).contains("doomed1.txt"));
+                assert!(files[1].exists());
+                vcx.simulate_keystrokes("escape");
+            } else {
+                wait_until(vcx, |_| !files[1].exists());
                 assert!(dialogs(&workspace, vcx).is_empty());
             }
             settle(vcx);

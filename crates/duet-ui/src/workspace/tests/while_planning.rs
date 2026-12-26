@@ -726,7 +726,8 @@ fn a_name_that_is_none_is_refused_in_the_dialog(cx: &mut TestAppContext) {
 }
 
 /// The answer about write-protected files comes to nothing: the dialog says
-/// so, a second press right after is not taken, and Enter plans it again.
+/// so, a second press right after is not taken, and Enter plans it again. The
+/// file skipped stays, though nothing protects it any more.
 #[gpui::test]
 fn a_failed_answer_leaves_a_dialog_that_works(cx: &mut TestAppContext) {
     use crate::dialog_job::Plans as _;
@@ -750,13 +751,21 @@ fn a_failed_answer_leaves_a_dialog_that_works(cx: &mut TestAppContext) {
         assert!(dialog.read_with(vcx, |d, _| d.write_protected_paths().is_none()));
         assert!(free.exists() && guarded.exists());
 
+        assert_eq!(
+            dialog.read_with(vcx, |d, _| d.skipped_line()).as_deref(),
+            Some("The write-protected file you skipped stays.")
+        );
+
+        let writable = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+        std::fs::set_permissions(&guarded, writable).unwrap();
         dialog.update(vcx, |d, _| d.exchange_seen(seen));
         vcx.executor().advance_clock(Duration::from_millis(310));
         vcx.simulate_keystrokes("enter");
-        assert_eq!(failure(vcx), None);
-        let _ = wait_for_write_protected_prompt(&workspace, vcx);
-        vcx.simulate_keystrokes("enter");
         wait_until(vcx, |_| !free.exists());
+        wait_until(vcx, |vcx| {
+            workspace.read_with(vcx, |ws, _| ws.delete_dialog.is_none())
+        });
+        fast_keys::settle(vcx);
         assert!(guarded.exists(), "skipped");
     });
 }

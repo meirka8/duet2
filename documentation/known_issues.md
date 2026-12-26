@@ -2082,8 +2082,11 @@ file. A delete or move started from the other panel counts as another
 program's in this one. The quick filter puts the cursor on the first name that
 matches, or on nothing; Esc brings it back. What that leaves:
 
-- **A job that is not started from one panel** (a paste, Shift+F6, "Re-run
-  failed and skipped") counts as the user's own in both.
+- **A job that no panel started counts as another program's in both**: a paste
+  of files that another program cut, and one that was taken up again after a
+  crash. A paste of files cut in Duet, and "Re-run failed and skipped", count
+  as the user's own in the panel the files were cut in, or the first job was
+  started from.
 - **A job that failed or was cancelled part of the way asks once more than
   needed.** Its files do not count as removed by the user, not even those it
   did remove, unless the panel saw them go while the job was still running.
@@ -2114,6 +2117,28 @@ matches, or on nothing; Esc brings it back. What that leaves:
 - **A folder returned to asks once more than needed** when the user's own
   job took the file away meanwhile, and after marks were left behind there:
   marks do not come back, so F8 would be about the file under the cursor.
+
+## FR-SEL-04 / FR-NAV-07: marked files that the quick filter hides
+
+While anything is marked, no command takes the file under the cursor instead.
+F5, F6, F8, Shift+F8, Ctrl+A, copy, cut, copying names and paths, Open and Open
+With act on the marked files in view. If the filter hides some, the footer says
+"2 selected, 1 hidden by the filter", the dialog says that the hidden ones stay
+as they are, and F8 asks even with `confirm_delete = "never"`. If it hides all
+of them nothing is done, and a notice says to press Esc. The same goes for a
+branch view that is read again, until it has come to the marked files again.
+What that leaves:
+
+- **Commands on one file act on the cursor's** whatever is marked or hidden:
+  Enter, F3, Shift+F6, the two link dialogs, and inserting a name into the
+  command line, as in Total Commander.
+- **Folders are never hidden by the filter**, so a marked folder that doesn't
+  match is still acted on. It is in view.
+- **With `restore_selection_after_operation = false`** a finished job ends the
+  hidden marks with the others.
+- **Hidden files can't be switched off while Duet runs**, so nothing but the
+  filter hides a marked file today. A switch for them (Ctrl+H) has to go
+  through the listing's filter, where the same rule holds.
 
 ## T-5.2.6: what the delete question does and does not notice
 
