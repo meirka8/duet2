@@ -20500,7 +20500,19 @@ mod tests {
             let viewer = quick_view_viewer(&workspace, vcx);
             settle_quick_view(vcx, |vcx| !viewer_rows(&viewer, vcx).is_empty());
 
+            // The keys in its bottom line are those that work: with the
+            // keyboard in the panel, Esc is the panel's.
+            let keys = |vcx: &mut VisualTestContext| {
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                viewer.read_with(vcx, |v, _| v.drawn_status().1)
+            };
+            assert_eq!(keys(vcx), "Ctrl+Q close \u{b7} Tab to the quick view");
+            vcx.simulate_keystrokes("escape");
+            assert!(workspace.read_with(vcx, |ws, _| ws.quick_view.is_some()));
+
             vcx.dispatch_action(FocusOtherPanel);
+            let there = keys(vcx);
+            assert!(there.starts_with("Esc / Ctrl+Q close"), "{there}");
             let viewer_handle = viewer.read_with(vcx, |v, cx| v.focus_handle(cx));
             vcx.update(|window, _| {
                 assert!(viewer_handle.is_focused(window), "Tab lands on the preview");

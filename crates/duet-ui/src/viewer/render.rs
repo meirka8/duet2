@@ -38,6 +38,11 @@ impl ViewerState {
     }
 
     pub(crate) fn position_text(&self) -> String {
+        if self.detected.is_none() {
+            // Not open yet; or it can't be, and the status says why.
+            let is_opened = self.worker.is_some();
+            return if is_opened { "\u{2026}" } else { "" }.to_string();
+        }
         if self.len == 0 {
             return "empty".to_string();
         }
@@ -95,6 +100,14 @@ impl ViewerState {
                 None => "decoding…".to_string(),
             },
             None => "…".to_string(),
+        }
+    }
+
+    /// Not known of a file that isn't open.
+    pub(crate) fn size_text(&self) -> String {
+        match self.detected {
+            Some(_) => human_size(self.len),
+            None => String::new(),
         }
     }
 
@@ -323,10 +336,10 @@ impl Render for ViewerState {
             )
         }
         .into();
-        let size_text: SharedString = human_size(self.len).into();
+        let size_text: SharedString = self.size_text().into();
         let mode_text: SharedString = self.mode_text().into();
         let position: SharedString = self.position_text().into();
-        let status: Option<SharedString> = match (&self.status, self.search_progress) {
+        let status: Option<SharedString> = match (self.status_text(), self.search_progress) {
             (Some(s), _) => Some(s.clone().into()),
             (None, Some(p)) => Some(format!("Searching… {:.0}%", p * 100.0).into()),
             (None, None) => None,
@@ -460,6 +473,10 @@ impl Render for ViewerState {
         };
 
         let hints: &'static [&'static str] = match self.mode {
+            // Its keys work once it has the keyboard.
+            _ if self.embedded && !self.focus_handle.contains_focused(window, cx) => {
+                &["Ctrl+Q close", "Tab to the quick view"]
+            }
             _ if self.embedded => &[
                 "Esc / Ctrl+Q close",
                 "Tab back to the panel",
@@ -492,7 +509,9 @@ impl Render for ViewerState {
         };
         // What was just done comes instead of the keys; what stays true for
         // as long as the file is shown, beside them.
+        let going = self.going_text().filter(|_| self.search_progress.is_none());
         let (notice, hints) = match (status, self.unproven) {
+            _ if going.is_some() => (going.map(Into::into), hints),
             (Some(status), _) => (Some(status), &hints[..0]),
             (None, Some(why)) => (Some(why.message().into()), hints),
             (None, None) => (self.unread.clone().map(Into::into), hints),

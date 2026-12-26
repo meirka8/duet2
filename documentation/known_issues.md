@@ -664,7 +664,10 @@ cursor shows a label with its name, not a listing or an entry count.
 (4) The preview inherits the viewer's own gaps (encoding fallback, wrap
 by characters, no image zoom). (5) In the Tree view (Ctrl+F10) the
 cursor lives in the tree widget, which the preview does not observe;
-it follows the table's last cursor instead.
+it follows the table's last cursor instead. (6) Esc closes the preview only
+from inside it (Tab goes there); in the file panel Esc is the panel's own,
+and Ctrl+Q closes the preview from both. Its bottom line names the keys that
+work where the keyboard is. Not compared hands-on with Total Commander.
 
 **Root cause:** scope. Persisting the mode needs a per-panel field in the
 session model; a directory preview needs a listing off the UI thread,
@@ -3230,12 +3233,18 @@ second half; writing 7z is B13.
   another place in the file interrupts the check, which begins again 2 seconds
   later at the earliest, and a jump in the file takes a second longer
   meanwhile.
+- **A jump far into a large packed file takes as long as unpacking it up to
+  there.** The viewer says "Going to the end…" meanwhile, and another key takes
+  the place of the jump at once; the same jump made again then begins anew.
+  Page Down and the arrows do not end one another: a key held down would
+  never get anywhere.
 - **Damage further on in a file is found only when that part is read.** F3 on a
   text in an archive shows the first page before the rest is read. While its
   lines are counted the whole file is read, and the viewer then says in its
   bottom line that it is damaged or cut short. The quick view counts no lines,
   and of a file that is no text, without a password, only the part shown is
-  read: there nothing is said until you get there, and of a file that is stored
+  read: there nothing is said until you get there ("That part can’t be read"; the
+  page shown stays), and of a file that is stored
   without compression in a zip not even then, if you jump to its end.
 - **Files compressed with Deflate, Deflate64, Brotli or LZ4 do not open.**
   They are listed, and opening one names the method. 7-Zip uses these in a
