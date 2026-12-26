@@ -8667,6 +8667,7 @@ mod tests {
 
     use super::*;
 
+    mod brief_columns;
     mod command_lines;
     mod cursor_nobody_placed;
     mod delete_question;
@@ -8745,6 +8746,15 @@ mod tests {
     /// environment it happens to run in. Same real-multi-thread-Tokio-
     /// runtime rationale as `panel.rs`'s `with_panel`: both panels'
     /// `FileTable`s spawn real background listing loads.
+    ///
+    /// # What the width of a text says here
+    ///
+    /// No font is loaded in a test: GPUI's stand-in gives every character
+    /// 0.6 em, in every font (1.2 em outside the BMP, as emoji are). The
+    /// interface's text on a real screen is narrower, so that a text of Latin
+    /// letters is about 40 % too wide here. If it fits in a test, it fits;
+    /// where a test sees it cut or wrapped, it may be whole on the screen.
+    /// CJK characters are 1 em wide on the screen: too narrow here.
     fn with_workspace(
         cx: &mut TestAppContext,
         f: impl FnOnce(Entity<Workspace>, &mut VisualTestContext),

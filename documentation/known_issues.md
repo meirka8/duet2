@@ -2320,6 +2320,9 @@ path is cut among its folders, and only then in its name.
 For a result in an archive the archive's name stays in sight beside it.
 A search dialog too low for its whole form shows one line in its place while
 the keyboard is in the results; Tab, Shift+Tab or a switch's key brings it back.
+A click on a result leaves the form as it is, for a double click; the next
+key that moves the cursor folds it. A search that ends moves the keyboard to
+its results, unless something was typed in a field since it began.
 Two such names can still look the same ("IMG_2025…_holid.jpeg"). While
 nothing is selected, the footer therefore shows the whole name under the
 cursor, in the place of the counts, when its row had no room for it (a name
