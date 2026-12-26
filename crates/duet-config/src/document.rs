@@ -278,7 +278,7 @@ impl<T: DeserializeOwned> ConfigFile<T> {
         self.read = Some(text);
         self.migrated_from = None;
         match written {
-            Written::ButNotSynced(err) => Err(err),
+            Written::ButNotSynced(err) | Written::ButKept(err) => Err(err),
             _ => Ok(()),
         }
     }
