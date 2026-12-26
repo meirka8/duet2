@@ -19757,7 +19757,9 @@ mod tests {
                     s.finish_loading(entries, Vec::new(), cx);
                 });
                 workspace.update(vcx, |ws, _| ws.told.clear());
+                questions_take_keys(vcx);
                 vcx.dispatch_action(TrashDialogEmpty);
+                questions_take_keys(vcx);
                 vcx.dispatch_action(TrashDialogEmpty);
                 let mut told = Vec::new();
                 wait_until(vcx, |vcx| {
