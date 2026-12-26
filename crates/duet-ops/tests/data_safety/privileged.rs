@@ -71,13 +71,13 @@ use crate::model::{
 };
 use crate::scenarios::Scenario;
 
-const SCRIPT: &str = concat!(
+pub const SCRIPT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../scripts/data-safety-device.sh"
 );
 
 #[track_caller]
-fn device(args: &[&str]) {
+pub fn device(args: &[&str]) {
     let what = format!("{SCRIPT} {}", args.join(" "));
     // What the script itself waits for is not to be seen in this process.
     let _overdue = crate::harness::Overdue::watch(move || {
@@ -110,7 +110,7 @@ fn device(args: &[&str]) {
 /// Where device images and mount points live: on a real disk, not a
 /// `tmpfs` (a loop device over a `tmpfs` file has no stable storage to
 /// lose).
-fn scratch() -> TempDir {
+pub fn scratch() -> TempDir {
     tempfile::Builder::new()
         .prefix("duet-data-safety-dev-")
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
@@ -372,7 +372,7 @@ fn loop_device_a_journal_that_fills_up_mid_job_stops_the_job_cleanly_and_resumes
 /// Whether `tool` is there; if not, the case is skipped, unless
 /// `DUET_REQUIRE_DRIVE_TOOLS=1` (set in CI) says that it must run.
 #[track_caller]
-fn installed(tool: &str) -> bool {
+pub fn installed(tool: &str) -> bool {
     let found = ["/usr/bin", "/usr/sbin", "/bin", "/sbin"]
         .iter()
         .any(|dir| Path::new(dir).join(tool).exists());
@@ -627,7 +627,7 @@ fn fat_trash_works_more_than_once() {
 
 /// Writes everything on `drive` out: the kernel keeps what it still has to
 /// write, and every folder above it.
-fn write_out(drive: &Path) {
+pub fn write_out(drive: &Path) {
     let synced = Command::new("sync").arg("-f").arg(drive).status().unwrap();
     assert!(synced.success());
 }
@@ -2994,7 +2994,7 @@ fn dm_flakey_a_drive_that_was_cut_off_is_asked_about_until_it_was_checked() {
 }
 
 /// Every entry below `dir`.
-fn walked(dir: &Path) -> Vec<PathBuf> {
+pub fn walked(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut open = vec![dir.to_path_buf()];
     while let Some(dir) = open.pop() {

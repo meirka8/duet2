@@ -22,7 +22,7 @@
 #   fat-up      <image> <mountpoint> <size-mb> <vfat|exfat>
 #       The same with the kernel's FAT or exFAT driver.
 #
-#   fat-again   <image> <mountpoint> <vfat|exfat>
+#   fat-again   <image> <mountpoint> <vfat|exfat|ntfs3>
 #       Mount such an image again, or another one in its place.
 #   drop-caches
 #       Makes the kernel forget what it knows of files and folders nobody
@@ -56,6 +56,15 @@
 #       Unmount, restore normal operation, mount again (replaying the
 #       filesystem journal): the machine coming back up.
 #   flakey-down <name> <mountpoint>
+#
+#   log-there
+#       Fails, saying so, where the kernel has no dm-log-writes.
+#   log-up      <name> <image> <log> <mountpoint> <size-mb> <vfat|exfat|ntfs3>
+#       A small drive whose every write and flush is written to <log>, in the
+#       order the drive got them (dm-log-writes). <image>.base is a copy of the
+#       drive before the first of them. Taken down with flakey-down.
+#   log-mark    <name> <word>
+#       Puts a mark in the log.
 #
 #   private-up  <directory>
 #       Makes the directory a mount of its own that shares nothing, so that
@@ -147,9 +156,48 @@ fat-up)
     ;;
 fat-again)
     image=$1; mnt=$2; kind=$3
-    case $kind in vfat|exfat) ;; *) die "not a FAT filesystem: $kind" ;; esac
+    case $kind in
+    vfat|exfat) options= ;;
+    ntfs3) options=,force ;;
+    *) die "not a filesystem of a stick: $kind" ;;
+    esac
     [ -f "$image" ] && [ ! -L "$image" ] || die "not an image file: '$image'"
-    mount -t "$kind" -o "loop,uid=$owner_uid,gid=$owner_gid" "$image" "$mnt"
+    mount -t "$kind" -o "loop,uid=$owner_uid,gid=$owner_gid$options" "$image" "$mnt"
+    ;;
+log-there)
+    modprobe dm-log-writes 2>/dev/null || true
+    dmsetup targets | grep -q '^log-writes' \
+        || die "the dm-log-writes target is not available (try: apt-get install linux-modules-extra-\$(uname -r))"
+    ;;
+log-up)
+    name=$1; image=$2; log=$3; mnt=$4; size_mb=$5; kind=$6
+    check_name "$name"
+    make_image "$image" "$size_mb"
+    # Sparse: as large as it can get, which the kernel does not check.
+    make_image "$log" 512
+    options=uid=$owner_uid,gid=$owner_gid
+    case $kind in
+    # Small clusters, so that 64 MB is enough for FAT32.
+    vfat) mkfs.vfat -F 32 -s 1 "$image" >/dev/null ;;
+    exfat) mkfs.exfat "$image" >/dev/null ;;
+    ntfs3) mkfs.ntfs -Q -F "$image" >/dev/null 2>&1; options=$options,force ;;
+    *) die "not a filesystem of a stick: $kind" ;;
+    esac
+    cp --sparse=always "$image" "$image.base"
+    loopdev=$(losetup --find --show "$image")
+    logdev=$(losetup --find --show "$log")
+    sectors=$(blockdev --getsz "$loopdev")
+    mkdir -p "$state_dir" "$mnt"
+    printf '%s %s %s\n' "$loopdev" "$sectors" "$logdev" > "$state_dir/$name"
+    dmsetup create "$name" --table "0 $sectors log-writes $loopdev $logdev"
+    mount -t "$kind" -o "$options" "/dev/mapper/$name" "$mnt"
+    chown "$owner_uid:$owner_gid" "$image" "$image.base" "$log"
+    ;;
+log-mark)
+    name=$1; word=$2
+    check_name "$name"
+    [[ "$word" =~ ^[a-z]+$ ]] || die "refusing the mark '$word'"
+    dmsetup message "$name" 0 mark "$word"
     ;;
 drop-caches)
     echo 2 > /proc/sys/vm/drop_caches
@@ -321,6 +369,6 @@ bind-down)
     umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
     ;;
 *)
-    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|fat-again|drop-caches|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-btrfs|flakey-up-f2fs|flakey-up-ntfs3|flakey-up-ntfs-3g|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down|private-up|mount-move ..."
+    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|fat-again|log-there|log-up|log-mark|drop-caches|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-btrfs|flakey-up-f2fs|flakey-up-ntfs3|flakey-up-ntfs-3g|flakey-mode|flakey-remount|flakey-down|bind-up|bind-down|private-up|mount-move ..."
     ;;
 esac

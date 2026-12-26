@@ -73,6 +73,7 @@ mod model;
 mod new_name;
 mod no_rename_flags;
 mod permissions;
+mod power_cut;
 mod privileged;
 mod same_name;
 mod scenarios;
