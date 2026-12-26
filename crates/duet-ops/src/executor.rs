@@ -13328,6 +13328,58 @@ mod tests {
         assert_eq!(std::fs::read(dst.path().join("big.bin")).unwrap(), b"old");
     }
 
+    /// What an earlier attempt left is in no list while the step goes on, and in
+    /// each once it is over. So it is if the job is cancelled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_each_attempt_left_is_in_use_until_the_step_is_over() {
+        for cancels in [false, true] {
+            let (src, dst, state) = (
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+            );
+            let step = large_copy_step(src.path(), dst.path());
+            std::fs::write(dst.path().join("big.bin"), b"old").unwrap();
+            let mut fs = FaultFs::new(dst.path());
+            fs.fail_first_sync = Arc::new(true.into());
+            fs.fail_partial_remove = true;
+            struct Sees {
+                dir: PathBuf,
+                control: Option<ExecutionControl>,
+                seen: Mutex<Vec<(String, bool)>>,
+            }
+            impl ConflictResolver for Sees {
+                fn resolve(&self, _: &ConflictPrompt) -> ConflictResolution {
+                    let mut seen = self.seen.lock().unwrap();
+                    for name in names_in(&self.dir) {
+                        let is_in_use = duet_vfs::unfinished::is_in_use(&name);
+                        seen.push((name, is_in_use));
+                    }
+                    if let Some(control) = &self.control {
+                        control.cancel();
+                    }
+                    ConflictResolution::once(ConflictPolicy::Skip)
+                }
+            }
+            let (mut ctx, _) =
+                step_context(Arc::new(fs), state.path(), ConflictPolicy::Overwrite, true);
+            let sees = Arc::new(Sees {
+                dir: dst.path().to_path_buf(),
+                control: cancels.then(|| ctx.control.clone()),
+                seen: Mutex::default(),
+            });
+            ctx.resolver = Some(Arc::clone(&sees) as Arc<dyn ConflictResolver>);
+            let _ = run_step_with_retry(&ctx, 0, &step, None, None).await;
+            let seen = sees.seen.lock().unwrap().clone();
+            let partials = seen.iter().filter(|(name, _)| name != "big.bin");
+            assert_eq!(partials.count(), 2, "{cancels}: {seen:?}");
+            for (name, is_in_use) in &seen {
+                assert_eq!(*is_in_use, name != "big.bin", "{cancels}: {name}");
+                assert!(!duet_vfs::unfinished::is_in_use(name), "{cancels}: {name}");
+            }
+        }
+    }
+
     /// What an earlier attempt staged is named as well if the step fails in the
     /// end and it cannot be removed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

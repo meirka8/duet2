@@ -260,7 +260,12 @@ async fn search(ctx: &ExecutorContext, is_move: bool) -> Option<String> {
                 control.state() != ControlState::Cancelled,
             ))
         });
-        let look = Look { go_on, ..ask.look };
+        // (It makes no marks: one that could not be removed is seen from now on.)
+        let look = Look {
+            go_on,
+            _in_use: None,
+            ..ask.look
+        };
         let _ = ctx.doubt.set(Doubt {
             look,
             from,

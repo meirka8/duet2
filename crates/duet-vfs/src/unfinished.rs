@@ -47,8 +47,9 @@ pub fn in_use(name: &str) -> InUse {
 }
 
 /// Whether a running job of this process uses a file of this name, or one that
-/// was made from it: what is written with a buffer has such a prefix of its own
-/// before the job's name.
+/// was made from it (`local::pathutil::partial_sibling_name`): what is written
+/// with a buffer has such a prefix of its own before the job's name, and so has a
+/// file whose rename is being finished.
 pub fn is_in_use(name: impl AsRef<[u8]>) -> bool {
     let name = name.as_ref();
     if !name.starts_with(PREFIX.as_bytes()) {
@@ -57,12 +58,21 @@ pub fn is_in_use(name: impl AsRef<[u8]>) -> bool {
     let Ok(name) = std::str::from_utf8(name) else {
         return false;
     };
-    let whole = name.strip_suffix(SET_ASIDE).unwrap_or(name);
     let names = names();
-    [name, whole].iter().any(|name| {
-        name.match_indices(PREFIX)
-            .any(|(at, _)| names.contains(&name[at..]))
-    })
+    let is_used = |name: &str| names.contains(name);
+    // Written with a buffer.
+    let is_written = |name: &str| is_used(name) || made_from(name).is_some_and(is_used);
+    is_written(name)
+        || made_from(name)
+            .and_then(|name| name.strip_suffix(SET_ASIDE))
+            .is_some_and(is_written)
+}
+
+/// The name that `local::pathutil::partial_sibling_name` made `name` from.
+fn made_from(name: &str) -> Option<&str> {
+    let (random, from) = name.strip_prefix(PREFIX)?.split_once('-')?;
+    let is_random = random.len() == 16 && random.bytes().all(|b| b.is_ascii_hexdigit());
+    is_random.then_some(from)
 }
 
 #[cfg(test)]
@@ -72,25 +82,34 @@ mod tests {
     #[test]
     fn a_name_is_in_use_until_the_job_is_done_with_it() {
         let name = ".duet-partial-1-2-3-a.txt";
-        let around = format!(".duet-partial-00ff-{name}");
-        let aside = format!("{around}.renamed");
+        let made = |name: &str| {
+            let made = crate::local::partial_sibling_name(name.as_ref());
+            made.into_string().unwrap()
+        };
+        let around = made(name);
+        let aside = format!("{}.renamed", made(name));
+        let around_aside = format!("{}.renamed", made(&around));
         let ends_so = ".duet-partial-1-2-4-a.renamed";
         assert!(!is_in_use(name));
         let used = in_use(name);
         let other = in_use(ends_so);
-        for name in [name, &around, &aside, ends_so] {
+        for name in [name, &around, &aside, &around_aside, ends_so] {
             assert!(is_in_use(name), "{name}");
         }
         for name in [
             "a.txt",
             ".duet-partial-1-2-3-b.txt",
             "x.duet-partial-1-2-3-a.txt",
+            // Names somebody else could give.
+            ".duet-partial-anything.duet-partial-1-2-3-a.txt",
+            ".duet-partial-00ff-.duet-partial-1-2-3-a.txt",
+            ".duet-partial-1-2-3-a.txt.renamed",
         ] {
             assert!(!is_in_use(name), "{name}");
         }
         assert!(!is_in_use(b".duet-partial-\xff"));
         drop((used, other));
-        for name in [name, &around, &aside, ends_so] {
+        for name in [name, &around, &aside, &around_aside, ends_so] {
             assert!(!is_in_use(name), "{name}");
         }
     }

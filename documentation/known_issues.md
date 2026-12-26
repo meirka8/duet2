@@ -1551,7 +1551,9 @@ here" command.
 
 **Behavior:** what a running job of this Duet is still writing
 (`.duet-partial-*`) is in no panel, branch view or search result, whatever is
-set for hidden files: it can't be marked, filtered or counted there. It is
+set for hidden files: it can't be marked, filtered or counted there. The
+panel's footer says how many such files the folder has, where it is wide enough
+(not in a branch view). It is
 listed as soon as its step is over and it is still there, or if Duet was
 killed, so that it can be found and deleted. (The panels are read again when
 a job ends; until then a file left by one step of a longer job may not show.)
