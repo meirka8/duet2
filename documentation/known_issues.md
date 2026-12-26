@@ -211,7 +211,8 @@ write of its own failed there meanwhile. It can't know of one that only another
 program was told of, or of one that a flush it had stopped waiting for is told of
 later.
 This goes for the content of copies: a link or an empty folder made on
-such a drive at that moment can still count as made. (A move looks for a failed
+such a drive at that moment can still count as made. If a link replaced an old
+file just then, that file can be gone without the report naming it. (A move looks for a failed
 drive again before it removes a source.)
 
 **To close this out:** keep the old file under a private name until the new one
