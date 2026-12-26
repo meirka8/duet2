@@ -5510,6 +5510,18 @@ impl FileTable {
         &self.location
     }
 
+    /// Which folder the listing of `dir` shown here is of; `None` if that is not
+    /// known, or it shows another.
+    pub(crate) fn shown_folder(&self, dir: &Path) -> Option<duet_ops::ShownFolder> {
+        let (listed, snap) = self.live.listing.as_ref()?;
+        let (dev, ino) = snap.dir_id.filter(|_| listed == dir)?;
+        Some(duet_ops::ShownFolder {
+            dev,
+            ino,
+            created: snap.dir_created.map(Into::into),
+        })
+    }
+
     /// [`PanelLocation::local_dir`] of [`Self::location`]: `None` inside an
     /// archive.
     pub(crate) fn local_dir(&self) -> Option<&Path> {

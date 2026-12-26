@@ -715,7 +715,7 @@ impl AttributesDialogState {
             move |fs| async move { plan_attributes(fs.as_ref(), &targets, patch, recursive).await },
         );
         let handover = Handover::new();
-        let work = checked::<NotPrepared>(self.as_shown.clone(), work, handover.token().clone());
+        let work = checked::<NotPrepared, _>(self.as_shown.clone(), work, handover.token().clone());
         let start = JobStart {
             tokio_handle: self.tokio_handle.clone(),
             queue: self.queue.clone(),

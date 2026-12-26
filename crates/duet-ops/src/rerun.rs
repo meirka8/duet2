@@ -121,7 +121,26 @@ pub fn plan_from_report(original: &Plan, report: &JobReport) -> Plan {
         .collect();
     redo.extend(compared);
 
-    include_consequences(original, &mut redo);
+    // An empty source folder goes only for one that is there: made again, which
+    // does nothing if it still is. (Under another name it was made for good.)
+    let folders: Vec<u32> = redo
+        .iter()
+        .filter_map(|&index| match original.steps.get(index as usize) {
+            Some(Step::Remove {
+                mode: RemoveMode::EmptyDir,
+                depends_on,
+                ..
+            }) => *depends_on,
+            _ => None,
+        })
+        .filter(|made| {
+            let mut landed = original.landed.iter().chain(&report.landed);
+            landed.all(|landing| landing.step_index != *made)
+        })
+        .collect();
+    redo.extend(folders);
+
+    include_consequences(original, &mut redo, &|_| report.no_destination);
 
     let copies = copies_of_ungated(original, &redo, &report.landed);
     compare_before_removal(rebuild_subset(original, redo, &report.landed), &copies)
@@ -210,8 +229,25 @@ pub(crate) fn compare_before_removal(mut plan: Plan, copies: &HashMap<VPath, VPa
 
 /// Widens a redo set by what redoing those steps entails, so the rebuilt
 /// plan is complete in itself. Shared by [`plan_from_report`] and
-/// [`crate::recovery::prepare_resume`].
-pub(crate) fn include_consequences(original: &Plan, redo: &mut BTreeSet<u32>) {
+/// [`crate::recovery::prepare_resume`]. `undone`: a step, if the destination
+/// folder is among those to be made again, that certainly had no effect.
+pub(crate) fn include_consequences(
+    original: &Plan,
+    redo: &mut BTreeSet<u32>,
+    undone: &dyn Fn(u32) -> bool,
+) {
+    // Without its destination folder the job tried nothing else, and said so
+    // once. (Not if the folder was made and only not confirmed to be on disk:
+    // what was moved into it is not to be moved again. There can be another file
+    // at its old name by now.)
+    let makes = |&&index: &&u32| {
+        let step = original.steps.get(index as usize);
+        step.is_some_and(|step| original.makes_destination(step)) && undone(index)
+    };
+    if let Some(&first) = redo.iter().find(makes) {
+        redo.extend((first..original.steps.len() as u32).filter(|&index| undone(index)));
+    }
+
     // A move into the trash that came to nothing takes its `.trashinfo`
     // away again, so repeating it starts with that (writing one that is
     // still there does nothing).
@@ -379,7 +415,8 @@ pub(crate) fn rebuild_subset(
         .with_renamed(renamed)
         // Identities kept: a re-run right after the guard refused a
         // swapped root must not record the swapped-in folder as the root.
-        .with_roots(original.roots.clone());
+        .with_roots(original.roots.clone())
+        .with_first_made(original.makes_first.clone());
     plan.claimed = claimed;
     plan.drives = crate::drives::Drives::of_the_rest(original);
     plan

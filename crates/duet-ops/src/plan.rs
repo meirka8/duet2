@@ -188,6 +188,11 @@ pub struct Plan {
     /// path as they did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<JobRoot>,
+    /// The destination folder, if it was not there when the job was planned: the
+    /// first steps make it and what is missing above it. If one of them fails,
+    /// nothing else is tried, and a re-run does all of it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub makes_first: Option<VPath>,
     /// The mounts the job writes to, as far as a later one has to know
     /// (`crate::drives`). Empty for a fresh plan, and in journals written
     /// before the field existed, which then counts as "not known".
@@ -208,7 +213,7 @@ pub struct Plan {
 }
 
 /// When `meta`'s entry was made, if that says anything.
-fn birth_of(meta: &Metadata) -> Option<Timestamp> {
+pub(crate) fn birth_of(meta: &Metadata) -> Option<Timestamp> {
     duet_vfs::known_birth(meta.created)
 }
 
@@ -227,7 +232,7 @@ pub struct RootMount {
 }
 
 /// The backend gives none (Linux before 5.8).
-const NO_MOUNT_IDS: u64 = 0;
+pub(crate) const NO_MOUNT_IDS: u64 = 0;
 
 /// No mount has this id.
 const NO_MOUNT: u64 = u64::MAX;
@@ -464,10 +469,23 @@ impl Plan {
             claimed: Vec::new(),
             landed: Vec::new(),
             roots: Vec::new(),
+            makes_first: None,
             drives: Default::default(),
             goes_on_with: None,
             looks: Default::default(),
         }
+    }
+
+    pub(crate) fn with_first_made(mut self, destination: Option<VPath>) -> Self {
+        self.makes_first = destination;
+        self
+    }
+
+    /// Whether `step` makes the destination folder, or one above it.
+    pub(crate) fn makes_destination(&self, step: &Step) -> bool {
+        let destination = self.makes_first.as_ref();
+        matches!(step, Step::CreateDir { dest, .. }
+            if destination.is_some_and(|destination| is_within(destination, dest)))
     }
 
     /// The same plan, with `roots` (see [`Plan::roots`]).

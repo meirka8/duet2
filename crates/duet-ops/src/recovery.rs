@@ -80,6 +80,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::anchor::AnchorRole;
 use crate::conflict::ConflictPolicy;
+use crate::destination::file_in_the_way;
 use crate::drives::Watched;
 use crate::executor::sources::{Asked, Look, Looks};
 use crate::job::JobKind;
@@ -476,12 +477,14 @@ async fn decide(
         let why = same_entry(fs, target, original).await.objection()?;
         Some(Kept::new(why, original, true))
     };
+    // Without a completion that says it was done.
+    let undone = |index: u32| open.contains(&index);
     let mut examined: BTreeSet<u32> = BTreeSet::new();
     loop {
         // Also those that come with a step that is redone: a job that was
         // cancelled has removals it never reached.
         let mut reach = redo.clone();
-        crate::rerun::include_consequences(&report.plan, &mut reach);
+        crate::rerun::include_consequences(&report.plan, &mut reach, &undone);
         let mut removals: Vec<(u32, u32, VPath)> = reach
             .into_iter()
             .filter(|index| redo.contains(index) || open.contains(index))
@@ -546,7 +549,7 @@ async fn decide(
     // (One that was not is wanted, also in a job that was cancelled: the
     // copy it waits for is being made after all.)
     let to_do = redo.clone();
-    crate::rerun::include_consequences(&report.plan, &mut redo);
+    crate::rerun::include_consequences(&report.plan, &mut redo, &undone);
     redo.retain(|index| {
         to_do.contains(index)
             || open.contains(index) && !stands.contains(index)
@@ -1341,14 +1344,18 @@ async fn remove_if_present(fs: &dyn FileSystem, path: &VPath) -> Result<()> {
     match fs.remove(path, RemoveKind::File).await {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+        Err(e) => match path.parent() {
+            Some(dir) if file_in_the_way(fs, &dir).await.is_some() => Ok(()),
+            _ => Err(e),
+        },
     }
 }
 
 /// Removes every entry of `dir` named like a backend staging sibling of
 /// `final_name` (`.duet-partial-<rand>-<final_name>`, the shape
 /// `duet_vfs::local`'s `open_write` uses). A directory that cannot be
-/// listed because it is not there has nothing to sweep.
+/// listed because it is not there, or a file is in its place, has nothing to
+/// sweep.
 pub(crate) async fn remove_staging_siblings(
     fs: &dyn FileSystem,
     dir: &VPath,
@@ -1360,7 +1367,12 @@ pub(crate) async fn remove_staging_siblings(
             && name.ends_with(&suffix)
             && name.len() > ".duet-partial-".len() + suffix.len()
     })
-    .await?;
+    .await;
+    let stale = match stale {
+        // (The job met it, and skipped what was to go below it.)
+        Err(_) if file_in_the_way(fs, dir).await.is_some() => return Ok(()),
+        stale => stale?,
+    };
     for path in stale {
         remove_if_present(fs, &path).await?;
     }
