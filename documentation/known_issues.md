@@ -1633,10 +1633,9 @@ compares that.)
   of an earlier session's that had the same number.
 - **An interrupted permanent delete is not finished by Duet.** Since 2026-12-26 it
   deletes nothing more, whether it is resumed or run again, nor does an interrupted
-  emptying of the trash: what has the old names by then can be new. "Resume" ends with
-  the list of what is left, and the user has to select it and delete it again. Until
-  the recovery dialog offers to go there, that list is only in the job's report,
-  which is gone once Duet closes. A folder that is named may be half empty. After an
+  emptying of the trash: what has the old names by then can be new. “Resume” deletes
+  nothing; the job's report then lists what is left, and the user has to select it and
+  delete it again. That list is gone once Duet closes. A folder that is named may be half empty. After an
   emptying of the trash the `.trashinfo` of an item that had just been removed can be
   left there, and is named too.
 - **A delete that waits does not compare the files with those chosen.** The dialog

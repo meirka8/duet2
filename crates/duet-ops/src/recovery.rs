@@ -327,7 +327,7 @@ async fn decide(
         plan,
         ..report.clone()
     };
-    if deletes::deletes_for_good(report.kind) {
+    if report.kind.deletes_for_good() {
         return Ok(deletes::decide(fs, report, only).await);
     }
     roots_are_there(fs, report).await?;

@@ -451,8 +451,7 @@ const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 struct ExecutorContext {
     fs: Arc<dyn FileSystem>,
     job_id: JobId,
-    /// It deletes, and a rename is one into the trash.
-    into_trash: bool,
+    kind: JobKind,
     journal: JournalHandle,
     control: ExecutionControl,
     counters: Arc<ProgressCounters>,
@@ -2749,6 +2748,7 @@ pub async fn execute(
         };
         panicked::end_job(
             job_id,
+            kind,
             what,
             &journal,
             &events,
@@ -2877,7 +2877,7 @@ async fn run_job(
     let ctx = ExecutorContext {
         fs,
         job_id,
-        into_trash: kind == JobKind::Delete { permanent: false },
+        kind,
         journal,
         control,
         counters: Arc::new(counters),
@@ -4234,7 +4234,8 @@ async fn dispatch_step(
             conflict,
             ..
         } => {
-            if ctx.into_trash {
+            // One into the trash.
+            if ctx.kind == (JobKind::Delete { permanent: false }) {
                 refuse_mounted_since(&*ctx.fs, source).await?;
             }
             rename_step(ctx, step_index, *conflict, source, dest).await
@@ -10576,7 +10577,7 @@ mod tests {
         let ctx = ExecutorContext {
             fs,
             job_id: JobIdT(1),
-            into_trash: false,
+            kind: JobKind::Copy,
             journal,
             control: control.clone(),
             counters: Arc::clone(&counters),
@@ -11132,7 +11133,7 @@ mod tests {
         let ctx = ExecutorContext {
             fs,
             job_id: JobIdT(1),
-            into_trash: false,
+            kind: JobKind::Copy,
             journal,
             control: control.clone(),
             counters: Arc::new(ProgressCounters::default()),
@@ -11402,7 +11403,7 @@ mod tests {
         let ctx = ExecutorContext {
             fs: Arc::new(LocalFs),
             job_id,
-            into_trash: false,
+            kind: JobKind::Copy,
             journal,
             control: ExecutionControl::new(),
             counters: Arc::new(ProgressCounters::default()),
@@ -13141,7 +13142,7 @@ mod tests {
         let ctx = ExecutorContext {
             fs,
             job_id: JobIdT(1),
-            into_trash: false,
+            kind: JobKind::Copy,
             journal,
             control: ExecutionControl::new(),
             counters: Arc::clone(&counters),

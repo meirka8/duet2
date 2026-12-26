@@ -71,6 +71,15 @@ pub enum JobKind {
     PurgeTrash,
 }
 
+impl JobKind {
+    /// Whether it removes for good what the user chose. Once interrupted, such a job
+    /// deletes nothing more: gone on with, it lists what is left
+    /// ([`JobReport::lists_what_is_left`]).
+    pub fn deletes_for_good(self) -> bool {
+        matches!(self, Self::Delete { permanent: true } | Self::PurgeTrash)
+    }
+}
+
 /// A queued job: a `Plan` plus its current lifecycle state and queue
 /// position. This is the type a queue manager (T-5.1.13) lists, reorders,
 /// and drives pause/resume/cancel through.
@@ -194,6 +203,17 @@ pub struct JobReport {
     /// wanted any more ([`crate::run_again`]).
     #[serde(default)]
     pub was_cancelled: bool,
+}
+
+impl JobReport {
+    /// Whether all it has to say is what an interrupted delete left
+    /// ([`JobKind::deletes_for_good`]).
+    pub fn lists_what_is_left(&self) -> bool {
+        let mut skipped = self.skipped.iter();
+        self.errors.is_empty()
+            && !self.skipped.is_empty()
+            && skipped.all(|skip| crate::recovery::is_left_by_a_delete(&skip.reason))
+    }
 }
 
 /// One item of a finished job that was carried over under another name

@@ -2222,7 +2222,9 @@ impl Workspace {
                             report,
                         } => {
                             let notice = summarize_job_finished(outcome, &report);
-                            if let Some((level, message)) = notice {
+                            if report.lists_what_is_left() {
+                                this.tell_what_is_left(job_id, &report, cx);
+                            } else if let Some((level, message)) = notice {
                                 this.push_pending_notice(level, message, cx);
                             }
                             this.request_panel_refresh_after_job();
@@ -6408,6 +6410,19 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The job that went on with an interrupted delete has ended: its report is the
+    /// list the user asked for in the dialog, if that still waits for it.
+    fn tell_what_is_left(&mut self, job: JobId, report: &JobReport, cx: &mut Context<Self>) {
+        let job = self.queue.job(job);
+        let asked = self.recovery_dialog.clone().zip(job);
+        let is_shown = asked
+            .is_some_and(|(dialog, job)| dialog.update(cx, |dialog, _| dialog.takes_the_list(job)));
+        if !is_shown {
+            let message = what_is_left(report.skipped.len());
+            self.push_pending_notice(NoticeLevel::WarningThatStays, message, cx);
+        }
+    }
+
     /// The one close path with no live `Window` --
     /// `JobReportDialogState::rerun`'s async enqueue success callback.
     /// Mirrors `close_delete_dialog_deferred` exactly; see
@@ -7432,11 +7447,11 @@ impl Render for Workspace {
             .when_some(self.operation_manager.clone(), |this, state| {
                 this.child(Layer::OperationManager.over_all(operation_manager_overlay(&state, cx)))
             })
-            .when_some(self.job_report_dialog.clone(), |this, state| {
-                this.child(Layer::JobReport.over_all(job_report_dialog_overlay(&state, cx)))
-            })
             .when_some(self.recovery_dialog.clone(), |this, state| {
                 this.child(Layer::Recovery.over_all(recovery_dialog_overlay(&state, cx)))
+            })
+            .when_some(self.job_report_dialog.clone(), |this, state| {
+                this.child(Layer::JobReport.over_all(job_report_dialog_overlay(&state, cx)))
             })
             .when_some(self.trash_dialog.clone(), |this, state| {
                 this.child(Layer::Trash.over_all(trash_dialog_overlay(&state, cx)))
@@ -9125,6 +9140,17 @@ fn finished_with_skips(files: u64, skipped: usize) -> String {
         (1, n) => format!("Finished: 1 file completed, {n} items skipped."),
         (files, 1) => format!("Finished: {files} files completed, 1 item skipped."),
         (files, n) => format!("Finished: {files} files completed, {n} items skipped."),
+    }
+}
+
+/// After an interrupted delete was gone on with, where its report can't be opened.
+pub(crate) fn what_is_left(items: usize) -> String {
+    match items {
+        1 => "Nothing more was deleted. 1 item is left: press Ctrl+O, then Enter, to see it."
+            .to_string(),
+        n => format!(
+            "Nothing more was deleted. {n} items are left: press Ctrl+O, then Enter, to see them."
+        ),
     }
 }
 

@@ -344,3 +344,92 @@ fn without_a_dialog_the_left_panel_has_it(cx: &mut TestAppContext) {
         assert!(left_panel_has_the_focus(&workspace, vcx));
     });
 }
+
+/// Permanent deletes that the last run left, of one file each.
+fn with_unfinished_deletes(
+    cx: &mut TestAppContext,
+    f: impl FnOnce(Entity<Workspace>, &mut VisualTestContext, &[PathBuf]),
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let files: Vec<PathBuf> = (0..2).map(|i| dir.path().join(format!("f{i}"))).collect();
+    files.iter().for_each(|at| std::fs::write(at, "").unwrap());
+    let paths = files.clone();
+    with_configured_workspace_and_recovery_seed(
+        cx,
+        move |state_dir| {
+            for (i, file) in paths.iter().enumerate() {
+                let step = duet_ops::Step::Remove {
+                    target: crate::file_table::local_vpath(file).unwrap(),
+                    mode: duet_ops::RemoveMode::File,
+                    depends_on: None,
+                };
+                let plan = duet_ops::Plan::new(vec![step], duet_ops::PlanOptions::default());
+                let kind = JobKind::Delete { permanent: true };
+                write_dangling_journal(state_dir, JobId(7 + i as u64), kind, &plan, 0, None);
+            }
+        },
+        |workspace, vcx, _| {
+            recovery_dialog_state(&workspace, vcx);
+            workspace.update_in(vcx, |ws, window, cx| ws.focus_at_start(window, cx));
+            f(workspace, vcx, &files);
+        },
+    );
+}
+
+/// Enter on an interrupted delete deletes nothing: it opens the list of what is left,
+/// over the other jobs, and no notice says that something was finished.
+#[gpui::test]
+fn enter_on_an_interrupted_delete_shows_what_is_left(cx: &mut TestAppContext) {
+    with_unfinished_deletes(cx, |workspace, vcx, files| {
+        for (nth, others) in [1, 0].into_iter().enumerate() {
+            questions_take_keys(vcx);
+            vcx.simulate_keystrokes("enter");
+            let report = job_report_state(&workspace, vcx);
+            let is_open = workspace.read_with(vcx, |ws, _| ws.recovery_dialog.is_some());
+            assert_eq!(is_open, others > 0);
+            let lines = report.read_with(vcx, |report, _| report.skip_lines());
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains("Still there"), "{lines:?}");
+            // The second Enter of a double one is for nothing below it.
+            vcx.simulate_keystrokes("enter");
+            run_until_idle(vcx);
+            assert!(workspace.read_with(vcx, |ws, _| ws.job_report_dialog.is_some()));
+            let jobs = workspace.read_with(vcx, |ws, _| ws.queue.snapshot().len());
+            assert_eq!(jobs, nth + 1);
+            assert_eq!(fast_keys::told(&workspace, vcx), Vec::<String>::new());
+            questions_take_keys(vcx);
+            vcx.simulate_keystrokes("escape");
+            assert!(workspace.read_with(vcx, |ws, _| ws.job_report_dialog.is_none()));
+        }
+        assert!(left_panel_has_the_focus(&workspace, vcx));
+        assert!(files.iter().all(|file| file.exists()));
+    });
+}
+
+/// Nobody waits for the list: a notice says where it is.
+#[gpui::test]
+fn what_a_delete_left_is_told_where_no_dialog_waits_for_it(cx: &mut TestAppContext) {
+    with_unfinished_deletes(cx, |workspace, vcx, files| {
+        vcx.simulate_keystrokes("escape");
+        assert!(workspace.read_with(vcx, |ws, _| ws.recovery_dialog.is_none()));
+        let (queue, state_dir, tokio) = queue_state_dir_and_handle(&workspace, vcx);
+        tokio.block_on(async {
+            let first = duet_ops::Interrupted::take(JobId(7), &state_dir).unwrap();
+            let plan = first.prepare_resume(&LocalFs).await.unwrap().plan;
+            let _ = queue.enqueue_resumed(first, plan, 0, Arc::new(LocalFs), state_dir, 1, None);
+        });
+        wait_until(vcx, |vcx| {
+            workspace.read_with(vcx, |ws, _| !ws.told.is_empty())
+        });
+        assert_eq!(
+            fast_keys::told(&workspace, vcx),
+            ["Nothing more was deleted. 1 item is left: press Ctrl+O, then Enter, to see it."]
+        );
+        questions_take_keys(vcx);
+        vcx.simulate_keystrokes("ctrl-o");
+        questions_take_keys(vcx);
+        vcx.simulate_keystrokes("enter");
+        job_report_state(&workspace, vcx);
+        assert!(files.iter().all(|file| file.exists()));
+    });
+}
