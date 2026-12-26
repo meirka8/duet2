@@ -19,7 +19,7 @@ use crate::harness::{Backend, JOB, RESUME_JOB, block_on, crash_at, pattern, resu
 use crate::harness::{discard, write_file};
 use crate::model::{read_journal, real};
 
-fn stick(mounted: u64) -> Drive {
+pub fn stick(mounted: u64) -> Drive {
     Drive {
         id: Some(0xABCD),
         attached: Some(7),
@@ -28,7 +28,7 @@ fn stick(mounted: u64) -> Drive {
 }
 
 /// Unplugged, or the computer was restarted.
-fn plugged_in_again(drive: Drive) -> Drive {
+pub fn plugged_in_again(drive: Drive) -> Drive {
     Drive {
         mounted: drive.mounted + 1,
         attached: drive.attached.map(|n| n + 1),
@@ -66,7 +66,7 @@ fn in_the_middle(moved: &Moved, drive: Drive) -> String {
     format!("step.after_effect@{}", moved.plan(drive).steps.len() / 3)
 }
 
-fn cut_in_the_middle(drive: Drive) -> Moved {
+pub fn cut_in_the_middle(drive: Drive) -> Moved {
     let at = in_the_middle(&Moved::new(), drive);
     killed(drive, &at)
 }

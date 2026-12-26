@@ -324,9 +324,9 @@ pub struct Journal {
     file: std::fs::File,
     /// [`Journal::let_go`].
     is_let_go: bool,
-    /// It takes nothing.
+    /// How many more batches it takes.
     #[cfg(test)]
-    is_full: bool,
+    takes: Option<usize>,
 }
 
 impl Drop for Journal {
@@ -463,7 +463,7 @@ impl Journal {
             file,
             is_let_go: false,
             #[cfg(test)]
-            is_full: false,
+            takes: None,
         }
     }
 
@@ -621,8 +621,14 @@ impl Journal {
     /// One whose file takes nothing.
     #[cfg(test)]
     pub(crate) fn that_cannot_be_written(job_id: JobId, state_dir: &Path) -> Journal {
+        Self::that_takes(0, job_id, state_dir)
+    }
+
+    /// One whose file takes so many batches, and then nothing more.
+    #[cfg(test)]
+    pub(crate) fn that_takes(batches: usize, job_id: JobId, state_dir: &Path) -> Journal {
         let mut journal = Self::open(job_id, state_dir).unwrap();
-        journal.is_full = true;
+        journal.takes = Some(batches);
         journal
     }
 
@@ -769,8 +775,10 @@ impl Journal {
             return Ok(());
         }
         #[cfg(test)]
-        if self.is_full {
-            return Err(io_error(std::io::ErrorKind::StorageFull.into()));
+        if let Some(left) = &mut self.takes {
+            *left = left
+                .checked_sub(1)
+                .ok_or_else(|| io_error(std::io::ErrorKind::StorageFull.into()))?;
         }
         let mut buf = Vec::with_capacity(records.len() * 256);
         for record in records {

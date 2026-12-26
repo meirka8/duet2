@@ -174,7 +174,7 @@ impl Faults {
     }
 }
 
-type Happens = Box<dyn FnOnce() + Send>;
+pub type Happens = Box<dyn FnOnce() + Send>;
 
 pub struct DriveFs {
     drive: Drive,
@@ -191,6 +191,13 @@ pub struct DriveFs {
     meanwhile: Mutex<Option<(&'static str, Happens)>>,
     /// The copy that gets this name panics then.
     panics_at: Option<&'static str>,
+    /// Since then: how often it was mounted again, whether it is unmounted now, and
+    /// whether another one is in its place.
+    pub again: AtomicU64,
+    pub away: AtomicBool,
+    pub another: AtomicBool,
+    /// What happens when somebody asks which drive it is.
+    pub when_asked: Mutex<Option<Happens>>,
 }
 
 fn on_drive(p: &VPath) -> bool {
@@ -216,7 +223,15 @@ impl DriveFs {
             failed_at: Mutex::default(),
             meanwhile: Mutex::default(),
             panics_at: None,
+            again: AtomicU64::new(0),
+            away: AtomicBool::new(false),
+            another: AtomicBool::new(false),
+            when_asked: Mutex::default(),
         }
+    }
+
+    fn is_there(&self, p: &VPath) -> bool {
+        on_drive(p) && !self.away.load(Ordering::SeqCst)
     }
 
     fn shift(&self, p: &VPath, meta: &mut Metadata) {
@@ -490,8 +505,16 @@ impl FileSystem for DriveFs {
         self.drive.journal || !on_drive(p)
     }
     async fn drive_of(&self, p: &VPath) -> VfsResult<duet_vfs::Drive> {
+        if on_drive(p)
+            && let Some(happens) = self.when_asked.lock().unwrap().take()
+        {
+            happens();
+        }
         let mount = self.device_of(p).await?;
-        Ok(match self.drive.id.filter(|_| on_drive(p)) {
+        let another = u64::from(self.another.load(Ordering::SeqCst));
+        let again = self.again.load(Ordering::SeqCst);
+        let id = self.drive.id.filter(|_| self.is_there(p));
+        Ok(match id.map(|id| id + another) {
             None => duet_vfs::Drive::None,
             Some(id) => duet_vfs::Drive::Is(duet_vfs::OnDrive {
                 mount,
@@ -500,7 +523,7 @@ impl FileSystem for DriveFs {
                     uuid: format!("{id:08X}"),
                     size: 1 << 30,
                 }),
-                attached: self.drive.attached,
+                attached: self.drive.attached.map(|attached| attached + again),
             }),
         })
     }
@@ -524,13 +547,14 @@ impl FileSystem for DriveFs {
             return Err(Box::new(VfsError::from_io(e).with_path(p.clone())));
         }
         let found = LocalFs.device_of(p).await?;
-        Ok(match on_drive(p) {
+        let mounted = self.drive.mounted + self.again.load(Ordering::SeqCst);
+        Ok(match self.is_there(p) {
             false => found,
             true => DeviceIdentity {
                 dev: found.dev.map(|dev| dev ^ 0x3c3c_0000_0000),
                 mount_id: Some(match self.drive.old_linux {
-                    true => self.drive.mounted,
-                    false => UNIQUE + self.drive.mounted,
+                    true => mounted,
+                    false => UNIQUE + mounted,
                 }),
             },
         })

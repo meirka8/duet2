@@ -393,6 +393,19 @@ cut is remembered until the user says that the drive was checked
   What was answered goes, unless its job can still be gone on with.
 - `unchecked_drives` says what to ask before a job. A drive or a cut without a
   volume ID can be any. A journal from before the field names none.
+- **A job is held before it begins** (`JobState::Held`, `queue::spawn_job`,
+  `crates/duet-ops/src/drives/held.rs`): when its turn has come and before it has a
+  journal, the queue looks whether there is something to ask about what it would
+  write to. It then gives its turn away, and there is no trace of it on the disk.
+  After an answer (`QueueManager::drives_checked`, for exactly the cuts that were
+  shown) every held job is looked at again. As the check needs the drive unmounted,
+  it stays held until the drives of its folders are mounted again, by volume ID and
+  size; only then its plan gets the numbers they have now (mount, and folder on FAT
+  and exFAT). A drive without a volume ID is not known again that surely: there the
+  guards can refuse the job, which has to be planned anew. Before it starts it is
+  looked at once more. If `cut-drives` cannot be read, a job is held too, unless none
+  of its drives can be harmed; the user can let a new one go on, not what is left of
+  an interrupted one.
 - `prepare_resume` touches nothing while the answer is missing
   (`ResumeError::Unchecked`), and `discard_orphaned_partials` leaves what is on
   such a drive and names it.
@@ -413,6 +426,9 @@ cut is remembered until the user says that the drive was checked
 | `Cut` cannot be written | The journal stays open: a discard or resume fails and says so, a job reports that its record could not be written | It is still known from there. | `cut::an_answer_or_a_note_that_cannot_be_written_or_read_is_an_error` |
 | All steps are done, and the drive is not written out yet, or that fails or takes too long | No `JobFinished`; then `Cut`, then `JobFinished` | It is asked about once it was unplugged. | `cut::a_drive_that_was_not_written_out_at_the_end_is_asked_about`, `cut::a_job_waits_ten_seconds_for_a_slow_drive` |
 | The drive is done after the 10 s, but was pulled out, or another flush was told of a failed write | `Cut`, `JobFinished` | No `Checked`: it is asked about. | `drives::cut::tests::a_late_flush_answers_only_for_a_drive_that_is_there_and_lost_no_write` |
+| A job is held, or was when Duet ended | None of its own; an interrupted one it goes on with is open as before | Nothing was done. It is not offered again, but the interrupted one is, and the question is asked again. | `held::a_held_job_leaves_the_others_their_turn_and_nothing_on_the_disk`, `held::notes_that_cannot_be_read_hold_a_job_until_they_can_or_it_goes_on_anyway` |
+| The answer is fsync'd, the held jobs not started | `Checked` | As after any answer. One given in the moment a job is held counts for it too. | `held::an_answer_a_cancel_or_a_pause_in_the_moment_a_job_is_held_is_not_lost` |
+| All is done and written out, and `JobFinished` cannot be written | Open | It counts as interrupted: a cut after that is asked about. | `drives::cut::tests::a_job_whose_end_cannot_be_written_stays_one_that_can_be_cut_off` |
 | Partial files were removed by a discard, the journal is not closed; or that flush fails | As before; `Cut` if it fails | The removals are flushed before the journal is closed, on the mount there is now. Pulled out after that, the files stay gone. | `drives::cut::tests::a_discard_flushes_the_drive_as_it_is_mounted_now`, `privileged::dm_flakey_a_discard_after_a_cut_is_on_the_drive_when_it_is_done` |
 | Pulled out after `JobFinished` | Finished | All of the job is on the drive, and so is what is used: the next job writes over nothing. | `privileged::dm_flakey_a_stick_pulled_out_after_a_move_keeps_its_files_through_the_next`, and the finished moves in `power_cut` |
 | Killed while `cut-drives` is shortened (failpoint `drives.cut.shortened`) | As before | The old file is whole and counts; the new one is replaced the next time. | `cut::a_kill_while_the_notes_are_shortened_loses_none` |

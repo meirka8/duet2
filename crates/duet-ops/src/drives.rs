@@ -55,12 +55,14 @@ use serde::{Deserialize, Serialize};
 
 pub use check::DriveCheck;
 pub use cut::{CutDrive, as_begun, drives_checked, unchecked_drives};
+pub use held::HeldFor;
 
 use crate::anchor::AnchorRole;
 use crate::plan::Plan;
 
 mod check;
 pub(crate) mod cut;
+pub(crate) mod held;
 mod learned;
 mod place;
 mod watched;

@@ -151,7 +151,9 @@ pub use deleter::{
 // crate-graph shape `documentation/design.md` §8.1 lays out (`duet-ops`
 // sits between `duet-platform`/`duet-vfs` and `duet-ui`).
 pub use destination::{ShownFolder, Target};
-pub use drives::{CutDrive, DriveCheck, Drives, Mount, as_begun, drives_checked, unchecked_drives};
+pub use drives::{
+    CutDrive, DriveCheck, Drives, HeldFor, Mount, as_begun, drives_checked, unchecked_drives,
+};
 pub use duet_platform::trash::{
     MountScan, TrashEntry, TrashError, TrashListing, list_trash_entries,
     list_trash_entries_with_mounts, list_trash_with_mounts,
@@ -169,7 +171,7 @@ pub use mover::plan_move;
 pub use plan::{Durability, JobRoot, Landing, Plan, PlanOptions, PlanTotals, SameNameRename};
 pub use planner::{CancelToken, PlannerError, plan_copy};
 pub use published::Published;
-pub use queue::{QueueError, QueueManager, QueueMove};
+pub use queue::{NotAnswered, QueueError, QueueManager, QueueMove};
 pub use recovery::{Discarded, ResumeError, ResumePlan, orphaned_partial_path, plan_from_recovery};
 // Without the journal's lock, for tests: see [`Interrupted`] for the real ones.
 #[cfg(any(test, feature = "failpoints"))]

@@ -3365,6 +3365,66 @@ fn dm_error_a_mount_left_behind_does_not_say_that_the_drive_is_still_there() {
     }
 }
 
+/// The check needs the stick unmounted, and on FAT and exFAT its folders have other
+/// numbers after that: the job that waited knows them all the same.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_flakey_a_held_job_goes_on_once_its_stick_was_checked_and_mounted_again() {
+    use crate::held::{copy_to, cuts, finished, held};
+    let has_udev = std::fs::read_dir("/run/udev/data").is_ok_and(|mut all| all.next().is_some());
+    if !has_udev {
+        eprintln!("skipped: without udev no drive has a name");
+        return;
+    }
+    let sticks = [
+        Some(FlakeyFs::ext2(64)),
+        Some(FlakeyFs::vfat(64)),
+        Some(FlakeyFs::exfat(64)),
+        FlakeyFs::ntfs3(64),
+    ];
+    for fs in sticks.into_iter().flatten() {
+        let world = World::new();
+        write_file(&world.root.join("src/f"), &pattern(1, 9000));
+        let to = fs.mnt.join("deep/dst");
+        std::fs::create_dir_all(&to).unwrap();
+        let spec = ChildSpec {
+            plan: copy_of(&world.root.join("src/f"), &to),
+            kind: JobKind::Copy,
+            job_id: JOB,
+            state_dir: world.state.clone(),
+            concurrency: 1,
+            backend: Backend::Local,
+            linger: false,
+        };
+        crash_at(&world, &spec, "step.after_effect@0");
+        write_out(&fs.mnt);
+        fs.plugged_in_again();
+        let mut runtime = tokio::runtime::Builder::new_multi_thread();
+        let runtime = runtime.worker_threads(3).enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let queue = duet_ops::QueueManager::new(1, sender);
+            let new = world.root.join("new");
+            write_file(&new, b"new");
+            let plan = copy_to(&LocalFs, &new, &vp(&to)).await;
+            let local = std::sync::Arc::new(LocalFs);
+            let state = world.state.clone();
+            let id = queue.enqueue(JobKind::Copy, plan, 0, local, state, 1, None);
+            let cut = cuts(held(&mut events, id).await);
+            fs.plugged_in_again();
+            queue.drives_checked(id, cut).await.unwrap().unwrap();
+            let (outcome, report) = finished(&mut events, id).await;
+            assert_eq!(
+                outcome,
+                duet_ops::JobOutcome::Completed,
+                "{}: {report:?}",
+                fs.kind
+            );
+            assert_eq!(std::fs::read(to.join("new")).unwrap(), b"new");
+        });
+    }
+}
+
 /// The journal of [`JOB`] as if its drive had no volume ID.
 fn without_the_name(state_dir: &Path) {
     fn forget(value: &mut serde_json::Value) {

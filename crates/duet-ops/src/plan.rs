@@ -282,6 +282,42 @@ pub struct JobRoot {
 }
 
 impl JobRoot {
+    async fn record(&mut self, fs: &dyn FileSystem) {
+        // The mount first: if another drive takes its place in between,
+        // what is recorded is on no mount that is there.
+        let mount = fs.device_of(&self.path).await.ok();
+        let lent = fs.numbers_are_lent(&self.path).await;
+        if let Ok(meta) = fs.stat(&self.path, true).await {
+            self.identity = meta.dev.zip(meta.ino);
+            self.born = self.identity.and(birth_of(&meta));
+            // (Without an id, still worth it if the numbers are lent.)
+            let id = mount.and_then(|on| on.mount_id);
+            let id = id.or(lent.then_some(NO_MOUNT_IDS));
+            self.mount = self.identity.and(id).map(|id| RootMount {
+                id,
+                boot: boot_id().to_string(),
+                lent,
+            });
+        }
+    }
+
+    /// Its drive, known by its volume ID, was mounted again: the numbers the folder
+    /// has now, if it can be the same. Its inode number says that, unless the drive
+    /// only lends it; so does when it was made, where that is known.
+    pub(crate) async fn know_again(&mut self, fs: &dyn FileSystem) {
+        let mut now = self.clone();
+        now.identity = None;
+        now.record(fs).await;
+        let number = |root: &JobRoot| root.identity.map(|(_, number)| number);
+        let is_lent = now.mount.as_ref().is_some_and(|mount| mount.lent);
+        if now.identity.is_some()
+            && now.born == self.born
+            && (is_lent || number(&now) == number(self))
+        {
+            *self = now;
+        }
+    }
+
     /// For a folder that is not there, or not the one recorded: whether it was
     /// on a FAT or exFAT drive and nothing will tell it again, that drive
     /// included. `there`: where what is in its place is.
@@ -552,24 +588,8 @@ impl Plan {
     /// backend reports no inode, stays unrecorded.
     pub async fn record_root_identities(&mut self, fs: &dyn FileSystem) {
         for root in &mut self.roots {
-            if root.identity.is_some() {
-                continue;
-            }
-            // The mount first: if another drive takes its place in between,
-            // what is recorded is on no mount that is there.
-            let mount = fs.device_of(&root.path).await.ok();
-            let lent = fs.numbers_are_lent(&root.path).await;
-            if let Ok(meta) = fs.stat(&root.path, true).await {
-                root.identity = meta.dev.zip(meta.ino);
-                root.born = root.identity.and(birth_of(&meta));
-                // (Without an id, still worth it if the numbers are lent.)
-                let id = mount.and_then(|on| on.mount_id);
-                let id = id.or(lent.then_some(NO_MOUNT_IDS));
-                root.mount = root.identity.and(id).map(|id| RootMount {
-                    id,
-                    boot: boot_id().to_string(),
-                    lent,
-                });
+            if root.identity.is_none() {
+                root.record(fs).await;
             }
         }
     }

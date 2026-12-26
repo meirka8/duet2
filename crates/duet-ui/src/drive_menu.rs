@@ -335,7 +335,8 @@ pub(crate) fn job_on_mounts(jobs: &[Job], mounts: &[PathBuf]) -> Option<Job> {
         return None;
     }
     jobs.iter()
-        .filter(|job| !matches!(job.state, JobState::Terminal { .. }))
+        // (A held one waits for the drive to be checked, which needs it unmounted.)
+        .filter(|job| !matches!(job.state, JobState::Terminal { .. } | JobState::Held { .. }))
         .find(|job| {
             job.plan.steps.iter().any(|step| {
                 step_paths(step).into_iter().any(|p| {
@@ -1770,6 +1771,13 @@ mod tests {
         );
         let found = job_on_mounts(std::slice::from_ref(&paused), &stick).unwrap();
         assert_eq!(found.id, JobId(7));
+        // The check it waits for needs the drive unmounted.
+        let why = duet_ops::HeldFor::Check(Vec::new());
+        let held = Job {
+            state: JobState::Held { why },
+            ..paused.clone()
+        };
+        assert_eq!(job_on_mounts(&[held], &stick), None);
         assert_eq!(
             job_refusal(DriveAction::Unmount, "STICK", &found),
             "\u{201c}STICK\u{201d} is not unmounted: Duet's Copy operation #7 uses it. Let it \

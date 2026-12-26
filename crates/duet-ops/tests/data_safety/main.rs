@@ -51,6 +51,7 @@
 //!   below a file, and a new name for a copy that is taken as well.
 //! - [`while_planned`] -- another folder, or no drive, at the destination by
 //!   the time the job is planned.
+//! - [`held`] -- jobs that wait until the drive they write to was checked.
 //! - [`checklist`] -- keeps the table in `docs/crash-safety.md` and the
 //!   tests here from drifting apart.
 //!
@@ -67,6 +68,7 @@ mod enospc;
 mod faults;
 mod foreign;
 mod harness;
+mod held;
 mod journal_lock;
 mod linked_folder;
 mod model;

@@ -212,10 +212,10 @@ version it had replaced back under the old name: compare those too.
 
 Duet's texts say so since 2026-12-26; before, the notice after a discard advised
 deleting the unfinished files. Since then a resume or discard also touches nothing
-on such a drive that was mounted again, and the cut is remembered. **But Duet does
-not ask yet, and does not hold up a new job.** There is no way to tell it that the
-drive was checked either: the interrupted job can only be discarded and started
-again. A network drive has to be checked on the computer it is connected to.
+on such a drive that was mounted again, and the cut is remembered. A new job that
+would write to it is held before it begins. **But there is no dialog yet that asks**
+and takes the answer: a held job can only be cancelled, and the interrupted one
+only be discarded. A network drive has to be checked on the computer it is connected to.
 
 What stays so:
 
@@ -228,6 +228,9 @@ What stays so:
   does not always list every file of a damaged folder either, so a discard can miss
   naming an unfinished one (it looks for those it knows by name). Only Windows can
   repair such a drive.
+- A held job goes on by itself once the drive was checked and mounted again. On a
+  FAT or exFAT drive without a volume ID (rare) it fails then, and has to be started
+  anew: nothing tells that drive from another one.
 - Only cuts during a job of Duet are known, not those of other programs.
 - Before Linux 6.8 the same mount cannot be recognised, so a Duet that was only
   killed counts as a cut too. So does every interrupted job of an earlier version

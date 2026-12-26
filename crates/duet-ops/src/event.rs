@@ -186,6 +186,18 @@ pub enum JobEvent {
     Resumed {
         job_id: JobId,
     },
+    /// It waits for an answer or for its drive ([`crate::JobState::Held`]). Again
+    /// whenever what it waits for changes.
+    Held {
+        job_id: JobId,
+        why: crate::HeldFor,
+    },
+    /// It does not any more, and is queued. (Before it starts, all is looked at
+    /// again: it can be held once more. One that is cancelled only says
+    /// `Finished`.)
+    Released {
+        job_id: JobId,
+    },
     /// The job reached a terminal state. Always carries the same
     /// `JobReport` that ends up in `JobState::Terminal`.
     Finished {
@@ -213,6 +225,8 @@ impl JobEvent {
             | JobEvent::QueuePausedForSpace { job_id, .. }
             | JobEvent::Paused { job_id }
             | JobEvent::Resumed { job_id }
+            | JobEvent::Held { job_id, .. }
+            | JobEvent::Released { job_id }
             | JobEvent::Finished { job_id, .. } => *job_id,
         }
     }

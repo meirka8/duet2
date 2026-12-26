@@ -96,6 +96,11 @@ pub struct Job {
 pub enum JobState {
     /// Waiting in the queue; not yet planning or running.
     Queued,
+    /// Its drive was cut off and has to be checked first, or that cannot be told:
+    /// it has not begun, has no journal and takes no place in the queue
+    /// ([`crate::QueueManager`], "Held jobs"). Nothing keeps the drive from being
+    /// unmounted, which the check needs.
+    Held { why: crate::HeldFor },
     /// The async, cancellable source walk (T-5.1.1) is in progress; totals
     /// are not yet final.
     Planning,
@@ -118,7 +123,7 @@ pub enum JobState {
 
 impl JobState {
     /// `true` for any of the three states that still occupy a worker/queue
-    /// slot (as opposed to `Terminal`, which does not).
+    /// slot (as opposed to `Terminal` and `Held`, which do not).
     pub fn is_active(&self) -> bool {
         matches!(
             self,

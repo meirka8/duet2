@@ -67,6 +67,10 @@ pub struct WrittenTo {
 }
 
 impl WrittenTo {
+    pub(super) fn at(&self) -> &VPath {
+        &self.at
+    }
+
     /// Whether it can be the same drive.
     fn may_be(&self, other: &WrittenTo) -> bool {
         match (&self.name, &other.name) {
@@ -157,7 +161,7 @@ impl WrittenTo {
     }
 }
 
-fn name(id: Option<DriveId>) -> Option<(String, u64)> {
+pub(super) fn name(id: Option<DriveId>) -> Option<(String, u64)> {
     id.map(|id| (id.uuid, id.size))
 }
 
@@ -938,8 +942,12 @@ impl Unchecked {
         })
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.drives.is_empty()
+    }
+
     /// Those that one of `drives` can be.
-    fn among(&self, drives: &[WrittenTo]) -> Vec<CutDrive> {
+    pub(super) fn among(&self, drives: &[WrittenTo]) -> Vec<CutDrive> {
         let is_one = |cut: &&CutDrive| drives.iter().any(|drive| drive.may_be(&cut.drive));
         self.drives.iter().filter(is_one).cloned().collect()
     }
@@ -1296,6 +1304,42 @@ mod tests {
         assert!(guard.join().unwrap(), "held up");
         discard.await.unwrap().unwrap();
         assert_eq!(Notes::read(dir.path()).unwrap().cut.len(), 1);
+    }
+
+    /// All was done and flushed, but the journal does not say so: a cut after that
+    /// is asked about.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_whose_end_cannot_be_written_stays_one_that_can_be_cut_off() {
+        for batches in [1, 2] {
+            let (dir, stick) = (TempDir::new().unwrap(), Stick::new());
+            let mut plan = Plan::new(Vec::new(), PlanOptions::default());
+            plan.roots.push(crate::plan::JobRoot {
+                path: VPath::local(UnixPathBuf::new("/stick").unwrap()),
+                identity: None,
+                born: None,
+                mount: None,
+                role: AnchorRole::Destination,
+            });
+            let kind = JobKind::Copy;
+            let report = crate::executor::execute(
+                stick.clone(),
+                JobId(1),
+                kind,
+                plan.clone(),
+                Journal::that_takes(batches, JobId(1), dir.path()),
+                1,
+                tokio::sync::mpsc::unbounded_channel().0,
+                crate::executor::ExecutionControl::new(),
+                None,
+            )
+            .await;
+            assert_eq!(report.errors.len(), 2 - batches, "{report:?}");
+            assert_eq!(stick.flushes.load(Ordering::SeqCst), 1);
+            let asked = || unchecked_drives(&*stick, dir.path(), kind, &plan);
+            assert_eq!(asked().await.unwrap(), [], "it is still mounted");
+            stick.mounted.store(2, Ordering::SeqCst);
+            assert_eq!(asked().await.unwrap().len(), 2 - batches);
+        }
     }
 
     #[test]

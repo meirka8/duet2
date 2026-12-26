@@ -661,7 +661,7 @@ impl Render for OperationManagerState {
 /// section. Three groups, in this order:
 ///
 /// 1. jobs that have started and not finished (`Planning`, `Running`,
-///    `Paused`), most recently enqueued first (`JobId` is allocated in
+///    `Paused`), or wait for the user (`Held`), most recently enqueued first (`JobId` is allocated in
 ///    strictly increasing order by `QueueManager::enqueue`, so a larger id
 ///    is always younger);
 /// 2. waiting (`Queued`) jobs in the order the queue will start them --
@@ -675,7 +675,10 @@ impl Render for OperationManagerState {
 pub(crate) fn sorted_jobs(mut jobs: Vec<Job>) -> Vec<Job> {
     fn group(state: &JobState) -> u8 {
         match state {
-            JobState::Planning | JobState::Running { .. } | JobState::Paused { .. } => 0,
+            JobState::Planning
+            | JobState::Held { .. }
+            | JobState::Running { .. }
+            | JobState::Paused { .. } => 0,
             JobState::Queued => 1,
             JobState::Terminal { .. } => 2,
         }
@@ -785,6 +788,7 @@ fn describe_state(state: &JobState) -> &'static str {
     match state {
         JobState::Queued => "Queued",
         JobState::Planning => "Planning",
+        JobState::Held { .. } => "Held",
         JobState::Running { .. } => "Running",
         JobState::Paused { .. } => "Paused",
         JobState::Terminal { outcome, .. } => match outcome {
@@ -812,7 +816,7 @@ fn controls_hint(state: &JobState) -> &'static str {
         JobState::Running { .. } => "P pause \u{2022} C cancel",
         JobState::Paused { .. } => "R resume \u{2022} C cancel",
         JobState::Queued => "Ctrl+Up/Down move \u{2022} C cancel",
-        JobState::Planning => "C cancel",
+        JobState::Planning | JobState::Held { .. } => "C cancel",
         JobState::Terminal { report, .. } => {
             if crate::job_report_dialog::has_anything_to_report(report) {
                 "Enter report"
@@ -840,6 +844,14 @@ fn progress_line(job: &Job, progress: Option<ProgressSnapshot>) -> String {
         },
         JobState::Queued => "Waiting in queue.".to_string(),
         JobState::Planning => "Scanning source...".to_string(),
+        JobState::Held { why } => match why {
+            duet_ops::HeldFor::Check(_) => "Its drive has to be checked for errors first.",
+            duet_ops::HeldFor::Drive(_) => "Waiting for its drive to be mounted again.",
+            duet_ops::HeldFor::Notes(_) => {
+                "Whether its drive has to be checked first can't be read."
+            }
+        }
+        .to_string(),
         JobState::Terminal { outcome, report } => match outcome {
             JobOutcome::Completed => {
                 let mut bytes = String::new();
