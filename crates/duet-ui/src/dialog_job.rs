@@ -179,6 +179,10 @@ impl Handover {
         decided.is_ok()
     }
 
+    pub(crate) fn is_handed_over(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == HANDED_OVER
+    }
+
     /// The job may go into the queue: nobody gave it up, and nobody can now.
     pub(crate) fn hand_over(&self) -> bool {
         let ours = self.decide(HANDED_OVER);

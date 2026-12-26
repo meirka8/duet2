@@ -77,7 +77,6 @@ layers! {
     CopyMove: Dialog = copy_move_dialog;
     Delete: Dialog = delete_dialog;
     Mkdir: Dialog = mkdir_dialog;
-    Password: Dialog = password_dialog;
     Mask: Dialog = mask_dialog;
     Rename: Dialog = rename_dialog;
     Link: Dialog = link_dialog;
@@ -87,6 +86,8 @@ layers! {
     // What is left of a delete that was in that list.
     JobReport: Dialog = job_report_dialog;
     Trash: Dialog = trash_dialog;
+    // Also over the interrupted jobs.
+    Password: Dialog = password_dialog;
     Conflict: Dialog = conflict_dialog;
 }
 

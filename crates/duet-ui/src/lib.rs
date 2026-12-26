@@ -52,6 +52,7 @@ mod pause;
 mod plain_errors;
 mod recovery_dialog;
 mod rename_dialog;
+mod resume_job;
 mod search_dialog;
 mod settings_notice;
 mod space_pause;

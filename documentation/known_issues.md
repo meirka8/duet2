@@ -2888,9 +2888,10 @@ that does not do yet is the next section.
 - **The names of the files a job copies are in its journal**
   (`~/.local/state/duet/jobs`), also those out of an archive whose names are
   encrypted. The copies have the same names. A password is in no file.
-- **A copy that is interrupted** (Duet was killed, the power went) **can't be
-  gone on with yet:** the list of interrupted jobs says that the archive can't
-  be opened, and keeps the job. Discarding it works, or copy the files again.
+- **The checksum in the question about a file that is there already** (Alt+H) is
+  that of the file in the archive as it is then. If the archive was replaced since
+  the copy began, it is not that of the file that would be copied; the copy itself
+  notices that and stops.
 - **"Re-run" leaves out the files whose password was not known,** also when it
   is by now: copy them again from the panel.
 - **When a file is copied from deep inside a compressed archive,** all that
@@ -2916,10 +2917,14 @@ that does not do yet is the next section.
 - **Files whose password is not known** are left out and counted. If a password
   opens none of the first 16 files it is tried on, the rest of that archive counts
   as not to be opened with it.
-- **A copy resumed after a restart does not know the password any more.** The files
-  that need it are left out and counted. One that was copied, but not finished
-  when Duet ended, gets its time and mode, and the report says that it is there but
-  could not be checked.
+- **A copy resumed after a restart does not know the password any more.** The list
+  of interrupted jobs asks for it. Resumed without it, the files that need it are
+  left out and counted, and the job is over: they are not offered again. One that
+  was copied, but not finished when Duet ended, gets its time and mode, and the
+  report says that it is there but could not be checked.
+- **Esc gives up a resume that is being prepared at once, but if the drive of the
+  destination does not answer, the job stays in use until it does:** the list says
+  so when it is tried again.
 - **A copy is only resumed out of the same archive.** If it was changed, replaced,
   moved or deleted since, the resume is refused; the job can be discarded. An
   archive that was rewritten with the same size and got its old times back is

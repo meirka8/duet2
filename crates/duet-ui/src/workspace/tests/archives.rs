@@ -2068,4 +2068,5 @@ fn an_archive_in_a_tar_gz_opens_through_the_cache_folder(cx: &mut TestAppContext
 
 mod copy_out;
 mod password;
+mod resume;
 mod search;

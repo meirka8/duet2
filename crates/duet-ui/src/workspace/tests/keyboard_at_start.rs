@@ -485,3 +485,38 @@ fn what_is_left_says_how_to_get_to_the_list() {
          Enter, to see them."
     );
 }
+
+/// Given up while it is prepared, a job on the disk does not begin when that is over
+/// all the same; the list is there, and Enter resumes it.
+#[gpui::test]
+fn esc_gives_up_a_resume_on_the_disk(cx: &mut TestAppContext) {
+    use crate::dialog_job::planning_gate;
+    with_unfinished_jobs(cx, |workspace, vcx, folders| {
+        questions_take_keys(vcx);
+        let held = planning_gate::hold(planning_gate::Where::Waiting);
+        vcx.simulate_keystrokes("enter");
+        wait_until(vcx, |_| held.waiting() > 0);
+        vcx.simulate_keystrokes("escape");
+        while_planning::let_go(vcx, held);
+        run_until_idle(vcx);
+        let jobs = |ws: &Workspace| ws.queue.snapshot().len();
+        assert_eq!(workspace.read_with(vcx, |ws, _| jobs(ws)), 0);
+        assert!(folders.iter().all(|folder| !folder.exists()));
+        questions_take_keys(vcx);
+        vcx.simulate_keystrokes("enter");
+        wait_until(vcx, |_| folders.iter().any(|folder| folder.is_dir()));
+        workspace.read_with(vcx, |ws, cx| {
+            assert!(ws.recovery_dialog.is_some());
+            assert_eq!(jobs(ws), 1);
+            assert_eq!(
+                ws.recovery_dialog
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .reports()
+                    .len(),
+                2
+            );
+        });
+    });
+}

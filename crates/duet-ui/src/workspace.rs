@@ -1164,6 +1164,8 @@ pub(crate) enum Asking<'a> {
     Viewer { embedded: bool },
     /// F5 out of an archive.
     CopyDialog,
+    /// Going on with an interrupted copy out of one.
+    RecoveryDialog,
 }
 
 /// The root workspace view: the dual-pane splitter, the function-key bar,
@@ -5319,6 +5321,7 @@ impl Workspace {
                 self.a_dialog_is_open() || self.an_overlay_is_open()
             }
             Asking::CopyDialog => self.is_covered_by_more_than(Layer::CopyMove),
+            Asking::RecoveryDialog => self.is_covered_by_more_than(Layer::Recovery),
         };
         if covered {
             return false;
@@ -5817,7 +5820,14 @@ impl Workspace {
     /// continuations). There is deliberately no `close_recovery_dialog_
     /// deferred`: nothing in this dialog ever needs one.
     pub(crate) fn close_recovery_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.recovery_dialog = None;
+        if let Some(dialog) = self.recovery_dialog.take() {
+            // It may be the dialog itself that is closing it.
+            cx.defer(move |cx| {
+                dialog.update(cx, |dialog, _| {
+                    dialog.give_up();
+                });
+            });
+        }
         if let Some(handle) = self.recovery_dialog_previous_focus.take() {
             window.focus(&handle);
         }
@@ -7562,13 +7572,6 @@ impl Render for Workspace {
             .when_some(self.mkdir_dialog.clone(), |this, state| {
                 this.child(Layer::Mkdir.over_all(mkdir_dialog_overlay(&state, cx)))
             })
-            .when_some(self.password_dialog.clone(), |this, state| {
-                this.child(Layer::Password.over_all(password_dialog_overlay(
-                    &state,
-                    window.viewport_size().height,
-                    cx,
-                )))
-            })
             .when_some(self.mask_dialog.clone(), |this, state| {
                 this.child(Layer::Mask.over_all(mask_dialog_overlay(&state, cx)))
             })
@@ -7592,6 +7595,13 @@ impl Render for Workspace {
             })
             .when_some(self.trash_dialog.clone(), |this, state| {
                 this.child(Layer::Trash.over_all(trash_dialog_overlay(&state, cx)))
+            })
+            .when_some(self.password_dialog.clone(), |this, state| {
+                this.child(Layer::Password.over_all(password_dialog_overlay(
+                    &state,
+                    window.viewport_size().height,
+                    cx,
+                )))
             })
             // On top: it comes by itself, over whatever is open.
             .when_some(self.conflict_dialog.clone(), |this, state| {
@@ -8205,9 +8215,9 @@ fn recovery_dialog_overlay(
                 .child(state.clone())
                 .on_click_outside(cx.listener(|this, _event, window, cx| {
                     // Nor is a click for it so early, or one on what lies over it: a
-                    // job's report or question. (Only the card's bounds are compared.)
-                    let is_covered =
-                        this.job_report_dialog.is_some() || this.conflict_dialog.is_some();
+                    // job's report or question, or that for a password. (Only the card's
+                    // bounds are compared.)
+                    let is_covered = this.is_covered_by_more_than(Layer::Recovery);
                     let list = this.recovery_dialog.as_ref();
                     if !is_covered && list.is_some_and(|list| !list.read(cx).takes_no_key(cx)) {
                         this.close_recovery_dialog(window, cx);

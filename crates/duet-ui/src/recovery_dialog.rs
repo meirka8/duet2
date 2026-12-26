@@ -110,6 +110,14 @@
 //! extra `Entity`. Shows the job's kind, "`N` of `M` steps remaining", and
 //! one short line per still-dangling step ([`describe_incomplete_step`]).
 //!
+//! # Resuming takes a while: Esc gives it up
+//!
+//! Enter can have to open an archive, or to ask for its password
+//! ([`crate::resume_job`]). Until the new job is in the queue Esc gives it up and
+//! leaves the list open, with the job in it; a click beside the list, or quitting,
+//! gives it up too. A discard cannot be given up: Esc closes the list, and what it
+//! has to say is then a notice.
+//!
 //! # Resume/discard's off-thread shape, and why there is no `_deferred`
 //! close variant here
 //!
@@ -150,21 +158,24 @@ use duet_ops::{
     AnchorRole, ConflictResolver, Discarded, Interrupted, Job, JobId, JobKind, JobState, NotTaken,
     Plan, QueueManager, RecoveryReport, ResumeError, Step,
 };
-use duet_types::VPath;
+use duet_types::{ErrorKind, VPath};
 use duet_vfs::{FileSystem, LocalFs};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Context, FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement,
     KeyBinding, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    WeakEntity, Window, actions, div, px,
+    Subscription, WeakEntity, Window, actions, div, px,
 };
 
-use crate::copy_move_dialog::JOB_CONCURRENCY;
+use crate::archives::{Archives, OpenTicket};
+use crate::dialog_job::Handover;
 use crate::follow_cursor::{FollowCursor, least_height};
 use crate::operation_manager::describe_kind;
+use crate::password_dialog::Question;
 use crate::pause::Pause;
-use crate::workspace::{NoticeLevel, Workspace};
+use crate::resume_job::{Go, Locked, Resume, Stays, Tell, is_local};
+use crate::workspace::{Asking, NoticeLevel, Workspace};
 
 // This dialog's own actions. `CloseRecoveryDialog` mirrors every sibling
 // overlay's Escape convention (see the module doc comment for why this one
@@ -182,6 +193,7 @@ actions!(
         RecoveryDialogToggleInspect,
         RecoveryDialogResume,
         RecoveryDialogDiscard,
+        RecoveryDialogPassword,
     ]
 );
 
@@ -197,6 +209,7 @@ pub(crate) fn bind_recovery_dialog_keys(cx: &mut App) {
         KeyBinding::new("space", RecoveryDialogToggleInspect, Some("RecoveryDialog")),
         KeyBinding::new("enter", RecoveryDialogResume, Some("RecoveryDialog")),
         KeyBinding::new("d", RecoveryDialogDiscard, Some("RecoveryDialog")),
+        KeyBinding::new("alt-p", RecoveryDialogPassword, Some("RecoveryDialog")),
     ]);
 }
 
@@ -243,6 +256,10 @@ pub(crate) struct RecoveryDialogState {
     /// While the user waits for what is left of a delete: the job that was
     /// interrupted, and who opens the report of the one that lists it.
     wants_the_list: Option<(JobId, tokio::sync::oneshot::Sender<Job>)>,
+    /// From Enter until the job is in the queue, or stays.
+    resuming: Option<Resuming>,
+    /// Counts what was begun and given up, so that nothing old is heard.
+    attempt: u64,
 }
 
 impl RecoveryDialogState {
@@ -277,6 +294,8 @@ impl RecoveryDialogState {
             conflict_resolver,
             pause: Pause::begun(),
             wants_the_list: None,
+            resuming: None,
+            attempt: 0,
         }
     }
 
@@ -335,11 +354,18 @@ impl RecoveryDialogState {
     /// move_cursor_by`/`crate::operation_manager::cursor_up` already
     /// establish for a plain row cursor.
     fn cursor_up(&mut self, cx: &mut Context<Self>) {
+        if self.locked().is_some() {
+            return;
+        }
         self.cursor = self.cursor.saturating_sub(1);
         cx.notify();
     }
 
     fn cursor_down(&mut self, cx: &mut Context<Self>) {
+        // (Enter is about the job the question is about.)
+        if self.locked().is_some() {
+            return;
+        }
         let len = self.reports.len();
         if len > 0 {
             self.cursor = (self.cursor + 1).min(len - 1);
@@ -360,7 +386,14 @@ impl RecoveryDialogState {
     /// Escape: closes without resolving anything -- see the module doc
     /// comment's own section on why that is a deliberate, disclosed
     /// choice, not a gap.
+    ///
+    /// While a job is being prepared to go on it gives that up instead, and the
+    /// job is in the list as before.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.give_up() {
+            cx.notify();
+            return;
+        }
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_recovery_dialog(window, cx);
@@ -368,14 +401,17 @@ impl RecoveryDialogState {
     }
 
     /// Enter: hands the cursor report's still-dangling steps to a fresh job
-    /// (`Interrupted::prepare_resume` -> `QueueManager::enqueue_resumed`). The
-    /// queue durably resolves the *original* job's journal, so that it stops
-    /// being reported by a future scan, once the fresh job has a journal of its
-    /// own: if that one is cancelled while it waits, or Duet is closed, the
+    /// ([`Resume::run`]). The queue durably resolves the *original* job's journal, so
+    /// that it stops being reported by a future scan, once the fresh job has a journal
+    /// of its own: if that one is cancelled while it waits, or Duet is closed, the
     /// original is offered again at the next start. See the module doc
     /// comment's "the one thing this whole module exists to get right" section.
+    ///
+    /// While the dialog says that files are locked, it goes on without them, or asks for
+    /// the password if there are no others.
     fn resume_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
+            self.answer(Go::WithoutThem, cx);
             return;
         }
         let Some((job_id, kind)) = self.reports.get(self.cursor).map(|r| (r.job_id, r.kind)) else {
@@ -389,72 +425,171 @@ impl RecoveryDialogState {
         });
         cx.notify();
 
-        let state_dir = self.state_dir.clone();
-        let queue = self.queue.clone();
-        let resolver = self.conflict_resolver.clone();
+        let handover = Handover::new();
+        let (wanted, given_up) = tokio::sync::oneshot::channel();
+        let (tell, tells) = tokio::sync::mpsc::unbounded_channel();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (later_tx, later) = tokio::sync::oneshot::channel();
-        self.tokio_handle.spawn(async move {
-            let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-            // `prepare_resume` (T-10.2.1), not a bare `plan_from_recovery`:
-            // it removes the interrupted attempt's orphaned partials (the
-            // resumed copies stage through fresh names, so nothing else
-            // ever would), leaves out the steps whose effect already made
-            // it to disk before the crash, and re-gates anything that
-            // depended on a step the journal recorded as failed. A folder
-            // of the job that is away, or a partial that cannot be removed,
-            // aborts before anything is enqueued or resolved: the job stays
-            // in the list.
-            let interrupted = match take(job_id, &state_dir).await {
-                Ok(interrupted) => interrupted,
-                Err(e) => {
-                    let _ = tx.send(not_taken(&e).map(Settled::with));
-                    return;
-                }
-            };
-            let resume = match interrupted.prepare_resume(&*fs).await {
-                Ok(resume) => resume,
-                Err(e) => {
-                    let refused = not_resumed(interrupted.report(), &e);
-                    // Given back first: "Discard" can be what comes next.
-                    drop(interrupted);
-                    let _ = tx.send(Err(refused));
-                    return;
-                }
-            };
-            if resume.plan.steps.is_empty() {
-                // Every dangling step had in fact finished; only its
-                // `Completion` record was lost with the process.
-                let reason =
-                    "nothing left to resume: every interrupted step had already taken effect";
-                let resolved = interrupted
-                    .resolve(reason)
-                    .map(|()| Settled::default())
-                    .map_err(|e| not_resolved(&e));
-                let _ = tx.send(resolved);
-                return;
-            }
-            let (_, closed) = queue.enqueue_resumed(
-                interrupted,
-                resume.plan,
-                0,
-                fs,
-                state_dir,
-                JOB_CONCURRENCY,
-                Some(resolver),
-            );
-            // It can wait behind others for long: this dialog does not. (What
-            // was left behind the resumed job reports itself.)
-            let _ = tx.send(Ok(Settled {
-                notice: None,
-                goes_on: true,
-            }));
-            if let Ok(Err(e)) = closed.await {
-                let _ = later_tx.send(not_resolved(&e));
-            }
+        self.attempt += 1;
+        self.resuming = Some(Resuming {
+            _quit: handover.given_up_at_quit(cx),
+            handover: handover.clone(),
+            _wanted: wanted,
+            opening: None,
+            locked: None,
+            asking: None,
         });
-
+        let resume = Resume {
+            job: job_id,
+            archives: Archives::current(&self.tokio_handle, cx),
+            queue: self.queue.clone(),
+            state_dir: self.state_dir.clone(),
+            resolver: self.conflict_resolver.clone(),
+            handover,
+            given_up,
+            tell,
+        };
+        self.tokio_handle.spawn(resume.run(tx, later_tx));
+        self.listen(tells, window, cx);
         self.finish_action(job_id, rx, Some(later), list, window, cx);
+    }
+
+    /// What the dialog is doing: one whole message per case.
+    fn doing(&self) -> Option<String> {
+        let resuming = self.resuming.as_ref();
+        let Some(resuming) = resuming.filter(|r| !r.handover.is_handed_over()) else {
+            return self.busy.then(|| "Working\u{2026}".to_string());
+        };
+        Some(match &resuming.opening {
+            None => "Working\u{2026} (Esc cancels)".to_string(),
+            Some(opening) => match opening.percent() {
+                Some(percent) => {
+                    format!("Opening the archive\u{2026} {percent}% (Esc cancels)")
+                }
+                None => "Opening the archive\u{2026} (Esc cancels)".to_string(),
+            },
+        })
+    }
+
+    /// Gives up the resume that is being prepared, if there is one and it is not in
+    /// the queue yet. Whether it did.
+    pub(crate) fn give_up(&mut self) -> bool {
+        let resuming = self.resuming.as_ref();
+        if !resuming.is_some_and(|resuming| resuming.handover.give_up()) {
+            return false;
+        }
+        self.attempt += 1;
+        self.resuming = None;
+        self.wants_the_list = None;
+        self.busy = false;
+        true
+    }
+
+    /// Hears what the preparation of a resume has to say.
+    fn listen(
+        &self,
+        mut tells: tokio::sync::mpsc::UnboundedReceiver<Tell>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (workspace, attempt) = (self.workspace.clone(), self.attempt);
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(tell) = tells.recv().await {
+                let question = this.update(cx, |this, cx| {
+                    (this.attempt == attempt).then(|| this.hear(tell, cx))
+                });
+                match question {
+                    Ok(Some(None)) => {}
+                    Ok(Some(Some(question))) => {
+                        let _ = workspace.update_in(cx, |workspace, window, cx| {
+                            let who = Asking::RecoveryDialog;
+                            if !workspace.ask_password(question, who, window, cx) {
+                                let why = NOT_ASKED.to_string();
+                                workspace.push_pending_notice(NoticeLevel::Error, why, cx);
+                            }
+                        });
+                    }
+                    // Given up, or closed.
+                    Ok(None) | Err(_) => return,
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Answers with the question for a password, if that is what it is.
+    fn hear(&mut self, tell: Tell, cx: &mut Context<Self>) -> Option<Question> {
+        let resuming = self.resuming.as_mut()?;
+        resuming.opening = None;
+        cx.notify();
+        match tell {
+            Tell::Preparing => {}
+            Tell::Opening(ticket) => {
+                resuming.opening = Some(ticket);
+                self.follow_the_opening(cx);
+            }
+            Tell::Locked(locked, says) => {
+                resuming.locked = Some((locked, says));
+                // It came by itself.
+                self.pause = Pause::begun();
+            }
+            Tell::Password { need, what, answer } => {
+                let (asking, wanted) = tokio::sync::watch::channel(());
+                resuming.asking = Some(asking);
+                return Some(Question {
+                    need,
+                    what,
+                    answer,
+                    wanted,
+                });
+            }
+        }
+        None
+    }
+
+    fn follow_the_opening(&self, cx: &mut Context<Self>) {
+        let attempt = self.attempt;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PROGRESS_EVERY).await;
+                let goes_on = this.update(cx, |this, cx| {
+                    cx.notify();
+                    let opening = this.resuming.as_ref().and_then(|r| r.opening.as_ref());
+                    this.attempt == attempt && opening.is_some()
+                });
+                if !goes_on.unwrap_or(false) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// What the user says about the files that are locked, if he was told of any.
+    fn answer(&mut self, go: Go, cx: &mut Context<Self>) {
+        let Some(resuming) = &mut self.resuming else {
+            return;
+        };
+        if let Some((locked, says)) = resuming.locked.take() {
+            // The job would be over, and nothing copied.
+            let go = match locked.nothing_else {
+                true => Go::ToThePassword,
+                false => go,
+            };
+            let _ = says.send(go);
+            cx.notify();
+        }
+    }
+
+    /// What is said of the job at the cursor besides, and what the keys do then.
+    fn locked(&self) -> Option<(String, &'static str)> {
+        let (locked, _) = self.resuming.as_ref()?.locked.as_ref()?;
+        Some(locked_text(*locked))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn says(&self) -> Option<String> {
+        self.locked().map(|(said, keys)| format!("{said} {keys}"))
     }
 
     /// `D`: deletes every orphaned `.duet-partial-*` file the cursor
@@ -482,29 +617,39 @@ impl RecoveryDialogState {
         self.busy = true;
         cx.notify();
 
+        self.attempt += 1;
         let state_dir = self.state_dir.clone();
+        let archives = Archives::current(&self.tokio_handle, cx);
+        #[cfg(test)]
+        let gate = Handover::new().pass_gate();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tokio_handle.spawn(async move {
-            let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+            #[cfg(test)]
+            gate.await;
             let interrupted = match take(job_id, &state_dir).await {
                 Ok(interrupted) => interrupted,
                 Err(e) => {
-                    let _ = tx.send(not_taken(&e).map(Settled::with));
+                    let _ = tx.send(not_taken(&e).map(Settled::with).map_err(Some));
                     return;
                 }
+            };
+            // An archive it read from is not opened for this, and may be gone.
+            let fs: Arc<dyn FileSystem> = match is_local(&interrupted.report().plan) {
+                true => Arc::new(LocalFs),
+                false => Arc::new(archives.vfs().clone()),
             };
             let discarded = match interrupted.discard_orphaned_partials(&*fs).await {
                 Ok(discarded) => discarded,
                 Err(e) => {
                     drop(interrupted);
-                    let _ = tx.send(Err(not_resolved(&e)));
+                    let _ = tx.send(Err(Some(not_discarded(&e))));
                     return;
                 }
             };
             let resolved = interrupted
                 .resolve("discarded at startup recovery")
                 .map(|()| Settled::with(left_behind(&discarded)))
-                .map_err(|e| not_resolved(&e));
+                .map_err(|e| Some(not_resolved(&e)));
             let _ = tx.send(resolved);
         });
 
@@ -527,7 +672,7 @@ impl RecoveryDialogState {
     fn finish_action(
         &mut self,
         job_id: JobId,
-        rx: tokio::sync::oneshot::Receiver<Result<Settled, String>>,
+        rx: tokio::sync::oneshot::Receiver<Result<Settled, Stays>>,
         later: Option<tokio::sync::oneshot::Receiver<String>>,
         list: Option<tokio::sync::oneshot::Receiver<Job>>,
         window: &mut Window,
@@ -535,6 +680,7 @@ impl RecoveryDialogState {
     ) {
         let workspace = self.workspace.clone();
         let weak = cx.entity().downgrade();
+        let attempt = self.attempt;
         window
             .spawn(cx, async move |cx| {
                 let outcome = rx.await;
@@ -548,8 +694,15 @@ impl RecoveryDialogState {
                     };
                 }
                 let left = listed.as_ref().map(items_left);
+                let mut outcome = Some(outcome);
                 let shown = weak.update_in(cx, |this, window, cx| {
+                    let outcome = outcome.take();
+                    let Some(outcome) = outcome.filter(|_| this.attempt == attempt) else {
+                        // Given up, and the user may have begun something else.
+                        return;
+                    };
                     this.busy = false;
+                    this.resuming = None;
                     this.wants_the_list = None;
                     match outcome {
                         Ok(Ok(Settled { notice, .. })) => {
@@ -567,6 +720,9 @@ impl RecoveryDialogState {
                         }
                         Ok(Err(problem)) => {
                             cx.notify();
+                            let Some(problem) = problem else {
+                                return;
+                            };
                             let _ = workspace.update(cx, |workspace, cx| {
                                 workspace.push_pending_notice(NoticeLevel::Error, problem, cx);
                             });
@@ -583,6 +739,17 @@ impl RecoveryDialogState {
                         }
                     }
                 });
+                // Closed meanwhile: what the user has to know is said all the same.
+                let to_be_said = match outcome.and_then(Result::ok) {
+                    Some(Ok(Settled { notice, .. })) => notice,
+                    Some(Err(problem)) => problem.map(|problem| (NoticeLevel::Error, problem)),
+                    None => None,
+                };
+                if let Some((level, notice)) = to_be_said {
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        workspace.push_pending_notice(level, notice, cx);
+                    });
+                }
                 // Closed with the list on its way.
                 if let (Err(_), Some(left)) = (shown, left) {
                     let _ = workspace.update(cx, |workspace, cx| {
@@ -638,16 +805,63 @@ impl Focusable for RecoveryDialogState {
 /// once, unless its job has to wait for others.
 const WAITS_FOR_THE_LIST: Duration = Duration::from_secs(2);
 
+/// How often the progress shown follows.
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
+/// Something else has the keyboard, a job's question, say.
+const NOT_ASKED: &str = "The password for the archive of the interrupted job couldn\u{2019}t be \
+                         asked for, as another question is open. Answer that, then press Enter on \
+                         the job again.";
+
+/// The resume that is being prepared. Dropping this gives it up, unless the job is in
+/// the queue.
+struct Resuming {
+    handover: Handover,
+    /// The work stops once this is gone, if it is waiting for something.
+    _wanted: tokio::sync::oneshot::Sender<()>,
+    _quit: Subscription,
+    /// The archive that is being opened.
+    opening: Option<OpenTicket>,
+    /// What the user is told, and to whom his answer goes.
+    locked: Option<(Locked, tokio::sync::oneshot::Sender<Go>)>,
+    /// While a password is asked for: dropped, the question goes too.
+    asking: Option<tokio::sync::watch::Sender<()>>,
+}
+
+impl Drop for Resuming {
+    fn drop(&mut self) {
+        self.handover.give_up();
+    }
+}
+
+/// What is said of files that are left out for want of a password, and what the keys
+/// do. Whole messages (T-9.1.14).
+fn locked_text(locked: Locked) -> (String, &'static str) {
+    if locked.nothing_else {
+        let said = match locked.files {
+            1 => "The file this job still has to copy is password-protected.".to_string(),
+            n => format!("All {n} files this job still has to copy are password-protected."),
+        };
+        return (said, "Press Enter to enter the password, Esc to go back.");
+    }
+    let said = match locked.files {
+        1 => "1 file of this job is password-protected and won\u{2019}t be copied.".to_string(),
+        n => format!("{n} files of this job are password-protected and won\u{2019}t be copied."),
+    };
+    let keys = "Press Enter to resume without them, Alt+P to enter the password, Esc to go back.";
+    (said, keys)
+}
+
 /// What became of the job at the cursor, which leaves the list.
 #[derive(Default)]
-struct Settled {
-    notice: Option<(NoticeLevel, String)>,
+pub(crate) struct Settled {
+    pub(crate) notice: Option<(NoticeLevel, String)>,
     /// Another job is queued, which goes on with it.
-    goes_on: bool,
+    pub(crate) goes_on: bool,
 }
 
 impl Settled {
-    fn with(notice: Option<(NoticeLevel, String)>) -> Self {
+    pub(crate) fn with(notice: Option<(NoticeLevel, String)>) -> Self {
         let goes_on = false;
         Self { notice, goes_on }
     }
@@ -791,8 +1005,11 @@ impl Render for RecoveryDialogState {
             })
             .collect();
 
-        let hint = if self.busy {
-            "Working\u{2026}".to_string()
+        let locked = self.locked();
+        let hint = if let Some((_, keys)) = &locked {
+            keys.to_string()
+        } else if let Some(doing) = self.doing() {
+            doing
         } else {
             let at_cursor = self.reports.get(self.cursor);
             hint(at_cursor.is_some_and(|report| report.kind.deletes_for_good())).to_string()
@@ -821,11 +1038,26 @@ impl Render for RecoveryDialogState {
                     .track_scroll(&scroll)
                     .children(rows),
             )
+            .children(locked.map(|(said, _)| {
+                div()
+                    .debug_selector(|| "recovery-dialog-locked".into())
+                    .text_size(px(11.))
+                    .min_w(px(0.))
+                    .text_color(tokens.color.warning_fg)
+                    .child(said)
+            }))
             .child(
                 div()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
                     .child(hint),
+            )
+            .on_action(
+                cx.listener(|this, _: &RecoveryDialogPassword, _window, cx| {
+                    if this.is_an_answer(cx) {
+                        this.answer(Go::ToThePassword, cx);
+                    }
+                }),
             )
             .on_action(cx.listener(|this, _: &CloseRecoveryDialog, window, cx| {
                 this.close(window, cx);
@@ -996,7 +1228,7 @@ fn folder_in(role: AnchorRole) -> &'static str {
 
 /// Takes a job that was offered when Duet started, so that no other Duet goes
 /// on with it too. Blocking I/O.
-async fn take(job_id: JobId, state_dir: &Path) -> Result<Interrupted, NotTaken> {
+pub(crate) async fn take(job_id: JobId, state_dir: &Path) -> Result<Interrupted, NotTaken> {
     let state_dir = state_dir.to_path_buf();
     tokio::task::spawn_blocking(move || Interrupted::take(job_id, &state_dir))
         .await
@@ -1006,7 +1238,7 @@ async fn take(job_id: JobId, state_dir: &Path) -> Result<Interrupted, NotTaken> 
 /// How an action on a job ends that is not this Duet's (any more). One that
 /// another Duet has done leaves the list, as if it had been done here; one that
 /// is being worked on stays: it may be there again later.
-fn not_taken(why: &NotTaken) -> Result<Option<(NoticeLevel, String)>, String> {
+pub(crate) fn not_taken(why: &NotTaken) -> Result<Option<(NoticeLevel, String)>, String> {
     match why {
         NotTaken::Closed => Ok(Some((
             NoticeLevel::Warning,
@@ -1081,7 +1313,7 @@ fn how_to_finish(report: &RecoveryReport) -> &'static str {
 
 /// What the user is told when a resume of the job of `job` was refused and
 /// nothing was run.
-fn not_resumed(job: &RecoveryReport, error: &ResumeError) -> String {
+pub(crate) fn not_resumed(job: &RecoveryReport, error: &ResumeError) -> String {
     match error {
         ResumeError::NeverAgain { role, error } => {
             let at = error.path().map(path_str).unwrap_or_default();
@@ -1117,11 +1349,20 @@ fn not_resumed(job: &RecoveryReport, error: &ResumeError) -> String {
                  that were already copied stay."
             )
         }
-        ResumeError::Unopened { archive, error } => format!(
-            "The job wasn't resumed: Duet couldn't open {} ({error}). Nothing was changed; you \
-             can resume later.",
-            path_str(archive)
-        ),
+        ResumeError::Unopened { archive, error } => {
+            let archive = path_str(archive);
+            match error.kind() {
+                ErrorKind::NeedsPassword | ErrorKind::BadPassword => format!(
+                    "The job wasn't resumed: {archive} is password-protected. Nothing was \
+                     changed. Press Enter on the job again to type the password."
+                ),
+                _ => format!(
+                    "The job wasn't resumed: Duet couldn't open {archive}. {}. Nothing was \
+                     changed; you can resume later.",
+                    crate::plain_errors::why_not_begun(error)
+                ),
+            }
+        }
         ResumeError::Partial(error) => format!(
             "The job wasn't resumed: a partial file it left couldn't be removed ({error}). You \
              can try again later."
@@ -1134,7 +1375,15 @@ fn not_resumed(job: &RecoveryReport, error: &ResumeError) -> String {
     }
 }
 
-fn not_resolved(error: &duet_types::VfsError) -> String {
+/// Of a discard that could not remove all.
+fn not_discarded(error: &duet_types::VfsError) -> String {
+    format!(
+        "The job wasn't discarded: a partial file it left couldn't be removed ({error}). It \
+         stays in the list; you can try again later."
+    )
+}
+
+pub(crate) fn not_resolved(error: &duet_types::VfsError) -> String {
     format!(
         "The operation ran, but its journal couldn't be marked resolved ({error}) \u{2014} it \
          may reappear at the next launch."

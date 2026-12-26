@@ -305,7 +305,7 @@ pub(crate) fn affected_mount_points(
 }
 
 /// Every path a step reads or writes.
-fn step_paths(step: &Step) -> Vec<&duet_types::VPath> {
+pub(crate) fn step_paths(step: &Step) -> Vec<&duet_types::VPath> {
     match step {
         Step::CreateDir { dest, .. } => vec![dest],
         Step::CopyFile { source, dest, .. }
