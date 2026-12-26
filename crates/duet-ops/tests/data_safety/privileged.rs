@@ -190,21 +190,21 @@ impl Drop for LoopFs {
 }
 
 /// An `ext4` on a `dm-flakey` device, torn down on drop.
-struct FlakeyFs {
+pub struct FlakeyFs {
     _scratch: TempDir,
     name: String,
-    mnt: PathBuf,
+    pub mnt: PathBuf,
     /// The script's verb that made it: which filesystem it is.
-    kind: String,
+    pub kind: String,
 }
 
 impl FlakeyFs {
-    fn new(size_mb: u32) -> FlakeyFs {
+    pub fn new(size_mb: u32) -> FlakeyFs {
         FlakeyFs::create(size_mb, "flakey-up")
     }
 
     /// The same with FAT32: a memory stick.
-    fn vfat(size_mb: u32) -> FlakeyFs {
+    pub fn vfat(size_mb: u32) -> FlakeyFs {
         FlakeyFs::create(size_mb, "flakey-up-vfat")
     }
 
@@ -221,7 +221,7 @@ impl FlakeyFs {
 
     /// The same with NTFS and the kernel's own driver, if `mkfs.ntfs` is
     /// installed.
-    fn ntfs3(size_mb: u32) -> Option<FlakeyFs> {
+    pub fn ntfs3(size_mb: u32) -> Option<FlakeyFs> {
         installed("mkfs.ntfs").then(|| FlakeyFs::create(size_mb, "flakey-up-ntfs3"))
     }
 
@@ -238,7 +238,7 @@ impl FlakeyFs {
     }
 
     /// The same with an `ext4` made without its journal.
-    fn without_journal(size_mb: u32) -> FlakeyFs {
+    pub fn without_journal(size_mb: u32) -> FlakeyFs {
         FlakeyFs::create(size_mb, "flakey-up-nojournal")
     }
 
@@ -281,7 +281,7 @@ impl FlakeyFs {
         }
     }
 
-    fn mode(&self, mode: &str) {
+    pub fn mode(&self, mode: &str) {
         device(&["flakey-mode", &self.name, mode]);
     }
 
@@ -296,7 +296,7 @@ impl FlakeyFs {
     /// without the destination directory and the check failed on the
     /// fixture, not on the engine -- once in CI, on a pull request that
     /// changed no code.
-    fn settle(&self) {
+    pub fn settle(&self) {
         let sync = |dir: &Path| {
             // `lost+found` is root's; it is not part of the fixture.
             if let Ok(dir) = std::fs::File::open(dir) {
@@ -317,7 +317,7 @@ impl FlakeyFs {
 
     /// The machine coming back: unmount, restore the device, replay the
     /// filesystem journal, mount.
-    fn remount(&self) {
+    pub fn remount(&self) {
         device(&["flakey-remount", &self.name, self.mnt.to_str().unwrap()]);
     }
 }

@@ -20,6 +20,9 @@ async-trait.workspace = true
 # table's blocking work (`mount/`). No runtime is started by this crate.
 tokio = { workspace = true, features = ["sync", "rt"] }
 futures-core.workspace = true
+# Checksums of the local copies of archives (`mount/sums.rs`). `duet-archive`
+# has it too, so no new crate enters the tree.
+crc32fast = "1.5"
 futures-util.workspace = true
 # `local` module only (T-3.1.x) -- see workspace Cargo.toml for the
 # rationale on pinning/scope; every other module in this crate stays

@@ -859,6 +859,10 @@ async fn giving_up_a_pending_read_waits_for_nothing() {
             // reached is the promise. The view goes too, as after a cancel.
             drop(pinned);
             assert_eq!(job.w.table.live(), [], "{what}");
+            // Its thread hears of it at once too, but in its own time.
+            while !job.w.table.busy().is_empty() {
+                tokio::task::yield_now().await;
+            }
             drive.go_on();
             drive.until(|s| s.open.load(Ordering::SeqCst) == 0).await;
             let after = drive.0.read.load(Ordering::SeqCst) - before;
@@ -1071,8 +1075,9 @@ async fn a_pinned_archive_keeps_its_number() {
         assert_eq!(read(&pinned, &job.at("a")).await.unwrap(), X);
         drive.forget();
         assert_eq!(read(&pinned, &job.at("b")).await.unwrap(), Y);
+        // Closed on another thread, and until then it is said to be busy.
         drop(pinned);
-        assert_eq!(drive.0.open.load(Ordering::SeqCst), 0, "{place:?}");
+        drive.until(|s| s.open.load(Ordering::SeqCst) == 0).await;
     }
 }
 
@@ -1080,15 +1085,22 @@ async fn a_pinned_archive_keeps_its_number() {
 /// is not the end.
 #[tokio::test]
 async fn a_failed_look_is_not_the_end() {
-    use tokio::io::AsyncSeekExt;
     let job = Job::new(&KINDS[3], Place::OnDisk, &[("a", X)]);
     let drive = Drive::default();
     job.on(&drive);
     let pinned = job.pin().await;
+    // (A job's reader looks as soon as it has read the last bytes itself.)
+    let state = Arc::downgrade(&drive.0);
+    let fails = move || {
+        let state = state.upgrade().unwrap();
+        state.failing.store(true, Ordering::SeqCst);
+    };
+    let all = drive.0.read.load(Ordering::SeqCst) + X.len() as u64;
+    *drive.0.at_byte.lock().unwrap() = Some((all, Box::new(fails)));
     let mut r = pinned.open_read(&job.at("a")).await.unwrap();
     let mut v = vec![0; X.len()];
     r.read_exact(&mut v).await.unwrap();
-    drive.0.failing.store(true, Ordering::SeqCst);
+    assert_eq!(v, X);
     let e = VfsError::from_io(r.read(&mut [0; 10]).await.unwrap_err());
     assert_eq!(e.kind(), ErrorKind::Retryable, "{e}");
     assert_eq!(e.path(), Some(&local(&job.file)));
@@ -1096,24 +1108,32 @@ async fn a_failed_look_is_not_the_end() {
     assert!(ArchiveChanged::of(&e).is_none());
     drive.0.failing.store(false, Ordering::SeqCst);
     assert_eq!(r.read(&mut [0; 10]).await.unwrap(), 0, "now it is");
+}
 
-    // Given up while it looks, and read again from another place.
-    r.rewind().await.unwrap();
-    r.read_exact(&mut v).await.unwrap();
+/// A look that is given up is waited for by nobody who reads the file again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_look_that_is_given_up_stops_nobody() {
+    let job = Job::new(&KINDS[3], Place::OnDisk, &[("a", X)]);
+    let drive = Drive::default();
+    job.on(&drive);
+    let pinned = job.pin().await;
     drive.0.silent.store(true, Ordering::SeqCst);
-    let mut rest = [0; 10];
-    tokio::select! {
-        biased;
-        end = r.read(&mut rest) => panic!("{end:?}"),
-        () = std::future::ready(()) => {}
+    {
+        let at = job.at("a");
+        let mut reading = std::pin::pin!(read(&pinned, &at));
+        tokio::select! {
+            biased;
+            end = &mut reading => panic!("{end:?}"),
+            () = std::future::ready(()) => {}
+        }
     }
     drive.0.silent.store(false, Ordering::SeqCst);
-    r.rewind().await.unwrap();
-    v.clear();
-    // The look that never ends would make this wait for ever.
-    let all = tokio::time::timeout(std::time::Duration::from_secs(20), r.read_to_end(&mut v));
-    all.await.expect("the old look is dropped").unwrap();
-    assert_eq!(v, X);
+    let at = job.at("a");
+    let again = read(&pinned, &at);
+    let again = tokio::time::timeout(std::time::Duration::from_secs(20), again);
+    assert_eq!(again.await.expect("the old look is dropped").unwrap(), X);
+    drop(pinned);
+    assert_eq!(job.w.table.live(), []);
 }
 
 /// The drive does not answer the last look of an opening. That fails, and

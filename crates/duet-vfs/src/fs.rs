@@ -652,6 +652,10 @@ pub trait FileSystem: Send + Sync {
     /// interrupt by the time an atomic syscall has already completed) —
     /// see `LocalFs`'s `FICLONE` rung for exactly that case.
     ///
+    /// The mode of `to` is not that of `from`: the caller sets it. Until then
+    /// nobody can read `to` who could not read `from`
+    /// ([`Mode::until_it_is_set`]).
+    ///
     /// # Errors
     /// Only for genuine failures, never for "can't accelerate":
     /// - `NotFound` — `from` does not exist.
