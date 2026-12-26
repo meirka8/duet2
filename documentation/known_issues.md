@@ -1935,6 +1935,9 @@ PR #101 (both merged 2026-12-18).
   changed: the change is dropped, the user sees once "Couldn't save the
   setting -- settings.toml can't be read: ... Fix the file; Duet will not
   change it until then.", and the next change after the fix is written.
+  (Since 2026-12-26 a file with a mistake in it has one notice that names the
+  line and stays until it is mended, also when Duet starts with it; nor is a
+  file written that has a value of the wrong kind.)
   A key the file holds as a table, or under a non-table parent, is left
   out and reported; the other keys are still saved. `hotlist.toml` and
   `session.json` are written by a second, serial writer that runs the
@@ -1943,18 +1946,52 @@ PR #101 (both merged 2026-12-18).
   Quitting waits up to 500 ms (once, not per window) for queued saves; a
   save queued after that wait, by a window closing later in the quit, is
   best-effort and can be lost. Every config save keeps a symlinked file
-  a symlink when the link is the user's own (a link owned by someone
-  else, or, for root, one leading to a file root does not own, is
-  replaced by a regular file instead of followed), keeps the file's
-  permission bits (not setuid/setgid/sticky), and leaves no temp file
-  behind on failure.
-- **Open: a setting changed by another program can be lost.** The
-  settings writer loads `settings.toml`, sets its keys and saves it; a
-  change another program (an editor, a dotfiles sync) writes between that
-  load and save is overwritten. The window is short (one save). Apart
-  from the three sort settings (FR-NAV-06), the running app does not
-  reload `settings.toml` when it changes, so an edit made while Duet
-  runs takes effect at the next start.
+  a symlink when the links on the way are the user's own or root's, keeps the
+  file's permission bits (not setuid/setgid/sticky), and leaves no temp file
+  behind on failure. Through a link of someone else, or, for root, to a file
+  root does not own, nothing is saved (until 2026-12-26 the link was replaced by
+  a regular file), nor in a file its owner made read-only.
+- **A setting changed by another program at the same moment can be lost.**
+  The settings writer loads `settings.toml`, sets its keys and saves it. If
+  the file changes meanwhile, also while the new text is put on the disk, it
+  loads it again. A file that another program puts in its place in the last
+  moment is noticed and put back, except on filesystems that can't exchange two
+  files (exFAT, for one; FAT can): there it is overwritten. If Duet is killed
+  in that moment, or the file can't be put back, it is beside `settings.toml`
+  as `settings.toml.kept-<time>`. Duet never removes such a file later.
+  **An editor that writes the file in two steps** (empties it, then writes
+  through the same handle): Duet waits up to 0.3 s before it saves a setting in
+  an empty file. If the editor takes longer, or Duet saves when only a part is
+  written and that part has no mistake, the edit is lost, and with an emptied
+  file the older settings too: the editor goes on writing to the old file.
+  Reading alone never writes since 2026-12-26 (an old file was migrated as soon
+  as it was read). Of the columns only
+  what was changed in Duet is written; widths, order and comments edited in
+  the file stay. Apart from the three sort settings (FR-NAV-06), the running
+  app does not reload `settings.toml` when it changes, so an edit made while
+  Duet runs takes effect at the next start.
+- **A setting changed in Duet while `settings.toml` has a mistake in it is
+  not saved, also not later.** The file is left as it is and a notice says so;
+  once it is fixed, the next change is saved. If the mistake was there when Duet
+  started, Duet runs with its default settings (also for the question before a
+  delete) until it is restarted, and says so when the file is fixed.
+- **`hotlist.toml` is read only at the start.** If it is edited while Duet
+  runs, or another Duet saves its hotlist, a folder added to, moved in or removed
+  from the hotlist after that is not saved, and Duet says so until it is started
+  again. (Until 2026-12-26 the edit was overwritten.) One that can't be used at
+  the start, or that a newer Duet wrote, is not written either. Keys of an entry
+  that Duet does not know, and comments in the list, are lost with a save.
+- **A config file with a second name (a hard link) loses it with the first
+  save:** the other name keeps the old text. Use a symbolic link.
+- **`session.json` that can't be read** (a mistake, a newer Duet) is copied to
+  `session.json.kept` before a new one takes its place. Only the last such copy is
+  there.
+- **The trash with thousands of entries is slow to move in** (each key draws
+  every row: 6 s for 2,000 entries in a debug build). Its rows are not of one height,
+  as long names and folders wrap, so the list for rows of one height
+  (`uniform_list`) can't be used.
+- **`keymap.toml` is not read yet.** Only the built-in Total Commander keys
+  apply, and nothing is said about a mistake in the file.
 - **FR-OPS-03: no current-file progress.** The operation manager showed
   the job's totals only; the per-file fields were always 0.
   *Closed 2026-12-17 by PR #98 (`feature/G3-current-file-progress`)*: a running
@@ -2101,9 +2138,6 @@ PR #101 (both merged 2026-12-18).
   comes first. Entries that tie on the active column (same size, same
   date) are ordered by their name's raw bytes, so `Zeta` comes before
   `alpha` among equal-sized files.
-- **A malformed edit to `settings.toml` is only logged.** The sort
-  settings in effect stay, and nothing on screen says the file was not
-  read (`duet_ui::file_table` warns in the log).
 - **A re-sort runs on the UI thread.** A header click, a sort key or a
   settings change re-sorts the listing synchronously: for a 1M-entry
   directory that is a visible pause (`docs/perf-baseline.md`, "Sorting").
@@ -2362,12 +2396,6 @@ compared. The panel uses the same rule. What is left:
 
 Duet follows the desktop's light or dark preference whatever
 `appearance.theme_follow_system` says, and `appearance.theme` is not used.
-
-## A small window with stacked panels loses the command line and the F-key bar
-
-At 640x600 with the panels one above the other, the command line and the
-F-key bar are pushed out of the window. A larger window, or panels side by
-side, shows them.
 
 ## A narrow panel leaves columns out
 

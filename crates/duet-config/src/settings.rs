@@ -30,7 +30,8 @@ pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 pub type SettingsFile = ConfigFile<Settings>;
 
 /// Loads `settings.toml` from `path`, migrating it to
-/// [`SETTINGS_SCHEMA_VERSION`] if needed (backup written first).
+/// [`SETTINGS_SCHEMA_VERSION`] if needed (written, with a backup, by the next
+/// save).
 pub fn load(path: &std::path::Path) -> Result<SettingsFile> {
     SettingsFile::load(
         path,
