@@ -10,6 +10,7 @@ use sevenz_rust2::Password;
 use tokio::runtime::Handle;
 use zeroize::Zeroizing;
 
+use super::key::KeyedPassword;
 use super::stream::{Ctx, Key};
 use super::worker::Failure;
 use super::{Info, SevenZFormat, SevenZState, fatal};
@@ -27,7 +28,7 @@ pub const LONGEST_PASSWORD: usize = 512;
 const TRIAL_STEP: usize = 256 * 1024;
 
 /// The password as 7z hashes it; `None` for one that cannot be right.
-pub(super) fn utf16(secret: &Secret) -> Option<Password> {
+pub(super) fn utf16(secret: &Secret) -> Option<KeyedPassword> {
     let text = std::str::from_utf8(secret.expose()).ok()?;
     if text.len() > LONGEST_PASSWORD {
         return None;
@@ -40,7 +41,7 @@ pub(super) fn utf16(secret: &Secret) -> Option<Password> {
             bytes.extend_from_slice(&u.to_le_bytes());
         }
     }
-    (!bytes.is_empty()).then(|| Password::from_raw(&bytes))
+    (!bytes.is_empty()).then(|| Password::from_raw(&bytes).into())
 }
 
 /// Sets a flag when dropped: ends a password trial whose caller is gone.

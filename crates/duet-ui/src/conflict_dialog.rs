@@ -458,15 +458,19 @@ impl ConflictDialogState {
         }
     }
 
+    /// Whether the user has had [`ENTER_HELD`] to see the question.
+    fn was_seen(&self, cx: &App) -> bool {
+        let now = cx.background_executor().now();
+        self.keys_held_until.is_some_and(|until| now >= until)
+    }
+
     /// The question comes whenever the job gets there, also between two keys
     /// meant for something else, and a letter of it overwrites a file. So
     /// none is for it before the user has had [`ENTER_HELD`] to see it, nor
     /// one held down since before. What was pressed while the question was
     /// being drawn comes before that time begins.
     pub(crate) fn takes_no_key(&self, cx: &App) -> bool {
-        let now = cx.background_executor().now();
-        let seen = self.keys_held_until.is_some_and(|until| now >= until);
-        !seen || (!self.renaming && duet_widgets::compat::key_is_held(cx))
+        !self.was_seen(cx) || (!self.renaming && duet_widgets::compat::key_is_held(cx))
     }
 
     /// Test-only accessors -- same reasoning as `CopyMoveDialogState`'s
@@ -802,7 +806,32 @@ impl ConflictDialogState {
         )
     }
 
-    /// One policy's full row: its name, plus one [`Self::action_span`] per
+    /// One that answers the question. Like a key it does not count before the
+    /// question was seen: it may be the second click of a double-click on what
+    /// was there before.
+    fn answer_span(
+        cx: &mut Context<Self>,
+        id: (&'static str, usize),
+        hint: &str,
+        handler: PolicyHandler,
+    ) -> impl IntoElement {
+        let hint = hint.to_string();
+        div()
+            .id(id)
+            .debug_selector(move || format!("{}-{}", id.0, id.1))
+            .cursor_pointer()
+            .child(hint)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, window, cx| {
+                    if this.was_seen(cx) {
+                        handler(this, window, cx);
+                    }
+                }),
+            )
+    }
+
+    /// One policy's full row: its name, plus one [`Self::answer_span`] per
     /// scope it supports (one for `RenameTarget`/`AutoRename`'s
     /// this-only-only callers via `all_hint: None`, two otherwise).
     #[allow(clippy::too_many_arguments)]
@@ -814,15 +843,11 @@ impl ConflictDialogState {
         this_handler: PolicyHandler,
         all: Option<(&str, PolicyHandler)>,
     ) -> impl IntoElement {
-        let this_span = Self::action_span(cx, (id_prefix, 0), this_hint.to_string(), this_handler);
+        let this_span = Self::answer_span(cx, (id_prefix, 0), this_hint, this_handler);
         let mut controls = div().flex().gap_3().child(this_span);
         if let Some((all_hint, all_handler)) = all {
-            controls = controls.child(Self::action_span(
-                cx,
-                (id_prefix, 1),
-                all_hint.to_string(),
-                all_handler,
-            ));
+            let all_span = Self::answer_span(cx, (id_prefix, 1), all_hint, all_handler);
+            controls = controls.child(all_span);
         }
         div()
             .flex()

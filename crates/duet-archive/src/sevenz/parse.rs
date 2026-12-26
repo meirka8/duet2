@@ -12,6 +12,7 @@ use sevenz_rust2::{Archive, BlockDecoder, Error, Password};
 use tokio::runtime::Handle;
 
 use super::block::{BlockInfo, SIGNATURE_HEADER};
+use super::key::KeyedPassword;
 use super::password::utf16;
 use super::source::{ContainerError, Windowed};
 use super::table::is_sound;
@@ -320,7 +321,7 @@ impl<R: Read + Seek> Opening<'_, R> {
         archive: &Archive,
         index: usize,
         block: &BlockInfo,
-        password: &Password,
+        password: &KeyedPassword,
         mut each: impl FnMut(&mut dyn Read) -> Result<bool, Stop>,
     ) -> Result<(), Stop> {
         let charge = self.budget.charge(block.memory, Some(self.cancelled));
@@ -419,7 +420,7 @@ pub(super) fn read_links<R: Read + Seek>(
         };
         budget -= cost(last);
         let mut file = info.archive.stream_map.block_first_file_index[index];
-        let done = open.unpack(&info.archive, index, b, &Password::empty(), |data| {
+        let done = open.unpack(&info.archive, index, b, &KeyedPassword::default(), |data| {
             let this = file;
             file += 1;
             let f = &info.files[this];
@@ -554,7 +555,7 @@ impl PackedContents {
     fn unpack<R: Read + Seek, L>(
         &self,
         open: &mut Opening<'_, R>,
-        password: &Password,
+        password: &KeyedPassword,
         out: &mut IndexBuilder<L>,
     ) -> Result<Vec<u8>, Stop> {
         let cancelled = open.cancelled;
@@ -678,7 +679,7 @@ pub(super) fn read_archive<R: Read + Seek, L>(
     }
     let src = open.src;
     // Unpacks and parses it. `Bad`: the password is wrong, if there is one.
-    let mut read = |password: &Password| -> Result<Archive, Stop> {
+    let mut read = |password: &KeyedPassword| -> Result<Archive, Stop> {
         let table = packed.unpack(open, password, out)?;
         if table.get(HEAD) != Some(&HEADER) {
             return Err(Stop::Bad);
@@ -692,7 +693,7 @@ pub(super) fn read_archive<R: Read + Seek, L>(
         }
     };
     if !packed.block.encrypted {
-        return match read(&Password::empty()) {
+        return match read(&KeyedPassword::default()) {
             Ok(a) => Ok((a, false)),
             Err(Stop::Bad) => Err(damaged()),
             Err(Stop::Open(e)) => Err(e),

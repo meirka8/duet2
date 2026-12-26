@@ -6,10 +6,15 @@
 //! in one go. So it is done here first, on a thread of its own that a caller
 //! who gives up leaves behind, and that quitting the program does not wait
 //! for either. The password keeps the key, and its clones share it: the
-//! decoder finds it there.
+//! decoder finds it there. Only [`MOST_AT_ONCE`] are made at a time, those
+//! nobody waits for any more included.
 
+use std::collections::VecDeque;
 use std::io::Cursor;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sevenz_rust2::{Archive, BlockDecoder, Coder, Password};
@@ -24,6 +29,80 @@ const MAX_POWER: u8 = 24;
 
 /// Up to this one the decoder may as well do it itself: a few milliseconds.
 const QUICK_POWER: u8 = 12;
+
+/// Each of them has a processor to itself, for up to a minute.
+const MOST_AT_ONCE: usize = 2;
+
+/// As many as a [`Password`] keeps.
+const KEYS_KEPT: usize = 16;
+
+/// The keys being made, of all archives.
+static UNDER_WAY: Places = Places(AtomicUsize::new(0));
+
+struct Places(AtomicUsize);
+
+/// One of [`MOST_AT_ONCE`], until dropped.
+struct Place(&'static Places);
+
+impl Places {
+    fn take(&'static self) -> Option<Place> {
+        let one_more = |taken| (taken < MOST_AT_ONCE).then_some(taken + 1);
+        let taken = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, one_more);
+        taken.is_ok().then(|| Place(self))
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A password that knows which keys it holds: to use one again nobody has to
+/// wait until others are made.
+#[derive(Clone, Default)]
+pub(super) struct KeyedPassword {
+    password: Password,
+    made: Arc<Mutex<VecDeque<KeyRecipe>>>,
+}
+
+impl From<Password> for KeyedPassword {
+    fn from(password: Password) -> Self {
+        KeyedPassword {
+            password,
+            made: Arc::default(),
+        }
+    }
+}
+
+impl Deref for KeyedPassword {
+    type Target = Password;
+
+    fn deref(&self) -> &Password {
+        &self.password
+    }
+}
+
+impl KeyedPassword {
+    fn holds(&self, recipe: &KeyRecipe) -> bool {
+        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        made.contains(recipe)
+    }
+
+    /// Makes the key and keeps it.
+    fn make(&self, recipe: &KeyRecipe) {
+        recipe.derive(&self.password);
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if !made.contains(recipe) {
+            if made.len() == KEYS_KEPT {
+                made.pop_front();
+            }
+            made.push_back(recipe.clone());
+        }
+    }
+}
 
 /// What a key is made from, besides the password.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,17 +129,40 @@ impl KeyRecipe {
 
     /// Makes `password` hold its key. `false` if `cancelled` said so before
     /// it was there. Blocking.
-    pub(super) fn prepare(&self, password: &Password, cancelled: &dyn Fn() -> bool) -> bool {
+    pub(super) fn prepare(&self, password: &KeyedPassword, cancelled: &dyn Fn() -> bool) -> bool {
+        self.prepare_in(&UNDER_WAY, password, cancelled)
+    }
+
+    fn prepare_in(
+        &self,
+        places: &'static Places,
+        password: &KeyedPassword,
+        cancelled: &dyn Fn() -> bool,
+    ) -> bool {
         if password.is_empty() || !(QUICK_POWER + 1..=MAX_POWER).contains(&self.power) {
             return true;
         }
+        let place = loop {
+            if password.holds(self) {
+                return true;
+            }
+            if cancelled() {
+                return false;
+            }
+            match places.take() {
+                Some(place) => break place,
+                None => std::thread::sleep(PATIENCE),
+            }
+        };
         let (done, wait) = channel::<()>();
         let (recipe, password) = (self.clone(), password.clone());
         let started = std::thread::Builder::new()
             .name("duet-7z-key".into())
             .spawn(move || {
+                // The place is free before anyone hears that it is done.
                 let _done = done;
-                recipe.derive(&password);
+                let _place = place;
+                password.make(&recipe);
             });
         if started.is_err() {
             // The decoder makes it itself, then.
@@ -119,7 +221,7 @@ mod tests {
             let recipe = recipe(20, salt);
             let archive = recipe.archive().expect("the archive parses");
             assert_eq!(KeyRecipe::of(&archive.blocks[0].coders[0]), recipe);
-            let password = Password::new("a password");
+            let password = KeyedPassword::from(Password::new("a password"));
             let start = Instant::now();
             assert!(recipe.prepare(&password.clone(), &|| false));
             let first = start.elapsed();
@@ -132,7 +234,7 @@ mod tests {
 
     #[test]
     fn nobody_waits_for_a_key_that_is_not_wanted() {
-        let password = Password::new(&"w".repeat(512));
+        let password = Password::new(&"w".repeat(512)).into();
         let asked = Cell::new(0);
         let start = Instant::now();
         let ready = recipe(24, b"").prepare(&password, &|| {
@@ -141,5 +243,53 @@ mod tests {
         });
         assert!(!ready);
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    /// Those given up go on; no more than the most at once, and who waits for
+    /// a place can still give up. A key that is there needs none.
+    #[test]
+    fn only_so_many_keys_are_made_at_once() {
+        static PLACES: Places = Places(AtomicUsize::new(0));
+        let long = || KeyedPassword::from(Password::new(&"w".repeat(512)));
+        let taken = || PLACES.0.load(Ordering::Acquire);
+        let ready = KeyedPassword::from(Password::new("a password"));
+        assert!(recipe(14, b"").prepare_in(&PLACES, &ready, &|| false));
+        assert_eq!(taken(), 0);
+        let start = Instant::now();
+        for given_up in 1..=6 {
+            let asked = Cell::new(0);
+            let made = recipe(24, b"").prepare_in(&PLACES, &long(), &|| {
+                asked.set(asked.get() + 1);
+                asked.get() > 4
+            });
+            assert!(!made);
+            assert_eq!(asked.get(), 5);
+            assert_eq!(taken(), given_up.min(MOST_AT_ONCE));
+        }
+        assert!(recipe(14, b"").prepare_in(&PLACES, &ready, &|| false));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "none was waited for"
+        );
+    }
+
+    /// One who waits for a place gets it once there is one.
+    #[test]
+    fn a_place_let_go_of_is_taken() {
+        static PLACES: Places = Places(AtomicUsize::new(0));
+        let held: Vec<Place> = std::iter::from_fn(|| PLACES.take()).collect();
+        assert_eq!(held.len(), MOST_AT_ONCE);
+        let held = Cell::new(Some(held));
+        let asked = Cell::new(0);
+        let password = Password::new("a password").into();
+        assert!(recipe(14, b"").prepare_in(&PLACES, &password, &|| {
+            asked.set(asked.get() + 1);
+            if asked.get() == 3 {
+                held.take();
+            }
+            false
+        }));
+        assert!(asked.get() >= 3);
+        assert_eq!(PLACES.0.load(Ordering::Acquire), 0);
     }
 }

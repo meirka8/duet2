@@ -507,3 +507,50 @@ fn a_password_is_in_nothing_that_duet_writes(cx: &mut TestAppContext) {
         }
     });
 }
+
+/// No name out of an archive with encrypted names is in a log line: not of
+/// what is left out of the listing, nor in an error or a notice.
+#[gpui::test]
+fn no_encrypted_name_is_logged(cx: &mut TestAppContext) {
+    let _ = tracing::subscriber::set_global_default(Log);
+    with_workspace(cx, |workspace, vcx| {
+        let _cache = use_cache(&workspace, vcx);
+        let bad = b"no archive at all".as_slice();
+        let archive = |folder: &str| {
+            sevenz(
+                "right",
+                &[
+                    (folder, b"x"),
+                    ("../HidOkapi-up.txt", b"x"),
+                    ("HidOkapi-bad.zip", bad),
+                    ("HidOkapi-bad.7z", b"7z\xbc\xaf\x27\x1c and then nothing"),
+                ],
+            )
+        };
+        let (_dir, dir) = folder(&[("out.7z", archive("HidOkapi-dir/f.txt"))]);
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "out.7z", "enter");
+        wait_asked(&workspace, vcx);
+        give(vcx, "right");
+        wait_at(vcx, &table, &dir.join("out.7z"));
+        for name in ["HidOkapi-bad.zip", "HidOkapi-bad.7z"] {
+            press_on(vcx, &table, name, "enter");
+            wait_until_no_draw(vcx, |vcx| last_notice(vcx, &table).contains(name));
+        }
+        press_on(vcx, &table, "HidOkapi-dir", "enter");
+        wait_at(vcx, &table, &dir.join("out.7z/HidOkapi-dir"));
+        std::fs::write(dir.join("out.7z"), archive("HidOkapi-new/f.txt")).unwrap();
+        vcx.simulate_keystrokes("f2");
+        wait_until_no_draw(vcx, |vcx| {
+            last_notice(vcx, &table).contains("no longer in the archive")
+        });
+        let logged = LOGGED.lock().unwrap().clone();
+        for said in ["(encrypted name)", "not an archive", "not opened"] {
+            assert!(logged.contains(said), "{said}");
+        }
+        let at = logged.find("HidOkapi");
+        let near = at.map(|at| logged[..at].chars().rev().take(200).collect::<String>());
+        let near = near.map(|near| near.chars().rev().collect::<String>());
+        assert_eq!(near, None);
+    });
+}

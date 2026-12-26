@@ -2808,7 +2808,9 @@ listings add at planning; forward `confined` through the test wrappers.
     old Windows tool does not match.
   - Data read from the middle of a member is not checked yet; the verdict
     comes with its last bytes. A wrong ZipCrypto password passes the quick
-    check 1 time in 256 and shows garbage until then.
+    check 1 time in 256. The viewer therefore reads up to 16 MiB before it
+    shows anything; in a larger file garbage can be seen until the end is
+    read, then the viewer takes it away and asks for the password.
 - **An archive inside an encrypted member is read in full first.** Every
   time it is opened, the whole member is read and checked before anything
   is shown, which takes time for a large one.
@@ -2953,29 +2955,40 @@ second half; writing 7z is B13.
   encrypted file does. Nothing asks unless a key was pressed for it: the
   quick view says that F3 asks, a search leaves such files out and counts
   them, and an archive that took long to open while you went on to something
-  else (the command line, the path bar, another panel) only says that Enter
-  asks. If the question goes by itself, because the drive is let go of, what
-  is typed on goes nowhere until a pause of 0.7 seconds. After a start no tab is in an archive, so
-  none asks. A changed archive that needs another password stays as it was
+  else (the command line, the path bar, another panel) only says how to be
+  asked: Enter on it, or the path entered again. If the question goes by itself, because the drive is let go of, what
+  is typed on goes nowhere until a pause of 0.7 seconds, and the keyboard is
+  in the panel then, also when the path was typed into the command line or
+  the path bar. After a start no tab is in an archive, so none asks. A changed archive that needs another password stays as it was
   on the screen; leave it and enter it again.
 - **What a password's secrecy covers.** It is kept in memory until Duet
-  quits, for its archive's path only, and wiped then; it is in no file, log
+  quits, for its archive's path only, and wiped then (work on a 7z key that
+  was given up holds it until it is done, a minute at most, or Duet ends);
+  it is in no file, log
   or message, and cannot be copied out of the field or brought back with
   undo. An archive put in the place of another one is tried with the same
-  password. `session.json` names no file out of such an archive, only the
-  archive itself. Below `info`, nothing the text library logs is kept,
-  whatever `DUET_LOG` says: it logs every line it lays out. Not covered: what the desktop and the toolkit keep of each key
-  pressed and of a pasted text; the text once "Show the password" was on;
+  password. `session.json` and the log name no file out of an archive with
+  encrypted names, only the archive itself. (The names in a zip can be read
+  without the password, also where its files are encrypted, and
+  `session.json` may have the one the cursor was on.) So an error about something in
+  any archive is logged without its path and text. Below `info`, nothing is
+  kept of what the libraries for text, X11 input methods and Wayland log,
+  whatever `DUET_LOG` says: lines on the screen and typed text are in it. Not
+  covered: `WAYLAND_DEBUG=1`, with which the system's Wayland library prints
+  what is typed to the terminal; what the desktop and the toolkit keep of each
+  key pressed and of a pasted text; the text once "Show the password" was on;
   swap, hibernation, and another program that may read Duet's memory.
 - **A password has at most 512 bytes** (in UTF-8). A longer one cannot be
   typed or pasted, and the dialog says so; archives made with one do not
-  open. With 7z the work of trying a password grows with its length.
+  open. With 7z the work of trying a password grows with its length. Two
+  passwords are worked on at a time, those given up with Esc included; a
+  third one waits, and the dialog says that it is being checked.
 - **A password for a file over 16 MiB may turn out wrong later.** Duet reads
   up to 16 MiB before it says that a password fits, and before the viewer
   shows an encrypted file, so F3 on one takes a moment longer each time. A wrong ZipCrypto one
   that passes the quick check (1 in 256), or a 7z one with no small file to
   try it on, shows garbage until the end of such a file; the viewer then
-  says so, and opening the file again asks again.
+  takes it away, says so and asks again.
 - **Files compressed with Deflate, Deflate64, Brotli or LZ4 do not open.**
   They are listed, and opening one names the method. 7-Zip uses these in a
   7z only when told to (Brotli and LZ4 come from modified versions). The

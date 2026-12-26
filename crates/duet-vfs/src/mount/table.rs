@@ -1482,10 +1482,19 @@ impl MountTable {
         }
         let mut out = format!("{} mount(s) still open:", live.len());
         for m in &live {
-            let location =
-                m.id.parent()
-                    .map(|p| format!("{}:{p}", m.id.scheme()))
-                    .unwrap_or_else(|| format!("{:?}", m.id));
+            // Of one inside another archive only the outermost, which is a
+            // file on disk: a name out of an archive can be encrypted.
+            let location = match m.id.parent() {
+                None => format!("{:?}", m.id),
+                Some(p) if p.mount().parent().is_none() => format!("{}:{p}", m.id.scheme()),
+                Some(p) => {
+                    let mut outer = p;
+                    while let Some(around) = outer.mount().parent() {
+                        outer = around;
+                    }
+                    format!("{}: inside {outer}", m.id.scheme())
+                }
+            };
             out.push_str(&format!(
                 "\n  {location}{} ({} lease(s): {})",
                 if m.retired { ", retired" } else { "" },

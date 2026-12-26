@@ -100,7 +100,9 @@ fn typed_path(key: &str, path: &str, typed_on: bool, cx: &mut TestAppContext) {
                 bar.error().map(str::to_string)
             });
             let said = [notice, told, bar.unwrap_or_default()].join("\n");
-            assert!(said.contains("password-protected"), "{said}");
+            // The archive is not in the panel to press Enter on.
+            let how = "password-protected. Enter its path again";
+            assert!(said.contains(how), "{said}");
             return;
         }
         drop(held);
@@ -171,7 +173,7 @@ fn what_lies_over_the_dialog_keeps_the_keyboard(cx: &mut TestAppContext) {
                 vcx.update(|window, _| over.has_the_keyboard(window))
             };
             assert!(has_it(vcx), "{over:?}");
-            // A click into it is none beside the dialog under it.
+            // A click into it does not reach the dialog under it.
             let corner = gpui::point(px(5.), px(5.));
             if over == Layer::Conflict {
                 vcx.simulate_click(corner, gpui::Modifiers::none());
@@ -513,5 +515,225 @@ fn esc_does_not_wait_for_a_dear_key(cx: &mut TestAppContext) {
             "{:?}",
             start.elapsed()
         );
+    });
+}
+
+/// Nor is one there from a folder a tab is locked at, once the tab shows
+/// another folder or archive and has that one open no more.
+#[gpui::test]
+fn a_locked_tab_keeps_encrypted_names_to_itself(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = folder(&[
+            ("out.7z", sevenz("right", &[("Zq5-dir/Zq5.txt", b"x")])),
+            ("plain.zip", zip(&[("p.txt", b"x")])),
+        ]);
+        std::fs::create_dir(dir.join("elsewhere")).unwrap();
+        let table = left_at(&workspace, vcx, &dir);
+        let left = workspace.read_with(vcx, |ws, _| ws.left_panel.clone());
+        let saved = |vcx: &mut VisualTestContext, at: &str| {
+            let tab = left.read_with(vcx, |panel, cx| panel.snapshot(cx).tabs.remove(0));
+            assert_eq!((&tab.dir, tab.lock_dir_change), (&dir, true), "{at}");
+            assert_eq!(tab.cursor_name.as_deref(), Some("out.7z"), "{at}");
+            let from = tab.cursor_moved_from.as_deref();
+            assert_eq!(from, Some("out.7z/\u{2026}"), "{at}");
+        };
+        press_on(vcx, &table, "out.7z", "enter");
+        wait_asked(&workspace, vcx);
+        give(vcx, "right");
+        wait_at(vcx, &table, &dir.join("out.7z"));
+        press_on(vcx, &table, "Zq5-dir", "enter");
+        wait_at(vcx, &table, &dir.join("out.7z/Zq5-dir"));
+        left.update(vcx, |panel, cx| panel.toggle_lock_dir_change(cx));
+        saved(vcx, "there");
+        for (at, archive) in [("elsewhere", false), ("plain.zip", true)] {
+            if archive {
+                workspace.update_in(vcx, |ws, window, cx| {
+                    ws.navigate_panel_to_path(PanelSide::Left, dir.clone(), window, cx);
+                });
+                wait_at(vcx, &table, &dir);
+                press_on(vcx, &table, at, "enter");
+            } else {
+                workspace.update_in(vcx, |ws, window, cx| {
+                    ws.navigate_panel_to_path(PanelSide::Left, dir.join(at), window, cx);
+                });
+            }
+            wait_at(vcx, &table, &dir.join(at));
+            saved(vcx, at);
+        }
+    });
+}
+
+/// The question goes by itself, and the rest of the password does not get
+/// into the line or bar where the path was typed: not after a pause, and not
+/// through an input method, whose text goes to the field with the focus.
+fn question_goes(key: &str, path: &str, cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = folder(&[("a.7z", sevenz("right", &[("n.txt", b"inside")]))]);
+        let table = left_at(&workspace, vcx, &dir);
+        focus_left_panel(&workspace, vcx);
+        vcx.simulate_keystrokes(key);
+        draw(vcx);
+        vcx.simulate_keystrokes("end");
+        vcx.simulate_input(path);
+        press_enter(vcx);
+        wait_asked(&workspace, vcx);
+        let history = line(&workspace, vcx).1;
+        vcx.simulate_input("abc");
+        table.update(vcx, |t, cx| t.let_go_of(&[dir.join("a.7z")], cx));
+        wait_until_no_draw(vcx, |vcx| !is_asked(&workspace, vcx));
+        assert!(panel_has_the_keyboard(&workspace, vcx));
+        draw(vcx);
+        assert!(panel_has_the_keyboard(&workspace, vcx), "drawn");
+        let fields = |vcx: &mut VisualTestContext| {
+            workspace.read_with(vcx, |ws, cx| {
+                let bar = ws.path_bar.as_ref().map(|bar| bar.read(cx).value(cx));
+                ws.command_line.read(cx).value(cx) + &bar.unwrap_or_default()
+            })
+        };
+        vcx.simulate_input("Zq7x");
+        vcx.executor().advance_clock(Duration::from_millis(710));
+        vcx.simulate_input("Zq7x");
+        assert!(!fields(vcx).contains("Zq"), "{}", fields(vcx));
+        vcx.simulate_keystrokes("enter");
+        draw(vcx);
+        assert!(!fields(vcx).contains("Zq"), "{}", fields(vcx));
+        assert_eq!(line(&workspace, vcx).1, history);
+        assert!(!is_written("Zq7x"));
+    });
+}
+
+#[gpui::test]
+fn a_question_that_goes_does_not_give_the_command_line_the_keyboard(cx: &mut TestAppContext) {
+    question_goes("ctrl-`", "cd a.7z", cx);
+}
+
+#[gpui::test]
+fn a_question_that_goes_does_not_give_the_path_bar_the_keyboard(cx: &mut TestAppContext) {
+    question_goes("ctrl-l", "/a.7z", cx);
+}
+
+/// The question goes while the keyboard is in what lies over it: what is
+/// typed there is no password.
+#[gpui::test]
+fn a_question_that_goes_takes_no_keys_from_another(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = folder(&[("a.7z", sevenz("right", &[("n.txt", b"inside")]))]);
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "a.7z", "enter");
+        wait_asked(&workspace, vcx);
+        workspace.update_in(vcx, |ws, window, cx| ws.open_operation_manager(window, cx));
+        draw(vcx);
+        table.update(vcx, |t, cx| t.let_go_of(&[dir.join("a.7z")], cx));
+        wait_until_no_draw(vcx, |vcx| !is_asked(&workspace, vcx));
+        vcx.simulate_keystrokes("escape");
+        draw(vcx);
+        assert!(!workspace.read_with(vcx, |ws, _| ws.is_covered()));
+        assert!(panel_has_the_keyboard(&workspace, vcx));
+    });
+}
+
+/// Once the password turned out wrong nothing brings the noise back.
+#[gpui::test]
+fn a_locked_file_shows_nothing_whatever_is_pressed(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        const LINE: &[u8] = b"The quick brown fox says 12345.\n";
+        let big = LINE.repeat((32 << 20) / LINE.len());
+        let archive = weak_zip(&[
+            ("a.txt", b"first file\n", "one", None),
+            ("b.txt", &big, "two", Some("one")),
+        ]);
+        let (_dir, dir) = folder(&[("m.zip", archive)]);
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "m.zip", "enter");
+        wait_at(vcx, &table, &dir.join("m.zip"));
+        press_on(vcx, &table, "a.txt", "f3");
+        wait_asked(&workspace, vcx);
+        give(vcx, "one");
+        wait_until(vcx, |vcx| viewed(&workspace, vcx) == ["first file"]);
+        let viewer = workspace.read_with(vcx, |ws, _| ws.viewer.clone().unwrap());
+        // Stepped to, so that Esc leaves the viewer open.
+        viewer.update_in(vcx, |v, window, cx| {
+            v.run_command("view.next_file", window, cx);
+        });
+        wait_until(vcx, |vcx| {
+            let rows = viewed(&workspace, vcx);
+            rows.first().is_some_and(|row| row != "first file")
+        });
+        // Found out at the end, by a search. The view is still at the top,
+        // where a page could be read.
+        viewer.update_in(vcx, |v, window, cx| {
+            v.run_command("view.search", window, cx);
+        });
+        draw(vcx);
+        vcx.simulate_input("not in there");
+        vcx.simulate_keystrokes("enter");
+        wait_until(vcx, |vcx| is_asked(&workspace, vcx));
+        let stays_empty = |vcx: &mut VisualTestContext, what: &str| {
+            for _ in 0..10 {
+                draw(vcx);
+                vcx.run_until_parked();
+                let rows = viewed(&workspace, vcx).len();
+                assert_eq!(rows, 0, "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(viewer.read_with(vcx, |v, _| v.is_locked()), "{what}");
+        };
+        stays_empty(vcx, "asked");
+        vcx.simulate_resize(gpui::size(px(1500.), px(1100.)));
+        stays_empty(vcx, "resized");
+        vcx.simulate_keystrokes("escape");
+        assert!(!is_asked(&workspace, vcx));
+        // Back in the search field, where Enter asks as well.
+        vcx.simulate_keystrokes("enter");
+        wait_asked(&workspace, vcx);
+        // The question, then the field.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        draw(vcx);
+        vcx.simulate_keystrokes("escape");
+        for key in ["pagedown", "3", "1"] {
+            vcx.simulate_keystrokes(key);
+            stays_empty(vcx, key);
+        }
+        vcx.simulate_resize(gpui::size(px(1000.), px(700.)));
+        stays_empty(vcx, "resized again");
+        // Asked again, and answered.
+        vcx.simulate_keystrokes("enter");
+        wait_asked(&workspace, vcx);
+        give(vcx, "two");
+        wait_until(vcx, |vcx| !viewed(&workspace, vcx).is_empty());
+        assert!(viewed(&workspace, vcx)[0].starts_with("The quick brown fox"));
+    });
+}
+
+/// A click beside the dialog leaves it open, with the keyboard in its field:
+/// what is typed next is still the password. One on "Cancel" closes it.
+#[gpui::test]
+fn a_click_beside_the_dialog_does_nothing(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = folder(&[("a.7z", sevenz("right", &[("n.txt", b"inside")]))]);
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "a.7z", "enter");
+        wait_asked(&workspace, vcx);
+        vcx.simulate_input("ri");
+        let size = vcx.update(|window, _| window.viewport_size());
+        for at in [
+            gpui::point(px(5.), px(5.)),
+            gpui::point(size.width / 2., px(60.)),
+            gpui::point(px(100.), size.height / 2.),
+            gpui::point(size.width / 2., size.height - px(10.)),
+        ] {
+            vcx.simulate_click(at, gpui::Modifiers::none());
+            assert!(is_asked(&workspace, vcx), "{at:?}");
+            assert!(field_has_the_keyboard(&workspace, vcx), "{at:?}");
+        }
+        vcx.simulate_input("x");
+        assert_eq!(typed(&workspace, vcx), "rix");
+        draw(vcx);
+        let cancel = vcx.debug_bounds("cancel-password").unwrap().center();
+        vcx.simulate_click(cancel, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert!(!is_asked(&workspace, vcx));
+        assert!(panel_has_the_keyboard(&workspace, vcx));
     });
 }

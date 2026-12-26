@@ -2145,16 +2145,14 @@ impl Workspace {
                         }
                         JobEvent::ConflictDetected { job_id, prompt } => {
                             // A real interactive answer is T-5.2.3's own
-                            // scope, not this task's -- logged (deliberately
-                            // just the step index and source path, not the
-                            // full `Metadata` payload `prompt` also
-                            // carries) so a conflict occurring today isn't
-                            // entirely silent in the meantime.
+                            // scope, not this task's -- logged so a conflict
+                            // occurring today isn't entirely silent in the
+                            // meantime. Without the source, whose name can be
+                            // out of an encrypted archive.
                             tracing::debug!(
                                 target: "duet_ui::workspace",
                                 job_id = job_id.0,
                                 step_index = prompt.step_index,
-                                source = %prompt.source,
                                 "conflict detected with no live prompt UI yet"
                             );
                         }
@@ -4979,6 +4977,21 @@ impl Workspace {
                 .is_some_and(|bar| bar.read(cx).only_waits(window, cx))
     }
 
+    /// The password dialog is about to close by itself, and nobody told the
+    /// user, who may go on typing: not into a field, whose text could be run
+    /// and kept in a history. Unless the keyboard was in another dialog.
+    pub(crate) fn password_dialog_goes(&mut self, cx: &mut Context<Self>) {
+        if self.has_drawn_the_keyboard_in(Layer::Password) {
+            self.drop_stray_keys(cx);
+        }
+        let back = match (&self.viewer, self.last_active_side) {
+            (Some(viewer), _) => viewer.focus_handle(cx),
+            (None, PanelSide::Left) => self.left_panel.read(cx).active_focus_handle(cx),
+            (None, PanelSide::Right) => self.right_panel.read(cx).active_focus_handle(cx),
+        };
+        self.password_dialog_previous_focus = Some(back);
+    }
+
     /// `fits`: a password was given, and a quick view that waits for one
     /// tries it.
     pub(crate) fn close_password_dialog(
@@ -7474,7 +7487,8 @@ fn mkdir_dialog_overlay(
         )
 }
 
-/// The password question, in the same frame.
+/// The password question, in the same frame. A click beside it does nothing:
+/// what was typed on would go to the panel, and be on the screen.
 fn password_dialog_overlay(
     state: &Entity<PasswordDialogState>,
     cx: &mut Context<Workspace>,
@@ -7499,13 +7513,7 @@ fn password_dialog_overlay(
                 .border_1()
                 .border_color(tokens.color.border_focus)
                 .rounded_md()
-                .child(state.clone())
-                .on_click_outside(cx.listener(|this, _event, window, cx| {
-                    // Not a click into a question that lies over it.
-                    if this.is_on_top(Layer::Password) {
-                        this.close_password_dialog(false, window, cx);
-                    }
-                })),
+                .child(state.clone()),
         )
 }
 
@@ -8013,6 +8021,12 @@ pub(crate) fn not_a_folder(err: &OpenError, path: &Path) -> Option<String> {
         )),
         OpenError::NotAnArchive => Some(format!(
             "Not a folder or an archive: {}",
+            crate::location::escape_for_display(&name)
+        )),
+        // The panel stayed elsewhere: there is no archive in it to press
+        // Enter on.
+        err if err.password_need().is_some() => Some(format!(
+            "\u{201c}{}\u{201d} is password-protected. Enter its path again to type the password.",
             crate::location::escape_for_display(&name)
         )),
         err => err.message(&name),

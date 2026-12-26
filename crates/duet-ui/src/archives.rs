@@ -217,6 +217,16 @@ impl PasswordNeed {
     }
 }
 
+/// `err`, but only its kind if it is about something in an archive: path and
+/// message can have names out of there, which can be encrypted, and what is
+/// logged is on the disk after a crash.
+pub(crate) fn for_the_log(err: &VfsError) -> String {
+    match err.path() {
+        Some(at) if at.mount().parent().is_some() => format!("{}, in an archive", err.kind()),
+        _ => err.to_string(),
+    }
+}
+
 /// What a password is asked for, done again with it.
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant)] // one per question
@@ -268,11 +278,10 @@ impl OpenError {
         }
     }
 
-    /// For the log, to be written with `?`: it can hold a path as an
-    /// archive has it.
+    /// For the log, to be written with `?`; see [`for_the_log`].
     pub(crate) fn log_text(&self) -> String {
         match self {
-            OpenError::Failed(err) => err.to_string(),
+            OpenError::Failed(err) => for_the_log(err),
             other => format!("{other:?}"),
         }
     }
@@ -696,7 +705,7 @@ impl Archives {
                     && PasswordNeed::of(&err).is_none()
                     && !self.begins_like_one(file).await =>
             {
-                tracing::info!(target: "duet_ui::archives", err = ?err.to_string(), "not an archive");
+                tracing::info!(target: "duet_ui::archives", err = ?for_the_log(&err), "not an archive");
                 Err(OpenError::NotAnArchive)
             }
             result => result,

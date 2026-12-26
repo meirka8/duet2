@@ -6,9 +6,9 @@
 //! its start.
 
 use duet_types::{ErrorKind, Result, VfsError};
-use sevenz_rust2::{Archive, Block, Coder, EncoderMethod, Password};
+use sevenz_rust2::{Archive, Block, Coder, EncoderMethod};
 
-use super::key::KeyRecipe;
+use super::key::{KeyRecipe, KeyedPassword};
 
 /// The most memory one block's decoder may need: 1 GiB dictionaries work.
 /// `7z` itself makes 64 to 256 MiB ones unless told otherwise.
@@ -260,7 +260,11 @@ impl BlockInfo {
 
     /// Makes the key to the block, which `password` then keeps. `false` if
     /// `cancelled` said so meanwhile. Blocking.
-    pub(super) fn prepare_key(&self, password: &Password, cancelled: &dyn Fn() -> bool) -> bool {
+    pub(super) fn prepare_key(
+        &self,
+        password: &KeyedPassword,
+        cancelled: &dyn Fn() -> bool,
+    ) -> bool {
         self.keys.iter().all(|k| k.prepare(password, cancelled))
     }
 

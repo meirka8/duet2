@@ -15,13 +15,17 @@
 //! (`duet_widgets::password`, wiped with the dialog) and hands on `Secret`s,
 //! which wipe themselves.
 //!
-//! Enter tries the password, Esc gives up (also while one is tried), Alt+S
-//! shows the text. While a password is tried the field is locked and Enter
-//! does nothing. Tab stays: there is no other field.
+//! Enter tries the password, Esc gives up (also while one is tried; a click
+//! beside the dialog does not), Alt+S shows the text. While a password is
+//! tried the field is locked and Enter does nothing. Tab stays: there is no
+//! other field.
 //!
 //! The dialog can go by itself, with what it was for (a drive is let go of).
-//! What is typed on then goes nowhere (`Workspace::drop_stray_keys`): it would
-//! be the rest of a password.
+//! What is typed on then goes nowhere, as it would be the rest of a password:
+//! no key does up to a pause (`Workspace::drop_stray_keys`), and the keyboard
+//! goes to the panel, not to a command line or path bar the question came
+//! from. The panel has no text field, so that text from an input method, which
+//! is no key, is for nobody.
 
 use duet_types::VPath;
 use duet_vfs::mount::Secret;
@@ -134,9 +138,9 @@ impl PasswordDialogState {
             // Nothing is ever sent: this is the sender's end.
             while wanted.changed().await.is_ok() {}
             let _ = this.update_in(cx, |this, window, cx| {
-                let _ = this
-                    .workspace
-                    .update(cx, |workspace, cx| workspace.drop_stray_keys(cx));
+                let _ = this.workspace.update(cx, |workspace, cx| {
+                    workspace.password_dialog_goes(cx);
+                });
                 this.end(None, window, cx);
             });
         })
@@ -405,11 +409,27 @@ impl Render for PasswordDialogState {
             })
             .child(
                 div()
-                    .id("show-password")
+                    .flex()
+                    .justify_between()
+                    .gap_3()
                     .text_size(px(11.))
-                    .cursor_pointer()
-                    .child(SharedString::new_static(shown))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_shown(cx))),
+                    .child(
+                        div()
+                            .id("show-password")
+                            .cursor_pointer()
+                            .child(SharedString::new_static(shown))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_shown(cx))),
+                    )
+                    .child(
+                        div()
+                            .id("cancel-password")
+                            .debug_selector(|| "cancel-password".to_string())
+                            .cursor_pointer()
+                            .child("Cancel (Esc)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.end(None, window, cx);
+                            })),
+                    ),
             )
             .child(
                 div()

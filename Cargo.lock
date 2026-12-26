@@ -1688,6 +1688,7 @@ dependencies = [
  "duet-types",
  "duet-ui",
  "duet-vfs",
+ "log",
  "tempfile",
  "tracing",
  "tracing-subscriber",

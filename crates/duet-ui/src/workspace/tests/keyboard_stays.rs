@@ -524,3 +524,40 @@ fn a_question_takes_no_key_before_it_can_be_read(cx: &mut TestAppContext) {
         assert!(!workspace.read_with(vcx, |ws, _| ws.is_covered()));
     });
 }
+
+/// Nor does a click answer it before that: it may be the second of a
+/// double-click, on the question before this one or on what was there.
+#[gpui::test]
+fn a_question_takes_no_click_before_it_can_be_read(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let path = |path| crate::file_table::local_vpath(Path::new(path)).unwrap();
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let (response_tx, answer) = std::sync::mpsc::channel();
+            answers.push(answer);
+            let request = ConflictRequest {
+                prompt: sample_conflict_prompt(path("/one"), path("/two"), 1, 2),
+                response_tx,
+            };
+            workspace.update(vcx, |ws, cx| ws.open_conflict_dialog_deferred(request, cx));
+        }
+        draw(vcx);
+        let at = vcx.debug_bounds("conflict-overwrite-0").unwrap().center();
+        let click = |vcx: &mut VisualTestContext| {
+            vcx.simulate_click(at, gpui::Modifiers::none());
+            draw(vcx);
+        };
+        for answer in &answers {
+            for wait in [0, 200, 90] {
+                vcx.executor().advance_clock(Duration::from_millis(wait));
+                click(vcx);
+                assert!(answer.try_recv().is_err(), "answered after {wait} ms");
+            }
+            vcx.executor().advance_clock(Duration::from_millis(20));
+            click(vcx);
+            let given = answer.try_recv().expect("an answer");
+            assert_eq!(given.policy, duet_ops::ConflictPolicy::Overwrite);
+        }
+        assert!(!workspace.read_with(vcx, |ws, _| ws.is_covered()));
+    });
+}

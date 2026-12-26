@@ -972,8 +972,9 @@ impl Panel {
                     let here = location.clone();
                     let inside = here.inside_archive(cursor_name.as_deref());
                     // What the user put behind a password is on the disk
-                    // under it only: no name out of there.
-                    let inside = match table.names_are_confidential() {
+                    // under it only: no name out of there. `here` may be the
+                    // folder a tab is locked at, and the table elsewhere.
+                    let inside = match table.names_are_confidential(&here) {
                         true => here.archive_name().map(|name| format!("{name}/\u{2026}")),
                         false => inside,
                     };

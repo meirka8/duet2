@@ -194,7 +194,7 @@ impl Workspace {
 
     /// A field the user typed something secret into is gone, and nobody told
     /// him. What he types on goes nowhere, up to the first pause.
-    pub(crate) fn drop_stray_keys(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn drop_stray_keys(&mut self, cx: &mut Context<Self>) {
         self.stray_keys_until = Some(cx.background_executor().now() + TYPED_ON);
     }
 
@@ -205,10 +205,10 @@ impl Workspace {
         stray
     }
 
-    /// Whether `layer` is open with nothing over it.
-    pub(super) fn is_on_top(&self, layer: Layer) -> bool {
-        let mut open = Layer::ALL.iter().rev().filter(|layer| layer.is_open(self));
-        open.next() == Some(&layer)
+    /// Whether what was typed last was for `layer`: the keyboard was in no
+    /// other one when the window was last drawn.
+    pub(super) fn has_drawn_the_keyboard_in(&self, layer: Layer) -> bool {
+        self.layer_focus.as_ref().is_none_or(|last| last.0 == layer)
     }
 
     /// Whether the keyboard is in another open layer than `layer`.

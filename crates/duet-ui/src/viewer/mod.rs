@@ -586,6 +586,10 @@ impl ViewerState {
     }
 
     fn on_reply(&mut self, reply: Reply, cx: &mut Context<Self>) {
+        // What was on its way when the password turned out wrong is noise.
+        if self.locked.is_some() {
+            return;
+        }
         match reply {
             Reply::Opened {
                 len,
@@ -685,6 +689,10 @@ impl ViewerState {
                 self.locked = Some(need);
                 // Found out late, what is shown so far is noise.
                 (self.text, self.hex, self.image) = (None, None, None);
+                (self.search_progress, self.index_progress) = (None, None);
+                // And nothing more is read of it: a resize or a key would
+                // bring the noise back.
+                self.worker = None;
                 // The quick view asks nothing: the cursor only passes.
                 if !self.embedded {
                     self.ask_password(cx);
@@ -1111,6 +1119,11 @@ impl ViewerState {
     /// Searches from just after the current hit (or the top of the
     /// screen) forward, or from the current hit backward.
     pub(crate) fn find(&mut self, backward: bool, cx: &mut Context<Self>) {
+        // Enter in the search field too does what the status line says.
+        if self.locked.is_some() && !self.embedded {
+            self.ask_password(cx);
+            return;
+        }
         let query = self.find_input.read(cx).value().to_string();
         if query.is_empty() {
             return;

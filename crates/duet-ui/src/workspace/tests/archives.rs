@@ -204,7 +204,12 @@ impl Decoy {
                 todo.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
                 Vec::new()
             } else {
-                std::fs::read(&path).unwrap()
+                match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    // Renamed into place just now: a file Duet writes.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => panic!("{path:?}: {e}"),
+                }
             };
             out.insert(path, (meta.is_dir(), meta.permissions().mode(), bytes));
         }

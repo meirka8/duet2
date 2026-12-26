@@ -135,10 +135,11 @@ impl FileTable {
         self.mount.as_ref()
     }
 
-    /// Whether the names here, in an archive, are nobody else's business: it,
-    /// or one around it, is encrypted. Also while that is not known.
-    pub(crate) fn names_are_confidential(&self) -> bool {
-        match (&self.location, &self.mount) {
+    /// Whether the names at `place`, in an archive, are nobody else's
+    /// business: it, or one around it, is encrypted. Also when that is not
+    /// known, as this tab does not have it open (any more).
+    pub(crate) fn names_are_confidential(&self, place: &PanelLocation) -> bool {
+        match (place, &self.mount) {
             (PanelLocation::Local(_), _) => false,
             (PanelLocation::Virtual(at), Some(lease)) if self.holds(at) => {
                 lease.fs().content_traits(at).confidential
@@ -346,7 +347,7 @@ impl FileTable {
                         };
                         this.arrive(arrival, history, next_cursor, in_place, window, cx);
                         if let Some(message) = gone {
-                            this.live_notice(message, Notice::Info, cx);
+                            this.archive_notice(message, Notice::Info, cx);
                         }
                         Ok(())
                     }
@@ -491,7 +492,7 @@ impl FileTable {
     fn tell_hidden(&mut self, lease: &MountLease, cx: &mut Context<Self>) {
         let hidden = lease.hidden_members();
         if hidden > 0 {
-            self.live_notice(hidden_text(hidden), Notice::Warning, cx);
+            self.archive_notice(hidden_text(hidden), Notice::Warning, cx);
         }
     }
 
@@ -552,7 +553,7 @@ impl FileTable {
                             )),
                         };
                         if let Some(message) = message {
-                            this.live_notice(message, Notice::Error, cx);
+                            this.archive_notice(message, Notice::Error, cx);
                         }
                     }
                 }
@@ -576,7 +577,7 @@ impl FileTable {
         });
         let message = moved_up_text(wanted, &found);
         self.location = PanelLocation::Virtual(found);
-        self.live_notice(message, Notice::Info, cx);
+        self.archive_notice(message, Notice::Info, cx);
         cx.emit(FileTableEvent::DirectoryChanged);
     }
 
@@ -599,7 +600,7 @@ impl FileTable {
                 let message = format!(
                     "\u{201c}{name}\u{201d} isn\u{2019}t an archive Duet can open. F3 views it."
                 );
-                self.live_notice(message, Notice::Info, cx);
+                self.archive_notice(message, Notice::Info, cx);
                 return;
             }
             (other, _) => other,
@@ -624,7 +625,8 @@ impl FileTable {
             OnFailure::Stay | OnFailure::Launch(_) | OnFailure::RefuseLaunch => {}
         }
         if let Some(message) = err.message(name) {
-            self.live_notice(message, Notice::Error, cx);
+            tracing::info!(target: "duet_ui::file_table", err = ?err.log_text(), "not opened");
+            self.archive_notice(message, Notice::Error, cx);
         }
     }
 
@@ -972,7 +974,7 @@ impl FileTable {
                                      now; the panel shows it as it was. F2 tries again."
                                 ),
                             };
-                            this.live_notice(message, Notice::Warning, cx);
+                            this.archive_notice(message, Notice::Warning, cx);
                         }
                         this.archive_stale = true;
                     }
@@ -1029,7 +1031,7 @@ impl FileTable {
             && let Some(name) = self.archive_name()
         {
             let message = format!("\u{201c}{name}\u{201d} was replaced; marks cleared.");
-            self.live_notice(message, Notice::Info, cx);
+            self.archive_notice(message, Notice::Info, cx);
         }
         // A listing of the old version still on its way is of no use.
         let generation = self
@@ -1124,7 +1126,7 @@ impl FileTable {
                 this.show_opened(opened, History::Keep, NextCursor::Parent, cx);
             }
         });
-        self.live_notice(message, Notice::Info, cx);
+        self.archive_notice(message, Notice::Info, cx);
     }
 }
 
