@@ -548,9 +548,9 @@ pub(crate) struct StartupConfig {
     right_tabs: (Vec<SessionTab>, usize),
     /// A `session.json` that exists but did not load (T-4.3.7).
     session_notice: Option<String>,
-    hotlist_path: Option<PathBuf>,
     hotlist_entries: Vec<HotlistEntry>,
-    /// A `hotlist.toml` that exists but can't be used.
+    hotlist_file: Option<HotlistOnDisk>,
+    /// A `hotlist.toml` that exists but can't be used, or not written.
     hotlist_notice: Option<String>,
     state_dir: Option<PathBuf>,
     /// T-5.2.5's startup recovery scan (FR-OPS-07).
@@ -578,13 +578,13 @@ impl StartupConfig {
         let left_tabs = resolve_panel_session(session.as_ref().map(|s| &s.left), &initial_dir);
         let right_tabs = resolve_panel_session(session.as_ref().map(|s| &s.right), &initial_dir);
         let hotlist_path = duet_config::paths::hotlist_path().ok();
-        let (hotlist_entries, hotlist_notice) = hotlist_path
-            .as_deref()
-            .map(load_hotlist_entries)
-            .unwrap_or_default();
-        // Duet does not have the user's entries then, and a list without
-        // them must not take the file's place, not even once it is mended.
-        let hotlist_path = hotlist_path.filter(|_| hotlist_notice.is_none());
+        let hotlist = hotlist_path.as_deref().map(load_hotlist);
+        let LoadedHotlist {
+            entries: hotlist_entries,
+            file: hotlist_file,
+            notice: hotlist_notice,
+        } = hotlist.unwrap_or_default();
+        let hotlist_file = hotlist_file.map(|file| Arc::new(std::sync::Mutex::new(file)));
         let state_dir = duet_config::paths::duet_state_dir().ok();
         let (recovery_reports, recovery_scan_notice) = state_dir
             .as_deref()
@@ -597,8 +597,8 @@ impl StartupConfig {
             left_tabs,
             right_tabs,
             session_notice,
-            hotlist_path,
             hotlist_entries,
+            hotlist_file,
             hotlist_notice,
             state_dir,
             recovery_reports,
@@ -922,7 +922,7 @@ struct Persistence {
     settings_path: Option<PathBuf>,
     settings: Option<duet_config::SettingsWriter>,
     state: Option<duet_config::SerialWriter>,
-    error_subscribers: Arc<std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<NotSaved>>>>,
+    error_subscribers: Arc<std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Saved>>>>,
     /// Whose session is saved once more on quitting: a cursor that was moved
     /// just before has not been.
     workspaces: Vec<gpui::WeakEntity<Workspace>>,
@@ -930,11 +930,12 @@ struct Persistence {
 
 impl gpui::Global for Persistence {}
 
-/// Why a setting could not be saved.
+/// How the settings writer fared: why a setting could not be saved, or
+/// `Ok` if one was, and the file can be used.
 #[derive(Clone)]
-struct NotSaved {
+struct Saved {
     path: Arc<Path>,
-    why: Arc<duet_config::ConfigError>,
+    how: Result<(), Arc<duet_config::ConfigError>>,
 }
 
 impl Persistence {
@@ -947,7 +948,7 @@ impl Persistence {
     ) -> (
         Option<duet_config::SettingsWriter>,
         Option<duet_config::SerialWriter>,
-        tokio::sync::mpsc::UnboundedReceiver<NotSaved>,
+        tokio::sync::mpsc::UnboundedReceiver<Saved>,
     ) {
         let fresh = !cx.has_global::<Self>() || cx.global::<Self>().settings_path != settings_path;
         if fresh {
@@ -992,21 +993,21 @@ impl Persistence {
 
     fn start(settings_path: Option<PathBuf>) -> Self {
         let error_subscribers: Arc<
-            std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<NotSaved>>>,
+            std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Saved>>>,
         > = Arc::default();
         let subscribers = error_subscribers.clone();
         let settings = settings_path.clone().and_then(|path| {
             let of: Arc<Path> = path.as_path().into();
-            duet_config::SettingsWriter::spawn(path, move |err| {
-                let not_saved = NotSaved {
+            duet_config::SettingsWriter::spawn(path, move |how| {
+                let saved = Saved {
                     path: of.clone(),
-                    why: Arc::new(err),
+                    how: how.map_err(Arc::new),
                 };
                 // Windows that closed drop out here.
                 subscribers
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .retain(|tx| tx.send(not_saved.clone()).is_ok());
+                    .retain(|tx| tx.send(saved.clone()).is_ok());
             })
             .map_err(|err| {
                 tracing::warn!(
@@ -1313,15 +1314,14 @@ pub struct Workspace {
     /// active panel (`focused_panel_side`'s fallback).
     palette_target_panel: PanelSide,
 
-    /// `~/.config/duet/hotlist.toml`, or `None` if `$HOME`/
-    /// `$XDG_CONFIG_HOME` can't be resolved -- hotlist persistence is then
-    /// skipped, not fatal, same tolerance every other config path in this
-    /// struct already has.
-    hotlist_path: Option<PathBuf>,
+    /// `~/.config/duet/hotlist.toml` as it was read or last written, for the
+    /// state writer: one that is another by now is not written over. `None` if
+    /// it can't be used, or not written.
+    hotlist_file: Option<HotlistOnDisk>,
     /// T-4.3.5's directory hotlist (FR-NAV-08): the canonical, in-memory,
     /// persisted list of bookmarks. Loaded once at startup; every
     /// add/remove/reorder updates this field *and* writes it back to
-    /// `hotlist_path` immediately (`persist_hotlist`) -- eager, matching
+    /// `hotlist.toml` immediately (`persist_hotlist`) -- eager, matching
     /// `session.json`'s own "don't lose more than the last action"
     /// convention, not just-at-shutdown.
     hotlist_entries: Vec<HotlistEntry>,
@@ -1550,7 +1550,7 @@ pub struct Workspace {
     queue: Arc<QueueManager>,
     /// `~/.local/state/duet`, resolved once here -- `None` under the same
     /// rare XDG-resolution failure `settings_path`/`session_path`/
-    /// `hotlist_path` already tolerate. Passed to every
+    /// `hotlist_file` already tolerate. Passed to every
     /// `CopyMoveDialogState` this workspace opens; `confirm` refuses to
     /// enqueue (with a toast) rather than guessing a job journal location
     /// when this is `None`.
@@ -1741,8 +1741,8 @@ impl Workspace {
             left_tabs: (left_tabs, left_active),
             right_tabs: (right_tabs, right_active),
             session_notice: pending_notice,
-            hotlist_path,
             hotlist_entries,
+            hotlist_file,
             hotlist_notice,
             state_dir,
             recovery_reports,
@@ -1765,9 +1765,12 @@ impl Workspace {
         let (settings_writer, state_writer, mut errors_rx) =
             Persistence::subscribe(settings_path.clone(), cx);
         cx.spawn(async move |this, cx| {
-            while let Some(NotSaved { path, why }) = errors_rx.recv().await {
-                let alive = this.update(cx, |ws, cx| {
-                    if !SettingsNotice::was_not_saved(&path, &why, cx) {
+            while let Some(Saved { path, how }) = errors_rx.recv().await {
+                let alive = this.update(cx, |ws, cx| match how {
+                    // It was read for that, and is in order.
+                    Ok(()) => SettingsNotice::was_read(&path, false, None, cx),
+                    Err(why) if SettingsNotice::was_not_saved(&path, &why, cx) => {}
+                    Err(why) => {
                         let message = crate::settings_notice::not_saved_text(&path, &why);
                         ws.push_pending_notice(NoticeLevel::Warning, message, cx);
                     }
@@ -1971,7 +1974,7 @@ impl Workspace {
 
         // T-4.3.5: loaded once, here, same "no live-reload path yet"
         // story as `palette_index` -- every add/remove/reorder updates
-        // `hotlist_entries` and `hotlist_path` in lockstep from then on
+        // `hotlist_entries` and `hotlist_file` in lockstep from then on
         // (see `Self::persist_hotlist`), so there's nothing to re-read.
         // Read by `StartupConfig::load`.
 
@@ -1991,7 +1994,7 @@ impl Workspace {
 
         // T-5.2.1: the copy/move dialog's `QueueManager` and the event
         // channel every job it enqueues reports through. `state_dir`
-        // shares `settings_path`/`session_path`/`hotlist_path`'s own "best
+        // shares `settings_path`/`session_path`/`hotlist_file`'s own "best
         // -effort, `None` under a rare XDG failure" tolerance -- see that
         // field's own doc comment for what happens when it's `None`.
         let (queue_events_tx, mut queue_events_rx) =
@@ -2202,6 +2205,7 @@ impl Workspace {
             crumbs: Default::default(),
             pending_theme_notice: None,
             pending_settings_notice: SettingsNotice::text(cx).map(Some),
+            hotlist_file,
             pending_focus_restore: None,
             focus_restore_waits: false,
             pending_panel_refresh: false,
@@ -2211,7 +2215,6 @@ impl Workspace {
             command_palette: None,
             palette_previous_focus: None,
             palette_target_panel: PanelSide::Left,
-            hotlist_path,
             hotlist_entries,
             hotlist: None,
             hotlist_previous_focus: None,
@@ -3870,8 +3873,7 @@ impl Workspace {
             path: dir,
             label: None,
         });
-        self.persist_hotlist(cx);
-        window.push_notification(toast::success(format!("Bookmarked {shown}")), cx);
+        self.persist_hotlist(Some(shown), cx);
     }
 
     /// `Delete` (`HotlistRemoveEntry`, `hotlist.remove`, inside the
@@ -3905,7 +3907,7 @@ impl Workspace {
             entries
         });
         self.hotlist_entries = entries;
-        self.persist_hotlist(cx);
+        self.persist_hotlist(None, cx);
     }
 
     /// `Ctrl+Up`/`Ctrl+Down` (`HotlistMoveUp`/`HotlistMoveDown`,
@@ -3938,21 +3940,56 @@ impl Workspace {
             entries
         });
         self.hotlist_entries = entries;
-        self.persist_hotlist(cx);
+        self.persist_hotlist(None, cx);
     }
 
-    /// Writes `self.hotlist_entries` to `hotlist_path` through the state
-    /// writer (off the UI thread; the latest list wins). Best-effort: a
-    /// failure is logged, never a crash. Called after every
-    /// add/remove/reorder.
-    fn persist_hotlist(&self, _cx: &mut Context<Self>) {
-        let (Some(path), Some(writer)) = (self.hotlist_path.clone(), &self.state_writer) else {
+    /// Writes `self.hotlist_entries` to `hotlist.toml` through the state
+    /// writer (off the UI thread; the latest list wins). A failure is told.
+    /// Called after every add/remove/reorder; `added`: the folder that was
+    /// bookmarked, which is said once it is saved.
+    fn persist_hotlist(&mut self, added: Option<String>, cx: &mut Context<Self>) {
+        let (Some(file), Some(writer)) = (self.hotlist_file.clone(), &self.state_writer) else {
+            let message = match added {
+                Some(added) => format!(
+                    "Bookmarked {added} only until Duet is closed: hotlist.toml can\u{2019}t be \
+                     used, so it isn\u{2019}t saved."
+                ),
+                None => "hotlist.toml can\u{2019}t be used, so the change to the hotlist \
+                         isn\u{2019}t saved."
+                    .to_string(),
+            };
+            self.push_pending_notice(NoticeLevel::Warning, message, cx);
             return;
         };
         let entries = self.hotlist_entries.clone();
+        let (tx, saved) = tokio::sync::oneshot::channel();
         writer.send("hotlist.toml", move || {
-            save_hotlist_entries(&path, &entries)
+            let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+            let how = duet_config::hotlist::save(&mut file, &entries);
+            let told = how
+                .as_ref()
+                .map_err(|err| crate::settings_notice::hotlist_not_saved_text(file.path(), err));
+            let _ = tx.send(told.copied());
+            how
         });
+        cx.spawn(async move |this, cx| {
+            // (Without an answer this one went into a later change, which says
+            // how that went.)
+            let Ok(how) = saved.await else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| match (how, added) {
+                (Err(message), _) => {
+                    ws.push_pending_notice(NoticeLevel::WarningThatStays, message, cx);
+                }
+                (Ok(()), Some(added)) => {
+                    let message = format!("Bookmarked {added}");
+                    ws.push_pending_notice(NoticeLevel::Success, message, cx);
+                }
+                (Ok(()), None) => {}
+            });
+        })
+        .detach();
     }
 
     /// Gathers both panels' *live* tab lists (real current directories,
@@ -8357,7 +8394,16 @@ fn load_session_with_notice(path: &Path) -> (Option<duet_config::Session>, Optio
                 target: "duet_ui::workspace",
                 "session.json failed to load ({path:?}): {err}; starting fresh"
             );
-            let notice = format!("Couldn't restore your last session ({err}) -- starting fresh.");
+            // The first save of this one takes its place.
+            let kept = match duet_config::session::keep_copy(path) {
+                Ok(copy) => format!(" The old one is kept in {}.", copy.display()),
+                Err(err) => {
+                    tracing::warn!(target: "duet_ui::workspace", "no copy of it: {err}");
+                    String::new()
+                }
+            };
+            let notice =
+                format!("Couldn't restore your last session ({err}) -- starting fresh.{kept}");
             (None, Some(notice))
         }
     }
@@ -8547,59 +8593,47 @@ fn delete_default_permanent(settings: &duet_config::Settings) -> bool {
     settings.operations.delete_default == "permanent" || !settings.trash.enabled
 }
 
-/// Reads `hotlist.toml`'s `entries` from `path` (T-4.3.5, FR-NAV-08), for
-/// [`StartupConfig::load`]. A missing file (no bookmarks saved yet, the
-/// ordinary case on first launch) or a malformed one both degrade to an
-/// empty hotlist rather than failing startup; the second with a notice.
-fn load_hotlist_entries(path: &std::path::Path) -> (Vec<HotlistEntry>, Option<String>) {
-    match duet_config::hotlist::load(path).and_then(|file| file.typed()) {
-        Ok(hotlist) => (hotlist.entries, None),
-        Err(err) => {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using an empty hotlist (hotlist.toml not loaded yet: {err})"
-            );
-            let notice = err
-                .is_a_broken_file()
-                .then(|| crate::settings_notice::hotlist_text(path, &err));
-            (Vec::new(), notice)
-        }
-    }
+/// `hotlist.toml` as Duet knows it, shared with the state writer.
+type HotlistOnDisk = Arc<std::sync::Mutex<duet_config::HotlistFile>>;
+
+#[derive(Default)]
+struct LoadedHotlist {
+    entries: Vec<HotlistEntry>,
+    /// To save changes in; `None` if they are not to be.
+    file: Option<duet_config::HotlistFile>,
+    notice: Option<String>,
 }
 
-/// Writes `entries` to `hotlist.toml` at `path`, creating the file (with
-/// `schema_version` at the documented current version) if this is the
-/// first write. Round-trip preserving for every other key, per
-/// `duet-config`'s `ConfigFile::set` contract -- same pattern
-/// the settings writer (`duet_config::writer`) also follows: only a
-/// missing file starts from an empty document.
-fn save_hotlist_entries(
-    path: &std::path::Path,
-    entries: &[HotlistEntry],
-) -> duet_config::Result<()> {
-    // Only a missing file starts from an empty list: a hotlist.toml that
-    // does not parse (a hand-edit typo) is left alone, not replaced.
-    let mut file = match duet_config::hotlist::load(path) {
-        Ok(file) => file,
-        Err(duet_config::ConfigError::Read { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            duet_config::HotlistFile::from_str(
-                path,
-                "schema_version = 1\nentries = []\n",
-                &duet_config::MigrationRegistry::generic_v0_to_v1(),
-                duet_config::hotlist::HOTLIST_SCHEMA_VERSION,
-            )?
+/// Reads `hotlist.toml`'s `entries` from `path` (T-4.3.5, FR-NAV-08), for
+/// [`StartupConfig::load`]. A missing file (no bookmarks saved yet, the
+/// ordinary case on first launch) gives an empty hotlist. So does one that
+/// can't be read, whatever is the reason, but with a notice, and nothing is
+/// saved in it, not even once it is mended: Duet does not have the user's
+/// entries, and a list without them must not take their place. One of a newer
+/// Duet is used, but not written either.
+fn load_hotlist(path: &std::path::Path) -> LoadedHotlist {
+    let read = duet_config::hotlist::load(path).and_then(|file| Ok((file.typed()?.entries, file)));
+    match read {
+        Ok((entries, file)) => {
+            let is_newer = file.schema_version() > duet_config::hotlist::HOTLIST_SCHEMA_VERSION;
+            LoadedHotlist {
+                entries,
+                file: (!is_newer).then_some(file),
+                notice: is_newer.then(|| crate::settings_notice::NEWER_HOTLIST.to_string()),
+            }
         }
-        Err(err) => return Err(err),
-    };
-    // Duet started without its entries then, which are not to be lost.
-    file.typed()?;
-    file.set(
-        &["entries"],
-        duet_config::Hotlist::entries_to_toml_array(entries),
-    );
-    file.save()
+        Err(err) if err.is_missing() => LoadedHotlist {
+            file: duet_config::hotlist::new_file(path).ok(),
+            ..LoadedHotlist::default()
+        },
+        Err(err) => {
+            tracing::warn!(target: "duet_ui::workspace", "using an empty hotlist: {err}");
+            LoadedHotlist {
+                notice: Some(crate::settings_notice::hotlist_text(path, &err)),
+                ..LoadedHotlist::default()
+            }
+        }
+    }
 }
 
 /// `panels.splitter_ratio = ratio`, for the settings writer.
@@ -10517,7 +10551,10 @@ mod tests {
             vcx.run_until_parked();
 
             let (entries, path) = workspace.read_with(vcx, |ws, _| {
-                (ws.hotlist_entries.clone(), ws.hotlist_path.clone())
+                (
+                    ws.hotlist_entries.clone(),
+                    duet_config::paths::hotlist_path().ok(),
+                )
             });
             assert_eq!(
                 entries,
@@ -10568,7 +10605,10 @@ mod tests {
             vcx.run_until_parked();
 
             let (entries, path) = workspace.read_with(vcx, |ws, _| {
-                (ws.hotlist_entries.clone(), ws.hotlist_path.clone())
+                (
+                    ws.hotlist_entries.clone(),
+                    duet_config::paths::hotlist_path().ok(),
+                )
             });
             assert_eq!(
                 entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
@@ -10632,7 +10672,10 @@ mod tests {
             vcx.run_until_parked();
 
             let (entries, path) = workspace.read_with(vcx, |ws, _| {
-                (ws.hotlist_entries.clone(), ws.hotlist_path.clone())
+                (
+                    ws.hotlist_entries.clone(),
+                    duet_config::paths::hotlist_path().ok(),
+                )
             });
             assert_eq!(entries.len(), 1);
 
@@ -10661,9 +10704,11 @@ mod tests {
     fn save_now(path: &Path, patch: duet_config::SettingsPatch) {
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = failed.clone();
-        let writer = duet_config::SettingsWriter::spawn(path.to_path_buf(), move |err| {
-            tracing::error!("settings writer failed: {err}");
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let writer = duet_config::SettingsWriter::spawn(path.to_path_buf(), move |saved| {
+            if let Err(err) = saved {
+                tracing::error!("settings writer failed: {err}");
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         })
         .unwrap();
         writer.send(patch);

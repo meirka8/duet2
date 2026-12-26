@@ -89,6 +89,22 @@ pub(crate) fn not_saved_text(path: &Path, err: &ConfigError) -> String {
     format!("The change couldn\u{2019}t be saved in {name}: {why}")
 }
 
+/// The word on a `hotlist.toml` of a newer Duet.
+pub(crate) const NEWER_HOTLIST: &str = "hotlist.toml was written by a newer Duet, so what you \
+     change in the hotlist isn\u{2019}t saved. Duet leaves the file as it is.";
+
+/// The word on a change of the hotlist that could not be saved.
+pub(crate) fn hotlist_not_saved_text(path: &Path, err: &ConfigError) -> String {
+    let (name, why) = reason(path, err);
+    match err {
+        ConfigError::Changed { .. } => format!(
+            "{name} was changed outside this Duet, so the change to the hotlist isn\u{2019}t \
+             saved. Start Duet again to read the file."
+        ),
+        _ => format!("The change to the hotlist couldn\u{2019}t be saved in {name}: {why}"),
+    }
+}
+
 /// The word on a `hotlist.toml` that can't be used when Duet starts.
 pub(crate) fn hotlist_text(path: &Path, err: &ConfigError) -> String {
     let (name, why) = reason(path, err);

@@ -58,8 +58,9 @@ keeps "edited via UI" and "edited externally" a single code path.
 
 Every file carries a top-level `schema_version` integer (themes: same field, see §4).
 Migrations are forward-only, keyed on `(file_kind, schema_version)`, and run synchronously
-on load before the file is handed to its consumer. Before a migration writes back the
-upgraded file, it writes a timestamped backup alongside the original
+on load before the file is handed to its consumer, in memory: reading a file never writes
+it, as an editor can be halfway through a save. The next save of a setting writes the
+upgraded file, after a timestamped backup alongside the original
 (`settings.toml.v0.bak-<unix_ts>`), matching T-3.3.1's acceptance criterion. Parsing uses a
 round-trip-preserving TOML representation (`toml_edit`, not `toml`/serde-only) so that keys
 Duet doesn't recognize — future keys from a newer version, or third-party additions — survive

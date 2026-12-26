@@ -20,7 +20,7 @@ use serde::de::DeserializeOwned;
 use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 use crate::error::{ConfigError, Result};
-use crate::io;
+use crate::io::{self, Expect};
 use crate::migrate::{MigrationRegistry, read_schema_version};
 
 /// A loaded, round-trip-preserving config file, generic over its typed read
@@ -35,17 +35,22 @@ pub struct ConfigFile<T> {
     path: PathBuf,
     doc: DocumentMut,
     schema_version: u32,
+    /// The file's text when it was last read or written; `None` if there was no
+    /// file. Not the document's: that has it in another form.
+    read: Option<String>,
+    /// The version the file has, if the document was upgraded from it.
+    migrated_from: Option<u32>,
     _marker: PhantomData<fn() -> T>,
 }
 
 impl<T: DeserializeOwned> ConfigFile<T> {
     /// Loads `path`, parses it as TOML, and migrates it up to
-    /// `target_version` if it's older (writing a backup first -- see
-    /// [`crate::migrate`]). The migrated content is saved back to `path`
-    /// immediately, matching `docs/config-schema.md`'s "migrations ... run
-    /// synchronously on load before the file is handed to its consumer".
+    /// `target_version` if it's older -- in memory: loading never writes, as
+    /// what is read can be half of what an editor is just writing. The next
+    /// [`Self::save`] writes the upgraded document, after a backup of the old
+    /// one (see [`crate::migrate`]).
     /// Not a file with a mistake in it, whose [`Self::typed`] is an error:
-    /// that is left as it is, and so is one that was changed meanwhile.
+    /// that is left as it is.
     ///
     /// Not for use on the UI thread (T-3.1.6): this performs blocking
     /// filesystem I/O. Callers on the I/O runtime, or the initial
@@ -57,8 +62,8 @@ impl<T: DeserializeOwned> ConfigFile<T> {
         Self::from_str(path, &text, migrations, target_version)
     }
 
-    /// As [`Self::load`], but from an in-memory string instead of a file --
-    /// used by [`crate::watch`] on every reload, and directly by tests.
+    /// As [`Self::load`], of a file whose `text` was read already -- used by
+    /// [`crate::watch`] on every reload, and directly by tests.
     pub fn from_str(
         path: &Path,
         text: &str,
@@ -78,29 +83,31 @@ impl<T: DeserializeOwned> ConfigFile<T> {
                 || toml_edit::de::from_document::<T>(doc.clone()).is_err()
         };
         if is_migrated && has_mistake() {
-            doc = original;
+            doc = original.clone();
             schema_version = before;
-        } else if is_migrated && io::read_to_string(path).is_ok_and(|now| now == text) {
-            // A migration ran: persist the upgraded document immediately,
-            // after a backup of the pre-migration bytes. `before` is the
-            // version the file was at before `run`, which is also the
-            // version the backup file name should carry
-            // (`<file>.v<N>.bak-<ts>`, N = the version being migrated
-            // *away from*).
-            let ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            io::write_backup(&io::backup_path(path, before, ts), text)?;
-            io::atomic_write(path, &doc.to_string())?;
         }
-
+        // (Nothing is lost of a file that has no keys.)
+        let migrated_from = (schema_version != before && !original.is_empty()).then_some(before);
         Ok(Self {
             path: path.to_path_buf(),
             doc,
             schema_version,
+            read: Some(text.to_string()),
+            migrated_from,
             _marker: PhantomData,
         })
+    }
+
+    /// For a `path` that is not there: begins with `text`, and
+    /// [`Self::save`] makes the file, unless there is one by then.
+    pub fn for_new_file(
+        path: &Path,
+        text: &str,
+        migrations: &MigrationRegistry,
+        target_version: u32,
+    ) -> Result<Self> {
+        let file = Self::from_str(path, text, migrations, target_version)?;
+        Ok(Self { read: None, ..file })
     }
 
     /// The path this document was loaded from (and will be saved to).
@@ -229,10 +236,66 @@ impl<T: DeserializeOwned> ConfigFile<T> {
         }
     }
 
-    /// Serializes the current document and atomically overwrites `path`
-    /// with it (see [`crate::io::atomic_write`]).
-    pub fn save(&self) -> Result<()> {
-        io::atomic_write(&self.path, &self.doc.to_string())
+    /// Writes the document atomically (see [`crate::io::atomic_write`]) over
+    /// the file it was made of. If that is not the file at the path any more,
+    /// nothing is written and it is [`ConfigError::Changed`]. Of a file that was
+    /// migrated the old text is kept beside it.
+    ///
+    /// The file keeps its kind of line breaks and its byte order mark.
+    pub fn save(&mut self) -> Result<()> {
+        let changed = || ConfigError::Changed {
+            path: self.path.clone(),
+        };
+        let expected = self.read.as_deref().map_or(Expect::Nothing, Expect::Text);
+        let mut backup = None;
+        if let (Some(from), Some(old)) = (self.migrated_from, &self.read) {
+            match io::read_to_string(&self.path) {
+                Ok(now) if now == *old => {}
+                Ok(_) => return Err(changed()),
+                Err(err) if err.is_missing() => return Err(changed()),
+                Err(err) => return Err(err),
+            }
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let at = io::backup_path(&self.path, from, ts);
+            io::write_backup(&at, old)?;
+            backup = Some(at);
+        }
+        let text = self.text();
+        let written = io::atomic_write_over(&self.path, &text, expected);
+        if !matches!(written, Ok(true))
+            && let Some(backup) = backup
+        {
+            // The old file is still there.
+            let _ = std::fs::remove_file(backup);
+        }
+        if !written? {
+            return Err(changed());
+        }
+        self.read = Some(text);
+        self.migrated_from = None;
+        Ok(())
+    }
+
+    /// The document as it is written: what `toml_edit` does not keep of the
+    /// file that was read is put back.
+    fn text(&self) -> String {
+        let text = self.doc.to_string();
+        let Some(read) = &self.read else {
+            return text;
+        };
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let is_crlf = read.contains("\r\n") && !read.replace("\r\n", "").contains('\n');
+        let text = match is_crlf {
+            true => text.replace("\r\n", "\n").replace('\n', "\r\n"),
+            false => text.to_string(),
+        };
+        match read.starts_with('\u{feff}') {
+            true => format!("\u{feff}{text}"),
+            false => text,
+        }
     }
 }
 
@@ -405,14 +468,46 @@ some_new_key = 42
         let path = dir.path().join("settings.toml");
         std::fs::write(&path, "[panels\n").unwrap();
         let old = "[panels]\nshow_hidden = true\n";
-        let file = ConfigFile::<Settings>::from_str(
+        let mut file = ConfigFile::<Settings>::from_str(
             &path,
             old,
             &MigrationRegistry::settings(),
             SETTINGS_SCHEMA_VERSION,
-        );
-        assert!(file.unwrap().typed().unwrap().panels.show_hidden);
+        )
+        .unwrap();
+        assert!(file.typed().unwrap().panels.show_hidden);
+        assert!(matches!(file.save(), Err(ConfigError::Changed { .. })));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[panels\n");
+        // Nor in the last moment, and no backup is left of nothing.
+        let theirs = "[panels]\nshow_hidden = false\n";
+        std::fs::write(&path, old).unwrap();
+        let at = path.clone();
+        io::before_rename::set(move || std::fs::write(&at, theirs).unwrap());
+        assert!(matches!(file.save(), Err(ConfigError::Changed { .. })));
+        io::before_rename::clear();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// A file without keys has nothing to keep a copy of.
+    #[test]
+    fn an_empty_file_is_saved_without_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "# mine\n").unwrap();
+        let mut file = crate::settings::load(&path).unwrap();
+        file.set(&["panels", "show_hidden"], true);
+        file.save().unwrap();
+        // Twice: the second time over its own text.
+        file.set(&["panels", "show_hidden"], false);
+        file.save().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# mine") && text.contains("schema_version = 1"),
+            "{text}"
+        );
+        assert!(text.contains("show_hidden = false"), "{text}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// T-3.3.1 AC: "a v0->v1 migration test passes with a backup written".
@@ -430,7 +525,7 @@ some_new_key = 42
         let v0_content = "[general]\nlocale = \"de-DE\"\n\n[panels]\nshow_hidden = true\n";
         std::fs::write(&path, v0_content).unwrap();
 
-        let file = ConfigFile::<Settings>::load(
+        let mut file = ConfigFile::<Settings>::load(
             &path,
             &MigrationRegistry::settings(),
             SETTINGS_SCHEMA_VERSION,
@@ -445,7 +540,12 @@ some_new_key = 42
         assert_eq!(typed.general.locale, "de-DE");
         assert!(typed.panels.show_hidden);
 
-        // The file on disk was rewritten with the migrated content...
+        // Reading it changed nothing on the disk...
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), v0_content);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // ...a save did, with the migrated content...
+        file.save().unwrap();
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(
             on_disk.contains("schema_version = 1"),

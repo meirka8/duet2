@@ -626,8 +626,12 @@ fn path_str(p: &VPath) -> &str {
 
 impl Render for RecoveryDialogState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The row that is looked into is higher.
-        let shape = 2 * self.reports.len() + usize::from(self.inspecting);
+        // The row that is looked into, the cursor's, is higher.
+        let count = self.reports.len();
+        let shape = match self.inspecting {
+            true => (self.cursor + 1) * (count + 1) + count,
+            false => count,
+        };
         let scroll = self
             .follow_cursor
             .follow(self.cursor, shape, window, cx)

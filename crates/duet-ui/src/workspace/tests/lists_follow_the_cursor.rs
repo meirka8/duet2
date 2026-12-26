@@ -53,13 +53,16 @@ fn the_operation_manager(cx: &mut TestAppContext) {
     with_workspace(cx, |workspace, vcx| {
         let dir = tempfile::tempdir().unwrap();
         let (queue, state_dir, tokio) = queue_state_dir_and_handle(&workspace, vcx);
-        for ix in 0..ROWS {
+        let delete_one = |vcx: &mut VisualTestContext, ix: usize| {
             let file = dir.path().join(format!("f{ix}"));
             std::fs::write(&file, "").unwrap();
             let file = crate::file_table::local_vpath(&file).unwrap();
             let job =
                 enqueue_permanent_delete(&tokio, queue.clone(), vec![file], state_dir.clone());
             wait_for_terminal(vcx, &queue, job);
+        };
+        for ix in 0..ROWS {
+            delete_one(vcx, ix);
         }
         focus_left_panel(&workspace, vcx);
         vcx.dispatch_action(OpenOperationManager);
@@ -69,6 +72,31 @@ fn the_operation_manager(cx: &mut TestAppContext) {
             "operation-manager-list",
             "operation-manager-cursor",
         );
+        // Left behind by the wheel, the cursor stays so when a job comes and
+        // ends, until it is moved.
+        let list = vcx.debug_bounds("operation-manager-list").unwrap();
+        let first = |vcx: &mut VisualTestContext| {
+            draw(vcx);
+            vcx.debug_bounds("operation-manager-cursor").unwrap().top()
+        };
+        let at_first = first(vcx);
+        assert!(at_first >= list.top() - px(1.), "{at_first:?} {list:?}");
+        vcx.simulate_event(gpui::ScrollWheelEvent {
+            position: list.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-400.))),
+            ..Default::default()
+        });
+        assert!(first(vcx) < list.top() - px(100.));
+        delete_one(vcx, ROWS);
+        workspace.update(vcx, |ws, cx| {
+            ws.operation_manager
+                .as_ref()
+                .unwrap()
+                .update(cx, |_, cx| cx.notify());
+        });
+        assert!(first(vcx) < list.top() - px(100.), "scrolled back");
+        vcx.simulate_keystrokes("down");
+        assert!(first(vcx) >= list.top() - px(1.));
     });
 }
 
@@ -111,8 +139,8 @@ fn the_unfinished_jobs(cx: &mut TestAppContext) {
             duet_ops::RecoveryReport {
                 job_id: JobId(ix as u64 + 1),
                 kind: JobKind::Copy,
-                plan: Plan::new(vec![step], PlanOptions::default()),
-                incomplete_steps: vec![0],
+                plan: Plan::new(vec![step; 60], PlanOptions::default()),
+                incomplete_steps: (0..60).collect(),
                 orphaned_partials: Vec::new(),
                 withdrawn: Vec::new(),
                 unsuccessful_steps: Vec::new(),
@@ -139,5 +167,20 @@ fn the_unfinished_jobs(cx: &mut TestAppContext) {
             "recovery-dialog-list",
             "recovery-dialog-cursor",
         );
+        // Looked into, a job of many steps is higher than the list: what it
+        // is stands at its beginning.
+        vcx.simulate_resize(gpui::size(px(800.), px(420.)));
+        vcx.simulate_keystrokes("space");
+        for ix in 0..5 {
+            draw(vcx);
+            let list = vcx.debug_bounds("recovery-dialog-list").unwrap();
+            let row = vcx.debug_bounds("recovery-dialog-cursor").unwrap();
+            assert!(row.size.height > list.size.height, "{row:?} {list:?}");
+            assert!(
+                (row.top() - list.top()).abs() <= px(1.),
+                "{ix}: {row:?} {list:?}"
+            );
+            vcx.simulate_keystrokes("down");
+        }
     });
 }

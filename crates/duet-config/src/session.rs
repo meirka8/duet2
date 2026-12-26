@@ -188,6 +188,21 @@ pub fn load(path: &Path) -> Result<Session> {
     Ok(session)
 }
 
+/// Copies the file at `path`, which this build can't use, to `<file>.kept`
+/// beside it (over an earlier one), before the first save takes its place: a
+/// newer Duet may want it back. Gives the copy.
+pub fn keep_copy(path: &Path) -> Result<PathBuf> {
+    crate::guard::assert_not_ui_thread(path);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".kept");
+    let copy = path.with_file_name(name);
+    std::fs::copy(path, &copy).map_err(|source| ConfigError::Backup {
+        path: copy.clone(),
+        source,
+    })?;
+    Ok(copy)
+}
+
 /// Writes `session` to `path` atomically (via [`io::atomic_write`], the
 /// same write-temp/fsync/renameat2/fsync-dir sequence every other config
 /// kind in this crate uses -- NFR-08's data-safety posture applies to

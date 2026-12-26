@@ -1852,15 +1852,21 @@ PR #101 (both merged 2026-12-18).
   Quitting waits up to 500 ms (once, not per window) for queued saves; a
   save queued after that wait, by a window closing later in the quit, is
   best-effort and can be lost. Every config save keeps a symlinked file
-  a symlink when the link is the user's own (a link owned by someone
-  else, or, for root, one leading to a file root does not own, is
-  replaced by a regular file instead of followed), keeps the file's
-  permission bits (not setuid/setgid/sticky), and leaves no temp file
-  behind on failure.
+  a symlink when the links on the way are the user's own or root's, keeps the
+  file's permission bits (not setuid/setgid/sticky), and leaves no temp file
+  behind on failure. Through a link of someone else, or, for root, to a file
+  root does not own, nothing is saved (until 2026-12-26 the link was replaced by
+  a regular file), nor in a file its owner made read-only.
 - **A setting changed by another program at the same moment can be lost.**
   The settings writer loads `settings.toml`, sets its keys and saves it. If
-  the file changes meanwhile it loads it again, but what another program
-  writes in the moment of the save itself is overwritten. Of the columns only
+  the file changes meanwhile, also while the new text is put on the disk, it
+  loads it again, but what another program writes in the moment of the rename
+  itself is overwritten.
+  **An editor that writes the file in two steps** (empties it, then writes
+  through the same handle) loses its edit if Duet saves a setting in between and
+  what is there so far has no mistake: the editor goes on writing to the old
+  file. Reading alone never writes since 2026-12-26 (an old file was migrated as
+  soon as it was read). Of the columns only
   what was changed in Duet is written; widths, order and comments edited in
   the file stay. Apart from the three sort settings (FR-NAV-06), the running
   app does not reload `settings.toml` when it changes, so an edit made while
@@ -1868,10 +1874,21 @@ PR #101 (both merged 2026-12-18).
 - **A setting changed in Duet while `settings.toml` has a mistake in it is
   not saved, also not later.** The file is left as it is and a notice says so;
   once it is mended, the next change is saved.
-- **`hotlist.toml` edited while Duet runs is overwritten** by the next folder
-  added to, moved in or removed from the hotlist: Duet reads it only at the
-  start. One that can't be used at the start is never written to until Duet
-  starts again.
+- **`hotlist.toml` is read only at the start.** If it is edited while Duet
+  runs, or another Duet saves its hotlist, a folder added to, moved in or removed
+  from the hotlist after that is not saved, and Duet says so until it is started
+  again. (Until 2026-12-26 the edit was overwritten.) One that can't be used at
+  the start, or that a newer Duet wrote, is not written either. Keys of an entry
+  that Duet does not know, and comments in the list, are lost with a save.
+- **A config file with a second name (a hard link) loses it with the first
+  save:** the other name keeps the old text. Use a symbolic link.
+- **`session.json` that can't be read** (a mistake, a newer Duet) is copied to
+  `session.json.kept` before a new one takes its place. Only the last such copy is
+  there.
+- **The trash with thousands of entries is slow to move in** (each key draws
+  every row: 6 s for 2,000 entries in a debug build). Its rows are not of one height,
+  as long names and folders wrap, so the list for rows of one height
+  (`uniform_list`) can't be used.
 - **`keymap.toml` is not read yet.** Only the built-in Total Commander keys
   apply, and nothing is said about a mistake in the file.
 - **FR-OPS-03: no current-file progress.** The operation manager showed

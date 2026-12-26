@@ -47,11 +47,14 @@ pub fn read_to_string(path: &Path) -> Result<String> {
 ///   and the temp file is written in *that* file's directory and renamed
 ///   over it, so the link still points at the new content instead of
 ///   being replaced by a regular file. A link is followed only if every
-///   link on the way is owned by the effective user, and, for root, only
-///   if the final file exists and is root's (the kernel's
-///   `fs.protected_symlinks` rule): otherwise the link itself is replaced
-///   by a regular file, so a link planted by someone else cannot redirect
-///   the write.
+///   link on the way is owned by the effective user or root (as a package
+///   manager's are), and, for root, only if the final file exists and is
+///   root's: otherwise nothing is written, so a link planted by someone else
+///   cannot redirect the write. No link is ever replaced.
+/// - **A file its owner made read-only is not replaced**, although the
+///   folder would allow it.
+/// - **A file with a second name** (a hard link) loses that: the other name
+///   keeps the old content.
 /// - **The existing file's permission bits are kept** (and its owner,
 ///   where the process may set it): the temp file gets them before the
 ///   rename, so a `0600` file stays `0600`. Setuid, setgid and sticky
@@ -63,16 +66,61 @@ pub fn read_to_string(path: &Path) -> Result<String> {
 /// The target's parent directory is created if it does not exist --
 /// including the directories a dangling symlink points into.
 pub fn atomic_write(path: &Path, contents: &str) -> Result<()> {
-    write(path, contents, false)
+    write(path, contents, false, Expect::Anything).map(|_| ())
+}
+
+/// What has to be at a path for a write to go on ([`atomic_write_over`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Expect<'a> {
+    Anything,
+    /// A file with this text.
+    Text(&'a str),
+    /// No file.
+    Nothing,
+}
+
+/// [`atomic_write`], unless something else than `expected` is there: `false`
+/// then, with nothing changed. It is looked at once the new content is on the
+/// disk, right before it takes the file's place. What another program writes
+/// after that, in the moment of the rename itself, is still lost; a file that
+/// was not there is never replaced.
+pub(crate) fn atomic_write_over(path: &Path, contents: &str, expected: Expect<'_>) -> Result<bool> {
+    write(path, contents, false, expected)
 }
 
 /// [`atomic_write`] for a file only its owner may read: it has the mode
 /// `0600` from the start, the temp file too, whatever the old file had.
 pub fn atomic_write_private(path: &Path, contents: &str) -> Result<()> {
-    write(path, contents, true)
+    write(path, contents, true, Expect::Anything).map(|_| ())
 }
 
-fn write(path: &Path, contents: &str, private: bool) -> Result<()> {
+/// Test code to run between the sync and the rename, on this thread.
+#[cfg(test)]
+pub(crate) mod before_rename {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set(hook: impl FnMut() + 'static) {
+        HOOK.with(|at| *at.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(crate) fn clear() {
+        HOOK.with(|at| *at.borrow_mut() = None);
+    }
+
+    pub(super) fn run() {
+        HOOK.with(|at| {
+            if let Some(hook) = at.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+    }
+}
+
+fn write(path: &Path, contents: &str, private: bool, expected: Expect<'_>) -> Result<bool> {
     crate::guard::assert_not_ui_thread(path);
     let write_err = |source: std::io::Error| ConfigError::Write {
         path: path.to_path_buf(),
@@ -102,6 +150,20 @@ fn write(path: &Path, contents: &str, private: bool) -> Result<()> {
     .map_err(|e| write_err(e.into()))?;
     // The file being replaced, if any: its mode and owner carry over.
     let existing = rustix::fs::statat(&dir_fd, file_name, rustix::fs::AtFlags::empty()).ok();
+    let is_read_only = existing.is_some_and(|stat| {
+        let access = rustix::fs::Access::WRITE_OK;
+        let flags = rustix::fs::AtFlags::EACCESS;
+        // (Root may write to any: the bits say what is wanted.)
+        stat.st_mode & 0o222 == 0
+            || rustix::fs::accessat(&dir_fd, file_name, access, flags)
+                == Err(rustix::io::Errno::ACCESS)
+    });
+    if is_read_only {
+        return Err(write_err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the file is read-only",
+        )));
+    }
 
     let tmp_fd = rustix::fs::openat(
         &dir_fd,
@@ -116,7 +178,7 @@ fn write(path: &Path, contents: &str, private: bool) -> Result<()> {
     .map_err(|e| write_err(e.into()))?;
 
     // From here on the temp file exists: remove it on any failure.
-    let result = (|| -> std::io::Result<()> {
+    let result = (|| -> std::io::Result<bool> {
         if let Some(stat) = &existing {
             if !private {
                 let mode = Mode::from_raw_mode(stat.st_mode) & Mode::from_raw_mode(0o777);
@@ -138,18 +200,60 @@ fn write(path: &Path, contents: &str, private: bool) -> Result<()> {
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
         drop(file);
+        #[cfg(test)]
+        before_rename::run();
+        let rename =
+            |flags| rustix::fs::renameat_with(&dir_fd, &tmp_name, &dir_fd, file_name, flags);
+        match expected {
+            Expect::Anything => {}
+            // (By its path: a link can lead somewhere else by now.)
+            Expect::Text(text) => match std::fs::read(path) {
+                Ok(now) if now == text.as_bytes() => {}
+                Ok(_) => return Ok(false),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(err),
+            },
+            Expect::Nothing => match rename(RenameFlags::NOREPLACE) {
+                Ok(()) => return Ok(true),
+                Err(rustix::io::Errno::EXIST) => return Ok(false),
+                // Not every filesystem can.
+                Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS) => {
+                    let flags = rustix::fs::AtFlags::SYMLINK_NOFOLLOW;
+                    if rustix::fs::statat(&dir_fd, file_name, flags).is_ok() {
+                        return Ok(false);
+                    }
+                }
+                Err(err) => return Err(err.into()),
+            },
+        }
         // Atomically replace the target with the temp file.
-        rustix::fs::renameat_with(&dir_fd, &tmp_name, &dir_fd, file_name, RenameFlags::empty())?;
-        Ok(())
+        rename(RenameFlags::empty())?;
+        Ok(true)
     })();
-    if let Err(err) = result {
+    if !matches!(result, Ok(true)) {
         let _ = rustix::fs::unlinkat(&dir_fd, &tmp_name, rustix::fs::AtFlags::empty());
-        return Err(write_err(err));
+        return result.map_err(write_err);
     }
     // Make the directory-entry update itself durable.
     rustix::fs::fsync(dir_fd.as_fd()).map_err(|e| write_err(e.into()))?;
     remove_stale_temp_files(parent, &dir_fd, file_name);
-    Ok(())
+    Ok(true)
+}
+
+/// `path` and, while that is a link, what it leads to: everything whose change
+/// changes what is read at `path`. (At most the 40 links the kernel follows.)
+pub(crate) fn links_from(path: &Path) -> Vec<PathBuf> {
+    let mut all = vec![path.to_path_buf()];
+    while let Some(link) = all.last().and_then(|last| std::fs::read_link(last).ok())
+        && all.len() <= 40
+    {
+        let last = all.last().expect("begins with one");
+        all.push(match last.parent() {
+            Some(dir) => dir.join(link),
+            None => link,
+        });
+    }
+    all
 }
 
 /// Removes `<file_name>.tmp-<pid>-*` siblings whose process no longer
@@ -187,18 +291,21 @@ fn remove_stale_temp_files(
 /// a dangling link resolves to the file it names.
 ///
 /// Links are followed only when it is safe to (see [`atomic_write`]):
-/// every link on the way owned by `euid`, and for `euid == 0` the final
-/// file existing and owned by root. Otherwise `path` itself comes back,
-/// and the write replaces the link with a regular file. `euid` is a
-/// parameter so the root rule can be tested without root.
+/// every link on the way owned by `euid` or root, and for `euid == 0` the
+/// final file existing and owned by root. Otherwise it is an error. `euid` is
+/// a parameter so the rules can be tested without root.
 fn resolve_symlinks(path: &Path, euid: u32) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::MetadataExt as _;
+    let refused = |why: &str| {
+        let kind = std::io::ErrorKind::PermissionDenied;
+        Err(std::io::Error::new(kind, why))
+    };
     let mut current = path.to_path_buf();
     for _ in 0..40 {
         match std::fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                if meta.uid() != euid {
-                    return Ok(path.to_path_buf());
+                if meta.uid() != euid && meta.uid() != 0 {
+                    return refused("the file is a link that belongs to another user");
                 }
                 let link = std::fs::read_link(&current)?;
                 current = match current.parent() {
@@ -208,13 +315,13 @@ fn resolve_symlinks(path: &Path, euid: u32) -> std::io::Result<PathBuf> {
             }
             Ok(meta) => {
                 if euid == 0 && current != path && meta.uid() != 0 {
-                    return Ok(path.to_path_buf());
+                    return refused("the file is a link to a file of another user");
                 }
                 return Ok(current);
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 if euid == 0 && current != path {
-                    return Ok(path.to_path_buf());
+                    return refused("the file is a link that leads nowhere");
                 }
                 return Ok(current);
             }
@@ -321,11 +428,10 @@ mod tests {
         assert_eq!(leftovers, 0);
     }
 
-    /// A link owned by someone other than the effective user is not
-    /// followed: the write replaces the link. Uses an injected euid, so
-    /// it runs unprivileged.
+    /// A link owned by someone other than the effective user (and root) is not
+    /// followed. Uses an injected euid, so it runs unprivileged.
     #[test]
-    fn a_link_owned_by_another_user_is_replaced_not_followed() {
+    fn a_link_owned_by_another_user_is_refused() {
         use std::os::unix::fs::MetadataExt as _;
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real.toml");
@@ -335,11 +441,12 @@ mod tests {
         let me = std::fs::symlink_metadata(&link).unwrap().uid();
 
         assert_eq!(resolve_symlinks(&link, me).unwrap(), real);
-        assert_eq!(resolve_symlinks(&link, me.wrapping_add(1)).unwrap(), link);
+        // (Root's may be followed by anyone.)
+        assert_eq!(resolve_symlinks(&link, me + 1).is_err(), me != 0);
     }
 
     /// As root, a link is followed only to a file root owns: a link (even
-    /// root's own) to a user's file is replaced, not followed.
+    /// root's own) to a user's file is refused.
     #[test]
     fn as_root_a_link_to_a_file_root_does_not_own_is_not_followed() {
         use std::os::unix::fs::MetadataExt as _;
@@ -352,15 +459,15 @@ mod tests {
             return; // running as root: the target is root's, nothing to check
         }
         // Pretend root: the link is not root's either, and the target is
-        // not root's -- both rules refuse; the result is the link itself.
-        assert_eq!(resolve_symlinks(&link, 0).unwrap(), link);
+        // not root's -- both rules refuse.
+        assert!(resolve_symlinks(&link, 0).is_err());
     }
 
-    /// The real-uid case end to end: a link owned by someone else gets
-    /// replaced by a regular file. Only constructible as root (chown of
-    /// a symlink); skipped otherwise.
+    /// The real-uid case end to end: a link owned by someone else stays, and so
+    /// does its file. Only constructible as root (chown of a symlink); skipped
+    /// otherwise.
     #[test]
-    fn a_foreign_link_is_replaced_by_the_write() {
+    fn a_foreign_link_is_left_alone_by_the_write() {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real.toml");
         std::fs::write(&real, "old\n").unwrap();
@@ -376,13 +483,8 @@ mod tests {
         if chowned.is_err() {
             return; // not root: covered by the injected-euid test above
         }
-        atomic_write(&link, "new\n").unwrap();
-        assert!(
-            !std::fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(atomic_write(&link, "new\n").is_err());
+        assert!(link.is_symlink());
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "old\n");
     }
 
@@ -476,6 +578,68 @@ mod tests {
         atomic_write(&path, "new\n").unwrap();
         assert!(!dead.exists());
         assert!(live.exists());
+    }
+
+    /// As a package manager makes them: the user's link leads to one of root's,
+    /// and that to a file of root's. `/proc/self/exe`-like links of root's are
+    /// there on every Linux.
+    #[test]
+    fn a_link_through_one_of_roots_is_not_replaced() {
+        use std::os::unix::fs::MetadataExt as _;
+        let theirs = ["/bin", "/lib", "/sbin", "/etc/mtab"].map(Path::new);
+        let is_link = |p: &&Path| {
+            let meta = std::fs::symlink_metadata(p);
+            meta.is_ok_and(|meta| meta.is_symlink() && meta.uid() == 0)
+        };
+        let me = rustix::process::geteuid().as_raw();
+        let Some(theirs) = theirs.iter().copied().find(is_link).filter(|_| me != 0) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("settings.toml");
+        std::os::unix::fs::symlink(theirs, &link).unwrap();
+        let end = resolve_symlinks(&link, me).unwrap();
+        assert!(end != link && !end.is_symlink(), "{end:?}");
+        // (There is nothing to be written there.)
+        assert!(atomic_write(&link, "new\n").is_err());
+        assert_eq!(std::fs::read_link(&link).unwrap(), theirs);
+    }
+
+    #[test]
+    fn a_read_only_file_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "old\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let err = atomic_write(&path, "new\n").unwrap_err().to_string();
+        assert!(err.ends_with("the file is read-only"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// What is there right before the rename decides.
+    #[test]
+    fn what_changed_after_the_sync_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let put = |text: &'static str| {
+            let path = path.clone();
+            before_rename::set(move || std::fs::write(&path, text).unwrap());
+        };
+        put("theirs\n");
+        for expected in [Expect::Nothing, Expect::Text("old\n")] {
+            assert!(!atomic_write_over(&path, "new\n", expected).unwrap());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\n");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+        assert!(atomic_write_over(&path, "new\n", Expect::Text("theirs\n")).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+        before_rename::clear();
+        std::fs::remove_file(&path).unwrap();
+        assert!(!atomic_write_over(&path, "x\n", Expect::Text("new\n")).unwrap());
+        assert!(!path.exists());
+        assert!(atomic_write_over(&path, "x\n", Expect::Nothing).unwrap());
     }
 
     /// A `0600` file stays `0600` after a rewrite.

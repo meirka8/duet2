@@ -33,7 +33,8 @@
 //!   the user did to it in the file meanwhile stays
 //!   ([`SettingsPatch::instead_of`]).
 //!
-//! An error is reported once per failure streak (a clean batch ends it).
+//! An error is reported once per failure streak (a clean batch ends it, and is
+//! reported too: the file can be used again).
 //! A file that changes between the load and the save is loaded again; what
 //! another process writes in the moment of the save itself can still be
 //! lost.
@@ -104,17 +105,17 @@ pub struct SettingsWriter {
 }
 
 impl SettingsWriter {
-    /// Starts the worker for `path`. `on_error` is called on the worker
-    /// thread with the first error of each failure streak (a clean batch
-    /// ends the streak), so the caller can surface it once.
+    /// Starts the worker for `path`. `on_batch` is called on the worker
+    /// thread with the first error of each failure streak, so the caller can
+    /// surface it once, and with every clean batch, which ends the streak.
     pub fn spawn(
         path: PathBuf,
-        on_error: impl Fn(ConfigError) + Send + 'static,
+        on_batch: impl Fn(Result<()>) + Send + 'static,
     ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("duet-settings-writer".into())
-            .spawn(move || run(&path, &rx, &on_error))?;
+            .spawn(move || run(&path, &rx, &on_batch))?;
         Ok(Self { tx })
     }
 
@@ -144,7 +145,7 @@ impl SettingsWriter {
     }
 }
 
-fn run(path: &Path, rx: &mpsc::Receiver<Message>, on_error: &dyn Fn(ConfigError)) {
+fn run(path: &Path, rx: &mpsc::Receiver<Message>, on_batch: &dyn Fn(Result<()>)) {
     let mut failing = false;
     // What the file has as far as Duet knows, for the patches with a `was`.
     let mut known: BTreeMap<Vec<String>, Value> = BTreeMap::new();
@@ -174,11 +175,14 @@ fn run(path: &Path, rx: &mpsc::Receiver<Message>, on_error: &dyn Fn(ConfigError)
             }
             match errors.into_iter().next() {
                 Some(err) if !failing => {
-                    on_error(err);
+                    on_batch(Err(err));
                     failing = true;
                 }
                 Some(_) => {}
-                None => failing = false,
+                None => {
+                    failing = false;
+                    on_batch(Ok(()));
+                }
             }
         }
         for done in flushes {
@@ -216,14 +220,10 @@ fn try_apply(
     patches: &BTreeMap<Vec<String>, Value>,
     known: &mut BTreeMap<Vec<String>, Value>,
 ) -> Option<Vec<ConfigError>> {
-    let missing = |err: &ConfigError| {
-        matches!(err, ConfigError::Read { source, .. }
-            if source.kind() == std::io::ErrorKind::NotFound)
-    };
     let mut file = match settings::load(path) {
         Ok(file) => file,
-        Err(err) if missing(&err) => {
-            match SettingsFile::from_str(
+        Err(err) if err.is_missing() => {
+            match SettingsFile::for_new_file(
                 path,
                 "schema_version = 1\n",
                 &MigrationRegistry::settings(),
@@ -235,7 +235,6 @@ fn try_apply(
         }
         Err(err) => return Some(vec![err]),
     };
-    let loaded = file.raw().to_string();
     if file.schema_version() > SETTINGS_SCHEMA_VERSION {
         return Some(vec![ConfigError::NewerSchema {
             path: path.to_path_buf(),
@@ -266,14 +265,8 @@ fn try_apply(
     if set.is_empty() {
         return Some(errors);
     }
-    let changed_since = match crate::io::read_to_string(path) {
-        Ok(text) => text != loaded,
-        Err(err) => !missing(&err),
-    };
-    if changed_since {
-        return None;
-    }
     match file.save() {
+        Err(ConfigError::Changed { .. }) => return None,
         Ok(()) => {
             for (key_path, value) in set {
                 if let Some(known) = known.get_mut(key_path) {
@@ -405,8 +398,10 @@ mod tests {
     fn writer(path: &Path) -> (SettingsWriter, Arc<Mutex<Vec<String>>>) {
         let errors = Arc::new(Mutex::new(Vec::new()));
         let sink = errors.clone();
-        let writer = SettingsWriter::spawn(path.to_path_buf(), move |err| {
-            sink.lock().unwrap().push(err.to_string());
+        let writer = SettingsWriter::spawn(path.to_path_buf(), move |saved| {
+            if let Err(err) = saved {
+                sink.lock().unwrap().push(err.to_string());
+            }
         })
         .unwrap();
         (writer, errors)
@@ -517,6 +512,109 @@ mod tests {
         let errors = errors.lock().unwrap();
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("line 3, column 15"), "{errors:?}");
+    }
+
+    /// However it is written, a file without a mistake is saved, and again, and
+    /// nothing of it is lost.
+    #[test]
+    fn every_kind_of_text_is_saved() {
+        let v1 = "schema_version = 1\n";
+        let kept = ["# mine", "show_hidden = true"];
+        for text in [
+            format!("{v1}# mine\n[panels]\nshow_hidden = true"),
+            format!("{v1}[panels]\nshow_hidden = true\n# mine"),
+            format!("{v1}# mine\n[panels]\nshow_hidden = true\n").replace('\n', "\r\n"),
+            format!("\u{feff}{v1}# mine\n[panels]\nshow_hidden = true\n"),
+            "\u{feff}# mine\n[panels]\nshow_hidden = true\n".replace('\n', "\r\n"),
+            "# mine\n[panels]\nshow_hidden = true".to_string(),
+            format!("{v1}# mine\npanels.show_hidden = true\nmine.x = 1\npanels.other = 2\n"),
+            format!(
+                "{v1}[trash]\nenabled = true # mine\n[panels]\nshow_hidden = true\n[trash.x]\n\
+                 a = 1\n[panels.layouts.full]\n"
+            ),
+            format!("{v1}[ panels ]\n\tshow_hidden = true # mine\n\n\n"),
+            format!("{v1}panels = {{ show_hidden = true }} # mine\n"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.toml");
+            std::fs::write(&path, &text).unwrap();
+            let (writer, errors) = writer(&path);
+            for ratio in ["0.3", "0.4"] {
+                let value: f64 = ratio.parse().unwrap();
+                writer.send(SettingsPatch::new(&["panels", "splitter_ratio"], value));
+                writer.flush();
+                let now = std::fs::read_to_string(&path).unwrap();
+                assert!(
+                    now.contains(&format!("splitter_ratio = {ratio}")),
+                    "{text:?}: {now:?}"
+                );
+                assert!(kept.iter().all(|k| now.contains(k)), "{text:?}: {now:?}");
+                assert_eq!(now.starts_with('\u{feff}'), text.starts_with('\u{feff}'));
+                let bare = now.replace("\r\n", "").contains('\n');
+                assert_eq!(bare, !text.contains('\r'), "{now:?}");
+                let typed = settings::load(&path).unwrap().typed().unwrap();
+                assert!(typed.panels.show_hidden);
+            }
+            assert!(errors.lock().unwrap().is_empty(), "{text:?}: {errors:?}");
+        }
+    }
+
+    /// An edit between Duet's own sync and its rename is kept, and Duet's
+    /// change goes into it.
+    #[test]
+    fn an_edit_in_the_last_moment_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "schema_version = 1\n").unwrap();
+        let patches = BTreeMap::from([(
+            vec!["panels".to_string(), "splitter_ratio".to_string()],
+            Value::from(0.3),
+        )]);
+        let (at, mut edits) = (path.clone(), 0);
+        crate::io::before_rename::set(move || {
+            if edits < 2 {
+                edits += 1;
+                let text = format!("schema_version = 1\n# edit {edits}\n");
+                std::fs::write(&at, text).unwrap();
+            }
+        });
+        let errors = apply(&path, &patches, &mut BTreeMap::new());
+        assert!(errors.is_empty(), "{errors:?}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# edit 2") && text.contains("splitter_ratio = 0.3"),
+            "{text}"
+        );
+        // One who never stops is told of, not written over.
+        let (at, mut edits) = (path.clone(), 0);
+        crate::io::before_rename::set(move || {
+            edits += 1;
+            std::fs::write(&at, format!("schema_version = 1\n# last {edits}\n")).unwrap();
+        });
+        assert_eq!(apply(&path, &patches, &mut BTreeMap::new()).len(), 1);
+        crate::io::before_rename::clear();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# last"), "{text}");
+    }
+
+    /// A clean batch is told as well, for a notice to go.
+    #[test]
+    fn a_mended_file_is_reported_with_the_next_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "[panels\n").unwrap();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let sink = told.clone();
+        let writer = SettingsWriter::spawn(path.clone(), move |saved| {
+            sink.lock().unwrap().push(saved.is_ok());
+        })
+        .unwrap();
+        for text in ["[panels\n", "[panels\n", "[panels]\n"] {
+            std::fs::write(&path, text).unwrap();
+            writer.send(SettingsPatch::new(&["panels", "splitter_ratio"], 0.3));
+            writer.flush();
+        }
+        assert_eq!(*told.lock().unwrap(), [false, true]);
     }
 
     /// Whatever keeps it from being read, the file is not written.

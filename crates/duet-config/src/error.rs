@@ -165,6 +165,14 @@ pub enum ConfigError {
         supported: u32,
     },
 
+    /// The file is not the one that was read any more (or is there by now, and
+    /// was not), so what was made of the older text was not written.
+    #[error("{path} was changed since it was read; not written")]
+    Changed {
+        /// The file that was not written.
+        path: PathBuf,
+    },
+
     /// A miscellaneous OS-level failure with no more specific variant above
     /// (e.g. the watcher's background thread failed to spawn).
     #[error("I/O error: {0}")]
@@ -172,12 +180,18 @@ pub enum ConfigError {
 }
 
 impl ConfigError {
+    /// Whether there is no such file.
+    pub fn is_missing(&self) -> bool {
+        matches!(self, Self::Read { source, .. }
+            if source.kind() == std::io::ErrorKind::NotFound)
+    }
+
     /// Whether the file is there but can't be used as it is: its text has a
     /// mistake, or it can't be read. (Not one that is missing.)
     pub fn is_a_broken_file(&self) -> bool {
         match self {
-            Self::Read { source, .. } => source.kind() != std::io::ErrorKind::NotFound,
-            Self::Parse { .. } | Self::Deserialize { .. } => true,
+            Self::Read { .. } => !self.is_missing(),
+            Self::Parse { .. } | Self::Deserialize { .. } | Self::NoMigrationPath { .. } => true,
             _ => false,
         }
     }

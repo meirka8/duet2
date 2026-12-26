@@ -147,8 +147,12 @@ fn a_hotlist_that_cannot_be_used_is_not_written() {
     let path = dir.path().join("hotlist.toml");
     let text = "schema_version = 1\n[[entries]]\npath = 3\n";
     std::fs::write(&path, text).unwrap();
-    let (entries, notice) = load_hotlist_entries(&path);
-    assert!(entries.is_empty());
+    let LoadedHotlist {
+        entries,
+        file,
+        notice,
+    } = load_hotlist(&path);
+    assert!(entries.is_empty() && file.is_none());
     let notice = notice.unwrap();
     assert!(
         notice.starts_with("hotlist.toml can\u{2019}t be used"),
@@ -158,9 +162,128 @@ fn a_hotlist_that_cannot_be_used_is_not_written() {
         notice.contains("a text in quotes is expected here, not the number 3"),
         "{notice}"
     );
-    assert!(save_hotlist_entries(&path, &entries).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 
-    let (_, none) = load_hotlist_entries(&dir.path().join("none.toml"));
-    assert_eq!(none, None);
+    let none = load_hotlist(&dir.path().join("none.toml"));
+    assert!(none.notice.is_none() && none.file.is_some());
+    // Whatever else keeps it from being read: here that it is a folder.
+    let odd = load_hotlist(dir.path());
+    assert!(odd.notice.is_some() && odd.file.is_none());
+    // One of a newer Duet is shown.
+    std::fs::write(&path, "schema_version = 2\nentries = [{path = \"/a\"}]\n").unwrap();
+    let newer = load_hotlist(&path);
+    assert_eq!(newer.entries.len(), 1);
+    assert!(newer.notice.unwrap().contains("a newer Duet") && newer.file.is_none());
+}
+
+/// An old hotlist, in a folder where no backup can be made: its entries are
+/// there, and nothing is lost when one is added later.
+#[test]
+fn an_old_hotlist_is_read_where_nothing_can_be_written() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hotlist.toml");
+    let text = "# mine\nentries = [{path = \"/a\"}]\n";
+    std::fs::write(&path, text).unwrap();
+    let mode = |mode| std::fs::Permissions::from_mode(mode);
+    std::fs::set_permissions(dir.path(), mode(0o500)).unwrap();
+    let mut read = load_hotlist(&path);
+    assert_eq!((read.entries.len(), read.notice), (1, None));
+    let file = read.file.as_mut().unwrap();
+    read.entries.push(HotlistEntry {
+        path: "/b".into(),
+        label: None,
+    });
+    let refused = duet_config::hotlist::save(file, &read.entries);
+    std::fs::set_permissions(dir.path(), mode(0o700)).unwrap();
+    if refused.is_ok() {
+        return; // root
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    duet_config::hotlist::save(file, &read.entries).unwrap();
+    assert_eq!(load_hotlist(&path).entries, read.entries);
+    assert!(std::fs::read_to_string(&path).unwrap().contains("# mine"));
+}
+
+/// "Bookmarked" is said of what was saved, and only of that.
+#[gpui::test]
+fn a_bookmark_that_is_not_saved_is_not_called_one(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let path = duet_config::paths::hotlist_path().unwrap();
+        let add = |vcx: &mut VisualTestContext| {
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.hotlist_entries.clear();
+                ws.add_current_dir_to_hotlist(window, cx);
+            });
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| !ws.told.is_empty())
+            });
+            workspace.update(vcx, |ws, _| ws.told.drain(..).collect::<Vec<_>>().concat())
+        };
+        workspace.update(vcx, |ws, _| ws.told.clear());
+        let said = add(vcx);
+        assert!(said.starts_with("Bookmarked /"), "{said}");
+        // Edited while Duet runs.
+        let theirs = "schema_version = 1\nentries = [{path = \"/theirs\"}]\n";
+        std::fs::write(&path, theirs).unwrap();
+        let said = add(vcx);
+        assert!(said.contains("was changed outside this Duet"), "{said}");
+        assert!(!said.contains("Bookmarked"), "{said}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+        // Not usable since the start.
+        workspace.update(vcx, |ws, _| ws.hotlist_file = None);
+        let said = add(vcx);
+        assert!(said.contains("only until Duet is closed"), "{said}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+    });
+}
+
+/// The notice goes with the next save too, if nobody saw the file mended.
+#[gpui::test]
+fn a_saved_change_takes_the_notice_away(cx: &mut TestAppContext) {
+    with_configured_workspace(cx, Some(WRONG), |workspace, vcx, _| {
+        let path = settings_path(&workspace, vcx);
+        workspace.update(vcx, |ws, cx| ws.toggle_panel_orientation(cx));
+        wait_to_be_told(&workspace, vcx);
+        std::fs::write(&path, "schema_version = 1\n").unwrap();
+        workspace.update(vcx, |ws, cx| ws.toggle_panel_orientation(cx));
+        wait_until(vcx, |vcx| {
+            workspace.update(vcx, |_, cx| cx.notify());
+            notices(vcx) == 0
+        });
+    });
+}
+
+/// A file that is not to be written is said to be so.
+#[gpui::test]
+fn a_read_only_file_is_said_to_be_one(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let good = "schema_version = 1\n";
+    with_configured_workspace(cx, Some(good), |workspace, vcx, _| {
+        let path = settings_path(&workspace, vcx);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        workspace.update(vcx, |ws, cx| ws.toggle_panel_orientation(cx));
+        wait_until(vcx, |vcx| {
+            workspace.read_with(vcx, |ws, _| !ws.told.is_empty())
+        });
+        let said = workspace.read_with(vcx, |ws, _| ws.told.concat());
+        let expected = "saved in settings.toml: the file is read-only";
+        assert!(said.ends_with(expected), "{said}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), good);
+    });
+}
+
+/// A session that can't be used is kept beside the new one.
+#[test]
+fn an_unusable_session_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    for text in [&b"{\"schema_version\": 9"[..], b"\xff\xfe", b""] {
+        std::fs::write(&path, text).unwrap();
+        let (session, notice) = load_session_with_notice(&path);
+        assert!(session.is_none());
+        let kept = dir.path().join("session.json.kept");
+        assert!(notice.unwrap().contains(kept.to_str().unwrap()));
+        assert_eq!(std::fs::read(&kept).unwrap(), text);
+    }
 }

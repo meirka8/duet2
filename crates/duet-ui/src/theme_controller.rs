@@ -198,14 +198,15 @@ impl ThemeFiles {
 
 /// Whether `err` says only that there is no such file.
 fn is_missing(err: &ConfigError) -> bool {
-    matches!(err, ConfigError::Read { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
+    err.is_missing()
 }
 
 /// The name of the file at `path` and why it can't be used, in one line.
 pub(crate) fn reason(path: &Path, err: &ConfigError) -> (String, String) {
     let name = path.file_name().unwrap_or(path.as_os_str());
     let why = match err {
-        ConfigError::Read { source, .. } => source.to_string(),
+        ConfigError::Read { source, .. } | ConfigError::Write { source, .. } => source.to_string(),
+        ConfigError::NewerSchema { .. } => "a newer Duet wrote the file".to_string(),
         ConfigError::Parse {
             line,
             column,
