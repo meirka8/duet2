@@ -2107,6 +2107,9 @@ impl CommandLineState {
                     let Ok(name) = entry.file_name().into_string() else {
                         continue;
                     };
+                    if duet_vfs::unfinished::is_in_use(&name) {
+                        continue;
+                    }
                     let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
                         || std::fs::metadata(entry.path())
                             .map(|m| m.is_dir())

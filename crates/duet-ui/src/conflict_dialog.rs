@@ -173,6 +173,8 @@
 //! conflict-per-job count).
 
 use std::sync::Arc;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
 
 use duet_ops::{
     ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ConflictScope,
@@ -183,6 +185,7 @@ use duet_widgets::input::{
     Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline, focus_and_select,
 };
 use duet_widgets::theme::TokenPalette;
+use gpui::StatefulInteractiveElement as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement,
@@ -236,10 +239,17 @@ impl ConflictResolver for InteractiveConflictResolver {
             // left to ever answer it.
             return ConflictResolution::once(ConflictPolicy::Skip);
         }
+        // Sent just when the consumer went, the request can stay in the channel, with
+        // the sender of its answer, for as long as this resolver is there.
+        const LOOKS_EVERY: Duration = Duration::from_millis(250);
         tokio::task::block_in_place(|| {
-            response_rx
-                .recv()
-                .unwrap_or_else(|_| ConflictResolution::once(ConflictPolicy::Skip))
+            loop {
+                match response_rx.recv_timeout(LOOKS_EVERY) {
+                    Ok(answer) => return answer,
+                    Err(RecvTimeoutError::Timeout) if !self.request_tx.is_closed() => {}
+                    Err(_) => return ConflictResolution::once(ConflictPolicy::Skip),
+                }
+            }
         })
     }
 }
@@ -420,6 +430,7 @@ pub(crate) struct ConflictDialogState {
     /// `Window`" section for why this can't simply be built in `Self::new`.
     rename_input: Option<NameField>,
     rename_error: Option<String>,
+    scroll: gpui::ScrollHandle,
     /// See [`Self::takes_no_key`].
     pause: Pause,
     _subscriptions: Vec<Subscription>,
@@ -450,6 +461,7 @@ impl ConflictDialogState {
             renaming: false,
             rename_input: None,
             rename_error: None,
+            scroll: gpui::ScrollHandle::new(),
             pause: Pause::begun(),
             _subscriptions: Vec::new(),
         }
@@ -672,6 +684,8 @@ impl ConflictDialogState {
         }
         self.renaming = true;
         self.rename_error = None;
+        // The field is at the bottom.
+        self.scroll.scroll_to_bottom();
         if let Some(input) = &self.rename_input {
             input
                 .state()
@@ -1025,6 +1039,9 @@ impl Render for ConflictDialogState {
             .id("conflict-dialog")
             .key_context("ConflictDialog")
             .track_focus(&self.focus_handle)
+            .track_scroll(&self.scroll)
+            .min_h(px(0.))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_2()
@@ -1050,7 +1067,11 @@ impl Render for ConflictDialogState {
                                 .text_size(px(11.))
                                 .child("New name (Enter to confirm):"),
                         )
-                        .child(input.element(cx))
+                        .child(
+                            div()
+                                .debug_selector(|| "conflict-new-name".into())
+                                .child(input.element(cx)),
+                        )
                         .when_some(self.rename_error.clone(), |this, message| {
                             this.child(
                                 div()
@@ -1233,6 +1254,25 @@ mod tests {
             .await
             .expect("resolve() must not panic with no listener at all");
         assert_eq!(resolution, ConflictResolution::once(ConflictPolicy::Skip));
+    }
+
+    /// A question sent just when the consumer went stays in the channel unread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_does_not_wait_for_a_question_nobody_will_read() {
+        let (request_tx, mut request_rx) =
+            tokio::sync::mpsc::unbounded_channel::<ConflictRequest>();
+        let resolver = InteractiveConflictResolver::new(request_tx);
+        let prompt = sample_prompt();
+        let (told, answer) = std::sync::mpsc::channel();
+        tokio::spawn(async move { told.send(resolver.resolve(&prompt)) });
+        while request_rx.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        request_rx.close();
+        let answer = answer.recv_timeout(Duration::from_secs(20));
+        // (Read now, so that a resolver that still waits ends with the test.)
+        drop(request_rx);
+        assert_eq!(answer, Ok(ConflictResolution::once(ConflictPolicy::Skip)));
     }
 
     // -- hash_one_path -------------------------------------------------------

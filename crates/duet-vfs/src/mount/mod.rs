@@ -19,6 +19,7 @@ mod blocking;
 mod busy;
 mod canon;
 mod drift;
+mod errand;
 mod leased;
 mod pinned;
 mod provider;
@@ -26,13 +27,15 @@ mod router;
 mod scratch;
 mod secrets;
 mod spill;
+mod sums;
 mod table;
 mod verify;
 
 pub use blocking::{BlockingSource, Cancelled};
 pub use busy::{BusyGuard, BusyMount};
 pub use canon::{canonical_mount, canonical_path};
-pub use drift::ctime_drifts;
+pub use drift::{container_stamp, ctime_drifts};
+pub use errand::{Waiting, Working, set_out};
 pub use pinned::ArchiveChanged;
 pub use provider::{
     CancelToken, MountOptions, MountProvider, MountSource, OpenPhase, OpenProgress,

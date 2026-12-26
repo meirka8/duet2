@@ -313,7 +313,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use duet_types::{EntryKind, ErrorKind, MetaPatch, Metadata, Result, Timestamp, VPath, VfsError};
+use duet_vfs::mount::ArchiveChanged;
 use duet_vfs::{FileSystem, Mode, RemoveKind, RenameFlags, WriteOpts};
+use futures_util::FutureExt as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
@@ -334,7 +336,12 @@ use crate::journal::{Journal, JournalRecord, StepOutcome};
 use crate::plan::{Durability, Plan, is_within};
 use crate::step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 
+mod in_order;
+mod its_archive;
 pub(crate) mod one_folder;
+mod panicked;
+pub(crate) use panicked::what as what_panicked;
+mod reading;
 pub(crate) mod sources;
 
 /// A cheaply cloneable, three-state cooperative control flag for a single
@@ -508,11 +515,15 @@ struct ExecutorContext {
     copies_at_once: usize,
     /// The bytes of the largest copy of the plan.
     largest_copy: u64,
+    /// [`Plan::private_until_the_end`].
+    staged_modes: Arc<HashMap<u32, Mode>>,
     /// How the sources looked when they were copied.
     sources: Arc<sources::Sources>,
     /// Set before the first step if it is not certain that a source folder
     /// is not the destination.
     doubt: Arc<std::sync::OnceLock<one_folder::Doubt>>,
+    /// Why nothing more is read ([`reading::ends_the_reading`]).
+    no_more: Arc<std::sync::OnceLock<String>>,
 }
 
 /// Whether `plan` contains a step that removes something *because* another
@@ -649,6 +660,8 @@ struct OwnOutputs {
     /// and the running steps that have a place there ([`enter_group`]).
     groups: Arc<Groups>,
     in_group: Mutex<HashMap<u32, Member>>,
+    /// A step panicked ([`panicked`]): the journal is left as after a crash.
+    broken: AtomicBool,
     /// Steps that left what was there because a write failed before
     /// ([`not_given_up`]).
     left_alone: Mutex<HashSet<u32>>,
@@ -993,6 +1006,9 @@ where
         if occupied && let Some(refused) = not_given_up(ctx, step_index, dest).await {
             return Ok(refused);
         }
+        if occupied && let Some(refused) = its_archive::refused(ctx, step_index, dest).await? {
+            return Ok(refused);
+        }
         if occupied && needs_group(ctx, step_index, dest).await {
             drop(turn);
             if let Some(ended) = enter_group(ctx, step_index, dest).await? {
@@ -1136,7 +1152,8 @@ impl<'a> EntryTurn<'a> {
 impl Drop for EntryTurn<'_> {
     fn drop(&mut self) {
         self.held.take();
-        let mut turns = self.turns.lock().unwrap();
+        // (Also while a step panics: a second panic would end the process.)
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         // The map's and this one's: nobody else holds it or waits for it
         // (a waiter clones it from the map, under this same lock).
         if Arc::strong_count(&self.turn) == 2 {
@@ -1504,6 +1521,7 @@ fn made_but_not_on_disk(ctx: &ExecutorContext, step_index: u32, at: VPath, e: &V
     // Made durable, like every other one, by the records after it.
     ctx.journal.append_nowait(JournalRecord::Completion {
         step_index,
+        not_tried: false,
         outcome,
     });
     let _ = ctx.events.send(JobEvent::StepFailed {
@@ -1869,9 +1887,12 @@ struct ProgressCounters {
     /// flush before (or after) they are published. Not "copying": no
     /// bytes move for them, so they are never the current file.
     awaiting_sync: AtomicU64,
-    /// Per-file copies inside their own inline `fsync` (the accelerated
-    /// path's `sync` before publish, the buffered path's commit, the
-    /// destination folder's `sync` after publish, a link's folder). They
+    /// Per-file copies that wait for the drive in their own step: for an
+    /// inline `fsync` (the accelerated path's `sync` before publish, the
+    /// buffered path's commit, the destination folder's `sync` after
+    /// publish, a link's folder), or for the close alone, in a commit whose
+    /// file is flushed later (`WriteOpts::flushed_later`): some drives write
+    /// everything only then. They
     /// keep their current-file slot (see "Current-file progress"); this
     /// only tells the estimator that a quiet stretch is a flush, not a
     /// stall.
@@ -1917,9 +1938,6 @@ struct ProgressCounters {
     /// its own `fsync` returns, and the stage this measures does not
     /// arise).
     disk: Option<Arc<crate::disk_progress::DiskProgress>>,
-    /// Bytes of batched copies the buffered fallback made durable on its
-    /// own (its commit `fsync`s): on disk without passing the window.
-    on_disk_inline: AtomicU64,
 }
 
 impl ProgressCounters {
@@ -2702,11 +2720,64 @@ pub async fn execute(
     control: ExecutionControl,
     resolver: Option<Arc<dyn ConflictResolver>>,
 ) -> JobReport {
-    let started_at = Timestamp::from(SystemTime::now());
     // (Not always the job's: `Journal::create`.)
     let journal_id = journal.job_id();
+    let goes_on_with = plan.goes_on_with;
     let journal = JournalHandle::spawn(journal);
+    let mut report = JobReport::default();
+    let job = run_job(
+        fs,
+        job_id,
+        journal_id,
+        kind,
+        plan,
+        journal.clone(),
+        concurrency,
+        events.clone(),
+        control.clone(),
+        resolver,
+        &mut report,
+    );
+    // (A step's own panic does not come here: `run_step`.)
+    if let Err(panic) = std::panic::AssertUnwindSafe(job).catch_unwind().await {
+        let what = panicked::what(&*panic);
+        drop(panic);
+        // (Not on record yet: the one it goes on with still is.)
+        let left_open = match report.started_at {
+            Some(_) => journal_id,
+            None => goes_on_with.unwrap_or(journal_id),
+        };
+        panicked::end_job(
+            job_id,
+            what,
+            &journal,
+            &events,
+            &control,
+            &mut report,
+            left_open,
+        )
+        .await;
+    }
+    report
+}
 
+/// [`execute`] without its last resort. `report` is filled as it goes, so that a
+/// panic does not cost what is in it; it has a start once the job is on record.
+#[allow(clippy::too_many_arguments)]
+async fn run_job(
+    fs: Arc<dyn FileSystem>,
+    job_id: JobId,
+    journal_id: JobId,
+    kind: JobKind,
+    plan: Plan,
+    journal: JournalHandle,
+    concurrency: usize,
+    events: mpsc::UnboundedSender<JobEvent>,
+    control: ExecutionControl,
+    resolver: Option<Arc<dyn ConflictResolver>>,
+    report: &mut JobReport,
+) {
+    let started_at = Timestamp::from(SystemTime::now());
     // For the journal, so that whoever goes on with the job knows.
     let mut plan = plan;
     let began_on = plan.drives.began_on.clone();
@@ -2730,29 +2801,34 @@ pub async fn execute(
         // right now could never recover context for.
         journal.let_go().await;
         let finished_at = Timestamp::from(SystemTime::now());
-        let report = JobReport {
+        *report = JobReport {
             files_completed: 0,
             bytes_completed: 0,
             skipped: Vec::new(),
             errors: vec![StepFailure {
-                step_index: 0,
+                step_index: u32::MAX,
                 path: None,
                 kind: e.kind(),
                 message: format!("couldn't write the job's record: {e}"),
             }],
-            started_at: Some(started_at),
+            // Without one it never ran.
+            started_at: None,
             finished_at: Some(finished_at),
             renamed: Vec::new(),
             landed: Vec::new(),
             no_destination: false,
+            // The record can be there all the same.
+            left_open: Some(plan.goes_on_with.unwrap_or(journal_id)),
+            was_cancelled: control.state() == ControlState::Cancelled,
         };
         let _ = events.send(JobEvent::Finished {
             job_id,
             outcome: JobOutcome::Failed,
             report: report.clone(),
         });
-        return report;
+        return;
     }
+    report.started_at = Some(started_at);
     // From here on a crash finds the job: whoever hands over to it counts on
     // that (`QueueManager::enqueue_resumed`).
     let _ = events.send(JobEvent::Started { job_id });
@@ -2823,13 +2899,14 @@ pub async fn execute(
             .map(Step::planned_bytes)
             .max()
             .unwrap_or(0),
+        staged_modes: Arc::new(plan.private_until_the_end()),
         sources: Arc::new(sources::Sources::of(kind, began_on)),
         doubt: Arc::default(),
+        no_more: Arc::default(),
     };
 
     let totals = regime_totals(&plan.steps);
-    // Held in an abort-on-drop guard: if a worker panics (its `expect`
-    // below re-raises the panic here) or this future is dropped, the
+    // Held in an abort-on-drop guard: if this panics or is dropped, the
     // sampler must not live on, sending samples for a job that is gone.
     let sampler = SamplerGuard(Some(spawn_progress_sampler(
         job_id,
@@ -2838,17 +2915,6 @@ pub async fn execute(
         totals,
     )));
 
-    let mut report = JobReport {
-        files_completed: 0,
-        bytes_completed: 0,
-        skipped: Vec::new(),
-        errors: Vec::new(),
-        started_at: Some(started_at),
-        finished_at: None,
-        renamed: Vec::new(),
-        landed: Vec::new(),
-        no_destination: false,
-    };
     let mut cancelled = false;
 
     // Nothing is moved or copied onto itself through a second mount.
@@ -2895,7 +2961,7 @@ pub async fn execute(
                         failure: failure.clone(),
                     });
                 }
-                apply_outcome(&mut report, step_index, step, outcome);
+                apply_outcome(report, step_index, step, outcome);
             }
             break;
         }
@@ -2906,8 +2972,7 @@ pub async fn execute(
             index += 1;
         }
         if index > batch_start {
-            let outcome =
-                run_batch(&ctx, &plan, batch_start, index, concurrency, &mut report).await;
+            let outcome = run_batch(&ctx, &plan, batch_start, index, concurrency, report).await;
             if outcome == ControlState::Cancelled {
                 cancelled = true;
                 break;
@@ -2943,7 +3008,7 @@ pub async fn execute(
                 for (i, step) in plan.steps[index..window_end].iter().enumerate() {
                     let step_index = (index + i) as u32;
                     apply_outcome(
-                        &mut report,
+                        report,
                         step_index,
                         step,
                         StepOutcome::Failed(StepFailure {
@@ -2960,8 +3025,8 @@ pub async fn execute(
             for (i, partial_name) in partials.into_iter().enumerate() {
                 let step_index = (index + i) as u32;
                 let step = &plan.steps[index + i];
-                match run_step_with_retry(&ctx, step_index, step, Some(partial_name), None).await {
-                    StepRun::Done(outcome) => apply_outcome(&mut report, step_index, step, outcome),
+                match run_step(&ctx, step_index, step, Some(partial_name), None).await {
+                    StepRun::Done(outcome) => apply_outcome(report, step_index, step, outcome),
                     StepRun::FollowsSkip => {}
                     StepRun::Cancelled => {
                         cancelled = true;
@@ -2976,9 +3041,9 @@ pub async fn execute(
         // A single barrier step of a kind that must keep the strict
         // one-awaited-fsync-per-record protocol (see `redo_safe`).
         let step_index = index as u32;
-        match run_step_with_retry(&ctx, step_index, &plan.steps[index], None, None).await {
+        match run_step(&ctx, step_index, &plan.steps[index], None, None).await {
             StepRun::Done(outcome) => {
-                apply_outcome(&mut report, step_index, &plan.steps[index], outcome)
+                apply_outcome(report, step_index, &plan.steps[index], outcome)
             }
             StepRun::FollowsSkip => {}
             StepRun::Cancelled => {
@@ -3024,6 +3089,7 @@ pub async fn execute(
     };
     let finished_at = Timestamp::from(SystemTime::now());
     report.finished_at = Some(finished_at);
+    report.was_cancelled = cancelled || ctx.control.state() == ControlState::Cancelled;
     ctx.control.published().settle();
     report.renamed = renamed_items(&plan, &ctx.outcomes.lock().unwrap());
     report.landed = ctx.own.landings();
@@ -3032,16 +3098,23 @@ pub async fn execute(
     // Awaited: this is also what makes every fire-and-forget `Completion`
     // before it durable (the writer is FIFO). A failure here is the one
     // place a poisoned journal (a batch that failed to write) surfaces.
-    if let Err(e) = ctx
-        .journal
-        .append(JournalRecord::JobFinished {
-            outcome: job_outcome,
-            finished_at,
-        })
-        .await
+    // Not written after a panic: what the step left is for a resume to look at,
+    // as after a crash. (A job the user cancelled is over all the same; the
+    // step's own `Intent` is still offered.)
+    let is_broken = ctx.own.broken.load(Ordering::Relaxed);
+    report.left_open = is_broken.then_some(journal_id);
+    if (cancelled || !is_broken)
+        && let Err(e) = ctx
+            .journal
+            .append(JournalRecord::JobFinished {
+                outcome: job_outcome,
+                finished_at,
+            })
+            .await
     {
+        report.left_open = Some(journal_id);
         report.errors.push(StepFailure {
-            step_index: plan.steps.len() as u32,
+            step_index: u32::MAX,
             path: None,
             kind: e.kind(),
             message: format!("couldn't write the job's record: {e}"),
@@ -3053,8 +3126,6 @@ pub async fn execute(
         outcome: job_outcome,
         report: report.clone(),
     });
-
-    report
 }
 
 /// `true` for the step kinds [`execute`]'s batching treats as eligible for
@@ -3163,27 +3234,35 @@ async fn run_batch(
         .map(|window| window.join(journaled_end - start))
         .unwrap_or_default()
         .into_iter();
+    let turns = in_order::turns(&*ctx.fs, start, &plan.steps[start..journaled_end]);
     let mut handles = Vec::with_capacity(journaled_end - start);
-    for (i, partial_name) in (start..journaled_end).zip(partials) {
+    for ((i, partial_name), turn) in (start..journaled_end).zip(partials).zip(turns) {
         let ctx = ctx.clone();
         let step = plan.steps[i].clone();
         let lane = CopyLane {
             stage: Arc::clone(&stage),
             publish: Arc::clone(&publish),
             held: Mutex::new(None),
+            publishing: Mutex::new(None),
+            turn,
             participant: participants.next(),
         };
         let step_index = i as u32;
         handles.push(tokio::spawn(async move {
-            let outcome =
-                run_step_with_retry(&ctx, step_index, &step, Some(partial_name), Some(&lane)).await;
+            let outcome = run_step(&ctx, step_index, &step, Some(partial_name), Some(&lane)).await;
             (step_index, step, outcome)
         }));
     }
 
     let mut cancelled = false;
-    for handle in handles {
-        let (step_index, step, outcome) = handle.await.expect("worker task panicked");
+    for (i, handle) in (start..).zip(handles) {
+        // (Its panics are caught: only one while it was being dropped, or the end
+        // of the runtime, comes here. The others are waited for all the same.)
+        let (step_index, step, outcome) = handle.await.unwrap_or_else(|e| {
+            let step = plan.steps[i].clone();
+            let failed = panicked::stop_job(ctx, i as u32, &step, &e.to_string());
+            (i as u32, step, StepRun::Done(failed))
+        });
         match outcome {
             StepRun::Done(outcome) => apply_outcome(report, step_index, &step, outcome),
             StepRun::FollowsSkip => {}
@@ -3212,18 +3291,43 @@ async fn run_batch(
 /// not queue behind every file still waiting to be staged. Neither slot is
 /// ever held while waiting for the window, and the window never waits for
 /// a slot (it flushes on its own deadline), so the three cannot deadlock.
+///
+/// A member of an archive also has a `turn` ([`in_order`]), given back once
+/// the member is read. It is taken before the slot, never while one is held,
+/// so those that wait for it keep nobody from a slot.
 struct CopyLane {
     stage: Arc<Semaphore>,
     publish: Arc<Semaphore>,
     held: Mutex<Option<OwnedSemaphorePermit>>,
+    /// [`PublishSlot`]'s.
+    publishing: Mutex<Option<OwnedSemaphorePermit>>,
+    turn: Option<in_order::Turn>,
     participant: Option<Participant>,
+}
+
+/// The `publish` slot of a lane, given back when this goes. Not by a panic: the
+/// next copy would have it, and ask or replace something, before the job has
+/// stopped. Then it goes with the lane.
+struct PublishSlot<'a>(&'a CopyLane);
+
+impl Drop for PublishSlot<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.0.publishing.lock().unwrap().take();
+        }
+    }
 }
 
 impl CopyLane {
     /// Holds a staging slot, waiting for one if this task has none.
     async fn hold_stage(&self) {
-        if self.held.lock().unwrap().is_some() {
+        let has_turn = self.turn.as_ref().is_none_or(in_order::Turn::is_held);
+        if has_turn && self.held.lock().unwrap().is_some() {
             return;
+        }
+        if let Some(turn) = &self.turn {
+            self.release_stage();
+            turn.take().await;
         }
         let permit = Arc::clone(&self.stage)
             .acquire_owned()
@@ -3234,6 +3338,21 @@ impl CopyLane {
 
     fn release_stage(&self) {
         self.held.lock().unwrap().take();
+    }
+
+    /// Holds a publish slot, waiting for one.
+    async fn hold_publish(&self) -> PublishSlot<'_> {
+        let permit = Arc::clone(&self.publish).acquire_owned().await;
+        let permit = permit.expect("semaphore never closed");
+        *self.publishing.lock().unwrap() = Some(permit);
+        PublishSlot(self)
+    }
+
+    /// The source is read: the next member of its archive can be.
+    fn has_read(&self) {
+        if let Some(turn) = &self.turn {
+            turn.give_back();
+        }
     }
 }
 
@@ -3253,6 +3372,33 @@ enum StepRun {
     /// again by following the dependency (`plan_from_report`).
     FollowsSkip,
     Cancelled,
+}
+
+/// [`run_step_with_retry`], where a panic, of the step or of the window that was to
+/// flush its copy, is the step's failure and stops the job ([`panicked`]).
+async fn run_step(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    step: &Step,
+    journaled_intent: Option<Option<String>>,
+    lane: Option<&CopyLane>,
+) -> StepRun {
+    let run = run_step_with_retry(ctx, step_index, step, journaled_intent, lane);
+    match std::panic::AssertUnwindSafe(run).catch_unwind().await {
+        Ok(run) => {
+            if matches!(run, StepRun::Done(StepOutcome::Failed(_)))
+                && let Some(window) = &ctx.sync_window
+                && let Some(what) = window.panicked()
+            {
+                panicked::stop_after(ctx, step, what);
+            }
+            run
+        }
+        Err(panic) => {
+            let what = panicked::what(&*panic);
+            StepRun::Done(panicked::stop_job(ctx, step_index, step, &what))
+        }
+    }
 }
 
 /// Runs `step` (journaling `Intent` before, `Completion` after), retrying
@@ -3280,6 +3426,7 @@ async fn run_step_with_retry(
     // pause/resume episode or a pause/cancel-interrupted retry) -- see
     // `retry_backoff`'s own doc comment for the bound.
     let mut retryable_attempts = 0u32;
+    let mut memory_attempts = 0u32;
     // Staging names used by this step's earlier, abandoned attempts. Every
     // attempt stages through a fresh name and cleans up after itself when
     // it gives up -- but that cleanup is one more call to a backend that
@@ -3290,6 +3437,9 @@ async fn run_step_with_retry(
     // data-safety suite, T-10.2.1). So they are remembered here and
     // removed again before each new attempt and once the step is decided.
     let mut abandoned_partials: Vec<String> = Vec::new();
+    // No list shows the files of the attempts, until the step is decided: one
+    // that is still there then is for the user to find.
+    let mut in_use = Vec::new();
     // Whether an `Intent` for this step is durable (journaled by the
     // caller's window or by an earlier attempt): a step the device guard
     // stops then gets its `Completion`, so the journal does not show it
@@ -3308,17 +3458,21 @@ async fn run_step_with_retry(
         remove_abandoned_partials(ctx, step, &mut abandoned_partials).await;
         // The job was stopped by the device guard (`crate::anchor`) while
         // this step waited for its turn, a slot, a pause or a retry: it
-        // does not act.
-        if let Some(reason) = ctx.guard.halted() {
+        // does not act. Or there is nothing more to be read.
+        if let Some(reason) = ctx.guard.halted().or_else(|| reading::is_over(ctx, step)) {
             ctx.counters.abandon(step);
             // As in `execute`'s own stop handling: a step that only
             // follows a skipped prerequisite is recorded, not reported.
             let follows_skip = ctx.own.no_destination.load(Ordering::Relaxed)
                 || dependency_block_reason(ctx, step).is_some_and(|blocked| blocked.follows_skip);
+            let was_tried = intent_durable && journaled_intent.is_none();
+            let not_tried = !was_tried && !follows_skip;
             let outcome = if follows_skip {
                 StepOutcome::Skipped {
                     reason: format!("not attempted: {reason}"),
                 }
+            } else if was_tried {
+                not_done(step_index, step, format!("stopped: {reason}"))
             } else {
                 not_attempted(step_index, step, &reason)
             };
@@ -3329,6 +3483,7 @@ async fn run_step_with_retry(
             if intent_durable {
                 let completion = JournalRecord::Completion {
                     step_index,
+                    not_tried,
                     outcome: outcome.clone(),
                 };
                 if redo_safe(step) {
@@ -3379,6 +3534,7 @@ async fn run_step_with_retry(
                 partial_name
             }
         };
+        in_use.extend(partial_name.as_deref().map(duet_vfs::unfinished::in_use));
         let _ = ctx.events.send(JobEvent::StepStarted {
             job_id: ctx.job_id,
             step_index,
@@ -3438,6 +3594,25 @@ async fn run_step_with_retry(
                     // pause/cancel mid-copy -- retry
                     abandoned_partials.extend(partial_name);
                     continue;
+                }
+                Err(e) if ArchiveChanged::of(&e).is_some() => {
+                    reading::ends_the_reading(ctx, step_index, step, &e)
+                }
+                Err(e)
+                    if e.kind() == ErrorKind::Memory
+                        && reading::is_out_of_an_archive(ctx, step) =>
+                {
+                    if memory_attempts == reading::MEMORY_RETRIES {
+                        reading::ends_the_reading(ctx, step_index, step, &e)
+                    } else {
+                        memory_attempts += 1;
+                        abandoned_partials.extend(partial_name);
+                        if retry_backoff(ctx, memory_attempts).await == ControlState::Cancelled {
+                            remove_abandoned_partials(ctx, step, &mut abandoned_partials).await;
+                            return StepRun::Cancelled;
+                        }
+                        continue;
+                    }
                 }
                 Err(e) if e.kind() == ErrorKind::Space => {
                     let room = room_all_the_same(ctx, step, partial_name.as_deref(), &e).await;
@@ -3546,9 +3721,16 @@ async fn run_step_with_retry(
 
         let completion = JournalRecord::Completion {
             step_index,
+            not_tried: false,
             outcome: outcome.clone(),
         };
-        if redo_safe(step) {
+        // The window panicked, perhaps with the copy at its final name already:
+        // that is for a resume to find out, so the step stays open ([`panicked`]).
+        let window = ctx.sync_window.as_ref();
+        let is_open = matches!(outcome, StepOutcome::Failed(_))
+            && window.is_some_and(|window| window.panicked().is_some());
+        if is_open {
+        } else if redo_safe(step) {
             // Durable by the next awaited append at the latest; a crash
             // before that costs a redundant redo, nothing more -- see
             // `redo_safe`.
@@ -3680,11 +3862,15 @@ async fn remove_abandoned_partials(ctx: &ExecutorContext, step: &Step, names: &m
 /// The outcome of a step the device guard kept from running: failed, with
 /// the reason the job was stopped.
 fn not_attempted(step_index: u32, step: &Step, reason: &str) -> StepOutcome {
+    not_done(step_index, step, format!("not attempted: {reason}"))
+}
+
+fn not_done(step_index: u32, step: &Step, message: String) -> StepOutcome {
     StepOutcome::Failed(StepFailure {
         step_index,
         path: step_primary_path(step),
         kind: ErrorKind::Fatal,
-        message: format!("not attempted: {reason}"),
+        message,
     })
 }
 
@@ -4490,6 +4676,11 @@ async fn replace_and_say_how(
         }
         if !matches!(turn, Turn::Vacant)
             && let Some(refused) = not_given_up(ctx, step_index, dest).await
+        {
+            return Ok((refused, false));
+        }
+        if !matches!(turn, Turn::Vacant)
+            && let Some(refused) = its_archive::refused(ctx, step_index, dest).await?
         {
             return Ok((refused, false));
         }
@@ -5720,17 +5911,23 @@ async fn hash_file(
     control: ExecutionControl,
     progress: Option<Arc<AtomicU64>>,
 ) -> Result<HashAttempt> {
-    let mut reader = fs.open_read(&path).await?;
+    let interrupted = || control.state() != ControlState::Running;
+    let opening = fs.open_read(&path);
+    let Some(reader) = reading::unless_interrupted(interrupted, opening).await else {
+        return Ok(HashAttempt::Interrupted);
+    };
+    let mut reader = reader?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; COPY_BUFFER_BYTES];
     loop {
-        if control.state() != ControlState::Running {
+        if interrupted() {
             return Ok(HashAttempt::Interrupted);
         }
-        let n = reader
-            .read(&mut buf)
-            .await
-            .map_err(|e| Box::new(VfsError::from_io(e)))?;
+        let reading = reading::unless_interrupted(interrupted, reader.read(&mut buf));
+        let Some(n) = reading.await else {
+            continue;
+        };
+        let n = n.map_err(|e| Box::new(VfsError::from_io(e)))?;
         if n == 0 {
             break;
         }
@@ -5804,8 +6001,8 @@ async fn verify_step(
                 None,
             ));
             let (source_result, dest_result) = tokio::join!(source_task, dest_task);
-            let source_attempt = source_result.expect("hash task panicked")?;
-            let dest_attempt = dest_result.expect("hash task panicked")?;
+            let source_attempt = panicked::result_of(source_result)?;
+            let dest_attempt = panicked::result_of(dest_result)?;
             match (source_attempt, dest_attempt) {
                 (HashAttempt::Interrupted, _) | (_, HashAttempt::Interrupted) => {
                     Ok(StepAttempt::Interrupted)
@@ -6057,7 +6254,7 @@ async fn copy_file_step(
             // When a later step will destroy the source on the strength of
             // this copy, make the bytes durable *before* they are
             // published (the naive fallback below needs no such call: its
-            // `AsyncWriteCommit::commit` already `fsync`s what it staged).
+            // `AsyncWriteCommit::commit` then `fsync`s what it staged).
             if ctx.durable_publish
                 && let Err(e) = {
                     // Writing, not stalled, for the progress estimate.
@@ -6100,7 +6297,16 @@ async fn copy_file_step(
             let _ = ctx.fs.remove(&partial, RemoveKind::File).await;
             is_fallback_copy = true;
             current.set(0);
-            match naive_copy(ctx, step_index, source, &partial, expected_size, &current).await? {
+            // The window flushes it, or nobody has to.
+            let flushed_later = !ctx.durable_publish
+                && (ctx.sync_window.is_none()
+                    || lane.is_some_and(|lane| lane.participant.is_some()));
+            let mode = ctx.staged_modes.get(&step_index).copied();
+            let write = WriteOpts::create_new()
+                .with_mode(mode.unwrap_or(Mode::DEFAULT_FILE))
+                .with_expected_size(expected_size)
+                .with_flushed_later(flushed_later);
+            match naive_copy(ctx, step_index, source, &partial, write, &current, lane).await? {
                 NaiveCopy::Copied(bytes) => credited_this_attempt.store(bytes, Ordering::Relaxed),
                 NaiveCopy::Interrupted => return Ok(StepAttempt::Interrupted),
             }
@@ -6153,6 +6359,11 @@ async fn copy_file_step(
         }
     }
 
+    if let Some(lane) = lane {
+        // (One that was not read, but copied by the backend.)
+        lane.has_read();
+    }
+
     // Everything this attempt has credited to the job's progress so far --
     // what has to be taken back if the publish below does not happen.
     let credited_total = if is_fallback_copy {
@@ -6160,17 +6371,6 @@ async fn copy_file_step(
     } else {
         expected_size.max(credited_this_attempt.load(Ordering::Relaxed))
     };
-    // A batched copy the buffered fallback made: its commit already
-    // `fsync`ed it, so it is on disk without passing the window (display
-    // only, taken back with the rest).
-    let on_disk_inline = is_fallback_copy
-        && lane.is_some_and(|lane| lane.participant.is_some())
-        && ctx.counters.disk.is_some();
-    if on_disk_inline {
-        ctx.counters
-            .on_disk_inline
-            .fetch_add(credited_total, Ordering::Relaxed);
-    }
     // Set once the window answers this attempt's data flush "durable":
     // its `DiskProgress` then counts the file as confirmed.
     let data_confirmed = AtomicBool::new(false);
@@ -6181,11 +6381,6 @@ async fn copy_file_step(
         if is_large {
             ctx.counters
                 .large_bytes_done
-                .fetch_sub(credited_total, Ordering::Relaxed);
-        }
-        if on_disk_inline {
-            ctx.counters
-                .on_disk_inline
                 .fetch_sub(credited_total, Ordering::Relaxed);
         }
         // The window confirmed this attempt's content (counted on disk as
@@ -6219,9 +6414,7 @@ async fn copy_file_step(
         lane.release_stage();
         drop(active_guard);
         drop(current);
-        // The buffered fallback's commit already `fsync`'d what it
-        // staged; only the accelerated path leaves it in the page cache.
-        if !is_fallback_copy {
+        {
             // Counted as waiting for the disk for exactly as long as it
             // waits for this flush -- not while it waits for a publish
             // slot or an answer to a conflict prompt below.
@@ -6284,12 +6477,7 @@ async fn copy_file_step(
                 coming.began(began);
             }
         }
-        publish_slot = Some(
-            Arc::clone(&lane.publish)
-                .acquire_owned()
-                .await
-                .expect("semaphore never closed"),
-        );
+        publish_slot = Some(lane.hold_publish().await);
     }
 
     // The destination folder must still be on its drive now, after the
@@ -6620,7 +6808,8 @@ enum NaiveCopy {
 /// The naive fallback copy loop: plain buffered `open_read`/`open_write`,
 /// no `fadvise`, no sparse-file awareness -- rung 3 of design.md's copy
 /// -strategy ladder (T-5.1.4) is what upgrades this. Checks `ctx.control`
-/// every [`COPY_BUFFER_BYTES`] chunk; on pause or cancel, aborts the
+/// every [`COPY_BUFFER_BYTES`] chunk, and while one does not come
+/// ([`reading`]); on pause or cancel, aborts the
 /// in-progress write (safe: `open_write` never touched `to` itself, only
 /// its own internal staging sibling) and returns `Interrupted` for the
 /// caller's retry loop to handle.
@@ -6634,27 +6823,30 @@ enum NaiveCopy {
 /// promptly rather than only becoming visible once the whole (now-
 /// abandoned) file would have finished. `current` gets the same bytes, for
 /// the current-file bar (FR-OPS-03).
+///
+/// `write` says how much is to come, and whether the caller flushes it.
 async fn naive_copy(
     ctx: &ExecutorContext,
     step_index: u32,
     from: &VPath,
     to: &VPath,
-    expected_size: u64,
+    write: WriteOpts,
     current: &CurrentCopyGuard<'_>,
+    lane: Option<&CopyLane>,
 ) -> Result<NaiveCopy> {
-    let mut reader = ctx.fs.open_read(from).await?;
-    let mut writer = ctx
-        .fs
-        .open_write(
-            to,
-            WriteOpts::create_new().with_expected_size(expected_size),
-        )
-        .await?;
+    let expected_size = write.expected_size.unwrap_or(0);
+    let interrupted = || ctx.control.state() != ControlState::Running || ctx.guard.is_stopped();
+    let opening = ctx.fs.open_read(from);
+    let Some(reader) = reading::unless_interrupted(interrupted, opening).await else {
+        return Ok(NaiveCopy::Interrupted);
+    };
+    let mut reader = reader?;
+    let mut writer = ctx.fs.open_write(to, write).await?;
 
     let mut buf = vec![0u8; COPY_BUFFER_BYTES];
     let mut copied = 0u64;
     loop {
-        if ctx.control.state() != ControlState::Running || ctx.guard.is_stopped() {
+        if interrupted() {
             let _ = writer.abort().await;
             // Roll back the partial progress this attempt already
             // counted -- the retry loop restarts the whole step from
@@ -6668,9 +6860,13 @@ async fn naive_copy(
             }
             return Ok(NaiveCopy::Interrupted);
         }
-        let n = match reader.read(&mut buf).await {
-            Ok(n) => n,
-            Err(e) => {
+        let reading = reading::unless_interrupted(interrupted, reader.read(&mut buf));
+        let n = match reading.await {
+            // (Seen above, unless the job goes on already: and then so does
+            // this, for a read that is given up took nothing.)
+            None => continue,
+            Some(Ok(n)) => n,
+            Some(Err(e)) => {
                 // A real I/O error (T-5.1.10: e.g. `ENOSPC`/`EINTR`, about
                 // to be retried by the caller) gets the exact same
                 // cleanup as a control-state interruption above -- an
@@ -6688,6 +6884,8 @@ async fn naive_copy(
                 return Err(Box::new(VfsError::from_io(e)));
             }
         };
+        // Not before: only with this do some files say that they are whole
+        // (`ContentTraits::checked_at_end`), or their archive the same.
         if n == 0 {
             break;
         }
@@ -6717,8 +6915,13 @@ async fn naive_copy(
             duet_vfs::failpoint::hit("copy.mid_write", u64::from(step_index));
         }
     }
-    // The commit `fsync`s what was staged: on a slow disk the longest part
-    // of the copy, with no bytes reported -- writing, not stalled.
+    drop(reader);
+    if let Some(lane) = lane {
+        lane.has_read();
+    }
+    // The commit `fsync`s what was staged, unless that is done later: on a
+    // slow disk the longest part of the copy, with no bytes reported --
+    // writing, not stalled.
     let flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
     let committed = writer.commit().await;
     drop(flushing);
@@ -6853,7 +7056,18 @@ impl JournalHandle {
     async fn let_go(&self) {
         let (done, when_done) = oneshot::channel();
         if self.tx.send(JournalMessage::LetGo(done)).is_ok() {
-            let _ = when_done.await;
+            self.answer(when_done).await;
+        }
+    }
+
+    /// The writer's answer to a message, or `None` if it panicked. One sent just
+    /// then can stay in the channel, with its reply's sender, for as long as this
+    /// handle is there: `reply` alone would wait for ever.
+    async fn answer<T>(&self, reply: oneshot::Receiver<T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            answer = reply => answer.ok(),
+            () = self.tx.closed() => None,
         }
     }
 
@@ -6894,12 +7108,12 @@ impl JournalHandle {
         self.tx
             .send(JournalMessage::Write((last, Some(reply_tx))))
             .map_err(|_| writer_gone())?;
-        reply_rx.await.map_err(|_| {
-            Box::new(VfsError::new(
+        self.answer(reply_rx).await.unwrap_or_else(|| {
+            Err(Box::new(VfsError::new(
                 ErrorKind::Fatal,
                 "journal writer task dropped its reply channel",
-            ))
-        })?
+            )))
+        })
     }
 
     /// Queues `record` without waiting for it: it rides in the next batch
@@ -7096,11 +7310,7 @@ fn spawn_progress_sampler(
                 settling: counters.settling.load(Ordering::Relaxed) > 0,
                 // Display only: read off the window's tracker, which its
                 // own thread keeps up to date; nothing here blocks.
-                on_disk: counters
-                    .disk
-                    .as_ref()
-                    .and_then(|disk| disk.on_disk())
-                    .map(|d| d.saturating_add(counters.on_disk_inline.load(Ordering::Relaxed))),
+                on_disk: counters.disk.as_ref().and_then(|disk| disk.on_disk()),
             });
             let current = counters.current_file();
             let files_awaiting_sync = u32::try_from(awaiting_sync).unwrap_or(u32::MAX);
@@ -7656,6 +7866,39 @@ mod tests {
         async fn journal_is_certain(&self, p: &VPath) -> bool {
             LocalFs.journal_is_certain(p).await
         }
+    }
+
+    /// Found by the review: a record sent while the writer panics stays in the channel,
+    /// and the job waited for its answer for ever.
+    #[tokio::test]
+    async fn a_message_the_journal_never_reads_is_not_waited_for() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let journal = JournalHandle { tx };
+        let append = tokio::spawn({
+            let journal = journal.clone();
+            async move {
+                journal
+                    .append(JournalRecord::Withdrawing { step_index: 0 })
+                    .await
+            }
+        });
+        let let_go = tokio::spawn({
+            let journal = journal.clone();
+            async move { journal.let_go().await }
+        });
+        while rx.len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        // It takes no more, and what is in it stays there.
+        rx.close();
+        let soon = Duration::from_secs(20);
+        let appended = tokio::time::timeout(soon, append).await.expect("it waits");
+        assert_eq!(appended.unwrap().unwrap_err().kind(), ErrorKind::Fatal);
+        tokio::time::timeout(soon, let_go)
+            .await
+            .expect("it waits")
+            .unwrap();
+        assert_eq!(rx.len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10353,8 +10596,10 @@ mod tests {
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
             doubt: Arc::default(),
+            no_more: Arc::default(),
             copies_at_once: 1,
             largest_copy: 0,
+            staged_modes: Arc::default(),
             sources: Arc::default(),
         };
 
@@ -10907,8 +11152,10 @@ mod tests {
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
             doubt: Arc::default(),
+            no_more: Arc::default(),
             copies_at_once: 1,
             largest_copy: 0,
+            staged_modes: Arc::default(),
             sources: Arc::default(),
         };
 
@@ -11033,6 +11280,32 @@ mod tests {
         );
     }
 
+    /// Found by a review: a fifth copy asked where four may at once. It had the slot
+    /// of one that had just panicked, before the job was stopped.
+    #[tokio::test]
+    async fn a_panic_keeps_the_publish_slot_until_its_lane_is_gone() {
+        let publish = Arc::new(Semaphore::new(1));
+        let lane = CopyLane {
+            stage: Arc::new(Semaphore::new(1)),
+            publish: Arc::clone(&publish),
+            held: Mutex::new(None),
+            publishing: Mutex::new(None),
+            turn: None,
+            participant: None,
+        };
+        drop(lane.hold_publish().await);
+        assert_eq!(publish.available_permits(), 1);
+        let panics = async {
+            let _slot = lane.hold_publish().await;
+            panic!("a mistake");
+        };
+        let panics = std::panic::AssertUnwindSafe(panics).catch_unwind();
+        assert!(panics.await.is_err());
+        assert_eq!(publish.available_permits(), 0);
+        drop(lane);
+        assert_eq!(publish.available_permits(), 1);
+    }
+
     #[tokio::test]
     async fn rename_step_overwrite_replaces_the_destination() {
         let dir = TempDir::new().unwrap();
@@ -11149,8 +11422,10 @@ mod tests {
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
             doubt: Arc::default(),
+            no_more: Arc::default(),
             copies_at_once: 1,
             largest_copy: 0,
+            staged_modes: Arc::default(),
             sources: Arc::default(),
         };
         let mut report = JobReport::default();
@@ -12008,6 +12283,7 @@ mod tests {
             let JournalRecord::Completion {
                 step_index,
                 outcome: StepOutcome::Succeeded,
+                ..
             } = record
             else {
                 continue;
@@ -12166,6 +12442,7 @@ mod tests {
             if let JournalRecord::Completion {
                 step_index,
                 outcome: StepOutcome::Succeeded,
+                ..
             } = record
             {
                 // Only the `CreateDir` may have succeeded.
@@ -12539,6 +12816,63 @@ mod tests {
         assert!(report.errors.is_empty(), "{:?}", report.errors);
     }
 
+    /// While the user is asked, the copy that waits for the answer is in no
+    /// list; whatever became of it, it would be in one afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_that_waits_for_an_answer_is_in_use_until_then() {
+        #[derive(Default)]
+        struct Sees {
+            dir: PathBuf,
+            seen: Mutex<Vec<(String, bool)>>,
+        }
+        impl ConflictResolver for Sees {
+            fn resolve(&self, _: &ConflictPrompt) -> ConflictResolution {
+                for entry in std::fs::read_dir(&self.dir).unwrap() {
+                    let name = entry.unwrap().file_name().into_string().unwrap();
+                    let is_in_use = duet_vfs::unfinished::is_in_use(&name);
+                    self.seen.lock().unwrap().push((name, is_in_use));
+                }
+                ConflictResolution::once(ConflictPolicy::Overwrite)
+            }
+        }
+        let (src, dst) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let state = TempDir::new().unwrap();
+        std::fs::write(src.path().join("a"), b"new").unwrap();
+        let into = dst.path().join(src.path().file_name().unwrap());
+        std::fs::create_dir(&into).unwrap();
+        std::fs::write(into.join("a"), b"old").unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+        let plan = plan_tree_copy(&*fs, src.path(), dst.path()).await;
+        let resolver = Arc::new(Sees {
+            dir: into.clone(),
+            ..Sees::default()
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let report = execute(
+            fs,
+            JobIdT(1),
+            JobKind::Copy,
+            plan,
+            Journal::open(JobIdT(1), state.path()).unwrap(),
+            1,
+            tx,
+            ExecutionControl::new(),
+            Some(Arc::clone(&resolver) as Arc<dyn ConflictResolver>),
+        )
+        .await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(std::fs::read(into.join("a")).unwrap(), b"new");
+        let mut seen = resolver.seen.lock().unwrap().clone();
+        seen.sort();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(
+            seen[0].0.starts_with(".duet-partial-") && seen[0].1,
+            "{seen:?}"
+        );
+        assert_eq!(seen[1], ("a".to_string(), false));
+        assert!(!duet_vfs::unfinished::is_in_use(&seen[0].0));
+    }
+
     /// Dropping the sampler's guard -- what happens when a worker panic
     /// unwinds through `execute` -- stops the sampler; it does not go on
     /// sending samples for a job that is gone.
@@ -12884,8 +13218,10 @@ mod tests {
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
             doubt: Arc::default(),
+            no_more: Arc::default(),
             copies_at_once: 1,
             largest_copy: 0,
+            staged_modes: Arc::default(),
             sources: Arc::default(),
         };
         (ctx, counters)
@@ -13313,6 +13649,58 @@ mod tests {
         assert_eq!(std::fs::read(dst.path().join("big.bin")).unwrap(), b"old");
     }
 
+    /// What an earlier attempt left is in no list while the step goes on, and in
+    /// each once it is over. So it is if the job is cancelled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_each_attempt_left_is_in_use_until_the_step_is_over() {
+        for cancels in [false, true] {
+            let (src, dst, state) = (
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+            );
+            let step = large_copy_step(src.path(), dst.path());
+            std::fs::write(dst.path().join("big.bin"), b"old").unwrap();
+            let mut fs = FaultFs::new(dst.path());
+            fs.fail_first_sync = Arc::new(true.into());
+            fs.fail_partial_remove = true;
+            struct Sees {
+                dir: PathBuf,
+                control: Option<ExecutionControl>,
+                seen: Mutex<Vec<(String, bool)>>,
+            }
+            impl ConflictResolver for Sees {
+                fn resolve(&self, _: &ConflictPrompt) -> ConflictResolution {
+                    let mut seen = self.seen.lock().unwrap();
+                    for name in names_in(&self.dir) {
+                        let is_in_use = duet_vfs::unfinished::is_in_use(&name);
+                        seen.push((name, is_in_use));
+                    }
+                    if let Some(control) = &self.control {
+                        control.cancel();
+                    }
+                    ConflictResolution::once(ConflictPolicy::Skip)
+                }
+            }
+            let (mut ctx, _) =
+                step_context(Arc::new(fs), state.path(), ConflictPolicy::Overwrite, true);
+            let sees = Arc::new(Sees {
+                dir: dst.path().to_path_buf(),
+                control: cancels.then(|| ctx.control.clone()),
+                seen: Mutex::default(),
+            });
+            ctx.resolver = Some(Arc::clone(&sees) as Arc<dyn ConflictResolver>);
+            let _ = run_step_with_retry(&ctx, 0, &step, None, None).await;
+            let seen = sees.seen.lock().unwrap().clone();
+            let partials = seen.iter().filter(|(name, _)| name != "big.bin");
+            assert_eq!(partials.count(), 2, "{cancels}: {seen:?}");
+            for (name, is_in_use) in &seen {
+                assert_eq!(*is_in_use, name != "big.bin", "{cancels}: {name}");
+                assert!(!duet_vfs::unfinished::is_in_use(name), "{cancels}: {name}");
+            }
+        }
+    }
+
     /// What an earlier attempt staged is named as well if the step fails in the
     /// end and it cannot be removed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13729,6 +14117,8 @@ mod tests {
                 stage: Arc::new(Semaphore::new(1)),
                 publish: Arc::new(Semaphore::new(1)),
                 held: Mutex::new(None),
+                publishing: Mutex::new(None),
+                turn: None,
                 participant,
             };
             run_step_with_retry(&ctx, 0, &step, None, Some(&lane)).await
@@ -13861,6 +14251,8 @@ mod tests {
             stage: Arc::new(Semaphore::new(1)),
             publish: Arc::new(Semaphore::new(1)),
             held: Mutex::new(None),
+            publishing: Mutex::new(None),
+            turn: None,
             participant,
         };
         let run = run_step_with_retry(&ctx, 0, &step, None, Some(&lane)).await;
@@ -13897,6 +14289,8 @@ mod tests {
             stage: Arc::new(Semaphore::new(1)),
             publish: Arc::new(Semaphore::new(1)),
             held: Mutex::new(None),
+            publishing: Mutex::new(None),
+            turn: None,
             participant,
         };
         (ctx, counters, lane)
@@ -14248,6 +14642,7 @@ mod tests {
             if let JournalRecord::Completion {
                 step_index,
                 outcome: StepOutcome::Succeeded,
+                ..
             } = record
             {
                 assert!(

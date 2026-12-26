@@ -36,6 +36,7 @@ pub mod mount;
 #[cfg(test)]
 mod overrides;
 pub mod remote;
+pub mod unfinished;
 pub mod walk;
 
 pub use copy::CopyOutcome;

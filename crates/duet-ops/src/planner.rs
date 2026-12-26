@@ -221,7 +221,7 @@ pub enum PlannerError {
     },
 }
 
-pub(crate) use foreign::{PASSWORD_PROTECTED, refuse_move_out};
+pub(crate) use foreign::{PASSWORD_PROTECTED, Passwords, left_out, refuse_move_out, unchecked};
 
 /// Refuses to remove `folders` with all in them if anything is mounted there,
 /// see [`PlannerError::MountedInside`]: nobody means to empty a drive by
@@ -640,7 +640,7 @@ struct DeferredMeta {
 /// duplicating small, load-bearing naming primitives per-crate rather than
 /// exporting a backend implementation detail across the VFS abstraction
 /// boundary (see e.g. `executor::partial_file_name`'s own precedent).
-const ACL_ACCESS_XATTR: &str = "system.posix_acl_access";
+pub(crate) const ACL_ACCESS_XATTR: &str = "system.posix_acl_access";
 const SELINUX_XATTR: &str = "security.selinux";
 
 /// Builds the `MetaPatch` a follow-up [`Step::SetMeta`] step uses to bring

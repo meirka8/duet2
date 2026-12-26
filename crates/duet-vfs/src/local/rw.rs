@@ -261,6 +261,8 @@ pub struct LocalWriteHandle {
     /// `RENAME_NOREPLACE` so the exclusivity check is atomic against the
     /// final publish, not a separate (racy) check-then-write.
     no_replace: bool,
+    /// `WriteOpts::flushed_later`.
+    flushed_later: bool,
     bytes_written: u64,
 }
 
@@ -301,9 +303,13 @@ impl AsyncWriteCommit for LocalWriteHandle {
     async fn commit(self: Box<Self>) -> Result<CommitOutcome> {
         guard::assert_not_ui_thread();
         let this = *self;
-        let flushed = this.file.sync_all();
+        let flushed = match this.flushed_later {
+            true => Ok(()),
+            false => this.file.sync_all(),
+        };
         let closed = super::close::close_staged(this.file, &this.dest_vpath);
-        // (A flush can say that all is well, and the close that it is not.)
+        // (A flush can say that all is well, and the close that it is not. With
+        // `flushed_later` the close is the only one that asks this descriptor.)
         let kept = flushed
             .map_err(|e| io_err("fsync(temp)", &this.dest_vpath, e))
             .and(closed);
@@ -313,7 +319,8 @@ impl AsyncWriteCommit for LocalWriteHandle {
             return Err(e);
         }
         // T-10.2.1 crash point: the staged sibling is complete and durable
-        // but not yet published under the destination name.
+        // (unless `flushed_later`) but not yet published under the
+        // destination name.
         crate::failpoint::hit("vfs.write.before_publish", 0);
 
         let published = if this.no_replace {
@@ -410,6 +417,7 @@ pub fn open_write(at: &Loc, p: &VPath, o: WriteOpts) -> Result<LocalWriteHandle>
         dir: parent_fd,
         dest_vpath: p.clone(),
         no_replace: o.fail_if_exists,
+        flushed_later: o.flushed_later,
         bytes_written: 0,
     })
 }
@@ -458,6 +466,21 @@ mod tests {
         handle.file = std::fs::File::open("/dev/null").unwrap();
         expect_err(Box::new(handle).commit().await);
         assert_eq!(staged(), 0);
+    }
+
+    /// The caller does it, for many files at once.
+    #[tokio::test]
+    async fn a_commit_that_is_flushed_later_does_not_flush() {
+        let dir = TempDir::new().unwrap();
+        let p = vp(&dir, "out.txt");
+        let opts = WriteOpts::create_new().with_flushed_later(true);
+        let mut handle = open_write(&Loc::by_path(&p).unwrap(), &p, opts).unwrap();
+        handle.write_all(b"content").await.unwrap();
+        // (What cannot be flushed.)
+        handle.file = std::fs::File::open("/dev/null").unwrap();
+        Box::new(handle).commit().await.unwrap();
+        let written = std::fs::read(dir.path().join("out.txt")).unwrap();
+        assert_eq!(written, b"content");
     }
 
     #[tokio::test]
