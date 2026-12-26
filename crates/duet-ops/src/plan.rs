@@ -1170,4 +1170,29 @@ mod tests {
         assert_eq!(round_tripped, plan);
         assert_eq!(plan.totals, PlanTotals::default());
     }
+
+    /// A known limit, kept on purpose (`docs/crash-safety.md`, "Whose a folder is"):
+    /// taking every folder on such a drive for another one would leave the job's own
+    /// closed.
+    #[test]
+    fn a_folder_with_the_same_number_and_no_time_of_birth_counts_as_the_same() {
+        let folder = |ino, born: Option<i64>| {
+            let made = born.map(|secs| (EntryKind::Directory, Timestamp::new(secs, 0)));
+            let entry = EntryIdentity {
+                ino: Some(ino),
+                made,
+                ..EntryIdentity::default()
+            };
+            MadeFolder::of(&entry).unwrap()
+        };
+        let (then, later) = (Some(2_000_000_000), Some(2_000_000_001));
+        assert!(folder(7, None).is(&folder(7, None)));
+        // (The epoch, which such a drive can give, is no time of birth.)
+        assert!(folder(7, Some(0)).is(&folder(7, Some(0))));
+        assert!(folder(7, then).is(&folder(7, None)));
+        assert!(folder(7, then).is(&folder(7, then)));
+        assert!(!folder(7, then).is(&folder(7, later)), "its number again");
+        assert!(!folder(7, None).is(&folder(8, None)));
+        assert!(!folder(7, then).is(&folder(8, then)));
+    }
 }

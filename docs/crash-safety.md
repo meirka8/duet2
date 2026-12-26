@@ -426,7 +426,10 @@ it, that is not the same. (Not on FAT and exFAT, which number their entries anew
 no rights to give. On a network drive that does that, sshfs for one, the job's own folders
 can be left closed and named after it was mounted again.) `Made` is not waited for: a kill
 can lose those of the last window, and a folder without one that has an `Intent` counts as
-the job's own.
+the job's own. So does any folder of the job that the user deleted and made again on a
+drive without times of birth that uses numbers again (ext4 with 128-byte inodes, probably
+ext3): the new one has the number of the old, and nothing else tells them apart
+(`plan::tests::a_folder_with_the_same_number_and_no_time_of_birth_counts_as_the_same`).
 (`private_files::data_safety_a_folder_that_was_there_keeps_its_mode_and_list`,
 `private_files::data_safety_a_resume_opens_no_private_folder_of_the_users`,
 `private_files::data_safety_a_re_run_opens_no_private_folder_of_the_users`,

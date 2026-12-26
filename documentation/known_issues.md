@@ -92,9 +92,14 @@ can't tell whether a folder was there, it leaves its permissions as they are, an
 job's report names it: after an error in the middle of making it, when a job is resumed
 that an older Duet began, or when the folder is not the one the job had made. (That can be
 wrong on a network drive that was mounted again, over sshfs for one: check the folders the
-report names.) One exception: if Duet is killed, and you make a folder that the job was
-just about to make, or replace one that it had just made, before you resume the job, then
-the job takes that folder for its own and gives it the permissions of the original.
+report names.) There are two exceptions, in which the job takes your folder for its own
+and gives it the permissions of the original:
+
+- Duet is killed, and before you resume the job you make a folder that it was just about
+  to make, or replace one that it had just made;
+- the drive doesn't record when a folder was made and gives a deleted folder's number to
+  the next one (ext4 with 128-byte inodes, probably ext3), and you delete any folder the
+  job made and make it again before you resume or re-run the job.
 
 **The group or access list of a copy cannot always be kept:** only a member of a group,
 or root, can give it a file, and many network drives take neither. The copy then allows
