@@ -1109,8 +1109,8 @@ mod tests {
                 OtherDrive::Another,
                 Enter::Only(now),
                 "another drive now: the drive that was there was removed or changed, or mounted \
-                 again. Nothing was moved. Check that it is the right drive. Press Enter to move into the folder that is there \
-                 now, Esc to cancel.",
+                 again. Nothing was moved. Check that it is the right drive. Press Enter to move \
+                 into the folder that is there now, Esc to cancel.",
             ),
         ] {
             let gone = PlannerError::DestinationGone {

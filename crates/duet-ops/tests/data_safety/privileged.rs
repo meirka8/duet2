@@ -1639,6 +1639,8 @@ fn loop_a_drive_mounted_inside_a_folder_is_not_emptied_with_it() {
     std::fs::create_dir(&folder).unwrap();
     write_file(&folder.join("f"), b"mine");
     let drive = LoopFs::new_in(&folder, 16);
+    // It is root's, and who runs this may not look into it.
+    std::fs::remove_dir(drive.mnt.join("lost+found")).unwrap();
     let precious = drive.mnt.join("deep/precious");
     write_file(&precious, b"precious");
     let mnt = drive.mnt.canonicalize().unwrap();
