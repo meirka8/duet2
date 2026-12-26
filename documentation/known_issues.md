@@ -89,10 +89,25 @@ and closed before any of it was sent. If the upload then fails, or the computer 
 switched off before it, Duet cannot know: a copy is reported as done, and a move
 has removed its source. rclone tries again and says so in its log only. Before
 deleting originals, look in that log or at the remote itself, or use a mount
-without that cache. A driver that says it only to a flush of the same open file,
-and neither when that is closed nor to a later flush of the file, is not heard
-either; none is known. What a driver says when the file is closed (sshfs, NFS) is
-heard: that file is not published and no source removed.
+without that cache. What a driver says when the file is flushed or closed (sshfs,
+NFS) is heard: that file is not published and no source removed. For that, Duet
+flushes each copy on FUSE and network drives before it closes it, also with
+`operations.copy_durability = "none"`: one more round trip for a file on FUSE (3 ms
+a file at 20 ms each, as several are copied at once), none measured on NFS. A FUSE
+driver that passes on to a local disk (mergerfs, bindfs) flushes that disk for each
+file, which makes many small files slow there, also with `none`. Not on a
+disk read through FUSE (`ntfs-3g`), whose flush is one for the whole drive: with
+`none` nobody asks there, and a copy to such a disk that fails can be reported as done
+although it is lost.
+
+**A program started during a copy can take the error.** Some FUSE drivers say only
+once that a write was lost, to the first who closes or flushes the file. A program
+that Duet starts at that moment (an editor, a command, a tool for an archive) has
+copies of all of Duet's open files until it runs, and the driver is asked when those
+are closed: it answers there, where nobody listens, and then tells Duet that all is
+well. The copy is then reported as done, and a move has removed its source. Seen with
+a test driver every time. sshfs should be one of these drivers (not tried). So don't
+start programs from Duet while it moves files to such a drive.
 
 Duet's own journal of a job stays open while the job runs, and is flushed at every
 entry. With the state folder (`~/.local/state/duet`) on a drive that says nothing
@@ -1600,6 +1615,20 @@ step's `Completion`, and have the startup scan offer them alongside
 orphaned partials; or add a "clean up stale `.duet-partial-*` files
 here" command.
 
+## FR-OPS-07: unfinished files in the panels
+
+**Behavior:** what a running job of this Duet is still writing
+(`.duet-partial-*`) is in no panel, branch view or search result, whatever is
+set for hidden files: it can't be marked, filtered or counted there. The
+panel's footer says how many such files the folder has, where it is wide enough
+(not in a branch view). It is
+listed as soon as its step is over and it is still there, or if Duet was
+killed, so that it can be found and deleted. (The panels are read again when
+a job ends; until then a file left by one step of a longer job may not show.)
+Still shown are the unfinished files of another Duet, which can't be told
+from leftovers. Deleting, copying or moving the folder, and its size (Space),
+take in everything that is in it, unfinished files too.
+
 ## FR-OPS-07 / T-10.2.1: narrower recovery limitations
 
 **Found during:** T-10.2.1. (A third, "a resumed symlink with a relative
@@ -2016,7 +2045,12 @@ PR #101 (both merged 2026-12-18).
   moment is noticed and put back, except on filesystems that can't exchange two
   files (exFAT, for one; FAT can): there it is overwritten. If Duet is killed
   in that moment, or the file can't be put back, it is beside `settings.toml`
-  as `settings.toml.kept-<time>`. Duet never removes such a file later.
+  as `settings.toml.kept-<time>` (where the file really is, if that is a link).
+  So is one of two edits if both are made within that moment, the later one
+  written into the file. An access list (`setfacl`) that the file is given in the
+  microseconds after Duet's last look at it is lost, and nothing is said.
+  A notice names the kept file, then and at each start until it is deleted, which Duet
+  never does. After a kill it is often only what Duet was saving.
   **An editor that writes the file in two steps** (empties it, then writes
   through the same handle): Duet waits up to 0.3 s before it saves a setting in
   an empty file. If the editor takes longer, or Duet saves when only a part is
@@ -2029,7 +2063,9 @@ PR #101 (both merged 2026-12-18).
   app does not reload `settings.toml` when it changes, so an edit made while
   Duet runs takes effect at the next start.
 - **A setting changed in Duet while `settings.toml` has a mistake in it is
-  not saved, also not later.** The file is left as it is and a notice says so;
+  not saved, also not later.** The file is left as it is and a notice says so,
+  again with the next such change if it was dismissed (so for a file that a
+  newer Duet wrote);
   once it is fixed, the next change is saved. If the mistake was there when Duet
   started, Duet runs with its default settings (also for the question before a
   delete) until it is restarted, and says so when the file is fixed.
@@ -2312,10 +2348,27 @@ it was pressed. So for 0.3 s after something new is shown some keys do nothing:
 - **Trash:** Enter, D and E, after it opens and after each of them. "Press D
   again" and "Press E again" want a second press after that time.
 - **A job's report:** Enter and R, after it opens.
-- **After a job's question is answered:** all keys in the panels, and Enter in
-  the command line.
-- **After another dialog or list closed with Enter,** and in a dialog opened
-  from the command palette: Enter.
+- **After a job's question is answered:** all keys in the panels, and Enter and
+  Esc in the command line. In a dialog below it all keys but those that type
+  into a text field.
+- **After another dialog or list closed with Enter,** after a dialog was left
+  with Esc, and in a dialog opened from the command palette: Enter.
+- **On a file,** Enter, "Open" and a double click after the panel went to
+  another folder, and after a program was started. Going into folders and
+  archives does not wait.
+- **In "Open With":** Enter, after the list opens.
+- **In the field for a running command's answer:** Enter while the field is
+  empty, after the command started and after each answer. A question that comes
+  later than that has no time of its own: an Enter pressed just as it appears
+  answers it.
+- **In the hotlist:** Delete, after each Delete.
+- **In the list of operations:** all keys but the arrows, after another job has
+  come under the cursor. That happens only when the list was empty or the job is
+  gone from it: the cursor goes with its job, also down to the finished ones.
+
+The second click of a double click whose first one closed a question or a menu
+does nothing either. The time that Duet takes to draw is not part of the 0.3 s,
+up to 1.5 s in all: Duet knows when it handles a key, not when it was pressed.
 
 Keys held down stop at a change of window, too: an arrow key must be pressed
 again. Except in the delete and the attributes dialog nothing says that a key

@@ -25,8 +25,9 @@
 use std::time::Duration;
 
 use gpui::{
-    Context, FocusHandle, InteractiveElement, IntoElement, KeyContext, KeystrokeEvent,
-    ParentElement as _, Styled as _, Subscription, Window,
+    App, Context, DispatchPhase, FocusHandle, InteractiveElement, IntoElement, KeyContext,
+    Keystroke, KeystrokeEvent, MouseDownEvent, ParentElement as _, Styled as _, Subscription,
+    WeakEntity, Window,
 };
 
 use super::Workspace;
@@ -136,6 +137,25 @@ impl Layer {
     }
 }
 
+/// Takes the clicks that are not for what is there now
+/// ([`Workspace::is_click_for_what_closed`]) before anything else gets them.
+pub(super) fn clicks_go_to_what_is_seen(workspace: WeakEntity<Workspace>) -> impl IntoElement {
+    let paint = move |_, (), window: &mut Window, _: &mut App| {
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let is_late = workspace.update(cx, |workspace, _| {
+                workspace.is_click_for_what_closed(event.click_count, window)
+            });
+            if is_late.unwrap_or(false) {
+                cx.stop_propagation();
+            }
+        });
+    };
+    gpui::canvas(|_, _, _| (), paint).absolute().size_0()
+}
+
 /// No key goes to what is behind an open layer: the focus is not in it (it
 /// went with something that closed, say, or a command took it), so the key is
 /// for nobody and the focus goes back.
@@ -152,7 +172,7 @@ pub(super) fn keys_go_to_the_layer(window: &Window, cx: &mut Context<Workspace>)
             workspace.see_what_closed(cx);
             workspace.is_stray_key(cx)
                 || workspace.repeats_one_from_before(event, window)
-                || workspace.is_for_what_closed(&event.keystroke.key, window, cx)
+                || workspace.is_for_what_closed(&event.keystroke, window, cx)
         });
         if is_early {
             cx.stop_propagation();
@@ -256,10 +276,11 @@ impl Workspace {
     /// the password of the file in the viewer, say, the user goes back to them.
     ///
     /// The panels get it as well, with the command line, where Enter runs what
-    /// is in it: for every key after a job's question (in the command line for
-    /// Enter: a text without its beginning is another command), and for Enter after
-    /// whatever else closed with one. And so does, for Enter, a dialog opened from
-    /// the command palette, by an Enter that may come twice.
+    /// is in it: for every key after a job's question (in a text field for
+    /// Enter and Esc: a text without its beginning is another one), and for Enter after
+    /// whatever else closed with one, or after a dialog. And so does, for Enter, a dialog opened from
+    /// the command palette, by an Enter that may come twice, and the list of
+    /// programs, whatever opened it.
     fn see_what_closed(&mut self, cx: &mut Context<Self>) {
         // (No allocation while none is open.)
         let open = Layer::ALL.iter().copied().filter(|l| l.is_open(self));
@@ -281,9 +302,10 @@ impl Workspace {
         let Some(&below) = self.layers_seen.last() else {
             let mut closed = before.iter().filter(|l| **l != Layer::Viewer).peekable();
             if closed.peek().is_some() {
-                let only_enter = !closed.any(|l| *l == Layer::Conflict);
-                // Another key is no half of a double Enter.
-                if self.enter_was_last || !only_enter {
+                let only_enter = !closed.clone().any(|l| *l == Layer::Conflict);
+                // Another key is no half of a double Enter, but an Enter right
+                // after the Esc that left a dialog may still be for that.
+                if self.enter_was_last || closed.any(|l| l.kind() == Kind::Dialog) {
                     self.wait_for_the_user(None, only_enter, cx);
                 }
             }
@@ -293,7 +315,8 @@ impl Workspace {
             let by_the_palette = self
                 .palette_closed
                 .is_some_and(|at| now < at + crate::pause::ENTER_HELD);
-            if by_the_palette && below.kind() == Kind::Dialog {
+            // (The list of programs comes up a while after its key, and starts one.)
+            if below == Layer::OpenWith || (by_the_palette && below.kind() == Kind::Dialog) {
                 self.wait_for_the_user(Some(below), true, cx);
             }
             return;
@@ -307,6 +330,27 @@ impl Workspace {
             return;
         }
         self.wait_for_the_user(Some(below), false, cx);
+    }
+
+    /// Whether a click or Enter in the list of programs can be for it.
+    pub(crate) fn saw_open_with(&self, cx: &App) -> bool {
+        let waits = self.came_back.as_ref();
+        let waits = waits.is_some_and(|back| back.layer == Some(Layer::OpenWith));
+        !waits || self.pause.is_over(cx)
+    }
+
+    /// Whether this is one more click of a double click whose first one closed
+    /// what it was on, a question or a menu: it is not for the file below.
+    fn is_click_for_what_closed(&mut self, count: usize, window: &Window) -> bool {
+        let top = Layer::ALL.iter().rev().find(|layer| layer.is_open(self));
+        let is_menu = |c: &KeyContext| c.contains("PopupMenu");
+        let menu = window.context_stack().iter().any(is_menu);
+        if count < 2 {
+            self.clicked_on = (top.copied(), menu);
+            return false;
+        }
+        let (layer, on_a_menu) = self.clicked_on;
+        (on_a_menu && !menu) || layer.is_some_and(|layer| !layer.is_open(self))
     }
 
     /// `layer`, or the panels, has the keyboard now, and the user is to see
@@ -362,7 +406,12 @@ impl Workspace {
     /// Whether this key was meant for what lay over the layer that has the
     /// keyboard now ([`Self::see_what_closed`]). One that goes on from before
     /// is, however long it is held.
-    fn is_for_what_closed(&mut self, key: &str, window: &Window, cx: &mut Context<Self>) -> bool {
+    fn is_for_what_closed(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(back) = &self.came_back else {
             return false;
         };
@@ -370,10 +419,22 @@ impl Workspace {
             self.came_back = None;
             return false;
         }
-        // Half a command would be another one, which the next Enter runs.
-        let only_enter = back.only_enter
-            || (back.layer.is_none() && self.command_line.read(cx).has_focus(window, cx));
-        if only_enter && key != "enter" {
+        let key = keystroke.key.as_str();
+        if back.only_enter && key != "enter" {
+            return false;
+        }
+        // Half a command would be another one, which the next Enter runs, and
+        // so would half a name. (Esc empties the command line, and leaves a
+        // dialog.)
+        let types = keystroke.key_char.is_some()
+            && !(keystroke.modifiers.control
+                || keystroke.modifiers.alt
+                || keystroke.modifiers.platform);
+        let goes_on = match back.layer {
+            None => self.command_line.read(cx).has_focus(window, cx),
+            Some(_) => types && window.context_stack().iter().any(|c| c.contains("Input")),
+        };
+        if goes_on && key != "enter" && key != "escape" {
             return false;
         }
         // These two say why nothing happens.
@@ -456,6 +517,7 @@ impl Workspace {
         self.see_what_closed(cx);
         Pause::drawn(self, |this| &mut this.pause, cx);
         Pause::drawn(self, |this| &mut this.paste_pause, cx);
+        Pause::drawn(self, |this| &mut this.hotlist_pause, cx);
         // Before the first frame nothing has a key context, and no key came.
         if !std::mem::replace(&mut self.was_drawn, true) {
             let covered = self.is_covered();

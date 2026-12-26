@@ -45,6 +45,8 @@ pub(super) enum OnFailure {
     /// Enter on a file on disk with an archive's name: one that is no
     /// archive, or that the user associated with a program, is launched.
     Launch(OpenTarget),
+    /// The same, but the Enter came too early to start a program.
+    LaunchNothing(OpenTarget),
     /// The same inside an archive, where nothing can be launched.
     RefuseLaunch,
     /// There is nowhere to stay: show the folder holding the archive this
@@ -239,7 +241,7 @@ impl FileTable {
         };
         // `[associations.overrides]` wins over entering.
         let associated = match &on_failure {
-            OnFailure::Launch(target) => {
+            OnFailure::Launch(target) | OnFailure::LaunchNothing(target) => {
                 let overrides = LaunchSettings::overrides(cx);
                 let source = launcher::TablesSource::current(cx);
                 (!overrides.is_empty()).then(|| (source, overrides, target.path.clone()))
@@ -357,7 +359,9 @@ impl FileTable {
                         let (err, on_failure) = match (err, on_failure) {
                             (
                                 OpenError::NotAnArchive,
-                                OnFailure::Launch(_) | OnFailure::RefuseLaunch,
+                                OnFailure::Launch(_)
+                                | OnFailure::LaunchNothing(_)
+                                | OnFailure::RefuseLaunch,
                             ) if left_behind => (OpenError::Missing, OnFailure::Stay),
                             other => other,
                         };
@@ -595,6 +599,7 @@ impl FileTable {
                 self.open_files(vec![target], window, cx);
                 return;
             }
+            (OnFailure::LaunchNothing(_), OpenError::NotAnArchive) => return,
             (OnFailure::RefuseLaunch, OpenError::NotAnArchive) => {
                 let name = escape_for_display(name);
                 let message = format!(
@@ -622,7 +627,10 @@ impl FileTable {
                 let gone = matches!(err, OpenError::Missing);
                 self.go_around(&at, gone, history, window, cx);
             }
-            OnFailure::Stay | OnFailure::Launch(_) | OnFailure::RefuseLaunch => {}
+            OnFailure::Stay
+            | OnFailure::Launch(_)
+            | OnFailure::LaunchNothing(_)
+            | OnFailure::RefuseLaunch => {}
         }
         if let Some(message) = err.message(name) {
             tracing::info!(target: "duet_ui::file_table", err = ?err.log_text(), "not opened");
@@ -822,6 +830,7 @@ impl FileTable {
         &mut self,
         name: &str,
         mode: Option<u32>,
+        may_start: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -829,10 +838,17 @@ impl FileTable {
             return false;
         }
         let on_failure = match self.local_dir() {
-            Some(dir) => OnFailure::Launch(OpenTarget {
-                path: dir.join(name),
-                executable: mode.is_some_and(|m| m & 0o111 != 0),
-            }),
+            Some(dir) => {
+                let target = OpenTarget {
+                    path: dir.join(name),
+                    executable: mode.is_some_and(|m| m & 0o111 != 0),
+                };
+                if may_start {
+                    OnFailure::Launch(target)
+                } else {
+                    OnFailure::LaunchNothing(target)
+                }
+            }
             None => OnFailure::RefuseLaunch,
         };
         self.enter_file(name, on_failure, window, cx);

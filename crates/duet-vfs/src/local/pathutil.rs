@@ -87,19 +87,6 @@ pub fn rustix_err(op: &str, path: &VPath, err: rustix::io::Errno) -> Box<VfsErro
     )
 }
 
-/// Classifies a `std::io::Error` into a `VfsError` with a path attached and
-/// the syscall name in the message, mirroring [`rustix_err`] for the
-/// (fewer, in `local`) call sites that go through `std::fs`/`std::io`
-/// rather than a raw `rustix` call directly.
-pub fn io_err(op: &str, path: &VPath, err: std::io::Error) -> Box<VfsError> {
-    let kind = ErrorKind::from_io_error(&err);
-    Box::new(
-        VfsError::new(kind, format!("{op}: {err}"))
-            .with_path(path.clone())
-            .with_source(err),
-    )
-}
-
 /// Splits an absolute [`Path`] into `(parent, file_name)`. `None` for the
 /// root path or any path with no file-name component — every `LocalFs`
 /// mutation needs a parent to operate `*at`-relative to (T-3.1.3's
@@ -221,18 +208,6 @@ mod tests {
     fn rustix_err_classifies_and_attaches_path() {
         let vp = VPath::local(UnixPathBuf::new("/missing").unwrap());
         let err = rustix_err("openat", &vp, rustix::io::Errno::NOENT);
-        assert_eq!(err.kind(), ErrorKind::NotFound);
-        assert_eq!(err.path(), Some(&vp));
-    }
-
-    #[test]
-    fn io_err_classifies_and_attaches_path() {
-        let vp = VPath::local(UnixPathBuf::new("/missing").unwrap());
-        let err = io_err(
-            "open",
-            &vp,
-            std::io::Error::from(std::io::ErrorKind::NotFound),
-        );
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert_eq!(err.path(), Some(&vp));
     }

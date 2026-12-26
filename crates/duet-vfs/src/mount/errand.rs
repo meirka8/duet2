@@ -140,9 +140,19 @@ impl<T> Future for Errand<T> {
         Pin::new(&mut self.task).poll(cx).map(|done| match done {
             Ok((Some(done), _)) => Ok(done),
             Ok((None, _)) => unreachable!("it is only told to stop when it is dropped"),
-            Err(e) => Err(io::Error::other(format!("reading an archive failed: {e}"))),
+            Err(e) => Err(not_read(e)),
         })
     }
+}
+
+/// The error of a file whose reader, a task, did not end well. A panic in it is the
+/// file's and not the job's end: others may be fine. What it said is left out, as it can
+/// have names out of the archive.
+pub fn not_read(e: tokio::task::JoinError) -> io::Error {
+    io::Error::other(match e.is_panic() {
+        true => "a mistake in Duet ended the reading of this archive",
+        false => "the reading of this archive was ended",
+    })
 }
 
 /// Drops `it`, files that may be on a drive that does not answer, on a

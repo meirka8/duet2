@@ -74,3 +74,32 @@ fn the_palette_opens_on_its_first_command(cx: &mut TestAppContext) {
         assert!(workspace.read_with(vcx, |ws, _| ws.command_palette.is_none()));
     });
 }
+
+/// What is on the screen, without anything else that draws the window.
+#[gpui::test]
+fn the_hotlist_shows_what_delete_and_reorder_did(cx: &mut TestAppContext) {
+    with_two_entries(cx, |_, vcx, target| {
+        let first_path: &'static str = format!("hotlist-{}", target.display()).leak();
+        let on_screen = |vcx: &mut VisualTestContext| {
+            let rows = [first_path, "hotlist-/"].map(|row| vcx.debug_bounds(row));
+            (rows, vcx.debug_bounds("hotlist-cursor"))
+        };
+        let ([first, second], cursor) = on_screen(vcx);
+        assert!(first.is_some() && first == cursor, "{first:?} {cursor:?}");
+        assert!(second.unwrap().top() > first.unwrap().top());
+
+        vcx.simulate_keystrokes("ctrl-down");
+        assert_eq!(on_screen(vcx), ([second, first], second));
+
+        // (The bounds of a row that is gone stay known: the card gets lower.)
+        let height = |vcx: &mut VisualTestContext| {
+            let card = vcx.debug_bounds("hotlist-card").unwrap();
+            card.size.height
+        };
+        let of_two = height(vcx);
+        vcx.simulate_keystrokes("delete");
+        assert_eq!(of_two - height(vcx), first.unwrap().size.height);
+        let ([_, other], cursor) = on_screen(vcx);
+        assert_eq!((other, cursor), (first, first));
+    });
+}

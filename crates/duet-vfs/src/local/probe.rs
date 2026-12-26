@@ -148,7 +148,12 @@ pub fn births_change(dir: &Path) -> bool {
 pub fn changes_may_bypass_inotify(dir: &Path) -> std::io::Result<bool> {
     guard::assert_not_ui_thread();
     let statfs = fs::statfs(dir).map_err(std::io::Error::from)?;
-    Ok(CHANGES_BYPASS_INOTIFY.contains(&statfs.f_type))
+    Ok(is_fuse_or_network(statfs.f_type))
+}
+
+/// Whether that `statfs` magic number is one of FUSE or a network filesystem.
+pub(super) fn is_fuse_or_network(f_type: i64) -> bool {
+    CHANGES_BYPASS_INOTIFY.contains(&f_type)
 }
 
 /// Probes (or returns the cached result for) the filesystem containing
@@ -370,7 +375,8 @@ fn accelerated_copy_with(
     // The end of every rung: a drive may only now say that it did not keep what
     // it took (`local::close`), and later there is nobody left to be told.
     let finish = |dst_fd: OwnedFd, copied: crate::CopyOutcome| {
-        super::close::close_staged(dst_fd, to).inspect_err(|_| unlink_dst())?;
+        super::close::close_staged(dst_fd, to, super::close::Flush::IfOnlyToldHere)
+            .inspect_err(|_| unlink_dst())?;
         Ok(copied)
     };
 

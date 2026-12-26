@@ -270,7 +270,7 @@ impl TestDispatcher {
     // interval. So after a while two things are left for the next call: what
     // other threads wake, and a main-thread task that gives way to others, also
     // if only this thread feeds it. A test that says what did NOT happen must
-    // look at `drain_was_cut`.
+    // look at `held_back`.
     pub fn run_until_parked(&self) {
         let outer = {
             let mut state = self.state.lock();
@@ -285,9 +285,13 @@ impl TestDispatcher {
     }
 
     // DUET PATCH (drains that end)
-    /// Whether the last [`Self::run_until_parked`] left something for later.
-    pub fn drain_was_cut(&self) -> bool {
-        !self.state.lock().held_back.is_empty()
+    /// How many tasks the last [`Self::run_until_parked`] left for later, of the
+    /// main thread and others.
+    pub fn held_back(&self) -> (usize, usize) {
+        let state = self.state.lock();
+        let is_here = |held: &&HeldBack| matches!(held, HeldBack::Foreground(..));
+        let here = state.held_back.iter().filter(is_here).count();
+        (here, state.held_back.len() - here)
     }
 
     // DUET PATCH (drains that end)

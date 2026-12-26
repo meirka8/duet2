@@ -311,13 +311,18 @@ fn a_held_key_types_nothing_after_a_question(cx: &mut TestAppContext) {
         };
         let before = typed(vcx);
         let _answered = ask_over_it(&workspace, vcx);
-        // The "e" goes down in the pause, and stays down.
-        vcx.simulate_keystrokes("alt-n e");
+        // The key of the answer stays down.
+        vcx.simulate_keystrokes("alt-n");
+        hold_down(vcx, "n");
         questions_take_keys(vcx);
-        hold_down(vcx, "e");
+        hold_down(vcx, "n");
         assert_eq!(typed(vcx), before);
-        vcx.simulate_keystrokes("e");
-        assert_eq!(typed(vcx), format!("{before}e"));
+
+        // What is typed on is for the field at once, unlike Enter and Esc.
+        let _answered = ask_over_it(&workspace, vcx);
+        vcx.simulate_keystrokes("alt-n e enter escape f");
+        assert_eq!(dialogs(&workspace, vcx), ["mkdir"]);
+        assert_eq!(typed(vcx), format!("{before}ef"));
     });
 }
 
@@ -370,6 +375,9 @@ fn delete_held_in_the_hotlist_removes_one_entry(cx: &mut TestAppContext) {
             hold_down(vcx, "delete");
         }
         assert_eq!(entries(vcx), 2);
+        vcx.simulate_keystrokes("delete");
+        assert_eq!(entries(vcx), 2, "a double press");
+        questions_take_keys(vcx);
         vcx.simulate_keystrokes("delete");
         assert_eq!(entries(vcx), 1);
     });

@@ -92,6 +92,9 @@
 //! comment records from UAT. Closing the manager deliberately, up front,
 //! makes that unrepresentable; Escape here restores focus to the panel
 //! Ctrl+O was pressed in, and Ctrl+O reopens the list.
+//!
+//! Over the list of interrupted jobs it *is* stacked: the others there still want an
+//! answer. That list's own check for a click outside asks whether anything lies over it.
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -65,23 +65,11 @@
 //! `SelectDown` bindings), and bare `P`/`R`/`C` act on whatever job is
 //! currently at the cursor's row.
 //!
-//! This is a deliberately simple design, not an oversight: `cursor` is a
-//! plain row index, re-clamped to the current job count on every render,
-//! rather than tracking a `JobId` and re-deriving its row each time. The
-//! tradeoff this accepts -- if a job's state change (e.g. it finishes)
-//! reorders the sorted list between one keypress and the next, `P`/`R`/
-//! `C` acts on whatever is *now* at that row index, not necessarily the
-//! job the user was originally looking at -- is acceptable specifically
-//! because every one of those three actions already has to tolerate
-//! racing against a job that changed state a moment ago
-//! (`QueueManager::pause`/`resume`/`cancel`'s own documented
-//! `Err(QueueError::NotRunning)`/no-op behaviour for a job no longer in
-//! the expected state) -- "acting on the wrong-but-still-valid row during
-//! a fast reorder" and "acting on the right row a moment after it
-//! changed state" are the same class of race, both already handled the
-//! same harmless way ([`OperationManagerState::act_on_selected`] ignores
-//! the `Result`), so this doesn't introduce a new failure mode, just a
-//! narrow, disclosed edge case in an already-bounded, small list.
+//! The cursor is on a job, not on a row: a job that ends or is cancelled
+//! moves down to the finished ones, and the cursor goes with it, so a second
+//! `C` cancels no other job. Only if the job is gone from the list is another
+//! one under the cursor, and then no key acts on that before the user has had
+//! the time to see it ([`crate::pause::Pause`]).
 //!
 //! # Performance (FR-OPS-02/03's AC: "redraws do not cost more than 0.5
 //! ms/frame")
@@ -189,6 +177,7 @@ use gpui::{
 
 use crate::file_table::write_byte_count;
 use crate::follow_cursor::{FollowCursor, least_height};
+use crate::pause::Pause;
 use crate::workspace::Workspace;
 
 // T-5.2.2's own actions (FR-OPS-02/03). `CloseOperationManager` mirrors
@@ -293,11 +282,12 @@ pub(crate) struct OperationManagerState {
     /// comment's "this view never mutates the queue engine" section for
     /// why these two data sources are kept deliberately separate.
     queue: Arc<QueueManager>,
-    /// The selected row, as an index into [`sorted_jobs`]'s own output --
-    /// see the module doc comment's "Keyboard navigation" section for why
-    /// this is a plain, per-render-reclamped index rather than a tracked
-    /// `JobId`.
+    /// The job under the cursor, and the row in [`sorted_jobs`]'s output it
+    /// had when last looked at ([`Self::find_the_cursor`]).
+    selected: Option<JobId>,
     cursor: usize,
+    /// Another job is under the cursor than the user chose.
+    pause: Pause,
     follow_cursor: FollowCursor,
     /// A one-line explanation of why the last key did nothing (a move on
     /// a job that has already started), cleared by the next key.
@@ -314,10 +304,13 @@ impl OperationManagerState {
         queue: Arc<QueueManager>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let selected = sorted_jobs(queue.snapshot()).first().map(|job| job.id);
         Self {
             workspace,
             queue,
+            selected,
             cursor: 0,
+            pause: Pause::default(),
             follow_cursor: FollowCursor::default(),
             hint: None,
             focus_handle: cx.focus_handle(),
@@ -327,6 +320,30 @@ impl OperationManagerState {
     /// The manager's own display order -- see [`sorted_jobs`].
     fn jobs(&self) -> Vec<Job> {
         sorted_jobs(self.queue.snapshot())
+    }
+
+    /// The jobs, with [`Self::cursor`] on the row its job has now.
+    fn find_the_cursor(&mut self) -> Vec<Job> {
+        let jobs = self.jobs();
+        let row = |id| jobs.iter().position(|job| job.id == id);
+        if let Some(row) = self.selected.and_then(row) {
+            if row != self.cursor {
+                self.follow_cursor.row_is_now(row);
+                self.cursor = row;
+            }
+        } else {
+            self.cursor = self.cursor.min(jobs.len().saturating_sub(1));
+            self.selected = jobs.get(self.cursor).map(|job| job.id);
+            self.pause = Pause::begun();
+        }
+        jobs
+    }
+
+    fn move_cursor_to(&mut self, row: usize, jobs: &[Job]) {
+        if let Some(job) = jobs.get(row) {
+            self.cursor = row;
+            self.selected = Some(job.id);
+        }
     }
 
     /// A given job's latest progress sample, if any has landed yet --
@@ -343,16 +360,15 @@ impl OperationManagerState {
 
     fn cursor_up(&mut self, cx: &mut Context<Self>) {
         self.hint = None;
-        self.cursor = self.cursor.saturating_sub(1);
+        let jobs = self.find_the_cursor();
+        self.move_cursor_to(self.cursor.saturating_sub(1), &jobs);
         cx.notify();
     }
 
     fn cursor_down(&mut self, cx: &mut Context<Self>) {
         self.hint = None;
-        let len = self.jobs().len();
-        if len > 0 {
-            self.cursor = (self.cursor + 1).min(len - 1);
-        }
+        let jobs = self.find_the_cursor();
+        self.move_cursor_to(self.cursor + 1, &jobs);
         cx.notify();
     }
 
@@ -372,11 +388,12 @@ impl OperationManagerState {
         cx: &mut Context<Self>,
     ) {
         self.hint = None;
-        // The next job may be under the cursor now: one press, one job.
-        if duet_widgets::compat::key_is_held(cx) {
+        let jobs = self.find_the_cursor();
+        // One press, one job.
+        if !self.pause.takes_a_press(cx) {
+            cx.notify();
             return;
         }
-        let jobs = self.jobs();
         if let Some(job) = jobs.get(self.cursor) {
             let _ = op(&self.queue, job.id);
         }
@@ -389,14 +406,18 @@ impl OperationManagerState {
     /// job already at the edge stays put silently.
     pub(crate) fn move_selected(&mut self, direction: QueueMove, cx: &mut Context<Self>) {
         self.hint = None;
-        let jobs = self.jobs();
+        let jobs = self.find_the_cursor();
+        if !self.pause.is_over(cx) {
+            cx.notify();
+            return;
+        }
         let Some(id) = jobs.get(self.cursor).map(|job| job.id) else {
             return;
         };
         match self.queue.move_queued(id, direction) {
             Ok(true) => {
-                if let Some(ix) = self.jobs().iter().position(|job| job.id == id) {
-                    self.cursor = ix;
+                if let Some(row) = self.jobs().iter().position(|job| job.id == id) {
+                    self.cursor = row;
                 }
             }
             // Already first or last.
@@ -446,7 +467,7 @@ impl OperationManagerState {
     /// this command -- a command whose predicate is false simply doesn't
     /// fire.
     fn open_report_for_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let jobs = self.jobs();
+        let jobs = self.find_the_cursor();
         let Some(job) = jobs.get(self.cursor) else {
             return;
         };
@@ -511,12 +532,8 @@ impl Focusable for OperationManagerState {
 
 impl Render for OperationManagerState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let jobs = self.jobs();
-        self.cursor = if jobs.is_empty() {
-            0
-        } else {
-            self.cursor.min(jobs.len() - 1)
-        };
+        let jobs = self.find_the_cursor();
+        Pause::drawn(self, |this| &mut this.pause, cx);
 
         // A running job's row has more lines than another's.
         let is_going =

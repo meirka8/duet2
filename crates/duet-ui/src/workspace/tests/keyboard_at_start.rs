@@ -258,12 +258,12 @@ fn after_a_question_over_it_no_dialog_takes_the_next_key(cx: &mut TestAppContext
         };
         assert_eq!(typed(vcx), path);
         let answered = ask_over_it(&workspace, vcx);
-        vcx.simulate_keystrokes("alt-r q enter e r");
+        vcx.simulate_keystrokes("alt-r q enter enter e r enter");
         assert!(answered.try_recv().is_ok());
-        assert_eq!(typed(vcx), path);
-        questions_take_keys(vcx);
-        vcx.simulate_keystrokes("e r");
+        fast_keys::settle(vcx);
+        // Typed on, but not confirmed.
         assert_eq!(typed(vcx), format!("{path}er"));
+        assert!(!dir.path().join("new").exists() && !dir.path().join("newer").exists());
     });
 }
 
@@ -439,4 +439,56 @@ fn what_a_delete_left_is_told_where_no_dialog_waits_for_it(cx: &mut TestAppConte
         job_report_state(&workspace, vcx);
         assert!(files.iter().all(|file| file.exists()));
     });
+}
+
+/// Enter on the first of two interrupted deletes: its report lies over the list.
+fn with_a_report_over_the_list(
+    cx: &mut TestAppContext,
+    f: impl FnOnce(Entity<Workspace>, &mut VisualTestContext),
+) {
+    with_unfinished_deletes(cx, |workspace, vcx, _| {
+        questions_take_keys(vcx);
+        vcx.simulate_keystrokes("enter");
+        job_report_state(&workspace, vcx);
+        questions_take_keys(vcx);
+        run_until_idle(vcx);
+        f(workspace, vcx);
+    });
+}
+
+/// A click beside the report closes that alone: the other jobs still want an answer.
+#[gpui::test]
+fn a_click_beside_the_report_leaves_the_list_open(cx: &mut TestAppContext) {
+    with_a_report_over_the_list(cx, |workspace, vcx| {
+        vcx.simulate_click(gpui::point(px(5.), px(400.)), gpui::Modifiers::default());
+        run_until_idle(vcx);
+        let open = |ws: &Workspace| (ws.job_report_dialog.is_some(), ws.recovery_dialog.is_some());
+        assert_eq!(workspace.read_with(vcx, |ws, _| open(ws)), (false, true));
+        // The list has the keyboard again.
+        questions_take_keys(vcx);
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(workspace.read_with(vcx, |ws, _| open(ws)), (false, false));
+    });
+}
+
+/// Nor does one inside the report, where that is higher than the list below it.
+#[gpui::test]
+fn a_click_on_what_lies_over_the_list_leaves_it_open(cx: &mut TestAppContext) {
+    with_a_report_over_the_list(cx, |workspace, vcx| {
+        let list = vcx.debug_bounds("recovery-dialog-card").expect("drawn");
+        // As far as the list goes, any press outside its card is the same.
+        let below = gpui::point(list.center().x, list.bottom() + px(8.));
+        vcx.simulate_mouse_down(below, gpui::MouseButton::Left, gpui::Modifiers::default());
+        run_until_idle(vcx);
+        assert!(workspace.read_with(vcx, |ws, _| ws.recovery_dialog.is_some()));
+    });
+}
+
+#[test]
+fn what_is_left_says_how_to_get_to_the_list() {
+    assert_eq!(
+        crate::workspace::what_is_left(2, true),
+        "Nothing more was deleted. 2 items are left: close this list, then press Ctrl+O and \
+         Enter, to see them."
+    );
 }
