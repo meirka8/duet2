@@ -336,6 +336,7 @@ use crate::journal::{Journal, JournalRecord, StepOutcome};
 use crate::plan::{Durability, Plan, is_within};
 use crate::step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 
+mod finished;
 mod in_order;
 mod its_archive;
 pub(crate) mod one_folder;
@@ -611,6 +612,11 @@ struct OwnOutputs {
     no_destination: std::sync::atomic::AtomicBool,
     /// Files where a folder of the job was to go, which the user chose to keep.
     kept: Mutex<HashSet<VPath>>,
+    /// The `CreateDir` steps whose folder was there already.
+    was_there: Mutex<HashSet<u32>>,
+    /// Copies that somebody who may read the source cannot read, for the job's
+    /// report ([`finished::closed_to_somebody`]).
+    closed: Mutex<Vec<crate::job::SkipEntry>>,
     /// Links and folders that were made and then could not be confirmed to
     /// be on disk ([`made_but_not_on_disk`]), for the job's report.
     unconfirmed: Mutex<Vec<StepFailure>>,
@@ -3040,6 +3046,10 @@ async fn run_job(
     {
         cancelled = !settle_what_no_file_settled(&ctx, &plan).await;
     }
+    if cancelled {
+        finished::give_their_modes(&ctx, kind, &plan, report).await;
+    }
+    report.skipped.append(&mut ctx.own.closed.lock().unwrap());
     for failure in std::mem::take(&mut *ctx.own.unconfirmed.lock().unwrap()) {
         if plan.steps[failure.step_index as usize].kind() == StepKind::Symlink {
             report.files_completed = report.files_completed.saturating_sub(1);
@@ -4188,7 +4198,7 @@ async fn dispatch_step(
             depends_on,
         } => {
             let target = ctx.own.follow(&ctx.plan, *depends_on, target);
-            set_meta_step(&*ctx.fs, &target, patch).await
+            set_meta_step(ctx, step_index, &target, patch).await
         }
         Step::Remove {
             target,
@@ -4298,6 +4308,7 @@ async fn create_dir_step(
         Err(e) if e.kind() == ErrorKind::Conflict => {
             let existing = ctx.fs.stat(dest, false).await?;
             if existing.is_dir() {
+                ctx.own.was_there.lock().unwrap().insert(step_index);
                 return Ok(StepAttempt::Done(StepOutcome::Succeeded));
             }
             // Whatever the policy: nothing can go below a file, nor elsewhere.
@@ -5778,11 +5789,15 @@ async fn remove_sidecar_of_nothing(ctx: &ExecutorContext, step: &Step, outcome: 
 }
 
 async fn set_meta_step(
-    fs: &dyn FileSystem,
+    ctx: &ExecutorContext,
+    step_index: u32,
     target: &VPath,
     patch: &MetaPatch,
 ) -> Result<StepAttempt> {
-    fs.set_meta(target, patch).await?;
+    ctx.fs.set_meta(target, patch).await?;
+    if let Some(note) = finished::closed_to_somebody(ctx, step_index, target, patch).await {
+        ctx.own.closed.lock().unwrap().push(note);
+    }
     Ok(StepAttempt::Done(StepOutcome::Succeeded))
 }
 

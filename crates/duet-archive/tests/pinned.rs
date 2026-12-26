@@ -860,9 +860,13 @@ async fn giving_up_a_pending_read_waits_for_nothing() {
             drop(pinned);
             assert_eq!(job.w.table.live(), [], "{what}");
             // Its thread hears of it at once too, but in its own time.
-            while !job.w.table.busy().is_empty() {
-                tokio::task::yield_now().await;
-            }
+            let let_go = async {
+                while !job.w.table.busy().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            };
+            let let_go = tokio::time::timeout(std::time::Duration::from_secs(20), let_go).await;
+            assert!(let_go.is_ok(), "{what}: its thread did not let go");
             drive.go_on();
             drive.until(|s| s.open.load(Ordering::SeqCst) == 0).await;
             let after = drive.0.read.load(Ordering::SeqCst) - before;

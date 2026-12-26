@@ -5,7 +5,8 @@
 //! page; what is then read is whatever was there before. A tar has no checksums of
 //! its own, and nobody would ever know.
 //!
-//! In memory: 4 bytes for each [`BLOCK`], and somewhat more to find them.
+//! In memory: about 38 bytes for each [`BLOCK`], most of them to find it (59 MiB for
+//! an archive of 100 GiB).
 
 use std::collections::BTreeMap;
 use std::fs::File;
