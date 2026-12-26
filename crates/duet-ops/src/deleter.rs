@@ -94,6 +94,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use duet_types::{ErrorKind, UnixPathBuf, VPath};
 use duet_vfs::FileSystem;
@@ -176,7 +177,8 @@ async fn plan_trash_delete(
     // the trash gets the link alone, and the file, which was chosen as well,
     // needs a step of its own, before the link that leads to it goes.
     let all: HashSet<&VPath> = targets.iter().collect();
-    for target in inner_first(targets).await {
+    let (ordered, _) = inner_first(targets).await;
+    for target in ordered {
         if cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
         }
@@ -340,9 +342,11 @@ async fn is_really_in_one_of(fs: &dyn FileSystem, path: &VPath, folders: &HashSe
 ///
 /// In it as its path is written, or where it really is: a file reached through a link
 /// goes before the link and before the folder it is in. Else in the order given.
-async fn inner_first(targets: &[VPath]) -> Vec<&VPath> {
+///
+/// With it, for each that is in others, which those are.
+async fn inner_first(targets: &[VPath]) -> (Vec<&VPath>, Inside) {
     if targets.len() < 2 {
-        return targets.iter().collect();
+        return (targets.iter().collect(), Inside::default());
     }
     let real = real_places(targets).await;
     let written: HashMap<&VPath, usize> = targets.iter().zip(0..).collect();
@@ -370,8 +374,20 @@ async fn inner_first(targets: &[VPath]) -> Vec<&VPath> {
     }
     let mut ordered: Vec<(usize, &VPath)> = targets.iter().enumerate().collect();
     ordered.sort_by_key(|(index, _)| std::cmp::Reverse(depth[*index]));
-    ordered.into_iter().map(|(_, target)| target).collect()
+    let ordered = ordered.into_iter().map(|(_, target)| target).collect();
+    let inside = targets
+        .iter()
+        .zip(&is_in)
+        .filter(|(_, above)| !above.is_empty());
+    let inside = inside.map(|(target, above)| {
+        let above = above.iter().map(|&above| targets[above].clone());
+        (target.clone(), above.collect())
+    });
+    (ordered, Arc::new(inside.collect()))
 }
+
+/// The chosen items that each chosen one is in, by its path or really (`Plan::inside`).
+pub(crate) type Inside = Arc<HashMap<VPath, Vec<VPath>>>;
 
 fn depth_of(index: usize, is_in: &[Vec<usize>], depth: &mut [Option<usize>]) -> usize {
     if let Some(known) = depth[index] {
@@ -418,7 +434,8 @@ async fn plan_permanent_delete(
 ) -> Result<Plan, PlannerError> {
     let mut steps = Vec::new();
     let mut chosen = Chosen::now();
-    for target in inner_first(targets).await {
+    let (ordered, inside) = inner_first(targets).await;
+    for target in ordered {
         if cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
         }
@@ -439,11 +456,13 @@ async fn plan_permanent_delete(
             depends_on: None,
         });
     }
-    Ok(Plan::new(steps, options)
+    let mut plan = Plan::new(steps, options)
         .with_roots(crate::plan::roots_of(targets, None))
         .with_chosen(chosen)
         .with_recorded_roots(fs)
-        .await)
+        .await;
+    plan.inside = inside;
+    Ok(plan)
 }
 
 /// Why a write-protected file the user chose to keep is not deleted: the
@@ -506,8 +525,20 @@ pub fn write_protected_targets(
 pub const FOLDER_OF_SKIPPED_REASON: &str =
     "not deleted: a write-protected file in it was skipped, as chosen";
 
-/// The folders above `kept`: a removal of one of them would take what stays.
-pub fn folders_above(kept: &[VPath]) -> HashSet<VPath> {
+impl Plan {
+    /// Of a delete: the folders that must not go if `kept`, some of its items, are to
+    /// stay. Those above them, as their paths are written, and the chosen ones they
+    /// really are in. (No I/O: the plan knows them.)
+    pub fn folders_that_stay_with(&self, kept: &[VPath]) -> HashSet<VPath> {
+        let mut above = folders_above(kept);
+        let really = kept.iter().filter_map(|path| self.inside.get(path));
+        above.extend(really.flatten().cloned());
+        above
+    }
+}
+
+/// The folders above `kept`, as their paths are written.
+fn folders_above(kept: &[VPath]) -> HashSet<VPath> {
     let mut above = HashSet::new();
     for path in kept {
         let mut folder = path.parent();
@@ -529,13 +560,14 @@ pub fn folders_above(kept: &[VPath]) -> HashSet<VPath> {
 /// index moves. Linear in the plan's length (hash sets over `keep` and the
 /// folders above).
 pub fn skip_write_protected(plan: Plan, keep: &[VPath]) -> Plan {
-    let above = folders_above(keep);
+    let above = plan.folders_that_stay_with(keep);
     let keep: HashSet<&VPath> = keep.iter().collect();
     let Plan {
         steps,
         options,
         roots,
         chosen,
+        inside,
         ..
     } = plan;
     let steps = steps
@@ -552,9 +584,11 @@ pub fn skip_write_protected(plan: Plan, keep: &[VPath]) -> Plan {
             other => other,
         })
         .collect();
-    Plan::new(steps, options)
+    let mut plan = Plan::new(steps, options)
         .with_roots(roots)
-        .with_chosen(*chosen)
+        .with_chosen(*chosen);
+    plan.inside = inside;
+    plan
 }
 
 /// `true` for a step [`skip_write_protected`] made: a user's "skip it",
@@ -874,6 +908,41 @@ mod tests {
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.skipped.len(), 3, "{:?}", report.skipped);
         assert!(ro.exists() && !rw.exists() && !other.exists());
+    }
+
+    /// Also one it is only in through a link, with a shorter path or a longer one.
+    #[tokio::test]
+    async fn a_file_skipped_through_a_link_keeps_its_real_folder() {
+        for link in ["link", "a/b/c/d/link"] {
+            let dir = TempDir::new().unwrap();
+            let outer = dir.path().join("outer");
+            let folder = outer.join("folder");
+            let beside = outer.join("beside");
+            for file in ["folder/sub/ro.txt", "folder/rw.txt", "beside/x"] {
+                let file = outer.join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, b"x").unwrap();
+            }
+            let link = dir.path().join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&folder, &link).unwrap();
+            let file = link.join("sub/ro.txt");
+            let state = TempDir::new().unwrap();
+            let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+            let targets = [&outer, &folder, &beside, &file].map(|path| vpath_for(path));
+            let plan = permanent_plan(&*fs, &targets).await;
+            let kept = [vpath_for(&file)];
+            let stay = plan.folders_that_stay_with(&kept);
+            assert!(stay.contains(&targets[0]) && stay.contains(&targets[1]));
+            assert!(!stay.contains(&targets[2]));
+            let plan = skip_write_protected(plan, &kept);
+
+            let report = run(fs, plan, state.path()).await;
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert_eq!(report.skipped.len(), 3, "{:?}", report.skipped);
+            assert!(file.exists() && folder.join("rw.txt").exists());
+            assert!(!beside.exists());
+        }
     }
 
     /// A folder that is to stay itself does.

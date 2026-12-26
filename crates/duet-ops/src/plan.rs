@@ -216,6 +216,11 @@ pub struct Plan {
     /// before the field existed, whose jobs take what they find.
     #[serde(default, skip_serializing_if = "crate::chosen::Chosen::is_empty")]
     pub(crate) chosen: Box<crate::chosen::Chosen>,
+    /// Of a delete: which of the chosen items each is in
+    /// ([`Plan::folders_that_stay_with`]). Only for the question about write-protected
+    /// files, before the job is queued: not in a journal.
+    #[serde(skip)]
+    pub(crate) inside: crate::deleter::Inside,
     /// The interrupted job this one goes on with, which it therefore takes the
     /// place of from its `JobStarted` on, also if Duet ends before that job's
     /// journal is closed: only this one is offered again
@@ -516,6 +521,7 @@ impl Plan {
             drives: Default::default(),
             containers: Vec::new(),
             chosen: Default::default(),
+            inside: Default::default(),
             goes_on_with: None,
             tries_again: None,
             looks: Default::default(),

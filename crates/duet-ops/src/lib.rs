@@ -142,7 +142,7 @@ pub use conflict::{
 };
 pub use creators::{plan_hardlink, plan_mkdir, plan_rename_in_place, plan_symlink};
 pub use deleter::{
-    DeleteMode, FOLDER_OF_SKIPPED_REASON, WRITE_PROTECTED_SKIP_REASON, folders_above, plan_delete,
+    DeleteMode, FOLDER_OF_SKIPPED_REASON, WRITE_PROTECTED_SKIP_REASON, plan_delete,
     skip_write_protected, write_protected_targets,
 };
 // T-5.3.2 phase 1: re-exported here (rather than making `duet-ui` add its

@@ -932,7 +932,7 @@ fn nothing_is_left_when_all_was_skipped(cx: &mut TestAppContext) {
         let dialog = open_delete_dialog_state(&workspace, vcx);
         dialog.update(vcx, |d, _| {
             let all = d.targets().to_vec();
-            d.skip(&all);
+            d.skip(&all, &Default::default());
             assert_eq!(d.title_text(), "Nothing is left to delete");
         });
         press_enter_in_the_delete_dialog(vcx);
