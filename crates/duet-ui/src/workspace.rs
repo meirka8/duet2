@@ -958,6 +958,8 @@ enum Told {
     /// `session.json` could not be written: what to say, once for as long as
     /// that goes on. `None`: it could be again.
     SessionNotSaved(Option<String>),
+    /// Saves of earlier left files the user has to look at: what to say.
+    Kept(String),
 }
 
 impl Persistence {
@@ -1010,22 +1012,47 @@ impl Persistence {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(tx);
+        if fresh {
+            persistence.look_for_kept_files();
+        }
         (persistence.settings.clone(), persistence.state.clone(), rx)
+    }
+
+    /// Says which files earlier saves left beside `settings.toml` and
+    /// `hotlist.toml`, if any.
+    fn look_for_kept_files(&self) {
+        let subscribers = self.error_subscribers.clone();
+        let hotlist = duet_config::paths::hotlist_path().ok();
+        let files: Vec<_> = self.settings_path.iter().cloned().chain(hotlist).collect();
+        let look = move || {
+            for path in files {
+                let kept = duet_config::kept_files(&path);
+                if let Some(text) = crate::settings_notice::kept_at_start_text(&path, &kept) {
+                    Self::tell(&subscribers, &Told::Kept(text));
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().name("duet-kept-files".into());
+        if let Err(err) = thread.spawn(look) {
+            tracing::warn!(target: "duet_ui::workspace", "kept files not looked for: {err}");
+        }
+    }
+
+    /// Tells every window. Windows that closed drop out here.
+    fn tell(
+        subscribers: &std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Told>>>,
+        told: &Told,
+    ) {
+        subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|tx| tx.send(told.clone()).is_ok());
     }
 
     fn start(settings_path: Option<PathBuf>) -> Self {
         let error_subscribers: Arc<
             std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Told>>>,
         > = Arc::default();
-        let tell =
-            |subscribers: &std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Told>>>,
-             told: Told| {
-                // Windows that closed drop out here.
-                subscribers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|tx| tx.send(told.clone()).is_ok());
-            };
         let subscribers = error_subscribers.clone();
         let settings = settings_path.clone().and_then(|path| {
             let of: Arc<Path> = path.as_path().into();
@@ -1034,7 +1061,7 @@ impl Persistence {
                     path: of.clone(),
                     how: how.map_err(Arc::new),
                 };
-                tell(&subscribers, Told::Settings(saved));
+                Self::tell(&subscribers, &Told::Settings(saved));
             })
             .map_err(|err| {
                 tracing::warn!(
@@ -1058,7 +1085,7 @@ impl Persistence {
                     let text = how
                         .err()
                         .map(|err| crate::settings_notice::session_not_saved_text(path, err));
-                    tell(&subscribers, Told::SessionNotSaved(text));
+                    Self::tell(&subscribers, &Told::SessionNotSaved(text));
                 }
             },
         )
@@ -1857,6 +1884,15 @@ impl Workspace {
             while let Some(told) = errors_rx.recv().await {
                 let Saved { path, how } = match told {
                     Told::Settings(saved) => saved,
+                    Told::Kept(message) => {
+                        let level = NoticeLevel::WarningThatStays;
+                        let alive =
+                            this.update(cx, |ws, cx| ws.push_pending_notice(level, message, cx));
+                        match alive {
+                            Ok(()) => continue,
+                            Err(_) => break,
+                        }
+                    }
                     Told::SessionNotSaved(message) => {
                         let alive = this.update(cx, |ws, cx| ws.set_session_notice(message, cx));
                         match alive {
@@ -1870,8 +1906,14 @@ impl Workspace {
                     Ok(()) => SettingsNotice::was_read(&path, false, None, cx),
                     Err(why) if SettingsNotice::was_not_saved(&path, &why, cx) => {}
                     Err(why) => {
-                        let message = crate::settings_notice::not_saved_text(&path, &why);
-                        ws.push_pending_notice(NoticeLevel::Warning, message, cx);
+                        let (level, message) = match crate::settings_notice::kept_text(&why) {
+                            Some(kept) => (NoticeLevel::WarningThatStays, kept),
+                            None => (
+                                NoticeLevel::Warning,
+                                crate::settings_notice::not_saved_text(&path, &why),
+                            ),
+                        };
+                        ws.push_pending_notice(level, message, cx);
                     }
                 });
                 if alive.is_err() {
@@ -4162,23 +4204,27 @@ impl Workspace {
         writer.send("hotlist.toml", move || {
             let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
             let how = duet_config::hotlist::save(&mut file, &entries);
-            use duet_config::ConfigError;
-            let saved = matches!(how, Ok(()) | Err(ConfigError::NotSynced { .. }));
-            let notice = how
-                .as_ref()
-                .err()
+            let err = how.as_ref().err();
+            let saved = err.is_none_or(duet_config::ConfigError::is_saved);
+            // (That one stays whatever becomes of the next save.)
+            let kept = err.and_then(crate::settings_notice::kept_text);
+            let notice = err
+                .filter(|_| kept.is_none())
                 .map(|err| crate::settings_notice::hotlist_not_saved_text(file.path(), err));
-            let _ = tx.send((saved, notice));
+            let _ = tx.send((saved, notice, kept));
             how
         });
         cx.spawn(async move |this, cx| {
             // (Without an answer this one went into a later change, which says
             // how that went.)
-            let Ok((saved, notice)) = saved.await else {
+            let Ok((saved, notice, kept)) = saved.await else {
                 return;
             };
             let _ = this.update(cx, |ws, cx| {
                 ws.set_hotlist_notice(notice, cx);
+                if let Some(message) = kept {
+                    ws.push_pending_notice(NoticeLevel::WarningThatStays, message, cx);
+                }
                 if let (true, Some(added)) = (saved, added) {
                     let message = format!("Bookmarked {added}");
                     ws.push_pending_notice(NoticeLevel::Success, message, cx);
@@ -7321,7 +7367,7 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &file_table::QuickSearchCancel, window, cx| {
                     if !this.give_up_pastes(window, cx) {
-                        window.clear_notifications(cx);
+                        window.clear_drawn_notifications(cx);
                     }
                 }),
             )

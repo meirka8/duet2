@@ -2030,7 +2030,11 @@ PR #101 (both merged 2026-12-18).
   moment is noticed and put back, except on filesystems that can't exchange two
   files (exFAT, for one; FAT can): there it is overwritten. If Duet is killed
   in that moment, or the file can't be put back, it is beside `settings.toml`
-  as `settings.toml.kept-<time>`. Duet never removes such a file later.
+  as `settings.toml.kept-<time>` (where the file really is, if that is a link).
+  So is one of two edits if both are made within that moment, the later one
+  written into the file.
+  A notice names it, then and at each start until it is deleted, which Duet
+  never does. After a kill it is often only what Duet was saving.
   **An editor that writes the file in two steps** (empties it, then writes
   through the same handle): Duet waits up to 0.3 s before it saves a setting in
   an empty file. If the editor takes longer, or Duet saves when only a part is
