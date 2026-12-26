@@ -9232,6 +9232,10 @@ const PANEL_FIELDS: ListFields = ListFields::MODIFIED
 /// a panel over a directory with hundreds of thousands of live entries
 /// would want to apply chunks incrementally instead (a future refinement,
 /// not required by this task's AC).
+///
+/// What a running job of this Duet is still writing is left out
+/// ([`duet_vfs::unfinished`]), so that nothing the panel shows, counts, marks
+/// or filters has it. A reread after the job shows what it left.
 async fn list_directory(dir: PathBuf) -> Result<Vec<DirEntry>, ListError> {
     let vpath = local_vpath(&dir).map_err(ListError::other)?;
 
@@ -9247,7 +9251,8 @@ async fn list_directory(dir: PathBuf) -> Result<Vec<DirEntry>, ListError> {
             failure: ListFailure::of_vfs(e.kind()),
             message: format!("read_dir: {e}"),
         })?;
-        entries.extend(chunk);
+        let is_whole = |entry: &DirEntry| !duet_vfs::unfinished::is_in_use(&entry.name);
+        entries.extend(chunk.into_iter().filter(is_whole));
     }
     Ok(entries)
 }

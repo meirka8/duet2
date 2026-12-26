@@ -204,6 +204,7 @@ async fn search(ctx: &ExecutorContext, is_move: bool) -> Option<String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let name = format!(".duet-partial-{}-{nanos}{MARK}", ctx.job_id.0);
+    let in_use = duet_vfs::unfinished::in_use(&name);
     let ask = Ask {
         plan,
         moved,
@@ -215,6 +216,7 @@ async fn search(ctx: &ExecutorContext, is_move: bool) -> Option<String> {
             go_on: go_on(ctx),
             is_move,
             name: name.into(),
+            _in_use: Some(Arc::new(in_use)),
             may_miss: Arc::default(),
             keeps_times: Arc::default(),
         },
@@ -416,6 +418,8 @@ struct Look {
     is_move: bool,
     /// Of the mark.
     name: Arc<str>,
+    /// No list shows it.
+    _in_use: Option<Arc<duet_vfs::unfinished::InUse>>,
     /// [`FileSystem::may_miss_new_names`] by device.
     may_miss: Arc<Mutex<HashMap<u64, bool>>>,
     /// [`Look::has_time`] by folder and by mount point.
@@ -1445,6 +1449,7 @@ mod tests {
             go_on: Arc::new(|| Box::pin(async { true })),
             is_move: true,
             name: "".into(),
+            _in_use: None,
             may_miss: Arc::default(),
             keeps_times: Arc::default(),
         }
@@ -1654,6 +1659,7 @@ mod tests {
                 go_on: Arc::new(|| Box::pin(async { true })),
                 is_move: true,
                 name: "".into(),
+                _in_use: None,
                 may_miss: Arc::default(),
                 keeps_times: Arc::default(),
             };
@@ -2071,6 +2077,7 @@ mod tests {
             go_on: Arc::new(|| Box::pin(async { true })),
             is_move: true,
             name: "".into(),
+            _in_use: None,
             may_miss: Arc::default(),
             keeps_times: Arc::default(),
         };

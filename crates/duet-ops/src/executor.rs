@@ -3279,6 +3279,9 @@ async fn run_step_with_retry(
     // data-safety suite, T-10.2.1). So they are remembered here and
     // removed again before each new attempt and once the step is decided.
     let mut abandoned_partials: Vec<String> = Vec::new();
+    // No list shows the files of the attempts, until the step is decided: one
+    // that is still there then is for the user to find.
+    let mut in_use = Vec::new();
     // Whether an `Intent` for this step is durable (journaled by the
     // caller's window or by an earlier attempt): a step the device guard
     // stops then gets its `Completion`, so the journal does not show it
@@ -3368,6 +3371,7 @@ async fn run_step_with_retry(
                 partial_name
             }
         };
+        in_use.extend(partial_name.as_deref().map(duet_vfs::unfinished::in_use));
         let _ = ctx.events.send(JobEvent::StepStarted {
             job_id: ctx.job_id,
             step_index,
@@ -12492,6 +12496,63 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+
+    /// While the user is asked, the copy that waits for the answer is in no
+    /// list; whatever became of it, it would be in one afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_that_waits_for_an_answer_is_in_use_until_then() {
+        #[derive(Default)]
+        struct Sees {
+            dir: PathBuf,
+            seen: Mutex<Vec<(String, bool)>>,
+        }
+        impl ConflictResolver for Sees {
+            fn resolve(&self, _: &ConflictPrompt) -> ConflictResolution {
+                for entry in std::fs::read_dir(&self.dir).unwrap() {
+                    let name = entry.unwrap().file_name().into_string().unwrap();
+                    let is_in_use = duet_vfs::unfinished::is_in_use(&name);
+                    self.seen.lock().unwrap().push((name, is_in_use));
+                }
+                ConflictResolution::once(ConflictPolicy::Overwrite)
+            }
+        }
+        let (src, dst) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let state = TempDir::new().unwrap();
+        std::fs::write(src.path().join("a"), b"new").unwrap();
+        let into = dst.path().join(src.path().file_name().unwrap());
+        std::fs::create_dir(&into).unwrap();
+        std::fs::write(into.join("a"), b"old").unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+        let plan = plan_tree_copy(&*fs, src.path(), dst.path()).await;
+        let resolver = Arc::new(Sees {
+            dir: into.clone(),
+            ..Sees::default()
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let report = execute(
+            fs,
+            JobIdT(1),
+            JobKind::Copy,
+            plan,
+            Journal::open(JobIdT(1), state.path()).unwrap(),
+            1,
+            tx,
+            ExecutionControl::new(),
+            Some(Arc::clone(&resolver) as Arc<dyn ConflictResolver>),
+        )
+        .await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(std::fs::read(into.join("a")).unwrap(), b"new");
+        let mut seen = resolver.seen.lock().unwrap().clone();
+        seen.sort();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(
+            seen[0].0.starts_with(".duet-partial-") && seen[0].1,
+            "{seen:?}"
+        );
+        assert_eq!(seen[1], ("a".to_string(), false));
+        assert!(!duet_vfs::unfinished::is_in_use(&seen[0].0));
     }
 
     /// Dropping the sampler's guard -- what happens when a worker panic

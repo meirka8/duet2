@@ -9219,6 +9219,7 @@ mod tests {
     mod prefilled_fields;
     mod stale_rows;
     mod the_same_file;
+    mod unfinished_files;
     mod while_planning;
 
     /// Marks the calling thread as the UI thread for both guards
