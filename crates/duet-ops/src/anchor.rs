@@ -448,9 +448,6 @@ impl DeviceGuard {
         paths: &[&VPath],
         freshness: Freshness,
     ) -> Result<()> {
-        if self.anchors.is_empty() {
-            return Ok(());
-        }
         let indices = self.indices_of(paths);
         self.check_indices(fs, &indices, freshness).await
     }
@@ -920,6 +917,7 @@ mod tests {
             landed: Vec::new(),
             no_destination: false,
             left_open: None,
+            was_cancelled: false,
         };
         let rerun = plan_from_report(&plan, &report);
         assert_eq!(rerun.anchors.len(), 2);

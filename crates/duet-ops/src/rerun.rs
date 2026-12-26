@@ -91,30 +91,7 @@ use crate::step::{RemoveMode, Step, VerifyAlgorithm};
 /// a different build, and "silently do less work" is the only safe
 /// interpretation available.
 pub fn plan_from_report(original: &Plan, report: &JobReport) -> Plan {
-    // A `BTreeSet` does two jobs at once: it dedups an index that shows up
-    // in *both* lists (an executor could plausibly record a step as
-    // skipped and later as failed), and iterating it yields ascending
-    // indices, which is precisely the original relative order the
-    // positional-ordering step kinds depend on.
-    let mut redo: BTreeSet<u32> = BTreeSet::new();
-    redo.extend(report.errors.iter().map(|failure| failure.step_index));
-    // A write-protected file the user chose to skip stays skipped: that
-    // was an answer, not a failure, and only a new delete -- which asks
-    // again -- may overturn it. Re-running the `Skip` would only report it
-    // again; it is left out instead (the report's reason says how to
-    // delete the file after all).
-    redo.extend(
-        report
-            .skipped
-            .iter()
-            .filter(|skip| {
-                !original
-                    .steps
-                    .get(skip.step_index as usize)
-                    .is_some_and(crate::deleter::is_write_protected_skip)
-            })
-            .map(|skip| skip.step_index),
-    );
+    let mut redo = steps_that_failed(original, report);
 
     // A comparison that let a source go says nothing about it by now.
     let removals = redo
@@ -148,6 +125,36 @@ pub fn plan_from_report(original: &Plan, report: &JobReport) -> Plan {
 
     let copies = copies_of_ungated(original, &redo, &report.landed);
     compare_before_removal(rebuild_subset(original, redo, &report.landed), &copies)
+}
+
+/// The steps `report` names as failed or skipped, but for what the user chose to
+/// skip.
+fn steps_that_failed(original: &Plan, report: &JobReport) -> BTreeSet<u32> {
+    // A `BTreeSet` does two jobs at once: it dedups an index that shows up
+    // in *both* lists (an executor could plausibly record a step as
+    // skipped and later as failed), and iterating it yields ascending
+    // indices, which is precisely the original relative order the
+    // positional-ordering step kinds depend on.
+    let mut redo: BTreeSet<u32> = BTreeSet::new();
+    redo.extend(report.errors.iter().map(|failure| failure.step_index));
+    // A write-protected file the user chose to skip stays skipped: that
+    // was an answer, not a failure, and only a new delete -- which asks
+    // again -- may overturn it. Re-running the `Skip` would only report it
+    // again; it is left out instead (the report's reason says how to
+    // delete the file after all).
+    redo.extend(
+        report
+            .skipped
+            .iter()
+            .filter(|skip| {
+                !original
+                    .steps
+                    .get(skip.step_index as usize)
+                    .is_some_and(crate::deleter::is_write_protected_skip)
+            })
+            .map(|skip| skip.step_index),
+    );
+    redo
 }
 
 /// What [`run_again`] is to do.
@@ -197,6 +204,10 @@ pub async fn run_again(
         }
         return again(plan_from_report(original, report), None);
     };
+    // (What it was to go on with is another job, and still offered.)
+    if never_began && report.was_cancelled {
+        return Err(NotAgain::Nothing);
+    }
     let state_dir = state_dir.to_path_buf();
     let taken = tokio::task::spawn_blocking(move || Interrupted::take(left_open, &state_dir));
     let interrupted = match taken.await {
@@ -209,34 +220,29 @@ pub async fn run_again(
             return Err(NotAgain::NotTaken(NotTaken::Journal(e)));
         }
     };
-    if interrupted.report().was_interrupted() {
-        let resume = interrupted.prepare_resume(fs).await;
-        let plan = resume.map_err(NotAgain::NotResumed)?.plan;
-        if plan.steps.is_empty() {
-            let close = move || interrupted.resolve("nothing was left to do");
-            // Then it is offered once more, and there is nothing to do again.
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(close).await {
-                tracing::error!("the journal of a job that is done could not be closed: {e}");
-            }
-            return Err(NotAgain::AllDone);
+    // Of one the user cancelled, what was not begun is not wanted, and what failed is
+    // in the report. (This one never began: in that of the one it was to go on with.)
+    let only = if never_began {
+        original.tries_again.clone()
+    } else if report.was_cancelled || !interrupted.report().was_interrupted() {
+        Some(steps_that_failed(original, report))
+    } else {
+        None
+    };
+    let resume = match &only {
+        None => interrupted.prepare_resume(fs).await,
+        Some(only) => interrupted.prepare_re_run(fs, only).await,
+    };
+    let mut plan = resume.map_err(NotAgain::NotResumed)?.plan;
+    plan.tries_again = only;
+    if plan.steps.is_empty() {
+        let close = move || interrupted.resolve("nothing was left to do");
+        // Then it is offered once more, and there is nothing to do again.
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(close).await {
+            tracing::error!("the journal of a job that is done could not be closed: {e}");
         }
-        return again(plan, Some(interrupted));
+        return Err(NotAgain::AllDone);
     }
-    // The user had cancelled it: what was not begun is not wanted, and what failed
-    // is in the report. Only the step that panicked is open in the journal.
-    let partial = |e| NotAgain::NotResumed(ResumeError::Partial(e));
-    let cleared = interrupted.discard_orphaned_partials(fs).await;
-    let cleared = cleared.map_err(partial)?;
-    if let Some(at) = cleared.unseen.first().or(cleared.partials.first()) {
-        let why = "what the job left there can't be cleared away now";
-        let e = VfsError::new(ErrorKind::NotFound, why).with_path(at.clone());
-        return Err(partial(Box::new(e)));
-    }
-    let mut plan = plan_from_report(original, report);
-    let left = cleared.left.into_iter();
-    let by = "the job that is run again";
-    plan.steps
-        .extend(left.map(|path| crate::recovery::left_there(path, by)));
     again(plan, Some(interrupted))
 }
 

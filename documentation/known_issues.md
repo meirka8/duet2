@@ -3624,8 +3624,14 @@ If the code of a step panics, the job ends with an error that names the file.
 "Re-run failed" goes on with it, and so does the next start, if it wasn't run again
 (`docs/crash-safety.md`, "A step that panics"). As after a crash, a file that the job
 had begun with and that is there now is left alone, also if the job was to overwrite:
-it can't be told whether it is still the old one. The new job's report names each of
+it can't be told whether it is still the old one. It had begun with all that were
+being copied and with those that waited for the drive, so it can be many, in a small
+job all of them. The new job's report names each of
 them; copy or move those again.
+
+If you had also cancelled the job, "Re-run failed" does only what its report names.
+But where the cancel itself couldn't be put on record (the drive with Duet's own
+files was full, say), the next start doesn't know of it and offers all that was left.
 
 ## Names with a line break in them
 

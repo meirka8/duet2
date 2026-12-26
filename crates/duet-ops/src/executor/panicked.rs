@@ -65,7 +65,8 @@ pub(super) fn stop_job(
 
 /// Both take the job over from its journal ([`crate::run_again`]).
 const GOES_ON: &str = "\u{201c}Re-run failed\u{201d} goes on with it now; otherwise Duet offers \
-                       to do that the next time it starts.";
+                       to do that the next time it starts. A file it had begun to replace is left \
+                       alone then, and named: that can be many.";
 
 /// The job stops at `step`, which has failed: something panicked.
 pub(super) fn stop_after(ctx: &ExecutorContext, step: &Step, what: &str) {
@@ -90,6 +91,7 @@ pub(super) async fn end_job(
     report: &mut JobReport,
     left_open: JobId,
 ) {
+    report.was_cancelled = control.state() == ControlState::Cancelled;
     // Whatever of it still runs.
     control.cancel();
     control.published().settle();
