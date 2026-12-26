@@ -385,3 +385,51 @@ once: no difference beyond the noise.
 | 10 ms for each write | 6.4-7.9 | 6.8-7.8 | 4.7-6.6 | 4.9-5.9 |
 
 Not measured: NTFS, and two jobs that write to one such drive at once.
+
+## Measured 2026-12-26: copying out of an archive, and what it costs local copies
+
+T-6.1.10, step 4: files of one archive are read one at a time, and their copies are
+flushed together (`Batched`) instead of each by itself. The machine was in use by
+others (load 10-25), so both builds ran in turn.
+
+**Local copies** go through the same lane without a turn. 10,000 files of 4 kB in 100
+folders on tmpfs (`copy_bench copy`), median and fastest, in seconds: no difference
+beyond the noise.
+
+| | runs each | before | after |
+|---|---|---|---|
+| `none`, 4 at once | 9 | 0.80 (0.75) | 0.81 (0.76) |
+| `batched`, 4 and 8 at once | 18 | 0.97 (0.90) | 0.98 (0.88) |
+
+**Out of an archive** (`crates/duet-archive/examples/extract_bench.rs`, `batched`, 4 at
+once), in seconds:
+
+| | before | after | the same files, local |
+|---|---|---|---|
+| 1,000 files, `tar.gz`, hard disk (ext4, busy), two rounds | stopped at 300, twice | 50, 80 | 40, 87 |
+| 10,000 files, `tar.gz`, tmpfs, median of 7 | 1.5 | 3.3 | 1.0 |
+| 10,000 files, `zip`, tmpfs, median of 7 | 1.2 | 3.0 | 1.0 |
+
+On tmpfs a flush costs nothing, and what is left is the price of the order: about
+0.2 ms more for each file, most of it handing the turn from one task to the next (the
+reading itself takes 0.05 ms). Letting several files in and only reading in turn gained
+0.5 s of it at best, for a second kind of waiting, and was dropped. Without an order a
+solid block would be unpacked again and again.
+
+**Reading the plain formats on threads that can be left behind** (so that a job can be
+cancelled while the archive's drive hangs; 2026-12-26, tmpfs, busy machine, medians,
+seconds). About 45 µs a file, against 40 to 80 ms a file on the hard disk above:
+
+| | before | after |
+|---|---|---|
+| 10,000 files, `tar` | 2.9 | 3.3 |
+| 10,000 files, stored `zip` | 3.0 | 3.6 |
+| 10,000 files, `tar.gz` | no difference | |
+| 2 files of 400 MB, `tar` | 0.52 | 0.62 |
+| 2 files of 400 MB, stored / deflated `zip` | 0.55 / 0.62 | 0.67 / 0.78 |
+
+**Checksums of what the cache folder holds** (every 64 KiB, in memory): 40 files of
+10 MB that do not compress, `tar.zst`, tmpfs, `none`, median of 7: 0.38 s before, 0.47 s
+after. That is the worst case: all of it is written to the cache folder and read back.
+
+Not measured: an SSD, and `7z` with this bench.

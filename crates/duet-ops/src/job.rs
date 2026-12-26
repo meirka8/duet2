@@ -71,6 +71,15 @@ pub enum JobKind {
     PurgeTrash,
 }
 
+impl JobKind {
+    /// Whether it removes for good what the user chose. Once interrupted, such a job
+    /// deletes nothing more: gone on with, it lists what is left
+    /// ([`JobReport::lists_what_is_left`]).
+    pub fn deletes_for_good(self) -> bool {
+        matches!(self, Self::Delete { permanent: true } | Self::PurgeTrash)
+    }
+}
+
 /// A queued job: a `Plan` plus its current lifecycle state and queue
 /// position. This is the type a queue manager (T-5.1.13) lists, reorders,
 /// and drives pause/resume/cancel through.
@@ -183,6 +192,28 @@ pub struct JobReport {
     /// to be on disk does not set this: everything else was done.
     #[serde(default)]
     pub no_destination: bool,
+    /// The number of a journal that was left open: Duet offers to go on with
+    /// that job. So whoever runs this one again has to go on with it instead
+    /// ([`crate::run_again`]). Otherwise its work would be offered a second time,
+    /// when something new can have the names it was about.
+    #[serde(default)]
+    pub left_open: Option<JobId>,
+    /// The user cancelled it. Its journal may not say so, if it could not be
+    /// written, and then it looks as after a crash; but what was not begun is not
+    /// wanted any more ([`crate::run_again`]).
+    #[serde(default)]
+    pub was_cancelled: bool,
+}
+
+impl JobReport {
+    /// Whether all it has to say is what an interrupted delete left
+    /// ([`JobKind::deletes_for_good`]).
+    pub fn lists_what_is_left(&self) -> bool {
+        let mut skipped = self.skipped.iter();
+        self.errors.is_empty()
+            && !self.skipped.is_empty()
+            && skipped.all(|skip| crate::recovery::is_left_by_a_delete(&skip.reason))
+    }
 }
 
 /// One item of a finished job that was carried over under another name
@@ -219,6 +250,7 @@ pub struct SkipEntry {
 /// which is all either consumer needs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepFailure {
+    /// [`u32::MAX`]: no step's, but the job's own.
     pub step_index: u32,
     pub path: Option<VPath>,
     pub kind: ErrorKind,

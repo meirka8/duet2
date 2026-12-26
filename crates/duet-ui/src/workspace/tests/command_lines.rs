@@ -479,6 +479,7 @@ fn the_palette_s_commands_work_while_a_cd_is_on_its_way(cx: &mut TestAppContext)
                 assert!(t.not_run().contains("./say A"), "{}", t.not_run());
             }
             // Until nothing is on its way any more.
+            questions_take_keys(t.vcx);
             t.focus();
             t.keys("ctrl-c ctrl-c");
             assert!(t.waiting().is_empty(), "{id}");

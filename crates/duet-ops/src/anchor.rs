@@ -422,6 +422,10 @@ impl DeviceGuard {
         step: &Step,
         steps: &[Step],
     ) -> Result<()> {
+        // A job without anchors can be stopped as well.
+        if let Some(reason) = self.halted() {
+            return Err(halted_error(reason));
+        }
         if self.anchors.is_empty() {
             return Ok(());
         }
@@ -448,9 +452,6 @@ impl DeviceGuard {
         paths: &[&VPath],
         freshness: Freshness,
     ) -> Result<()> {
-        if self.anchors.is_empty() {
-            return Ok(());
-        }
         let indices = self.indices_of(paths);
         self.check_indices(fs, &indices, freshness).await
     }
@@ -919,6 +920,8 @@ mod tests {
             renamed: Vec::new(),
             landed: Vec::new(),
             no_destination: false,
+            left_open: None,
+            was_cancelled: false,
         };
         let rerun = plan_from_report(&plan, &report);
         assert_eq!(rerun.anchors.len(), 2);
@@ -987,6 +990,22 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("the destination folder"), "{err}");
+    }
+
+    /// A plan of an older Duet, or on a backend without device numbers.
+    #[tokio::test]
+    async fn a_stopped_job_without_anchors_takes_no_step() {
+        let tmp = tempfile::tempdir().unwrap();
+        let step = Step::CreateDir {
+            dest: vp(&tmp.path().join("new")),
+            mode: None,
+        };
+        let guard = DeviceGuard::new(&[]);
+        let check = || guard.check_step(&LocalFs, &step, std::slice::from_ref(&step));
+        check().await.unwrap();
+        guard.stop("a step panicked".to_string());
+        let err = check().await.unwrap_err();
+        assert!(err.to_string().contains("a step panicked"), "{err}");
     }
 
     /// A source's folder that is gone fails that step only; it says nothing

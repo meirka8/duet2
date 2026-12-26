@@ -197,15 +197,14 @@ impl MkdirDialogState {
 
         let text = self.destination.value(cx);
         let Ok(dest) = local_vpath(Path::new(text.as_str())) else {
-            self.planning.refuse(
-                format!("\u{201c}{text}\u{201d} isn't a valid directory path."),
-                cx,
-            );
+            self.planning.refuse(format!(
+                "\u{201c}{text}\u{201d} isn't a valid directory path."
+            ));
             cx.notify();
             return;
         };
         let Some(state_dir) = self.state_dir.clone() else {
-            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR);
             cx.notify();
             return;
         };
@@ -232,6 +231,7 @@ impl MkdirDialogState {
 
 impl Render for MkdirDialogState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::dialog_job::drawn(self, cx);
         let tokens = TokenPalette::current(cx);
         div()
             .id("mkdir-dialog")

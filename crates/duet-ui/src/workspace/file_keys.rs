@@ -242,12 +242,6 @@ impl Workspace {
         if self.a_dialog_is_open() {
             return false;
         }
-        if self
-            .enter_held_until
-            .is_some_and(|until| cx.background_executor().now() < until)
-        {
-            return true;
-        }
         if !self.file_key_refused(window, cx) {
             return false;
         }

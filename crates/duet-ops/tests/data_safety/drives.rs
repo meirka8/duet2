@@ -49,6 +49,8 @@ pub enum Fails {
     Flush,
     /// To an open file, so that no copy is left to the kernel.
     Write,
+    /// The end of such a file.
+    Commit,
     Rename,
     CreateDir,
 }
@@ -73,6 +75,8 @@ pub struct Drive {
     pub dead: Option<(i32, u64)>,
     /// The error of the call that fails.
     pub errno: i32,
+    /// The call that fails panics, once the drive has answered.
+    panics: bool,
     pub full: Option<Full>,
 }
 
@@ -113,6 +117,7 @@ impl Drive {
             silent: 0,
             dead: None,
             errno: libc::EIO,
+            panics: false,
             full: None,
         }
     }
@@ -140,6 +145,7 @@ struct Faults {
     errno: i32,
     made: AtomicU64,
     failed: AtomicBool,
+    panics: bool,
     silent: AtomicU64,
     asked: AtomicU64,
 }
@@ -152,6 +158,7 @@ impl Faults {
             return Ok(());
         }
         self.failed.store(true, Ordering::SeqCst);
+        assert!(!self.panics, "a mistake after the drive's answer");
         Err(std::io::Error::from_raw_os_error(self.errno))
     }
 }
@@ -179,6 +186,8 @@ pub struct DriveFs {
     before_turn: Mutex<Option<Happens>>,
     /// The copy that gets this name panics then.
     panics_at: Option<&'static str>,
+    /// Every flush of the whole drive panics; how often it did.
+    whole_flush_panics: Option<Arc<AtomicU64>>,
 }
 
 fn on_drive(p: &VPath) -> bool {
@@ -193,6 +202,7 @@ impl DriveFs {
                 failing: drive.failing,
                 fails: drive.fails,
                 errno: drive.errno,
+                panics: drive.panics,
                 made: AtomicU64::new(0),
                 failed: AtomicBool::new(false),
                 silent: AtomicU64::new(drive.silent),
@@ -207,6 +217,7 @@ impl DriveFs {
             before_turn: Mutex::default(),
             replaced: Mutex::default(),
             panics_at: None,
+            whole_flush_panics: None,
         }
     }
 
@@ -233,10 +244,12 @@ impl DriveFs {
 
     fn flush(&self, p: &VPath) -> VfsResult<()> {
         let mut meanwhile = self.meanwhile.lock().unwrap();
-        if let Some((_, happens)) = meanwhile.take_if(|(of, _)| p.to_string().contains(*of)) {
+        let now = meanwhile.take_if(|(of, _)| p.to_string().contains(*of));
+        // (It can panic.)
+        drop(meanwhile);
+        if let Some((_, happens)) = now {
             happens();
         }
-        drop(meanwhile);
         self.reached(Fails::Flush, p)
     }
 
@@ -294,6 +307,8 @@ impl AsyncWrite for Writer {
 #[async_trait]
 impl AsyncWriteCommit for Writer {
     async fn commit(self: Box<Self>) -> VfsResult<CommitOutcome> {
+        let ended = self.faults.next(Fails::Commit);
+        ended.map_err(|e| Box::new(VfsError::from_io(e)))?;
         self.inner.commit().await
     }
     async fn abort(self: Box<Self>) -> VfsResult<()> {
@@ -418,7 +433,7 @@ impl FileSystem for DriveFs {
         if let Some(happens) = copying {
             happens();
         }
-        if self.drive.fails == Fails::Write
+        if matches!(self.drive.fails, Fails::Write | Fails::Commit)
             || self.drive.full.is_some_and(|full| full.to == To::Write)
         {
             return Ok(CopyOutcome::Unsupported);
@@ -454,6 +469,10 @@ impl FileSystem for DriveFs {
     async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {
         if !self.drive.whole_flush {
             return Ok(SyncFsOutcome::Unsupported);
+        }
+        if let Some(panics) = &self.whole_flush_panics {
+            panics.fetch_add(1, Ordering::SeqCst);
+            panic!("the whole flush has a mistake in it");
         }
         self.flush(p)?;
         LocalFs.sync_fs(p).await?;
@@ -2024,6 +2043,254 @@ fn a_panic_in_a_group_does_not_hang_the_job() {
         assert!(path.ends_with(name), "{name}: {path}");
         assert_eq!(old_and_gone(&world).1, 0);
     }
+}
+
+/// That thread is nobody's to wait for: the files are flushed one by one.
+#[test]
+fn a_panic_in_the_flush_of_the_whole_drive_costs_nothing() {
+    let world = World::with_second_device();
+    let options = PlanOptions {
+        default_conflict: ConflictPolicy::Overwrite,
+        ..PlanOptions::default()
+    };
+    let plan = forty_replaced(&world, "copy", 791_000, options);
+    // (On a drive without a journal a flush that fails puts all in question.)
+    let mut fs = DriveFs::new(Drive {
+        whole_flush: true,
+        journal: true,
+        only_names: true,
+        ..Drive::sound(791_000)
+    });
+    let panics = Arc::new(AtomicU64::new(0));
+    fs.whole_flush_panics = Some(Arc::clone(&panics));
+    let report = run_job(Arc::new(fs), &world.state, JOB, JobKind::Copy, plan, 4);
+    assert!(panics.load(Ordering::SeqCst) > 0, "never asked");
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.left_open, None);
+    assert_eq!(old_and_gone(&world), (0, 0));
+}
+
+/// A cancel just before a flush panics or a moment after: no source goes without
+/// its copy, and "Re-run failed" and the next start agree on what is left.
+#[test]
+fn a_cancel_beside_a_panic_loses_nothing() {
+    for (n, late) in [None, Some(0), Some(1), Some(3)].into_iter().enumerate() {
+        for (m, at) in ["src/n02", "src/n19", "src/n38"].into_iter().enumerate() {
+            let world = World::with_second_device();
+            let options = PlanOptions {
+                default_conflict: ConflictPolicy::Overwrite,
+                ..PlanOptions::default()
+            };
+            // (Its flush fails: another drive for each.)
+            let mounted = 792_000 + (10 * n + m) as u64;
+            let plan = forty_replaced(&world, "move", mounted, options);
+            let fs = DriveFs::new(Drive::sound(mounted));
+            let control = ExecutionControl::new();
+            let cancels = control.clone();
+            let happens = move || {
+                match late {
+                    None => cancels.cancel(),
+                    Some(ms) => drop(std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        cancels.cancel();
+                    })),
+                }
+                panic!("the flush has a mistake in it");
+            };
+            *fs.meanwhile.lock().unwrap() = Some((at, Box::new(happens)));
+            let journal = Journal::create(JobId(JOB), &world.state).unwrap();
+            let (events, _told) = tokio::sync::mpsc::unbounded_channel();
+            let report = block_on(duet_ops::execute(
+                Arc::new(fs),
+                JobId(JOB),
+                JobKind::Move,
+                plan.clone(),
+                journal,
+                4,
+                events,
+                control,
+                None,
+            ));
+            let what = format!("{at}, {late:?}");
+            let whole = |i: u64| {
+                let read = |at: std::path::PathBuf| std::fs::read(at).ok();
+                let new = Some(crate::harness::pattern(i, 30_000));
+                read(world.root.join(format!("src/n{i:02}"))) == new
+                    || read(world.far().join(MARKER).join(format!("src/n{i:02}"))) == new
+            };
+            assert!((0..40).all(whole), "{what}: {report:?}");
+            // As after a flush that fails: at most what was being replaced just then.
+            let gone = old_and_gone(&world).1;
+            assert!(
+                gone <= 4.min(given_up_for_nothing(&world, &report)),
+                "{what}"
+            );
+            let offered = world.scan(JOB).unwrap().needs_attention();
+            let open = offered.then_some(JobId(JOB));
+            assert_eq!(report.left_open, open, "{what}: {report:?}");
+            assert!(late.is_some() || report.was_cancelled, "{what}: {report:?}");
+            let sound = DriveFs::new(Drive::sound(mounted));
+            let again = block_on(duet_ops::run_again(&sound, &plan, &report, &world.state));
+            if report.was_cancelled
+                && let Ok(again) = &again
+            {
+                // Only what the report names. (Its removal and its times with it.)
+                let name = |path: &VPath| path.inner().file_name().map(str::to_string);
+                let named = report.errors.iter().filter_map(|e| e.path.as_ref());
+                let named: Vec<_> = named
+                    .chain(report.skipped.iter().map(|s| &s.path))
+                    .map(name)
+                    .collect();
+                for step in &again.plan.steps {
+                    let of = step.written_path().cloned().or_else(|| match step {
+                        duet_ops::Step::Remove { target: at, .. }
+                        | duet_ops::Step::Skip { path: at, .. } => Some(at.clone()),
+                        _ => None,
+                    });
+                    let of = of.as_ref().map(name);
+                    assert!(of.is_none_or(|of| named.contains(&of)), "{what}: {step:?}");
+                }
+            }
+            if offered {
+                let taken = again
+                    .as_ref()
+                    .is_ok_and(|again| again.goes_on_with.is_some())
+                    || matches!(
+                        again,
+                        Err(duet_ops::NotAgain::AllDone | duet_ops::NotAgain::Cancelled)
+                    );
+                assert!(taken, "{what}: {again:?}");
+            }
+            assert!((0..40).all(whole), "{what}: {report:?}");
+        }
+    }
+}
+
+/// A flush that is told of a failed write and panics then: the kernel tells that
+/// once, so the re-run's own flush is no answer, and no source goes. Found by the
+/// audit.
+#[test]
+fn a_flush_that_panics_counts_as_one_that_failed() {
+    let mut on_files = 0;
+    for failing in [1, 5, 20, 41, 60, 90] {
+        let world = World::with_second_device();
+        let mounted = 793_000 + failing;
+        let plan = forty_replaced(
+            &world,
+            "move",
+            mounted,
+            PlanOptions {
+                default_conflict: ConflictPolicy::Overwrite,
+                ..PlanOptions::default()
+            },
+        );
+        let fs = DriveFs::new(Drive {
+            failing: Some(failing),
+            panics: true,
+            ..Drive::sound(mounted)
+        });
+        let fs = Arc::new(fs);
+        let report = run_job(
+            fs.clone(),
+            &world.state,
+            JOB,
+            JobKind::Move,
+            plan.clone(),
+            4,
+        );
+        if !fs.faults.failed.load(Ordering::SeqCst) {
+            break;
+        }
+        on_files += 1;
+        let left = || {
+            (0..40)
+                .filter(|i| world.root.join(format!("src/n{i:02}")).exists())
+                .count()
+        };
+        let before = left();
+        assert!(report.left_open.is_some(), "{failing}: {report:?}");
+        let again = block_on(duet_ops::run_again(&*fs, &plan, &report, &world.state)).unwrap();
+        run_job(fs, &world.state, RESUME_JOB, JobKind::Move, again.plan, 4);
+        assert_eq!(left(), before, "{failing}: {report:?}");
+    }
+    assert!(on_files > 3);
+}
+
+/// The same where a file is written: in a write, at its end, and where the backend
+/// makes the copy. The drive is on record, also for the next start.
+#[test]
+fn a_write_that_panics_counts_as_one_that_failed() {
+    let cases = [
+        (Fails::Write, 1),
+        (Fails::Write, 20),
+        (Fails::Commit, 1),
+        (Fails::Commit, 20),
+        // (No fault of the drive's: the copy itself panics.)
+        (Fails::Rename, 0),
+    ];
+    for (nth, (fails, failing)) in cases.into_iter().enumerate() {
+        let what = format!("{fails:?} {failing}");
+        let world = World::with_second_device();
+        let mounted = 797_000 + nth as u64;
+        let options = PlanOptions {
+            default_conflict: ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let plan = forty_replaced(&world, "move", mounted, options);
+        let fs = DriveFs::new(Drive {
+            fails,
+            failing: Some(failing),
+            panics: true,
+            ..Drive::sound(mounted)
+        });
+        if failing == 0 {
+            *fs.copying.lock().unwrap() = Some(Box::new(|| panic!("a mistake in a copy")));
+        }
+        let fs = Arc::new(fs);
+        let kind = JobKind::Move;
+        let report = run_job(fs.clone(), &world.state, JOB, kind, plan.clone(), 4);
+        assert!(report.left_open.is_some(), "{what}: {report:?}");
+        let on_record = serde_json::to_string(&world.scan(JOB).unwrap().plan.drives).unwrap();
+        assert!(on_record.contains("\"failed\""), "{what}: {on_record}");
+        let left = || {
+            let at = |i: &u64| world.root.join(format!("src/n{i:02}")).exists();
+            (0..40).filter(at).count()
+        };
+        let before = left();
+        assert!(before > 0, "{what}");
+        let again = block_on(duet_ops::run_again(&*fs, &plan, &report, &world.state)).unwrap();
+        run_job(fs, &world.state, RESUME_JOB, kind, again.plan, 4);
+        assert_eq!(left(), before, "{what}: {report:?}");
+    }
+}
+
+/// The same in a window, which flushes what it holds open: the drive is on record.
+#[test]
+fn a_window_that_panics_puts_the_drive_on_record() {
+    let mut inside = 0;
+    for failing in [1, 5, 20] {
+        let world = World::with_second_device();
+        let mounted = 794_000 + failing;
+        let options = PlanOptions {
+            default_conflict: ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let plan = forty_replaced(&world, "copy", mounted, options);
+        let fs = DriveFs::new(Drive {
+            failing: Some(failing),
+            panics: true,
+            ..Drive::sound(mounted)
+        });
+        let fs = Arc::new(fs);
+        let report = run_job(fs.clone(), &world.state, JOB, JobKind::Copy, plan, 4);
+        assert!(fs.faults.failed.load(Ordering::SeqCst), "{failing}");
+        inside += usize::from(fs.failed_at.lock().unwrap().is_none());
+        assert!(report.left_open.is_some(), "{failing}: {report:?}");
+        let drives = world.scan(JOB).unwrap().plan.drives;
+        let drives = serde_json::to_string(&drives).unwrap();
+        assert!(drives.contains("\"failed\""), "{failing}: {drives}");
+    }
+    assert!(inside > 0, "never a descriptor held by the window");
 }
 
 /// Folders take the place of forty files; a flush fails.

@@ -2,7 +2,7 @@
 //! Telling a container that changed from a backend whose ctime means
 //! nothing.
 
-use duet_types::{Metadata, Result, VPath};
+use duet_types::{ContainerStamp, Metadata, Result, Timestamp, VPath};
 
 use crate::FileSystem;
 
@@ -40,4 +40,24 @@ pub async fn ctime_drifts(fs: &dyn FileSystem, path: &VPath, first: &Metadata) -
         last = now.changed;
     }
     Ok(true)
+}
+
+/// The file at `path` as it is now, to be compared with what
+/// [`super::MountLease::container`] said of it.
+///
+/// # Errors
+/// As for `stat`.
+pub async fn container_stamp(fs: &dyn FileSystem, path: &VPath) -> Result<ContainerStamp> {
+    let now = fs.stat_fresh(path).await?;
+    let drifts = ctime_drifts(fs, path, &now).await?;
+    let known = |t: &Timestamp| *t != Timestamp::EPOCH;
+    Ok(ContainerStamp {
+        path: path.clone(),
+        size: now.size,
+        dev: now.dev,
+        ino: now.ino,
+        created: now.created.filter(known),
+        modified: now.modified,
+        changed: now.changed.filter(|t| known(t) && !drifts),
+    })
 }
