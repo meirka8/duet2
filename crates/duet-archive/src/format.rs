@@ -269,11 +269,15 @@ impl<F: ArchiveFormat> TypedProvider for ArchiveProvider<F> {
                     ..found
                 },
                 shown: shown.clone(),
+                confidential: src.confidential,
             });
         }
         let src = &checked;
         let mut builder = IndexBuilder::new(self.limits, self.format.name_options(), src.size)
             .for_background(src.options.background);
+        if src.confidential {
+            builder.mark_confidential();
+        }
         match self.format.parse_mode() {
             ParseMode::Async => self
                 .format
@@ -337,6 +341,7 @@ impl<F: ArchiveFormat> TypedProvider for ArchiveProvider<F> {
                 path: src.path.clone(),
                 identity,
                 shown: user_path(&src),
+                confidential: src.confidential,
             });
         }
         let charge = index

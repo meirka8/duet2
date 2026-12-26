@@ -385,6 +385,11 @@ impl Render for ViewerState {
                     this.close(window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &super::ViewerPassword, _w, cx| {
+                if this.bar == Bar::None {
+                    this.ask_password(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &super::ViewerPageDown, _w, cx| this.page_down(cx)))
             .on_action(cx.listener(|this, _: &super::ViewerPageUp, _w, cx| this.page_up(cx)))
             .on_action(

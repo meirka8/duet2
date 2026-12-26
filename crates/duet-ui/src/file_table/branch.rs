@@ -884,7 +884,7 @@ async fn run_branch_walk(
     let ok = match walker.await {
         Ok(Ok(_)) => true,
         Ok(Err(err)) => {
-            tracing::warn!(target: "duet_ui::file_table", err = ?err.to_string(), "branch view walk failed");
+            tracing::warn!(target: "duet_ui::file_table", err = ?crate::archives::for_the_log(&err), "branch view walk failed");
             false
         }
         Err(_) => false,

@@ -1592,6 +1592,9 @@ impl FileSystem for Watched {
     fn caps(&self) -> Caps {
         LocalFs.caps()
     }
+    fn caps_for(&self, p: &VPath) -> Caps {
+        LocalFs.caps_for(p)
+    }
     fn read_dir(&self, p: &VPath, o: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
         LocalFs.read_dir(p, o)
     }

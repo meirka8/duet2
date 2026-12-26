@@ -739,6 +739,9 @@ impl FileSystem for Drive {
             false => LocalFs.caps(),
         }
     }
+    fn caps_for(&self, p: &VPath) -> Caps {
+        self.caps() & LocalFs.caps_for(p)
+    }
     fn read_dir(&self, p: &VPath, o: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
         LocalFs.read_dir(p, o)
     }

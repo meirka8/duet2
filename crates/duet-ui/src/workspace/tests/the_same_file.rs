@@ -831,7 +831,7 @@ fn a_folder_is_not_what_a_file_in_it_was_at_the_last_start(cx: &mut TestAppConte
         let saved = workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).snapshot(cx));
         assert_eq!(saved.tabs[0].cursor_name.as_deref(), Some("sub"));
         let from = saved.tabs[0].cursor_moved_from.clone();
-        assert_eq!(from.as_deref(), Some("sub/xq1"));
+        assert_eq!(from.as_deref(), Some("sub/\u{2026}"));
         vcx.simulate_keystrokes("ctrl-b");
         settle(vcx);
         // As `Panel::new` does it.

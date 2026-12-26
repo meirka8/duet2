@@ -48,6 +48,9 @@ impl FileSystem for ActsAt<'_> {
     fn caps(&self) -> duet_types::Caps {
         LocalFs.caps()
     }
+    fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+        LocalFs.caps_for(p)
+    }
     fn read_dir(&self, p: &VPath, o: ListOpts) -> BoxStream<'_, VfsResult<Vec<DirEntry>>> {
         self.call();
         LocalFs.read_dir(p, o)
