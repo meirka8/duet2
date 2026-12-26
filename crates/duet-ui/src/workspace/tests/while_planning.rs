@@ -376,6 +376,7 @@ fn a_re_run_that_takes_long_to_prepare(cx: &mut TestAppContext) {
         let _ = job_report_state(&workspace, vcx);
         unlock_dir(&locked);
         let held = hold(Where::Waiting);
+        questions_take_keys(vcx);
         vcx.dispatch_action(RerunFailedItems);
         assert_eq!(held.waiting(), 1);
         let over = cover(vcx);

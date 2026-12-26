@@ -26,6 +26,8 @@
 //!   the inner path spells is never touched, and the journal can always be
 //!   retired.
 //! - [`permissions`] -- real `EACCES` from real permission bits.
+//! - [`private_files`] -- what only its owner may read stays so while it is
+//!   copied, and if the job is killed.
 //! - [`enospc`] -- real `ENOSPC` from a real, full filesystem.
 //! - [`privileged`] -- the cases that need root: a loop-device filesystem
 //!   and `dm-flakey`. `#[ignore]`d in an ordinary run and run by CI's
@@ -54,6 +56,7 @@
 //! - [`panics`] -- a mistake in the code of a step: its job ends, and is
 //!   offered again as after a crash.
 //! - [`left_deletes`] -- an interrupted delete deletes nothing more.
+//! - [`two_jobs`] -- two jobs of one Duet writing to a drive that goes.
 //! - [`checklist`] -- keeps the table in `docs/crash-safety.md` and the
 //!   tests here from drifting apart.
 //!
@@ -79,6 +82,7 @@ mod new_name;
 mod no_rename_flags;
 mod panics;
 mod permissions;
+mod private_files;
 mod privileged;
 mod same_name;
 mod scenarios;
@@ -87,6 +91,7 @@ mod sigkill_matrix;
 mod sigkill_sweep;
 mod source_changed;
 mod swap;
+mod two_jobs;
 mod unmount;
 mod while_planned;
 

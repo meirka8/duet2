@@ -391,8 +391,9 @@ async fn links_that_lead_out_of_the_copy_are_reported_instead() {
 }
 
 /// Whether `path` leads out of `top`, looked at as the kernel follows it, also
-/// if there is nothing at its end.
-fn leads_out(top: &Path, path: &Path) -> bool {
+/// if there is nothing at its end. Not from the first link of the user's own on,
+/// one of `theirs` (by number): that leads where the user wants.
+fn leads_out(top: &Path, path: &Path, theirs: &HashSet<u64>) -> bool {
     let mut at = path.parent().unwrap().to_path_buf();
     let mut todo = vec![path.file_name().unwrap().to_owned()];
     for _ in 0..500 {
@@ -403,6 +404,10 @@ fn leads_out(top: &Path, path: &Path) -> bool {
             at.pop();
         } else if name != "." {
             let there = at.join(&name);
+            let number = std::fs::symlink_metadata(&there).map(|m| m.ino());
+            if number.is_ok_and(|n| theirs.contains(&n)) {
+                return false;
+            }
             match std::fs::read_link(&there) {
                 Ok(target) if target.is_absolute() => return true,
                 Ok(target) => todo.extend(target.iter().rev().map(ToOwned::to_owned)),
@@ -429,19 +434,25 @@ fn links_below(dir: &Path, found: &mut Vec<PathBuf>) {
 }
 
 fn all_stay_inside(what: &str, top: &Path) -> usize {
+    all_but_theirs_stay_inside(what, top, &HashSet::new())
+}
+
+fn all_but_theirs_stay_inside(what: &str, top: &Path, theirs: &HashSet<u64>) -> usize {
     let mut links = Vec::new();
     links_below(top, &mut links);
     for l in &links {
         let to = std::fs::read_link(l).unwrap();
-        assert!(!leads_out(top, l), "{what}: {l:?} -> {to:?}");
+        assert!(!leads_out(top, l, theirs), "{what}: {l:?} -> {to:?}");
     }
     links.len()
 }
 
-const POLICIES: [ConflictPolicy; 3] = [
+const POLICIES: [ConflictPolicy; 5] = [
     ConflictPolicy::Overwrite,
     ConflictPolicy::Skip,
     ConflictPolicy::AutoRename,
+    ConflictPolicy::OverwriteIfOlder,
+    ConflictPolicy::OverwriteIfDifferentSize,
 ];
 
 /// What is on the way need not be what the archive has there: another entry has
@@ -459,7 +470,13 @@ async fn data_safety_what_a_link_goes_through_is_not_relied_on() {
         .file("t/x/y/z/w/f", b"f")
         .symlink("t/l", "x/y/z/w")
         .symlink("t/m", "l/../../../victim");
+    // Each link goes on from where the one before leads.
+    let mut chain = TarW::new();
+    chain
+        .symlink("t/a/l1", "..")
+        .symlink("t/m", "a/l1/../../victim");
     for (what, tar) in [
+        ("a chain", chain.finish()),
         ("other case", other_case.finish()),
         ("a folder is there", folder_there.finish()),
     ] {
@@ -478,7 +495,55 @@ async fn data_safety_what_a_link_goes_through_is_not_relied_on() {
     }
 }
 
-/// Links as they come, out of two archives into one folder.
+/// A second archive has a folder where the first one's link is, or a link of the
+/// user's: nothing goes through either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_safety_a_folder_of_the_archive_does_not_go_through_a_link() {
+    for policy in POLICIES {
+        for the_users in [false, true] {
+            let what = format!("{policy:?}, the user's: {the_users}");
+            let d = Disk::new();
+            let victim = d.dir.join("victim");
+            std::fs::create_dir(&victim).unwrap();
+            std::fs::write(victim.join("keys"), "mine").unwrap();
+            let link = d.out.join("t/x/L");
+            let mut theirs = HashSet::new();
+            if the_users {
+                std::fs::create_dir_all(d.out.join("t/x")).unwrap();
+                symlink(&victim, &link).unwrap();
+                theirs.insert(link.symlink_metadata().unwrap().ino());
+            } else {
+                let mut t = TarW::new();
+                t.file("t/keys", b"first").symlink("t/x/L", "..");
+                let first = d.put("1.tar", "tar", &t.finish());
+                d.copy(&first, &["t"]).await;
+                assert!(link.is_symlink());
+            }
+            let mut t = TarW::new();
+            t.file("t/x/L/keys", b"evil")
+                .file("t/x/L/new/f", b"evil")
+                .symlink("t/x/L/new/m", "../../../../victim");
+            let second = d.put("2.tar", "tar", &t.finish());
+            let sources = below(&second, &["t"]);
+            d.copy_all(&sources, policy).await;
+            let there = |p: &Path| std::fs::read_dir(p).unwrap().count();
+            assert_eq!(
+                std::fs::read(victim.join("keys")).unwrap(),
+                b"mine",
+                "{what}"
+            );
+            assert_eq!(there(&victim), 1, "{what}");
+            if !the_users {
+                assert_eq!(std::fs::read(d.out.join("t/keys")).unwrap(), b"first");
+                assert!(!d.out.join("t/new").exists(), "{what}");
+            }
+            all_but_theirs_stay_inside(&what, &d.out, &theirs);
+        }
+    }
+}
+
+/// Links as they come, out of two archives into one folder, where the user has
+/// some too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn data_safety_no_link_that_is_made_leads_out() {
     let mut made = 0;
@@ -522,10 +587,57 @@ async fn data_safety_no_link_that_is_made_leads_out() {
             sources.extend(below(&root, &tops));
         }
         std::fs::create_dir_all(d.out.join("a/b")).unwrap();
-        d.copy_all(&sources, POLICIES[round % 3]).await;
-        made += all_stay_inside(&format!("round {round}"), &d.out);
+        let victim = d.dir.join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        let mut theirs = HashSet::new();
+        for _ in 0..any(4) {
+            let at =
+                [&d.out, &d.out.join("a"), &d.out.join("a/b")][any(3)].join(["c", "A"][any(2)]);
+            let to = [&victim, Path::new(".."), Path::new("../../../victim")][any(3)];
+            if symlink(to, &at).is_ok() {
+                theirs.insert(at.symlink_metadata().unwrap().ino());
+            }
+        }
+        d.copy_all(&sources, POLICIES[round % 5]).await;
+        made += all_but_theirs_stay_inside(&format!("round {round}"), &d.out, &theirs);
+        let changed = std::fs::read_dir(&victim).unwrap().count();
+        assert_eq!(changed, 0, "round {round}");
     }
     assert!(made > 100, "{made} links were made");
+}
+
+/// Cancelled while it looks at the links, which are looked at 64 at a time.
+#[tokio::test]
+async fn a_plan_of_many_links_can_be_cancelled_halfway() {
+    let mut t = TarW::new();
+    for i in 0..20_000 {
+        t.symlink(&format!("t/{i}"), "../t/x");
+    }
+    let d = Disk::new();
+    let root = d.put("t.tar", "tar", &t.finish());
+    let pinned = d.pin(&[&root]).await;
+    let (sources, dest) = (below(&root, &["t"]), local(&d.out));
+    // Cancels when it is polled for the `at`th time; how often it was.
+    let run = async |at: usize| {
+        let cancel = CancelToken::new();
+        let plan = plan_copy(&pinned, &sources, &dest, PlanOptions::default(), &cancel);
+        let mut plan = std::pin::pin!(plan);
+        let mut polls = 0;
+        let plan = std::future::poll_fn(|cx| {
+            polls += 1;
+            if polls == at {
+                cancel.cancel();
+            }
+            plan.as_mut().poll(cx)
+        });
+        (plan.await, polls)
+    };
+    let (whole, polls) = run(usize::MAX).await;
+    assert_eq!(whole.unwrap().steps.len(), 20_002);
+    assert!(polls > 300, "{polls}");
+    let (cancelled, ended) = run(polls - 150).await;
+    assert!(matches!(cancelled, Err(PlannerError::Cancelled)));
+    assert!(ended <= polls - 149, "{ended} of {polls}");
 }
 
 // --------------------------------------------------------- passwords
@@ -740,6 +852,8 @@ struct Fat {
     /// Files get another number after so many looks; `None`: they have none.
     renumbered_at: Option<u64>,
     looks: AtomicU64,
+    /// Its folders cannot be listed.
+    unlisted: bool,
 }
 
 impl Fat {
@@ -776,6 +890,10 @@ impl FileSystem for Fat {
         LocalFs.caps_for(p)
     }
     fn read_dir(&self, p: &VPath, o: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
+        if self.unlisted {
+            let e = VfsError::new(ErrorKind::Permission, "not listed");
+            return Box::pin(futures_util::stream::iter([Err(Box::new(e))]));
+        }
         LocalFs.read_dir(p, o)
     }
     async fn stat(&self, p: &VPath, follow: bool) -> Result<Metadata> {
@@ -853,6 +971,11 @@ async fn data_safety_on_a_drive_that_ignores_case_the_archive_is_known_all_the_s
         let fs = Split::new(d.pin(&[&root]).await, renumbered_at);
         let short = plan(&fs, &below(&root, &[SHORT]), &d.dir).await;
         is_refused(&format!("{renumbered_at:?}"), &d.dir.join(LONG), short);
+        // Where that cannot be looked up, it is not taken for another file.
+        let mut fs = Split::new(d.pin(&[&root]).await, renumbered_at);
+        fs.disk.unlisted = true;
+        let short = plan(&fs, &below(&root, &[SHORT]), &d.dir).await;
+        is_refused("not listed", &d.dir.join(LONG), short);
     }
 }
 
@@ -871,6 +994,7 @@ impl Split {
             disk: Fat {
                 renumbered_at,
                 looks: AtomicU64::new(0),
+                unlisted: false,
             },
             opened: AtomicU64::new(0),
         }

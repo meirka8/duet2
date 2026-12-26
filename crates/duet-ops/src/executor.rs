@@ -313,6 +313,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use duet_types::{EntryKind, ErrorKind, MetaPatch, Metadata, Result, Timestamp, VPath, VfsError};
+use duet_vfs::mount::ArchiveChanged;
 use duet_vfs::{FileSystem, Mode, RemoveKind, RenameFlags, WriteOpts};
 use futures_util::FutureExt as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -335,9 +336,12 @@ use crate::journal::{Journal, JournalRecord, StepOutcome};
 use crate::plan::{Durability, Plan, is_within};
 use crate::step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 
+mod in_order;
+mod its_archive;
 pub(crate) mod one_folder;
 mod panicked;
 pub(crate) use panicked::what as what_panicked;
+mod reading;
 pub(crate) mod sources;
 
 /// A cheaply cloneable, three-state cooperative control flag for a single
@@ -511,11 +515,15 @@ struct ExecutorContext {
     copies_at_once: usize,
     /// The bytes of the largest copy of the plan.
     largest_copy: u64,
+    /// [`Plan::private_until_the_end`].
+    staged_modes: Arc<HashMap<u32, Mode>>,
     /// How the sources looked when they were copied.
     sources: Arc<sources::Sources>,
     /// Set before the first step if it is not certain that a source folder
     /// is not the destination.
     doubt: Arc<std::sync::OnceLock<one_folder::Doubt>>,
+    /// Why nothing more is read ([`reading::ends_the_reading`]).
+    no_more: Arc<std::sync::OnceLock<String>>,
 }
 
 /// Whether `plan` contains a step that removes something *because* another
@@ -996,6 +1004,9 @@ where
         }
         let occupied = !matches!(turn, Turn::Vacant);
         if occupied && let Some(refused) = not_given_up(ctx, step_index, dest).await {
+            return Ok(refused);
+        }
+        if occupied && let Some(refused) = its_archive::refused(ctx, step_index, dest).await? {
             return Ok(refused);
         }
         if occupied && needs_group(ctx, step_index, dest).await {
@@ -1876,9 +1887,12 @@ struct ProgressCounters {
     /// flush before (or after) they are published. Not "copying": no
     /// bytes move for them, so they are never the current file.
     awaiting_sync: AtomicU64,
-    /// Per-file copies inside their own inline `fsync` (the accelerated
-    /// path's `sync` before publish, the buffered path's commit, the
-    /// destination folder's `sync` after publish, a link's folder). They
+    /// Per-file copies that wait for the drive in their own step: for an
+    /// inline `fsync` (the accelerated path's `sync` before publish, the
+    /// buffered path's commit, the destination folder's `sync` after
+    /// publish, a link's folder), or for the close alone, in a commit whose
+    /// file is flushed later (`WriteOpts::flushed_later`): some drives write
+    /// everything only then. They
     /// keep their current-file slot (see "Current-file progress"); this
     /// only tells the estimator that a quiet stretch is a flush, not a
     /// stall.
@@ -1924,9 +1938,6 @@ struct ProgressCounters {
     /// its own `fsync` returns, and the stage this measures does not
     /// arise).
     disk: Option<Arc<crate::disk_progress::DiskProgress>>,
-    /// Bytes of batched copies the buffered fallback made durable on its
-    /// own (its commit `fsync`s): on disk without passing the window.
-    on_disk_inline: AtomicU64,
 }
 
 impl ProgressCounters {
@@ -2888,8 +2899,10 @@ async fn run_job(
             .map(Step::planned_bytes)
             .max()
             .unwrap_or(0),
+        staged_modes: Arc::new(plan.private_until_the_end()),
         sources: Arc::new(sources::Sources::of(kind, began_on)),
         doubt: Arc::default(),
+        no_more: Arc::default(),
     };
 
     let totals = regime_totals(&plan.steps);
@@ -3221,8 +3234,9 @@ async fn run_batch(
         .map(|window| window.join(journaled_end - start))
         .unwrap_or_default()
         .into_iter();
+    let turns = in_order::turns(&*ctx.fs, start, &plan.steps[start..journaled_end]);
     let mut handles = Vec::with_capacity(journaled_end - start);
-    for (i, partial_name) in (start..journaled_end).zip(partials) {
+    for ((i, partial_name), turn) in (start..journaled_end).zip(partials).zip(turns) {
         let ctx = ctx.clone();
         let step = plan.steps[i].clone();
         let lane = CopyLane {
@@ -3230,6 +3244,7 @@ async fn run_batch(
             publish: Arc::clone(&publish),
             held: Mutex::new(None),
             publishing: Mutex::new(None),
+            turn,
             participant: participants.next(),
         };
         let step_index = i as u32;
@@ -3276,12 +3291,17 @@ async fn run_batch(
 /// not queue behind every file still waiting to be staged. Neither slot is
 /// ever held while waiting for the window, and the window never waits for
 /// a slot (it flushes on its own deadline), so the three cannot deadlock.
+///
+/// A member of an archive also has a `turn` ([`in_order`]), given back once
+/// the member is read. It is taken before the slot, never while one is held,
+/// so those that wait for it keep nobody from a slot.
 struct CopyLane {
     stage: Arc<Semaphore>,
     publish: Arc<Semaphore>,
     held: Mutex<Option<OwnedSemaphorePermit>>,
     /// [`PublishSlot`]'s.
     publishing: Mutex<Option<OwnedSemaphorePermit>>,
+    turn: Option<in_order::Turn>,
     participant: Option<Participant>,
 }
 
@@ -3301,8 +3321,13 @@ impl Drop for PublishSlot<'_> {
 impl CopyLane {
     /// Holds a staging slot, waiting for one if this task has none.
     async fn hold_stage(&self) {
-        if self.held.lock().unwrap().is_some() {
+        let has_turn = self.turn.as_ref().is_none_or(in_order::Turn::is_held);
+        if has_turn && self.held.lock().unwrap().is_some() {
             return;
+        }
+        if let Some(turn) = &self.turn {
+            self.release_stage();
+            turn.take().await;
         }
         let permit = Arc::clone(&self.stage)
             .acquire_owned()
@@ -3321,6 +3346,13 @@ impl CopyLane {
         let permit = permit.expect("semaphore never closed");
         *self.publishing.lock().unwrap() = Some(permit);
         PublishSlot(self)
+    }
+
+    /// The source is read: the next member of its archive can be.
+    fn has_read(&self) {
+        if let Some(turn) = &self.turn {
+            turn.give_back();
+        }
     }
 }
 
@@ -3394,6 +3426,7 @@ async fn run_step_with_retry(
     // pause/resume episode or a pause/cancel-interrupted retry) -- see
     // `retry_backoff`'s own doc comment for the bound.
     let mut retryable_attempts = 0u32;
+    let mut memory_attempts = 0u32;
     // Staging names used by this step's earlier, abandoned attempts. Every
     // attempt stages through a fresh name and cleans up after itself when
     // it gives up -- but that cleanup is one more call to a backend that
@@ -3422,8 +3455,8 @@ async fn run_step_with_retry(
         remove_abandoned_partials(ctx, step, &mut abandoned_partials).await;
         // The job was stopped by the device guard (`crate::anchor`) while
         // this step waited for its turn, a slot, a pause or a retry: it
-        // does not act.
-        if let Some(reason) = ctx.guard.halted() {
+        // does not act. Or there is nothing more to be read.
+        if let Some(reason) = ctx.guard.halted().or_else(|| reading::is_over(ctx, step)) {
             ctx.counters.abandon(step);
             // As in `execute`'s own stop handling: a step that only
             // follows a skipped prerequisite is recorded, not reported.
@@ -3557,6 +3590,25 @@ async fn run_step_with_retry(
                     // pause/cancel mid-copy -- retry
                     abandoned_partials.extend(partial_name);
                     continue;
+                }
+                Err(e) if ArchiveChanged::of(&e).is_some() => {
+                    reading::ends_the_reading(ctx, step_index, step, &e)
+                }
+                Err(e)
+                    if e.kind() == ErrorKind::Memory
+                        && reading::is_out_of_an_archive(ctx, step) =>
+                {
+                    if memory_attempts == reading::MEMORY_RETRIES {
+                        reading::ends_the_reading(ctx, step_index, step, &e)
+                    } else {
+                        memory_attempts += 1;
+                        abandoned_partials.extend(partial_name);
+                        if retry_backoff(ctx, memory_attempts).await == ControlState::Cancelled {
+                            remove_abandoned_partials(ctx, step, &mut abandoned_partials).await;
+                            return StepRun::Cancelled;
+                        }
+                        continue;
+                    }
                 }
                 Err(e) if e.kind() == ErrorKind::Space => {
                     let room = room_all_the_same(ctx, step, partial_name.as_deref(), &e).await;
@@ -4620,6 +4672,11 @@ async fn replace_and_say_how(
         }
         if !matches!(turn, Turn::Vacant)
             && let Some(refused) = not_given_up(ctx, step_index, dest).await
+        {
+            return Ok((refused, false));
+        }
+        if !matches!(turn, Turn::Vacant)
+            && let Some(refused) = its_archive::refused(ctx, step_index, dest).await?
         {
             return Ok((refused, false));
         }
@@ -5850,17 +5907,23 @@ async fn hash_file(
     control: ExecutionControl,
     progress: Option<Arc<AtomicU64>>,
 ) -> Result<HashAttempt> {
-    let mut reader = fs.open_read(&path).await?;
+    let interrupted = || control.state() != ControlState::Running;
+    let opening = fs.open_read(&path);
+    let Some(reader) = reading::unless_interrupted(interrupted, opening).await else {
+        return Ok(HashAttempt::Interrupted);
+    };
+    let mut reader = reader?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; COPY_BUFFER_BYTES];
     loop {
-        if control.state() != ControlState::Running {
+        if interrupted() {
             return Ok(HashAttempt::Interrupted);
         }
-        let n = reader
-            .read(&mut buf)
-            .await
-            .map_err(|e| Box::new(VfsError::from_io(e)))?;
+        let reading = reading::unless_interrupted(interrupted, reader.read(&mut buf));
+        let Some(n) = reading.await else {
+            continue;
+        };
+        let n = n.map_err(|e| Box::new(VfsError::from_io(e)))?;
         if n == 0 {
             break;
         }
@@ -6187,7 +6250,7 @@ async fn copy_file_step(
             // When a later step will destroy the source on the strength of
             // this copy, make the bytes durable *before* they are
             // published (the naive fallback below needs no such call: its
-            // `AsyncWriteCommit::commit` already `fsync`s what it staged).
+            // `AsyncWriteCommit::commit` then `fsync`s what it staged).
             if ctx.durable_publish
                 && let Err(e) = {
                     // Writing, not stalled, for the progress estimate.
@@ -6230,7 +6293,16 @@ async fn copy_file_step(
             let _ = ctx.fs.remove(&partial, RemoveKind::File).await;
             is_fallback_copy = true;
             current.set(0);
-            match naive_copy(ctx, step_index, source, &partial, expected_size, &current).await? {
+            // The window flushes it, or nobody has to.
+            let flushed_later = !ctx.durable_publish
+                && (ctx.sync_window.is_none()
+                    || lane.is_some_and(|lane| lane.participant.is_some()));
+            let mode = ctx.staged_modes.get(&step_index).copied();
+            let write = WriteOpts::create_new()
+                .with_mode(mode.unwrap_or(Mode::DEFAULT_FILE))
+                .with_expected_size(expected_size)
+                .with_flushed_later(flushed_later);
+            match naive_copy(ctx, step_index, source, &partial, write, &current, lane).await? {
                 NaiveCopy::Copied(bytes) => credited_this_attempt.store(bytes, Ordering::Relaxed),
                 NaiveCopy::Interrupted => return Ok(StepAttempt::Interrupted),
             }
@@ -6283,6 +6355,11 @@ async fn copy_file_step(
         }
     }
 
+    if let Some(lane) = lane {
+        // (One that was not read, but copied by the backend.)
+        lane.has_read();
+    }
+
     // Everything this attempt has credited to the job's progress so far --
     // what has to be taken back if the publish below does not happen.
     let credited_total = if is_fallback_copy {
@@ -6290,17 +6367,6 @@ async fn copy_file_step(
     } else {
         expected_size.max(credited_this_attempt.load(Ordering::Relaxed))
     };
-    // A batched copy the buffered fallback made: its commit already
-    // `fsync`ed it, so it is on disk without passing the window (display
-    // only, taken back with the rest).
-    let on_disk_inline = is_fallback_copy
-        && lane.is_some_and(|lane| lane.participant.is_some())
-        && ctx.counters.disk.is_some();
-    if on_disk_inline {
-        ctx.counters
-            .on_disk_inline
-            .fetch_add(credited_total, Ordering::Relaxed);
-    }
     // Set once the window answers this attempt's data flush "durable":
     // its `DiskProgress` then counts the file as confirmed.
     let data_confirmed = AtomicBool::new(false);
@@ -6311,11 +6377,6 @@ async fn copy_file_step(
         if is_large {
             ctx.counters
                 .large_bytes_done
-                .fetch_sub(credited_total, Ordering::Relaxed);
-        }
-        if on_disk_inline {
-            ctx.counters
-                .on_disk_inline
                 .fetch_sub(credited_total, Ordering::Relaxed);
         }
         // The window confirmed this attempt's content (counted on disk as
@@ -6349,9 +6410,7 @@ async fn copy_file_step(
         lane.release_stage();
         drop(active_guard);
         drop(current);
-        // The buffered fallback's commit already `fsync`'d what it
-        // staged; only the accelerated path leaves it in the page cache.
-        if !is_fallback_copy {
+        {
             // Counted as waiting for the disk for exactly as long as it
             // waits for this flush -- not while it waits for a publish
             // slot or an answer to a conflict prompt below.
@@ -6745,7 +6804,8 @@ enum NaiveCopy {
 /// The naive fallback copy loop: plain buffered `open_read`/`open_write`,
 /// no `fadvise`, no sparse-file awareness -- rung 3 of design.md's copy
 /// -strategy ladder (T-5.1.4) is what upgrades this. Checks `ctx.control`
-/// every [`COPY_BUFFER_BYTES`] chunk; on pause or cancel, aborts the
+/// every [`COPY_BUFFER_BYTES`] chunk, and while one does not come
+/// ([`reading`]); on pause or cancel, aborts the
 /// in-progress write (safe: `open_write` never touched `to` itself, only
 /// its own internal staging sibling) and returns `Interrupted` for the
 /// caller's retry loop to handle.
@@ -6759,27 +6819,30 @@ enum NaiveCopy {
 /// promptly rather than only becoming visible once the whole (now-
 /// abandoned) file would have finished. `current` gets the same bytes, for
 /// the current-file bar (FR-OPS-03).
+///
+/// `write` says how much is to come, and whether the caller flushes it.
 async fn naive_copy(
     ctx: &ExecutorContext,
     step_index: u32,
     from: &VPath,
     to: &VPath,
-    expected_size: u64,
+    write: WriteOpts,
     current: &CurrentCopyGuard<'_>,
+    lane: Option<&CopyLane>,
 ) -> Result<NaiveCopy> {
-    let mut reader = ctx.fs.open_read(from).await?;
-    let mut writer = ctx
-        .fs
-        .open_write(
-            to,
-            WriteOpts::create_new().with_expected_size(expected_size),
-        )
-        .await?;
+    let expected_size = write.expected_size.unwrap_or(0);
+    let interrupted = || ctx.control.state() != ControlState::Running || ctx.guard.is_stopped();
+    let opening = ctx.fs.open_read(from);
+    let Some(reader) = reading::unless_interrupted(interrupted, opening).await else {
+        return Ok(NaiveCopy::Interrupted);
+    };
+    let mut reader = reader?;
+    let mut writer = ctx.fs.open_write(to, write).await?;
 
     let mut buf = vec![0u8; COPY_BUFFER_BYTES];
     let mut copied = 0u64;
     loop {
-        if ctx.control.state() != ControlState::Running || ctx.guard.is_stopped() {
+        if interrupted() {
             let _ = writer.abort().await;
             // Roll back the partial progress this attempt already
             // counted -- the retry loop restarts the whole step from
@@ -6793,9 +6856,13 @@ async fn naive_copy(
             }
             return Ok(NaiveCopy::Interrupted);
         }
-        let n = match reader.read(&mut buf).await {
-            Ok(n) => n,
-            Err(e) => {
+        let reading = reading::unless_interrupted(interrupted, reader.read(&mut buf));
+        let n = match reading.await {
+            // (Seen above, unless the job goes on already: and then so does
+            // this, for a read that is given up took nothing.)
+            None => continue,
+            Some(Ok(n)) => n,
+            Some(Err(e)) => {
                 // A real I/O error (T-5.1.10: e.g. `ENOSPC`/`EINTR`, about
                 // to be retried by the caller) gets the exact same
                 // cleanup as a control-state interruption above -- an
@@ -6813,6 +6880,8 @@ async fn naive_copy(
                 return Err(Box::new(VfsError::from_io(e)));
             }
         };
+        // Not before: only with this do some files say that they are whole
+        // (`ContentTraits::checked_at_end`), or their archive the same.
         if n == 0 {
             break;
         }
@@ -6842,8 +6911,13 @@ async fn naive_copy(
             duet_vfs::failpoint::hit("copy.mid_write", u64::from(step_index));
         }
     }
-    // The commit `fsync`s what was staged: on a slow disk the longest part
-    // of the copy, with no bytes reported -- writing, not stalled.
+    drop(reader);
+    if let Some(lane) = lane {
+        lane.has_read();
+    }
+    // The commit `fsync`s what was staged, unless that is done later: on a
+    // slow disk the longest part of the copy, with no bytes reported --
+    // writing, not stalled.
     let flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
     let committed = writer.commit().await;
     drop(flushing);
@@ -7232,11 +7306,7 @@ fn spawn_progress_sampler(
                 settling: counters.settling.load(Ordering::Relaxed) > 0,
                 // Display only: read off the window's tracker, which its
                 // own thread keeps up to date; nothing here blocks.
-                on_disk: counters
-                    .disk
-                    .as_ref()
-                    .and_then(|disk| disk.on_disk())
-                    .map(|d| d.saturating_add(counters.on_disk_inline.load(Ordering::Relaxed))),
+                on_disk: counters.disk.as_ref().and_then(|disk| disk.on_disk()),
             });
             let current = counters.current_file();
             let files_awaiting_sync = u32::try_from(awaiting_sync).unwrap_or(u32::MAX);
@@ -10522,8 +10592,10 @@ mod tests {
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
             doubt: Arc::default(),
+            no_more: Arc::default(),
             copies_at_once: 1,
             largest_copy: 0,
+            staged_modes: Arc::default(),
             sources: Arc::default(),
         };
 
@@ -11076,8 +11148,10 @@ mod tests {
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
             doubt: Arc::default(),
+            no_more: Arc::default(),
             copies_at_once: 1,
             largest_copy: 0,
+            staged_modes: Arc::default(),
             sources: Arc::default(),
         };
 
@@ -11212,6 +11286,7 @@ mod tests {
             publish: Arc::clone(&publish),
             held: Mutex::new(None),
             publishing: Mutex::new(None),
+            turn: None,
             participant: None,
         };
         drop(lane.hold_publish().await);
@@ -11343,8 +11418,10 @@ mod tests {
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
             doubt: Arc::default(),
+            no_more: Arc::default(),
             copies_at_once: 1,
             largest_copy: 0,
+            staged_modes: Arc::default(),
             sources: Arc::default(),
         };
         let mut report = JobReport::default();
@@ -13080,8 +13157,10 @@ mod tests {
             own: Arc::new(OwnOutputs::default()),
             folders: Arc::new(Folders::default()),
             doubt: Arc::default(),
+            no_more: Arc::default(),
             copies_at_once: 1,
             largest_copy: 0,
+            staged_modes: Arc::default(),
             sources: Arc::default(),
         };
         (ctx, counters)
@@ -13926,6 +14005,7 @@ mod tests {
                 publish: Arc::new(Semaphore::new(1)),
                 held: Mutex::new(None),
                 publishing: Mutex::new(None),
+                turn: None,
                 participant,
             };
             run_step_with_retry(&ctx, 0, &step, None, Some(&lane)).await
@@ -14059,6 +14139,7 @@ mod tests {
             publish: Arc::new(Semaphore::new(1)),
             held: Mutex::new(None),
             publishing: Mutex::new(None),
+            turn: None,
             participant,
         };
         let run = run_step_with_retry(&ctx, 0, &step, None, Some(&lane)).await;
@@ -14096,6 +14177,7 @@ mod tests {
             publish: Arc::new(Semaphore::new(1)),
             held: Mutex::new(None),
             publishing: Mutex::new(None),
+            turn: None,
             participant,
         };
         (ctx, counters, lane)

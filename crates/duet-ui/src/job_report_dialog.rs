@@ -115,6 +115,7 @@ use crate::dialog_job::{
     start_job,
 };
 use crate::operation_manager::describe_kind;
+use crate::pause::Pause;
 use crate::workspace::Workspace;
 
 // This dialog's own two actions. See the module doc comment for why both
@@ -153,6 +154,9 @@ pub(crate) struct JobReportDialogState {
     plan: Arc<Plan>,
     report: JobReport,
     focus_handle: FocusHandle,
+    /// The Enter that opened this can come twice, and the list of jobs may
+    /// have had another one: neither runs the job again.
+    pause: Pause,
     /// Whether the job is being prepared.
     planning: Planning,
     workspace: WeakEntity<Workspace>,
@@ -205,6 +209,7 @@ impl JobReportDialogState {
             plan,
             report,
             focus_handle,
+            pause: Pause::begun(),
             planning: Planning::default(),
             workspace,
             tokio_handle,
@@ -264,11 +269,14 @@ impl JobReportDialogState {
     /// retry job itself (this app's own "dialog closes, operation proceeds
     /// in background" convention); on failure it stays open and says why.
     fn rerun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.planning.takes_enter(cx) || !has_anything_to_report(&self.report) {
+        if !self.pause.takes_a_press(cx)
+            || !self.planning.takes_enter(cx)
+            || !has_anything_to_report(&self.report)
+        {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
-            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR);
             cx.notify();
             return;
         };
@@ -406,6 +414,8 @@ fn skip_path(entry: &SkipEntry) -> String {
 
 impl Render for JobReportDialogState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Pause::drawn(self, |this| &mut this.pause, cx);
+        crate::dialog_job::drawn(self, cx);
         let tokens = TokenPalette::current(cx);
         let title = report_title(self.kind, &self.report);
 

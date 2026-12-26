@@ -599,7 +599,7 @@ fn a_result_in_a_broken_folder(cx: &mut TestAppContext) {
         let dialog = open_search_dialog_state(&workspace, vcx);
         run_search(vcx, &dialog, "f.txt", "");
         vcx.simulate_keystrokes("f3");
-        vcx.run_until_parked();
+        run_until_idle(vcx);
         assert!(workspace.read_with(vcx, |ws, _| ws.viewer.is_none()));
         let said = dialog.read_with(vcx, |d, _| d.form_error().map(str::to_string));
         assert_eq!(

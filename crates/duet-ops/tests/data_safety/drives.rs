@@ -2155,7 +2155,10 @@ fn a_cancel_beside_a_panic_loses_nothing() {
                 let taken = again
                     .as_ref()
                     .is_ok_and(|again| again.goes_on_with.is_some())
-                    || matches!(again, Err(duet_ops::NotAgain::AllDone));
+                    || matches!(
+                        again,
+                        Err(duet_ops::NotAgain::AllDone | duet_ops::NotAgain::Cancelled)
+                    );
                 assert!(taken, "{what}: {again:?}");
             }
             assert!((0..40).all(whole), "{what}: {report:?}");

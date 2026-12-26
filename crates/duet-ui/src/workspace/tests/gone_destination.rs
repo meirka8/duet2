@@ -125,8 +125,7 @@ fn the_dialog_tells_another_folder_at_the_same_path(cx: &mut TestAppContext) {
             nothing_happened(&photos, &["photos"]);
             assert_eq!(std::fs::read_dir(&photos).unwrap().count(), 0);
             wait_for_the_panel(&workspace, vcx, &photos);
-            vcx.executor()
-                .advance_clock(crate::delete_dialog::ENTER_HELD);
+            vcx.executor().advance_clock(crate::pause::ENTER_HELD);
         }
         vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
         wait_until(vcx, |_| photos.join("a").exists());
@@ -151,8 +150,7 @@ fn enter_goes_only_into_the_folder_that_was_told_of(cx: &mut TestAppContext) {
                 nothing_happened(&photos, &["photos"]);
                 assert_eq!(std::fs::read_dir(&photos).unwrap().count(), 0);
                 wait_for_the_panel(&workspace, vcx, &photos);
-                vcx.executor()
-                    .advance_clock(crate::delete_dialog::ENTER_HELD);
+                vcx.executor().advance_clock(crate::pause::ENTER_HELD);
             }
             vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
             wait_until(vcx, |_| photos.join("a").exists());
@@ -187,8 +185,7 @@ fn enter_tries_again_once_the_folder_is_back(cx: &mut TestAppContext) {
         std::fs::rename(&photos, &away).unwrap();
         refused(&workspace, vcx);
         std::fs::rename(&away, &photos).unwrap();
-        vcx.executor()
-            .advance_clock(crate::delete_dialog::ENTER_HELD);
+        vcx.executor().advance_clock(crate::pause::ENTER_HELD);
         vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
         wait_until(vcx, |_| photos.join("a").exists());
         wait_until(vcx, |vcx| {
@@ -207,14 +204,12 @@ const OWN: &str = "/var/tmp";
 const OTHER: &str = "/dev/shm";
 
 fn press_enter_again(vcx: &mut VisualTestContext) {
-    vcx.executor()
-        .advance_clock(crate::delete_dialog::ENTER_HELD);
+    vcx.executor().advance_clock(crate::pause::ENTER_HELD);
     vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
 }
 
 fn refused_again(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> String {
-    vcx.executor()
-        .advance_clock(crate::delete_dialog::ENTER_HELD);
+    vcx.executor().advance_clock(crate::pause::ENTER_HELD);
     refused(workspace, vcx)
 }
 
@@ -434,8 +429,7 @@ fn a_held_enter_does_not_go_into_the_folder_it_was_refused_for(cx: &mut TestAppC
         vcx.simulate_keystrokes("f6");
         replace(&photos);
         assert!(refused(&workspace, vcx).contains("is not the one that was shown"));
-        vcx.executor()
-            .advance_clock(crate::delete_dialog::ENTER_HELD * 4);
+        vcx.executor().advance_clock(crate::pause::ENTER_HELD * 4);
         vcx.simulate_event(gpui::KeyDownEvent {
             keystroke: gpui::Keystroke::parse("enter").unwrap(),
             is_held: true,
@@ -520,8 +514,7 @@ fn a_paste_does_not_fill_a_folder_that_took_the_place(cx: &mut TestAppContext) {
         let from = photos.parent().unwrap().with_file_name("from");
         assert!(from.join("a").exists());
         wait_for_the_panel(&workspace, vcx, &photos);
-        vcx.executor()
-            .advance_clock(crate::delete_dialog::ENTER_HELD);
+        vcx.executor().advance_clock(crate::pause::ENTER_HELD);
         workspace.update_in(vcx, |ws, window, cx| {
             ws.paste_files_from_clipboard(PanelSide::Right, window, cx);
         });
@@ -562,8 +555,7 @@ fn a_held_paste_does_not_go_into_the_folder_it_was_refused_for(cx: &mut TestAppC
         // (The other half of a double press.)
         press(vcx, false);
         is_quiet(vcx);
-        vcx.executor()
-            .advance_clock(crate::delete_dialog::ENTER_HELD);
+        vcx.executor().advance_clock(crate::pause::ENTER_HELD);
         press(vcx, true);
         is_quiet(vcx);
         press(vcx, false);
