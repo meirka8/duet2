@@ -286,6 +286,9 @@ impl FileSystem for NoSyncFs {
     fn caps(&self) -> Caps {
         LocalFs.caps()
     }
+    fn caps_for(&self, p: &VPath) -> Caps {
+        LocalFs.caps_for(p)
+    }
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
         LocalFs.read_dir(p, opts)
     }
