@@ -93,6 +93,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use duet_types::{ErrorKind, Result, Timestamp, VPath, VfsError};
+use duet_vfs::local::flush_written;
 use serde::{Deserialize, Serialize};
 
 use crate::job::{JobId, JobKind, JobOutcome, StepFailure};
@@ -711,7 +712,7 @@ impl Journal {
         if missing_newline {
             self.file.write_all(b"\n").map_err(io_error)?;
         }
-        self.file.sync_all().map_err(io_error)
+        flush_written(&self.file).map_err(io_error)
     }
 
     /// Read through the descriptor that has the lock: where locks are not only
@@ -784,7 +785,7 @@ impl Journal {
             buf.push(b'\n');
         }
         self.file.write_all(&buf).map_err(io_error)?;
-        self.file.sync_all().map_err(io_error)?;
+        flush_written(&self.file).map_err(io_error)?;
         Ok(())
     }
 

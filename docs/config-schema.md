@@ -58,15 +58,21 @@ keeps "edited via UI" and "edited externally" a single code path.
 
 Every file carries a top-level `schema_version` integer (themes: same field, see §4).
 Migrations are forward-only, keyed on `(file_kind, schema_version)`, and run synchronously
-on load before the file is handed to its consumer. Before a migration writes back the
-upgraded file, it writes a timestamped backup alongside the original
-(`settings.toml.v0.bak-<unix_ts>`), matching T-3.3.1's acceptance criterion. Parsing uses a
+on load before the file is handed to its consumer, in memory: reading a file never writes
+it, as an editor can be halfway through a save. The next save of a setting writes the
+upgraded file, after a timestamped backup alongside the original
+(`settings.toml.v0.bak-<unix_ts>`, with `-1`, `-2`, ... after it if there is one of that
+name), matching T-3.3.1's acceptance criterion. The backup has the permissions of the file. Parsing uses a
 round-trip-preserving TOML representation (`toml_edit`, not `toml`/serde-only) so that keys
 Duet doesn't recognize — future keys from a newer version, or third-party additions — survive
 being rewritten by an older or same-version Duet, along with comments and formatting where
 feasible. `schema_version = 0` is reserved for files predating this field (treated as
 implicitly version 0 and migrated up on first load by the version that introduces this doc's
 schema, which is version 1).
+
+A file with a mistake in it (it does not parse, or a value is of the wrong kind,
+`schema_version` included) is never written, by a migration or otherwise, until the user has
+mended it; nor is one that has changed since it was read.
 
 **Forward compatibility (reading a file written by a newer build).** An older build must
 degrade, not fail, on what a newer one added. Rules for every new field: (1) a new key is

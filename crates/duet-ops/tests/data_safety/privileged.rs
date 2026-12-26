@@ -1628,6 +1628,60 @@ fn loop_device_enospc_at_writeback_surfaces_at_the_window_flush_and_publishes_no
     );
 }
 
+// ------------------------------------------- a drive inside a folder
+
+/// A real drive, and a folder of the same drive mounted in another.
+#[test]
+#[ignore = "needs root (loop device): run by CI's data-safety (privileged) job"]
+fn loop_a_drive_mounted_inside_a_folder_is_not_emptied_with_it() {
+    let scratch = scratch();
+    let folder = scratch.path().canonicalize().unwrap().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    write_file(&folder.join("f"), b"mine");
+    let drive = LoopFs::new_in(&folder, 16);
+    // It is root's, and who runs this may not look into it.
+    std::fs::remove_dir(drive.mnt.join("lost+found")).unwrap();
+    let precious = drive.mnt.join("deep/precious");
+    write_file(&precious, b"precious");
+    let mnt = drive.mnt.canonicalize().unwrap();
+    let below = mnt.strip_prefix(&folder).unwrap().to_str().unwrap();
+    crate::mounted_inside::every_way_is_refused(&folder, below);
+    assert_eq!(std::fs::read(&precious).unwrap(), b"precious");
+
+    let (theirs, with) = (drive.mnt.join("theirs"), drive.mnt.join("with"));
+    write_file(&theirs.join("precious"), b"precious");
+    write_file(&with.join("f"), b"mine");
+    let _bind = BindMount::new(&theirs, &with.join("bound"));
+    crate::mounted_inside::every_way_is_refused(&with, "bound");
+    assert_eq!(std::fs::read(theirs.join("precious")).unwrap(), b"precious");
+}
+
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_flakey_btrfs_subvolumes_are_deleted_as_before() {
+    let Some(fs) = FlakeyFs::big("btrfs") else {
+        eprintln!("skipped: no tool to make this one");
+        return;
+    };
+    let subvolume = |at: &Path| {
+        let made = Command::new("btrfs")
+            .args(["subvolume", "create"])
+            .arg(at)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    };
+    crate::mounted_inside::subvolumes_are_deleted(&fs.mnt, subvolume);
+    // One that is mounted in the folder is another drive for all that.
+    let (theirs, with) = (fs.mnt.join("theirs"), fs.mnt.join("with"));
+    subvolume(&theirs);
+    write_file(&theirs.join("precious"), b"precious");
+    write_file(&with.join("f"), b"mine");
+    let _bind = BindMount::new(&theirs, &with.join("bound"));
+    crate::mounted_inside::every_way_is_refused(&with, "bound");
+    assert_eq!(std::fs::read(theirs.join("precious")).unwrap(), b"precious");
+}
+
 // ----------------------------------------------------------- bind mount
 
 /// A directory bind-mounted at a second path, unmounted on drop.
@@ -3205,4 +3259,67 @@ fn dm_flakey_a_writeback_error_reported_to_another_flush_still_fails_the_copy() 
         }
     }
     drop(fs);
+}
+
+/// On FAT and exFAT only its time of birth tells a folder from the one that was
+/// there: to 10 ms.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn fat_a_folder_that_took_the_place_of_the_one_shown_is_not_filled() {
+    for fat in ["vfat", "exfat"] {
+        if !installed(&format!("mkfs.{fat}")) {
+            eprintln!("skipped: mkfs.{fat} is not installed");
+            continue;
+        }
+        let drive = LoopFs::fat(fat);
+        let world = World::new();
+        let from = world.root.join("new");
+        write_file(&from, b"new");
+        let folder = drive.mnt.join("photos");
+        std::fs::create_dir(&folder).unwrap();
+        let which = crate::destinations::shown(&folder);
+        for kind in [JobKind::Copy, JobKind::Move] {
+            let plan = || {
+                crate::while_planned::plan_into(&LocalFs, kind, &from, (&folder, which), &folder)
+            };
+            // Its number is another one now, and it is the same folder.
+            write_out(&drive.mnt);
+            device(&["drop-caches"]);
+            plan().unwrap_or_else(|e| panic!("{fat} {kind:?}: {e:?}"));
+            let away = drive.mnt.join("away");
+            std::fs::rename(&folder, &away).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            std::fs::create_dir(&folder).unwrap();
+            let refused = plan();
+            assert!(
+                matches!(
+                    refused,
+                    Err(duet_ops::PlannerError::DestinationGone { replaced: true, .. })
+                ),
+                "{fat} {kind:?}: {refused:?}"
+            );
+            std::fs::remove_dir(&folder).unwrap();
+            std::fs::rename(&away, &folder).unwrap();
+        }
+    }
+}
+
+/// The kernel counts what it finds wrong in an ext4 filesystem.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn an_ext4_drive_with_errors_is_known_to_be_damaged() {
+    let fs = LoopFs::new(16);
+    assert!(!duet_vfs::local::is_damaged(&fs.mnt));
+    device(&["ext4-error", fs.mnt.to_str().unwrap()]);
+    assert!(duet_vfs::local::is_damaged(&fs.mnt));
+}
+
+/// So is one behind the device mapper (LVM, LUKS).
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn an_ext4_drive_behind_the_device_mapper_is_known_to_be_damaged() {
+    let fs = FlakeyFs::new(16);
+    assert!(!duet_vfs::local::is_damaged(&fs.mnt));
+    device(&["ext4-error", fs.mnt.to_str().unwrap()]);
+    assert!(duet_vfs::local::is_damaged(&fs.mnt));
 }

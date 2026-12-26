@@ -22,8 +22,8 @@ use async_trait::async_trait;
 use common::nested;
 use duet_archive::{ArchiveLimits, register_builtin};
 use duet_ops::{
-    CancelToken, ExecutionControl, JobId, JobKind, JobReport, Journal, PlanOptions, execute,
-    plan_copy,
+    CancelToken, ConflictPrompt, ConflictResolution, ConflictResolver, ExecutionControl, JobId,
+    JobKind, JobReport, Journal, PlanOptions, execute, plan_copy,
 };
 use duet_types::{Caps, MetaPatch, Metadata, MountId, Result, UnixPathBuf, VPath};
 use duet_vfs::mount::{MountOptions, Vfs};
@@ -74,7 +74,13 @@ impl Drive {
     fn call(&self, call: Call) {
         let mut state = self.state.lock().unwrap();
         match &mut state.act {
-            Some((0, _)) => (state.act.take().unwrap().1)(),
+            Some((0, _)) => {
+                let (_, act) = state.act.take().unwrap();
+                // (It may panic.)
+                drop(state);
+                act();
+                state = self.state.lock().unwrap();
+            }
             Some((left, _)) => *left -= 1,
             None => {}
         }
@@ -440,6 +446,14 @@ impl World {
 
     /// Plans the copy, does `then` and runs it.
     async fn copy(&self, then: impl FnOnce(&Drive)) -> Job {
+        self.copy_asking(None, then).await
+    }
+
+    async fn copy_asking(
+        &self,
+        resolver: Option<Arc<dyn ConflictResolver>>,
+        then: impl FnOnce(&Drive),
+    ) -> Job {
         let vfs = Vfs::new(self.table.clone());
         let mounts = self.sources.iter().map(VPath::mount);
         let pinned = vfs.pin(mounts, "job", MountOptions::default()).await;
@@ -459,7 +473,7 @@ impl World {
             4,
             events,
             control.clone(),
-            None,
+            resolver,
         ));
         Job { control, report }
     }
@@ -702,6 +716,86 @@ async fn data_safety_an_archive_changed_at_any_moment_gives_no_mixture() {
                 format.what
             );
         }
+    }
+}
+
+/// A mistake in what reads the archive, at any call: whatever is there is whole, the
+/// job ends by itself and is not called broken, and what is missing is reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn data_safety_a_reader_that_panics_is_an_error_of_its_file() {
+    for format in &FORMATS {
+        let archive = (format.make)(1);
+        let (mut failed, mut whole) = (0, 0);
+        for nth in 0.. {
+            let what = format!("{}, call {nth}", format.what);
+            let w = World::new(format, &archive);
+            let act = Box::new(|| panic!("the test asked for it"));
+            let job = w
+                .copy(|d| d.state.lock().unwrap().act = Some((nth, act)))
+                .await;
+            let report = soon(&what, job.report).await.unwrap();
+            w.closed(&what).await;
+            let there = w.check_whole(&what);
+            assert_eq!(
+                there + report.errors.len(),
+                NAMES.len(),
+                "{what}: {report:?}"
+            );
+            for e in &report.errors {
+                assert!(!e.message.contains("stopped the job"), "{what}: {e:?}");
+                assert!(!e.message.contains("asked for it"), "{what}: {e:?}");
+            }
+            let scanned = duet_ops::JournalReader::scan(&w.at("state")).unwrap();
+            assert!(!scanned.iter().any(|r| r.was_interrupted()), "{what}");
+            whole += there;
+            failed += report.errors.len();
+            if w.drive.state.lock().unwrap().act.is_some() {
+                break;
+            }
+        }
+        assert!(
+            failed > 0 && whole > failed,
+            "{}: {failed}, {whole}",
+            format.what
+        );
+    }
+}
+
+/// Has a mistake in it, once the drive hangs.
+struct Panics(Arc<Drive>);
+
+impl ConflictResolver for Panics {
+    fn resolve(&self, _: &ConflictPrompt) -> ConflictResolution {
+        let begun = std::time::Instant::now();
+        while self.0.waiting() == 0 && begun.elapsed() < Duration::from_secs(30) {
+            std::thread::yield_now();
+        }
+        assert!(self.0.waiting() > 0, "nothing was read meanwhile");
+        panic!("the test asked for it");
+    }
+}
+
+/// A step that panics ends the job, also while another one waits for an archive
+/// whose drive hangs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn data_safety_a_step_that_panics_ends_the_job_while_the_archives_drive_hangs() {
+    for format in &FORMATS {
+        let what = format.what;
+        let w = World::new(format, &(format.make)(1));
+        std::fs::write(w.at("out").join("f0"), b"old").unwrap();
+        let asked = Arc::new(Panics(w.drive.clone()));
+        let stick = |d: &Drive| d.sticks_at(Call::Read, 0, 1 << 20);
+        let job = w.copy_asking(Some(asked), stick).await;
+        let report = soon(what, job.report).await.unwrap();
+        w.is_let_go(what).await;
+        let said = |part: &str| report.errors.iter().any(|e| e.message.contains(part));
+        assert!(said("the test asked for it"), "{what}: {report:?}");
+        assert!(w.drive.waiting() > 0, "{what}");
+        assert_eq!(std::fs::read(w.at("out").join("f0")).unwrap(), b"old");
+        assert!(!w.copies().iter().any(|n| n == "f2"), "{what}");
+        // Offered at the next start, as after a crash.
+        let scanned = duet_ops::JournalReader::scan(&w.at("state")).unwrap();
+        assert!(scanned.iter().any(|r| r.was_interrupted()), "{what}");
     }
 }
 

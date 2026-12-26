@@ -474,6 +474,16 @@ impl Child {
         failpoint: Option<&str>,
         hold: Option<&Path>,
     ) -> Child {
+        let hold = hold.map(|dir| ("DUET_FAILPOINT_HOLD", dir.as_os_str()));
+        Child::start(world, spec, failpoint, hold)
+    }
+
+    fn start(
+        world: &World,
+        spec: &ChildSpec,
+        failpoint: Option<&str>,
+        instead_of_dying: Option<(&str, &std::ffi::OsStr)>,
+    ) -> Child {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let spec_path = world.state.join(format!("child-{n}.spec"));
@@ -490,14 +500,15 @@ impl Child {
             .env(CHILD_ENV, &spec_path)
             .env_remove(FAILPOINT_ENV)
             .env_remove("DUET_FAILPOINT_HOLD")
+            .env_remove("DUET_FAILPOINT_PANIC")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr);
         if let Some(failpoint) = failpoint {
             command.env(FAILPOINT_ENV, failpoint);
         }
-        if let Some(hold) = hold {
-            command.env("DUET_FAILPOINT_HOLD", hold);
+        if let Some((name, value)) = instead_of_dying {
+            command.env(name, value);
         }
         Child {
             process: command.spawn().expect("spawn the crash-test child"),
@@ -559,6 +570,28 @@ pub fn crash_at(world: &World, spec: &ChildSpec, failpoint: &str) {
             "crash point {failpoint:?} was never reached: the job ran to completion ({report:?})"
         ),
     }
+}
+
+/// Runs `spec` in a child in which `failpoint` panics. The child ends its job.
+#[track_caller]
+pub fn panic_at(world: &World, spec: &ChildSpec, failpoint: &str) -> JobReport {
+    let panics = Some(("DUET_FAILPOINT_PANIC", "1".as_ref()));
+    let child = Child::start(world, spec, Some(failpoint), panics);
+    let stderr = child.spec_path.with_extension("stderr");
+    let ChildEnd::Finished(report) = child.wait() else {
+        panic!("{failpoint:?} killed the child");
+    };
+    let said = std::fs::read_to_string(stderr).unwrap();
+    let asked = format!("the test asked for it at {}", name_of(failpoint));
+    assert!(
+        said.contains(&asked),
+        "{failpoint:?} was never reached: {report:?}"
+    );
+    report
+}
+
+fn name_of(failpoint: &str) -> &str {
+    failpoint.split(['@', '#']).next().unwrap()
 }
 
 /// Runs `spec` in a child with no crash point; it must finish.

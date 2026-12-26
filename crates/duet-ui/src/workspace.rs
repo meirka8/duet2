@@ -87,6 +87,7 @@ use crate::password_dialog::{PasswordDialogState, Question};
 use crate::recovery_dialog::{RecoveryDialogState, bind_recovery_dialog_keys};
 use crate::rename_dialog::RenameDialogState;
 use crate::search_dialog::{SearchDialogState, SearchMemory, bind_search_dialog_keys};
+use crate::settings_notice::SettingsNotice;
 use crate::theme_controller::{ThemeController, ThemeFiles};
 use crate::trash_dialog::{TrashDialogState, bind_trash_dialog_keys};
 use crate::view_mode::ViewMode;
@@ -549,8 +550,12 @@ pub(crate) struct StartupConfig {
     right_tabs: (Vec<SessionTab>, usize),
     /// A `session.json` that exists but did not load (T-4.3.7).
     session_notice: Option<String>,
-    hotlist_path: Option<PathBuf>,
     hotlist_entries: Vec<HotlistEntry>,
+    hotlist_file: Option<HotlistOnDisk>,
+    /// A newer Duet wrote it, which is why it is not to be written.
+    hotlist_is_newer: bool,
+    /// A `hotlist.toml` that exists but can't be used, or not written.
+    hotlist_notice: Option<String>,
     state_dir: Option<PathBuf>,
     /// T-5.2.5's startup recovery scan (FR-OPS-07).
     recovery_reports: Vec<RecoveryReport>,
@@ -577,10 +582,14 @@ impl StartupConfig {
         let left_tabs = resolve_panel_session(session.as_ref().map(|s| &s.left), &initial_dir);
         let right_tabs = resolve_panel_session(session.as_ref().map(|s| &s.right), &initial_dir);
         let hotlist_path = duet_config::paths::hotlist_path().ok();
-        let hotlist_entries = hotlist_path
-            .as_deref()
-            .map(load_hotlist_entries)
-            .unwrap_or_default();
+        let hotlist = hotlist_path.as_deref().map(load_hotlist);
+        let LoadedHotlist {
+            entries: hotlist_entries,
+            file: hotlist_file,
+            is_newer: hotlist_is_newer,
+            notice: hotlist_notice,
+        } = hotlist.unwrap_or_default();
+        let hotlist_file = hotlist_file.map(|file| Arc::new(std::sync::Mutex::new(file)));
         let state_dir = duet_config::paths::duet_state_dir().ok();
         let (recovery_reports, recovery_scan_notice) = state_dir
             .as_deref()
@@ -593,8 +602,10 @@ impl StartupConfig {
             left_tabs,
             right_tabs,
             session_notice,
-            hotlist_path,
             hotlist_entries,
+            hotlist_file,
+            hotlist_is_newer,
+            hotlist_notice,
             state_dir,
             recovery_reports,
             recovery_scan_notice,
@@ -746,9 +757,8 @@ pub fn run() {
                 // ancestor chain, and `Workspace`'s root div stays an
                 // ancestor of the left panel regardless of which of the
                 // two (or which tab within it) holds focus.
-                let left_panel = workspace.read(cx).left_panel.clone();
-                let handle = left_panel.read(cx).active_focus_handle(cx);
-                window.focus(&handle);
+                // Not from under a dialog that is open already, though.
+                workspace.update(cx, |ws, cx| ws.focus_at_start(window, cx));
 
                 spawn_window_chrome_cycle_if_requested(window, cx);
 
@@ -925,13 +935,30 @@ struct Persistence {
     settings_path: Option<PathBuf>,
     settings: Option<duet_config::SettingsWriter>,
     state: Option<duet_config::SerialWriter>,
-    error_subscribers: Arc<std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<String>>>>,
+    error_subscribers: Arc<std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Told>>>>,
     /// Whose session is saved once more on quitting: a cursor that was moved
     /// just before has not been.
     workspaces: Vec<gpui::WeakEntity<Workspace>>,
 }
 
 impl gpui::Global for Persistence {}
+
+/// How the settings writer fared: why a setting could not be saved, or
+/// `Ok` if one was, and the file can be used.
+#[derive(Clone)]
+struct Saved {
+    path: Arc<Path>,
+    how: Result<(), Arc<duet_config::ConfigError>>,
+}
+
+/// What the writers tell every window.
+#[derive(Clone)]
+enum Told {
+    Settings(Saved),
+    /// `session.json` could not be written: what to say, once for as long as
+    /// that goes on. `None`: it could be again.
+    SessionNotSaved(Option<String>),
+}
 
 impl Persistence {
     /// The shared writers for `settings_path` (started on first use, with
@@ -943,7 +970,7 @@ impl Persistence {
     ) -> (
         Option<duet_config::SettingsWriter>,
         Option<duet_config::SerialWriter>,
-        tokio::sync::mpsc::UnboundedReceiver<String>,
+        tokio::sync::mpsc::UnboundedReceiver<Told>,
     ) {
         let fresh = !cx.has_global::<Self>() || cx.global::<Self>().settings_path != settings_path;
         if fresh {
@@ -988,17 +1015,26 @@ impl Persistence {
 
     fn start(settings_path: Option<PathBuf>) -> Self {
         let error_subscribers: Arc<
-            std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<String>>>,
+            std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Told>>>,
         > = Arc::default();
-        let subscribers = error_subscribers.clone();
-        let settings = settings_path.clone().and_then(|path| {
-            duet_config::SettingsWriter::spawn(path, move |err| {
-                let message = err.to_string();
+        let tell =
+            |subscribers: &std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Told>>>,
+             told: Told| {
                 // Windows that closed drop out here.
                 subscribers
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .retain(|tx| tx.send(message.clone()).is_ok());
+                    .retain(|tx| tx.send(told.clone()).is_ok());
+            };
+        let subscribers = error_subscribers.clone();
+        let settings = settings_path.clone().and_then(|path| {
+            let of: Arc<Path> = path.as_path().into();
+            duet_config::SettingsWriter::spawn(path, move |how| {
+                let saved = Saved {
+                    path: of.clone(),
+                    how: how.map_err(Arc::new),
+                };
+                tell(&subscribers, Told::Settings(saved));
             })
             .map_err(|err| {
                 tracing::warn!(
@@ -1011,15 +1047,28 @@ impl Persistence {
         // `hotlist.toml` and `session.json` are rewritten whole: one serial
         // writer, latest content per file, so an older save can never land
         // after a newer one.
-        let state =
-            duet_config::SerialWriter::spawn("state", |_: &str, _: &duet_config::ConfigError| {})
-                .map_err(|err| {
-                    tracing::warn!(
-                        target: "duet_ui::workspace",
-                        "state writer not started; hotlist and session will not be saved: {err}"
-                    );
-                })
-                .ok();
+        let subscribers = error_subscribers.clone();
+        let of = duet_config::paths::session_path().ok();
+        let state = duet_config::SerialWriter::spawn(
+            "state",
+            move |file: &str, how: Result<(), &duet_config::ConfigError>| {
+                // (Who changes the hotlist is told there.)
+                if file == SESSION_FILE {
+                    let path = of.as_deref().unwrap_or(Path::new(file));
+                    let text = how
+                        .err()
+                        .map(|err| crate::settings_notice::session_not_saved_text(path, err));
+                    tell(&subscribers, Told::SessionNotSaved(text));
+                }
+            },
+        )
+        .map_err(|err| {
+            tracing::warn!(
+                target: "duet_ui::workspace",
+                "state writer not started; hotlist and session will not be saved: {err}"
+            );
+        })
+        .ok();
         Self {
             settings_path,
             settings,
@@ -1029,6 +1078,9 @@ impl Persistence {
         }
     }
 }
+
+/// What the state writer knows the session by.
+const SESSION_FILE: &str = "session.json";
 
 /// How long quitting waits for queued settings and state saves.
 const QUIT_FLUSH_BUDGET: Duration = Duration::from_millis(500);
@@ -1253,6 +1305,12 @@ pub struct Workspace {
     pending_notice: Vec<PendingNotice>,
     /// The same for [`Self::set_theme_notice`].
     pending_theme_notice: Option<Option<String>>,
+    /// The same for [`SettingsNotice`].
+    pending_settings_notice: Option<Option<String>>,
+    /// The same for [`Self::set_hotlist_notice`].
+    pending_hotlist_notice: Option<Option<String>>,
+    /// The same for [`Self::set_session_notice`].
+    pending_session_notice: Option<Option<String>>,
     /// The left and the right header's breadcrumb as last drawn.
     crumbs: std::cell::RefCell<[KeptCrumbs; 2]>,
     /// What the notices said, for the tests.
@@ -1326,15 +1384,16 @@ pub struct Workspace {
     /// active panel (`focused_panel_side`'s fallback).
     palette_target_panel: PanelSide,
 
-    /// `~/.config/duet/hotlist.toml`, or `None` if `$HOME`/
-    /// `$XDG_CONFIG_HOME` can't be resolved -- hotlist persistence is then
-    /// skipped, not fatal, same tolerance every other config path in this
-    /// struct already has.
-    hotlist_path: Option<PathBuf>,
+    /// `~/.config/duet/hotlist.toml` as it was read or last written, for the
+    /// state writer: one that is another by now is not written over. `None` if
+    /// it can't be used, or not written.
+    hotlist_file: Option<HotlistOnDisk>,
+    /// See [`StartupConfig::hotlist_is_newer`].
+    hotlist_is_newer: bool,
     /// T-4.3.5's directory hotlist (FR-NAV-08): the canonical, in-memory,
     /// persisted list of bookmarks. Loaded once at startup; every
     /// add/remove/reorder updates this field *and* writes it back to
-    /// `hotlist_path` immediately (`persist_hotlist`) -- eager, matching
+    /// `hotlist.toml` immediately (`persist_hotlist`) -- eager, matching
     /// `session.json`'s own "don't lose more than the last action"
     /// convention, not just-at-shutdown.
     hotlist_entries: Vec<HotlistEntry>,
@@ -1405,6 +1464,9 @@ pub struct Workspace {
     starting_pastes: Vec<paste::StartingPaste>,
     /// The field that had the focus last in the open dialog.
     layer_focus: Option<(Layer, FocusHandle)>,
+    /// See [`Self::see_what_closed`].
+    layers_seen: Vec<Layer>,
+    came_back: Option<layers::CameBack>,
     was_drawn: bool,
     /// See [`Self::drop_stray_keys`].
     stray_keys_until: Option<Instant>,
@@ -1420,6 +1482,9 @@ pub struct Workspace {
     /// F8 opened no dialog and said why. The Enter for that dialog may be on
     /// its way: until then it is not for the file under the cursor.
     enter_held_until: Option<Instant>,
+    /// A paste was refused as another folder is there: until then one more is of
+    /// the same key press, and the user has not read it yet.
+    paste_refused_until: Option<Instant>,
     /// How many were prepared: tells one [`PreparingDialog`] from the next.
     dialogs_prepared: u64,
     /// Saved by `open_delete_dialog`, restored and cleared by
@@ -1570,7 +1635,7 @@ pub struct Workspace {
     queue: Arc<QueueManager>,
     /// `~/.local/state/duet`, resolved once here -- `None` under the same
     /// rare XDG-resolution failure `settings_path`/`session_path`/
-    /// `hotlist_path` already tolerate. Passed to every
+    /// `hotlist_file` already tolerate. Passed to every
     /// `CopyMoveDialogState` this workspace opens; `confirm` refuses to
     /// enqueue (with a toast) rather than guessing a job journal location
     /// when this is `None`.
@@ -1761,8 +1826,10 @@ impl Workspace {
             left_tabs: (left_tabs, left_active),
             right_tabs: (right_tabs, right_active),
             session_notice: pending_notice,
-            hotlist_path,
             hotlist_entries,
+            hotlist_file,
+            hotlist_is_newer,
+            hotlist_notice,
             state_dir,
             recovery_reports,
             recovery_scan_notice,
@@ -1777,23 +1844,32 @@ impl Workspace {
             .clamp(SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO);
         // The app-wide writers (one per app, not per window, so windows
         // never race each other on the same file); a failed settings save
-        // is surfaced once as a notice (the loop below). The change is
+        // is surfaced once as a notice (the loop below), which for a broken
+        // file is the one that is there until it is fixed. The change is
         // then dropped, and the next one is written once the file is
         // fixed.
         let (settings_writer, state_writer, mut errors_rx) =
             Persistence::subscribe(settings_path.clone(), cx);
         cx.spawn(async move |this, cx| {
-            while let Some(err) = errors_rx.recv().await {
-                let alive = this.update(cx, |ws, cx| {
-                    ws.push_pending_notice(
-                        NoticeLevel::Warning,
-                        format!(
-                            "The setting wasn\u{2019}t saved, because settings.toml \
-                             can\u{2019}t be read: {err}. Fix the file, then change the \
-                             setting again."
-                        ),
-                        cx,
-                    );
+            while let Some(told) = errors_rx.recv().await {
+                let Saved { path, how } = match told {
+                    Told::Settings(saved) => saved,
+                    Told::SessionNotSaved(message) => {
+                        let alive = this.update(cx, |ws, cx| ws.set_session_notice(message, cx));
+                        match alive {
+                            Ok(()) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                };
+                let alive = this.update(cx, |ws, cx| match how {
+                    // It was read for that, and is in order.
+                    Ok(()) => SettingsNotice::was_read(&path, false, None, cx),
+                    Err(why) if SettingsNotice::was_not_saved(&path, &why, cx) => {}
+                    Err(why) => {
+                        let message = crate::settings_notice::not_saved_text(&path, &why);
+                        ws.push_pending_notice(NoticeLevel::Warning, message, cx);
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -1809,9 +1885,16 @@ impl Workspace {
         // each change any table publishes to `settings.toml` through the
         // settings writer, like `splitter_ratio`.
         let column_layouts = cx.new(|_| ColumnLayoutStore::new(column_layout(&settings)));
-        cx.observe(&column_layouts, |this, store, cx| {
+        // What the file had: the user may change it there meanwhile.
+        let at_start = column_layouts.read(cx).full().to_config();
+        cx.observe(&column_layouts, move |this, store, cx| {
             let layout = store.read(cx).full().to_config();
-            this.persist_column_layout(layout);
+            this.persist_column_layout(layout, &at_start);
+        })
+        .detach();
+        cx.observe_global::<SettingsNotice>(|this, cx| {
+            this.pending_settings_notice = Some(SettingsNotice::text(cx));
+            cx.notify();
         })
         .detach();
         // T-5.2.6: the two `[operations]`/`[trash]` values F8 needs, read
@@ -1989,7 +2072,7 @@ impl Workspace {
 
         // T-4.3.5: loaded once, here, same "no live-reload path yet"
         // story as `palette_index` -- every add/remove/reorder updates
-        // `hotlist_entries` and `hotlist_path` in lockstep from then on
+        // `hotlist_entries` and `hotlist_file` in lockstep from then on
         // (see `Self::persist_hotlist`), so there's nothing to re-read.
         // Read by `StartupConfig::load`.
 
@@ -1998,14 +2081,14 @@ impl Workspace {
         let mut pending_notice: Vec<PendingNotice> = pending_notice
             .into_iter()
             .map(|message| PendingNotice {
-                level: NoticeLevel::Warning,
+                level: NoticeLevel::WarningThatStays,
                 message,
             })
             .collect();
 
         // T-5.2.1: the copy/move dialog's `QueueManager` and the event
         // channel every job it enqueues reports through. `state_dir`
-        // shares `settings_path`/`session_path`/`hotlist_path`'s own "best
+        // shares `settings_path`/`session_path`/`hotlist_file`'s own "best
         // -effort, `None` under a rare XDG failure" tolerance -- see that
         // field's own doc comment for what happens when it's `None`.
         let (queue_events_tx, mut queue_events_rx) =
@@ -2213,6 +2296,11 @@ impl Workspace {
             pending_notice,
             crumbs: Default::default(),
             pending_theme_notice: None,
+            pending_settings_notice: SettingsNotice::text(cx).map(Some),
+            pending_hotlist_notice: hotlist_notice.map(Some),
+            pending_session_notice: None,
+            hotlist_file,
+            hotlist_is_newer,
             pending_focus_restore: None,
             focus_restore_waits: false,
             pending_panel_refresh: false,
@@ -2222,7 +2310,6 @@ impl Workspace {
             command_palette: None,
             palette_previous_focus: None,
             palette_target_panel: PanelSide::Left,
-            hotlist_path,
             hotlist_entries,
             hotlist: None,
             hotlist_previous_focus: None,
@@ -2246,6 +2333,8 @@ impl Workspace {
             starting_deletes: Vec::new(),
             starting_pastes: Vec::new(),
             layer_focus: None,
+            layers_seen: Vec::new(),
+            came_back: None,
             was_drawn: false,
             stray_keys_until: None,
             _keys_go_to_the_layer: layers::keys_go_to_the_layer(window, cx),
@@ -2255,6 +2344,7 @@ impl Workspace {
                 .observe_window_activation(window, Self::take_pasted_cuts_off_the_clipboard),
             files_going: Vec::new(),
             enter_held_until: None,
+            paste_refused_until: None,
             dialogs_prepared: 0,
             delete_dialog_previous_focus: None,
             mkdir_dialog: None,
@@ -2448,8 +2538,15 @@ impl Workspace {
     }
 
     /// Saves the Full-view column layout -- see [`Self::save_setting`].
-    fn persist_column_layout(&self, layout: duet_config::ColumnLayout) {
-        self.save_setting(column_layout_patch(crate::columns::FULL_VIEW, &layout));
+    /// What is not changed since it was `at_start` stays as it is in the file.
+    fn persist_column_layout(
+        &self,
+        layout: duet_config::ColumnLayout,
+        at_start: &duet_config::ColumnLayout,
+    ) {
+        let patch = column_layout_patch(crate::columns::FULL_VIEW, &layout);
+        let was = duet_config::settings::column_layout_value(at_start);
+        self.save_setting(patch.instead_of(was));
     }
 
     /// `Tab` (`focus.other_panel`): moves keyboard focus to whichever
@@ -2521,7 +2618,11 @@ impl Workspace {
             )
             .searchable(true)
         });
-        state.update(cx, |state, cx| state.focus(window, cx));
+        state.update(cx, |state, cx| {
+            state.focus(window, cx);
+            // Which row Enter is about.
+            state.set_selected_index(Some(duet_widgets::list::IndexPath::new(0)), window, cx);
+        });
         self.command_palette = Some(state);
         cx.notify();
     }
@@ -2559,7 +2660,15 @@ impl Workspace {
             PanelSide::Left => self.left_panel.clone(),
             PanelSide::Right => self.right_panel.clone(),
         };
+        let line_is_covered = self.is_covered_by_more_than(Layer::CommandPalette);
         let handled = match id.as_str() {
+            // Nobody sees the command line there, nor what is in it. Stopping
+            // what runs is no use of its text.
+            id if line_is_covered && id.starts_with("cmdline.") && id != "cmdline.interrupt" => {
+                let message = layers::COMMAND_LINE_IS_COVERED;
+                self.push_pending_notice(NoticeLevel::Warning, message, cx);
+                true
+            }
             // This one, `hotlist.open`, `tool.search` and `view.open` open
             // something that takes the keyboard. The palette closes, giving
             // the focus back, after this returns; they start after that, so
@@ -2587,13 +2696,13 @@ impl Workspace {
             "cmdline.insert_current_path" => {
                 let (side, _, _) = self.command_line_context(cx);
                 if let Some(dir) = self.require_local(side, LocalAction::InsertName, window, cx) {
-                    let Some(dir) = dir.to_str() else {
+                    if let Some(dir) = dir.to_str() {
+                        let quoted = crate::command_line::shell_quote(dir);
+                        self.command_line
+                            .update(cx, |cl, cx| cl.append_token(&quoted, window, cx));
+                    } else {
                         window.push_notification(toast::warning(NOT_UTF8), cx);
-                        return;
-                    };
-                    let quoted = crate::command_line::shell_quote(dir);
-                    self.command_line
-                        .update(cx, |cl, cx| cl.append_token(&quoted, window, cx));
+                    }
                 }
                 true
             }
@@ -2840,6 +2949,61 @@ impl Workspace {
                 self.drive_action_on_panel_volume(self.palette_target_panel, action, window, cx);
                 true
             }
+            // As their keys do, once the palette is closed: what they open
+            // takes the keyboard.
+            "ops.copy" | "ops.copy_prompt" => {
+                cx.defer_in(window, |this, window, cx| {
+                    this.open_copy_move_dialog(JobKind::Copy, window, cx);
+                });
+                true
+            }
+            "ops.move_or_rename" | "ops.move_prompt" => {
+                cx.defer_in(window, |this, window, cx| {
+                    this.open_copy_move_dialog(JobKind::Move, window, cx);
+                });
+                true
+            }
+            "ops.delete" | "ops.delete_permanent" => {
+                let permanent = id.as_str() == "ops.delete_permanent";
+                cx.defer_in(window, move |this, window, cx| {
+                    this.open_delete_dialog(permanent, window, cx);
+                });
+                true
+            }
+            "ops.mkdir" => {
+                cx.defer_in(window, Self::open_mkdir_dialog);
+                true
+            }
+            "ops.rename_in_place" => {
+                cx.defer_in(window, Self::open_rename_dialog);
+                true
+            }
+            "ops.create_symlink" | "ops.create_hardlink" => {
+                let kind = match id.as_str() {
+                    "ops.create_symlink" => LinkKind::Symlink,
+                    _ => LinkKind::Hardlink,
+                };
+                cx.defer_in(window, move |this, window, cx| {
+                    this.open_link_dialog(kind, window, cx);
+                });
+                true
+            }
+            "ops.queue.open_manager" => {
+                cx.defer_in(window, Self::open_operation_manager);
+                true
+            }
+            "nav.root" | "nav.parent" | "nav.home" | "nav.back" | "nav.forward" => {
+                let go = match id.as_str() {
+                    "nav.root" => FileTable::navigate_to_root,
+                    "nav.parent" => FileTable::navigate_to_parent,
+                    "nav.home" => FileTable::navigate_to_home,
+                    "nav.back" => FileTable::navigate_history_back,
+                    _ => FileTable::navigate_history_forward,
+                };
+                let table = panel.read(cx).active_table().clone();
+                table.update(cx, |table, cx| go(table, window, cx));
+                true
+            }
             "panel.reread" => {
                 let table = panel.read(cx).active_table().clone();
                 table.update(cx, |table, cx| table.reread_current_dir(true, cx));
@@ -2951,7 +3115,13 @@ impl Workspace {
         let weak_workspace = cx.entity().downgrade();
         let state =
             cx.new(|cx| ListState::new(HotlistDelegate::new(entries, weak_workspace), window, cx));
-        state.update(cx, |state, cx| state.focus(window, cx));
+        state.update(cx, |state, cx| {
+            state.focus(window, cx);
+            // Which row Enter is about.
+            let first = state.delegate().selected;
+            let first = first.map(duet_widgets::list::IndexPath::new);
+            state.set_selected_index(first, window, cx);
+        });
         self.hotlist = Some(state);
         cx.notify();
     }
@@ -3015,7 +3185,8 @@ impl Workspace {
         clipboard::write_files(cx, paths, cut);
         self.pasted_cuts.clear();
         if cut && let Some(dir) = table.read(cx).local_dir().map(Path::to_path_buf) {
-            CutMarks::set_listed(cx, crate::as_shown::listed(&chosen.files, &dir));
+            let panel = table.read(cx).state().entity_id();
+            CutMarks::set_listed(cx, crate::as_shown::listed(&chosen.files, &dir), panel);
         }
         let what = if count == 1 {
             "1 item".to_string()
@@ -3024,8 +3195,9 @@ impl Workspace {
         };
         let verb = if cut { "Cut" } else { "Copied" };
         let done = format!("{verb} {what} to the clipboard.");
-        let why = chosen.why();
-        if cut && !why.is_empty() {
+        let mut why = if cut { chosen.why_these() } else { Vec::new() };
+        why.extend(chosen.left_out());
+        if !why.is_empty() {
             let message = format!("{done} {}", why.join(" "));
             #[cfg(test)]
             self.told.push(message.clone());
@@ -3038,7 +3210,8 @@ impl Workspace {
 
     /// A command found no file to act on in `table`: says so with
     /// `otherwise` -- or, when that is because the folder is still being
-    /// read, with that. The key is not remembered for later.
+    /// read or the quick filter hides what is marked, with that. The key is
+    /// not remembered for later.
     fn notice_nothing_to_act_on(
         table: &Entity<FileTable>,
         otherwise: &'static str,
@@ -3046,6 +3219,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if table.update(cx, |table, cx| table.tell_still_reading(window, cx)) {
+            return;
+        }
+        if table.update(cx, |table, cx| table.tell_marks_left_out(window, cx)) {
             return;
         }
         window.push_notification(toast::info(otherwise).id::<NothingToActOnNotice>(), cx);
@@ -3096,7 +3272,16 @@ impl Workspace {
             text.push_str(&line);
         }
         clipboard::write_text(cx, text);
-        window.push_notification(toast::info(copied_text_notice(paths.len(), names_only)), cx);
+        let done = copied_text_notice(paths.len(), names_only);
+        let left_out = table.read(cx).file_targets(cx).left_out();
+        if left_out.is_empty() {
+            window.push_notification(toast::info(done), cx);
+        } else {
+            let message = format!("{done} {}", left_out.join(" "));
+            #[cfg(test)]
+            self.told.push(message.clone());
+            window.push_notification(toast::warning(message), cx);
+        }
         cx.notify();
     }
 
@@ -3111,7 +3296,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.file_key_refused(window, cx) {
+        // Ctrl+V held down is one Ctrl+V.
+        let now = cx.background_executor().now();
+        if duet_widgets::compat::key_is_held(cx)
+            || self.paste_refused_until.is_some_and(|until| now < until)
+            || self.file_key_refused(window, cx)
+        {
             return;
         }
         let Some(dest_dir) = self.require_local(side, LocalAction::Paste, window, cx) else {
@@ -3155,7 +3345,12 @@ impl Workspace {
     }
 
     /// Which folder `side` shows as `dir`, by its listing.
-    fn shown_folder(&self, side: PanelSide, dir: &Path, cx: &App) -> Option<ShownFolder> {
+    pub(crate) fn shown_folder(
+        &self,
+        side: PanelSide,
+        dir: &Path,
+        cx: &App,
+    ) -> Option<ShownFolder> {
         self.table_on(side, cx).read(cx).shown_folder(dir)
     }
 
@@ -3207,6 +3402,9 @@ impl Workspace {
             return;
         }
         if table.update(cx, |t, cx| t.tell_lossy_names(false, window, cx)) {
+            return;
+        }
+        if table.update(cx, |table, cx| table.tell_marks_left_out(window, cx)) {
             return;
         }
         let paths = self.focused_open_targets(window, cx);
@@ -3868,8 +4066,7 @@ impl Workspace {
             path: dir,
             label: None,
         });
-        self.persist_hotlist(cx);
-        window.push_notification(toast::success(format!("Bookmarked {shown}")), cx);
+        self.persist_hotlist(Some(shown), cx);
     }
 
     /// `Delete` (`HotlistRemoveEntry`, `hotlist.remove`, inside the
@@ -3903,7 +4100,7 @@ impl Workspace {
             entries
         });
         self.hotlist_entries = entries;
-        self.persist_hotlist(cx);
+        self.persist_hotlist(None, cx);
     }
 
     /// `Ctrl+Up`/`Ctrl+Down` (`HotlistMoveUp`/`HotlistMoveDown`,
@@ -3936,21 +4133,51 @@ impl Workspace {
             entries
         });
         self.hotlist_entries = entries;
-        self.persist_hotlist(cx);
+        self.persist_hotlist(None, cx);
     }
 
-    /// Writes `self.hotlist_entries` to `hotlist_path` through the state
-    /// writer (off the UI thread; the latest list wins). Best-effort: a
-    /// failure is logged, never a crash. Called after every
-    /// add/remove/reorder.
-    fn persist_hotlist(&self, _cx: &mut Context<Self>) {
-        let (Some(path), Some(writer)) = (self.hotlist_path.clone(), &self.state_writer) else {
+    /// Writes `self.hotlist_entries` to `hotlist.toml` through the state
+    /// writer (off the UI thread; the latest list wins). A failure is told.
+    /// Called after every add/remove/reorder; `added`: the folder that was
+    /// bookmarked, which is said once it is saved.
+    fn persist_hotlist(&mut self, added: Option<String>, cx: &mut Context<Self>) {
+        let (Some(file), Some(writer)) = (self.hotlist_file.clone(), &self.state_writer) else {
+            let message = crate::settings_notice::hotlist_not_written_text(
+                added.as_deref(),
+                self.hotlist_is_newer,
+            );
+            self.set_hotlist_notice(Some(message), cx);
             return;
         };
         let entries = self.hotlist_entries.clone();
+        let (tx, saved) = tokio::sync::oneshot::channel();
         writer.send("hotlist.toml", move || {
-            save_hotlist_entries(&path, &entries)
+            let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+            let how = duet_config::hotlist::save(&mut file, &entries);
+            use duet_config::ConfigError;
+            let saved = matches!(how, Ok(()) | Err(ConfigError::NotSynced { .. }));
+            let notice = how
+                .as_ref()
+                .err()
+                .map(|err| crate::settings_notice::hotlist_not_saved_text(file.path(), err));
+            let _ = tx.send((saved, notice));
+            how
         });
+        cx.spawn(async move |this, cx| {
+            // (Without an answer this one went into a later change, which says
+            // how that went.)
+            let Ok((saved, notice)) = saved.await else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                ws.set_hotlist_notice(notice, cx);
+                if let (true, Some(added)) = (saved, added) {
+                    let message = format!("Bookmarked {added}");
+                    ws.push_pending_notice(NoticeLevel::Success, message, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Gathers both panels' *live* tab lists (real current directories,
@@ -3973,7 +4200,7 @@ impl Workspace {
             right: self.right_panel.read(cx).snapshot(cx),
         };
         if let Some(writer) = &self.state_writer {
-            writer.send("session.json", move || {
+            writer.send(SESSION_FILE, move || {
                 duet_config::session::save(&path, &session)
             });
         }
@@ -3983,6 +4210,23 @@ impl Workspace {
     /// column are of use while the file is being mended. `None` takes it away.
     pub(crate) fn set_theme_notice(&mut self, message: Option<String>, cx: &mut Context<Self>) {
         self.pending_theme_notice = Some(message);
+        cx.notify();
+    }
+
+    /// The one notice on `hotlist.toml`, which stays. `None` takes it away.
+    fn set_hotlist_notice(&mut self, message: Option<String>, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        self.told.extend(message.clone());
+        self.pending_hotlist_notice = Some(message);
+        cx.notify();
+    }
+
+    /// The one notice that `session.json` can't be written, which stays until
+    /// it can be. `None` takes it away.
+    fn set_session_notice(&mut self, message: Option<String>, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        self.told.extend(message.clone());
+        self.pending_session_notice = Some(message);
         cx.notify();
     }
 
@@ -4429,6 +4673,8 @@ impl Workspace {
                     said_full: (!delete.full_unsaid).then(HashSet::new),
                     ..Known::default()
                 },
+                skipped: Vec::new(),
+                kept_folders: Vec::new(),
             },
             self.queue.clone(),
             state_dir,
@@ -5092,6 +5338,7 @@ impl Workspace {
         };
         let file = table.read(cx).cursor_target(cx);
         let why = table.read(cx).cursor_why(cx);
+        let panel = table.read(cx).state().entity_id();
         let listed = crate::as_shown::listed(&file, &dir);
         let shown = AsShown::new(Arc::new(listed), Act::Rename);
         // A fed search result is named by its relative path (T-5.3.7);
@@ -5123,6 +5370,7 @@ impl Workspace {
             state.set_flat_source(flat);
             state.set_shown(shown);
             state.set_why(why);
+            state.set_panel(panel);
             state
         });
         self.show_dialog(|ws| &mut ws.rename_dialog, state, cx);
@@ -5461,6 +5709,20 @@ impl Workspace {
             window.focus(&handle);
         }
         cx.notify();
+    }
+
+    /// Where the keyboard is when the window opens: in the left panel, or
+    /// in the dialog over it that says what the last run left unfinished,
+    /// which hands it to the panel when it closes.
+    pub(crate) fn focus_at_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = self.left_panel.read(cx).active_focus_handle(cx);
+        let Some(dialog) = &self.recovery_dialog else {
+            window.focus(&panel);
+            return;
+        };
+        let dialog = dialog.read(cx).focus_handle(cx);
+        self.recovery_dialog_previous_focus = Some(panel);
+        window.focus(&dialog);
     }
 
     /// `trash.open_browser` (`Alt+T`, or the palette): opens T-5.3.2
@@ -6112,6 +6374,7 @@ impl Workspace {
         let conflict_resolver: Arc<dyn ConflictResolver> = self.conflict_resolver.clone();
         let state = cx.new(|cx| {
             JobReportDialogState::new(
+                job.id,
                 job.kind,
                 job.plan,
                 report,
@@ -6254,11 +6517,11 @@ impl Workspace {
         };
         let lookup = self
             .tokio_handle
-            .spawn_blocking(move || crate::space_pause::filesystem_label(&path));
+            .spawn_blocking(move || crate::space_pause::full_drive(&path));
         cx.spawn(async move |this, cx| {
-            let label = lookup.await.ok();
+            let drive = lookup.await.ok();
             let _ = this.update(cx, |this, cx| {
-                this.space_pause.resolved(generation, label, shows_free);
+                this.space_pause.resolved(generation, drive, shows_free);
                 cx.notify();
             });
         })
@@ -6739,7 +7002,10 @@ impl Render for Workspace {
         let fg = theme.foreground;
         let viewport_height = window.viewport_size().height;
         #[cfg(test)]
-        RENDERS.set(RENDERS.get() + 1);
+        {
+            RENDERS.set(RENDERS.get() + 1);
+            std::thread::sleep(SLOW_DRAWS.get());
+        }
         self.sync_window_title(window, cx);
 
         // T-5.2.1: the one deferred close path with no live `Window` --
@@ -6794,6 +7060,32 @@ impl Render for Workspace {
                 window.push_notification(note.autohide(false), cx);
             }
             Some(None) => window.remove_notification::<ThemeFileNotice>(cx),
+            None => {}
+        }
+        match self.pending_settings_notice.take() {
+            Some(Some(message)) => {
+                #[cfg(test)]
+                self.told.push(message.clone());
+                let note = toast::warning(message).id::<SettingsFileNotice>();
+                window.push_notification(note.autohide(false), cx);
+            }
+            Some(None) => window.remove_notification::<SettingsFileNotice>(cx),
+            None => {}
+        }
+        match self.pending_hotlist_notice.take() {
+            Some(Some(message)) => {
+                let note = toast::warning_that_stays(message).id::<HotlistFileNotice>();
+                window.push_notification(note, cx);
+            }
+            Some(None) => window.remove_notification::<HotlistFileNotice>(cx),
+            None => {}
+        }
+        match self.pending_session_notice.take() {
+            Some(Some(message)) => {
+                let note = toast::warning_that_stays(message).id::<SessionFileNotice>();
+                window.push_notification(note, cx);
+            }
+            Some(None) => window.remove_notification::<SessionFileNotice>(cx),
             None => {}
         }
         let manager_open = self.operation_manager.is_some();
@@ -7064,6 +7356,8 @@ impl Render for Workspace {
             .child(
                 gpui::div()
                     .flex_1()
+                    // Lower than the panels like to be, when stacked.
+                    .min_h(px(0.))
                     .p_2()
                     .relative()
                     .child(self.dual_pane(window, cx))
@@ -7215,6 +7509,13 @@ pub(crate) fn list_height(window: &Window, most: f32, beside: f32) -> Pixels {
     room.min(px(most)).max(px(60.))
 }
 
+/// The most a dialog may have in such a card, to end within the window: what
+/// its list is made lower for, whatever else it has to say.
+pub(crate) fn dialog_height(window: &Window) -> Pixels {
+    let room = window.viewport_size().height - px(96. + 8. + 2.);
+    room.max(px(160.))
+}
+
 /// T-4.3.6: the palette's overlay chrome -- a full-window backdrop behind
 /// a centered card wrapping the real `duet_widgets::list::List` widget,
 /// which already owns the query input, the virtualised results list, and
@@ -7359,7 +7660,7 @@ fn hotlist_overlay(
                 .id("hotlist-card")
                 .key_context("HotlistOverlay")
                 .occlude()
-                .w(px(480.))
+                .w(crate::hotlist::CARD_WIDTH)
                 .bg(tokens.color.panel_bg_active)
                 .border_1()
                 .border_color(tokens.color.border_focus)
@@ -7714,6 +8015,7 @@ fn recovery_dialog_overlay(
         .child(
             gpui::div()
                 .id("recovery-dialog-card")
+                .debug_selector(|| "recovery-dialog-card".into())
                 .occlude()
                 .w(px(560.))
                 .bg(tokens.color.panel_bg_active)
@@ -7722,7 +8024,11 @@ fn recovery_dialog_overlay(
                 .rounded_md()
                 .child(state.clone())
                 .on_click_outside(cx.listener(|this, _event, window, cx| {
-                    this.close_recovery_dialog(window, cx);
+                    // Nor is a click for it so early.
+                    let list = this.recovery_dialog.as_ref();
+                    if list.is_some_and(|list| !list.read(cx).takes_no_key(cx)) {
+                        this.close_recovery_dialog(window, cx);
+                    }
                 })),
         )
 }
@@ -7751,6 +8057,7 @@ fn trash_dialog_overlay(
         .child(
             gpui::div()
                 .id("trash-dialog-card")
+                .debug_selector(|| "trash-dialog-card".into())
                 .occlude()
                 .w(px(560.))
                 .bg(tokens.color.panel_bg_active)
@@ -7791,6 +8098,7 @@ fn operation_manager_overlay(
         .child(
             gpui::div()
                 .id("operation-manager-card")
+                .debug_selector(|| "operation-manager-card".into())
                 .occlude()
                 .w(px(560.))
                 .bg(tokens.color.panel_bg_active)
@@ -8026,6 +8334,22 @@ fn selection_footer_text(
     }
 }
 
+/// What the footer says instead while the quick filter hides some of the
+/// `selected` entries. The counts of the entries in view would only confuse,
+/// as if one of those were marked.
+fn hidden_marks_footer_text(selected: u64, hidden: u64) -> String {
+    format!("{selected} selected, {hidden} hidden by the filter")
+}
+
+/// The same where there is little room. What is typed comes after it: the end
+/// is what is cut off.
+fn short_hidden_marks_text(table: &FileTable, cx: &App) -> Option<String> {
+    let model = table.state().read(cx).delegate().model();
+    let hidden = model.selected_out_of_view();
+    let selected = model.selection_stats().count;
+    (hidden > 0).then(|| format!("{selected} selected, {hidden} hidden"))
+}
+
 /// CLDR plural categories English uses; the Fluent bundle (T-9.1.14)
 /// replaces this with the locale's own rules.
 enum PluralCategory {
@@ -8073,6 +8397,15 @@ struct NothingToActOnNotice;
 /// Marks the notice of [`Workspace::set_theme_notice`].
 struct ThemeFileNotice;
 
+/// Marks the notice of [`SettingsNotice`].
+struct SettingsFileNotice;
+
+/// Marks the notice of [`Workspace::set_hotlist_notice`].
+struct HotlistFileNotice;
+
+/// Marks the notice of [`Workspace::set_session_notice`].
+struct SessionFileNotice;
+
 /// T-4.2.7's per-panel footer text: `FR-SEL-05`'s "n of m files selected,
 /// x of y bytes" (T-4.2.3's stats, relocated here from a one-off slot in
 /// a *global* status bar -- TC's own footer is per-panel, not
@@ -8108,6 +8441,10 @@ fn panel_footer_text_as(form: FooterForm, table: &FileTable, cx: &App) -> Shared
         .or(named.as_ref().map(|n| n.as_ref()))
     {
         Some(text) => text.to_string(),
+        None if delegate.model().selected_out_of_view() > 0 => hidden_marks_footer_text(
+            delegate.model().selection_stats().count,
+            delegate.model().selected_out_of_view(),
+        ),
         None => {
             let stats = delegate.model().selection_stats();
             let bytes = delegate.total_bytes_in_view();
@@ -8201,11 +8538,13 @@ fn panel_chrome(
     } else {
         tokens.color.border_default
     };
+    // Neither line says `w_full()`: they are stretched. A percentage counts as
+    // the width of the content where the panel is measured first, and taffy
+    // keeps that layout if the panel comes out as wide as its content.
     v_flex()
         .size_full()
         .child(
             gpui::div()
-                .w_full()
                 .px_2()
                 .py_1()
                 .text_size(px(crate::path_bar::HEADER_TEXT_SIZE))
@@ -8219,7 +8558,6 @@ fn panel_chrome(
         .child(gpui::div().flex_1().min_h(px(0.)).child(body))
         .child(
             gpui::div()
-                .w_full()
                 .px_2()
                 .py_1()
                 .text_size(px(11.))
@@ -8236,6 +8574,14 @@ fn panel_chrome(
 thread_local! {
     /// How often a [`Workspace`] was drawn.
     static RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How much longer every draw of a [`Workspace`] takes, as on a slow or
+    /// busy machine: `DUET_TEST_SLOW_DRAWS_MS` for all tests of a run.
+    static SLOW_DRAWS: std::cell::Cell<Duration> = std::cell::Cell::new(Duration::from_millis(
+        std::env::var("DUET_TEST_SLOW_DRAWS_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .unwrap_or(0),
+    ));
     /// What the footer of each table said when it was last drawn.
     static DRAWN_FOOTER: std::cell::RefCell<std::collections::HashMap<gpui::EntityId, SharedString>> =
         std::cell::RefCell::default();
@@ -8322,9 +8668,11 @@ fn footer_text(
     }
     let shorter = |form| panel_footer_text_as(form, table, cx);
     let (text, fits) = footer_that_fits(width, long, shorter, window);
-    // What is typed comes before all the rest.
+    // What is typed comes before all the rest, but for marks that nobody sees.
     if !fits {
-        let typed = table.quick_search_text_that(|text| line_width(text, window) <= width, cx);
+        let marks = short_hidden_marks_text(table, cx);
+        let fits_in = |text: &SharedString| line_width(text, window) <= width;
+        let typed = table.quick_search_text_that(marks.as_deref(), fits_in, cx);
         return typed.unwrap_or((text, fits));
     }
     (text, fits)
@@ -8489,7 +8837,13 @@ fn load_session_with_notice(path: &Path) -> (Option<duet_config::Session>, Optio
                 target: "duet_ui::workspace",
                 "session.json failed to load ({path:?}): {err}; starting fresh"
             );
-            let notice = format!("Couldn't restore your last session ({err}) -- starting fresh.");
+            // The first save of this one takes its place.
+            let kept = duet_config::session::keep_copy(path)
+                .map_err(|err| {
+                    tracing::warn!(target: "duet_ui::workspace", "no copy of it: {err}");
+                })
+                .ok();
+            let notice = crate::settings_notice::session_text(path, &err, kept.as_deref());
             (None, Some(notice))
         }
     }
@@ -8679,54 +9033,50 @@ fn delete_default_permanent(settings: &duet_config::Settings) -> bool {
     settings.operations.delete_default == "permanent" || !settings.trash.enabled
 }
 
-/// Reads `hotlist.toml`'s `entries` from `path` (T-4.3.5, FR-NAV-08), for
-/// [`StartupConfig::load`]. A missing file (no bookmarks saved yet, the
-/// ordinary case on first launch) or a malformed one both degrade to an
-/// empty hotlist rather than failing startup.
-fn load_hotlist_entries(path: &std::path::Path) -> Vec<HotlistEntry> {
-    duet_config::hotlist::load(path)
-        .and_then(|file| file.typed())
-        .map(|hotlist| hotlist.entries)
-        .unwrap_or_else(|err| {
-            tracing::info!(
-                target: "duet_ui::workspace",
-                "using an empty hotlist (hotlist.toml not loaded yet: {err})"
-            );
-            Vec::new()
-        })
+/// `hotlist.toml` as Duet knows it, shared with the state writer.
+type HotlistOnDisk = Arc<std::sync::Mutex<duet_config::HotlistFile>>;
+
+#[derive(Default)]
+struct LoadedHotlist {
+    entries: Vec<HotlistEntry>,
+    /// To save changes in; `None` if they are not to be.
+    file: Option<duet_config::HotlistFile>,
+    /// A newer Duet wrote it.
+    is_newer: bool,
+    notice: Option<String>,
 }
 
-/// Writes `entries` to `hotlist.toml` at `path`, creating the file (with
-/// `schema_version` at the documented current version) if this is the
-/// first write. Round-trip preserving for every other key, per
-/// `duet-config`'s `ConfigFile::set` contract -- same pattern
-/// the settings writer (`duet_config::writer`) also follows: only a
-/// missing file starts from an empty document.
-fn save_hotlist_entries(
-    path: &std::path::Path,
-    entries: &[HotlistEntry],
-) -> duet_config::Result<()> {
-    // Only a missing file starts from an empty list: a hotlist.toml that
-    // does not parse (a hand-edit typo) is left alone, not replaced.
-    let mut file = match duet_config::hotlist::load(path) {
-        Ok(file) => file,
-        Err(duet_config::ConfigError::Read { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            duet_config::HotlistFile::from_str(
-                path,
-                "schema_version = 1\nentries = []\n",
-                &duet_config::MigrationRegistry::generic_v0_to_v1(),
-                duet_config::hotlist::HOTLIST_SCHEMA_VERSION,
-            )?
+/// Reads `hotlist.toml`'s `entries` from `path` (T-4.3.5, FR-NAV-08), for
+/// [`StartupConfig::load`]. A missing file (no bookmarks saved yet, the
+/// ordinary case on first launch) gives an empty hotlist. So does one that
+/// can't be read, whatever is the reason, but with a notice, and nothing is
+/// saved in it, not even once it is fixed: Duet does not have the user's
+/// entries, and a list without them must not take their place. One of a newer
+/// Duet is used, but not written either.
+fn load_hotlist(path: &std::path::Path) -> LoadedHotlist {
+    let read = duet_config::hotlist::load(path).and_then(|file| Ok((file.typed()?.entries, file)));
+    match read {
+        Ok((entries, file)) => {
+            let is_newer = file.schema_version() > duet_config::hotlist::HOTLIST_SCHEMA_VERSION;
+            LoadedHotlist {
+                entries,
+                file: (!is_newer).then_some(file),
+                is_newer,
+                notice: is_newer.then(|| crate::settings_notice::NEWER_HOTLIST.to_string()),
+            }
         }
-        Err(err) => return Err(err),
-    };
-    file.set(
-        &["entries"],
-        duet_config::Hotlist::entries_to_toml_array(entries),
-    );
-    file.save()
+        Err(err) if err.is_missing() => LoadedHotlist {
+            file: duet_config::hotlist::new_file(path).ok(),
+            ..LoadedHotlist::default()
+        },
+        Err(err) => {
+            tracing::warn!(target: "duet_ui::workspace", "using an empty hotlist: {err}");
+            LoadedHotlist {
+                notice: Some(crate::settings_notice::hotlist_text(path, &err)),
+                ..LoadedHotlist::default()
+            }
+        }
+    }
 }
 
 /// `panels.splitter_ratio = ratio`, for the settings writer.
@@ -8788,8 +9138,8 @@ fn summarize_job_finished(
             let first = report
                 .errors
                 .first()
-                .map(|e| e.message.as_str())
-                .unwrap_or("unknown error");
+                .map(crate::plain_errors::why_it_failed)
+                .unwrap_or_else(|| "unknown error".to_string());
             let suffix = if report.errors.len() > 1 {
                 format!(" ({} errors total)", report.errors.len())
             } else {
@@ -8871,17 +9221,22 @@ mod tests {
     use super::*;
 
     mod brief_columns;
+    mod broken_settings;
     mod command_lines;
     mod cursor_nobody_placed;
     mod delete_question;
     mod exactly_what_was_chosen;
     mod fast_keys;
     mod filter_and_cursor;
+    mod first_row;
     mod focus_after_clicks;
     mod gone_destination;
+    mod keyboard_at_start;
     mod keyboard_stays;
     mod line_breaks;
+    mod lists_follow_the_cursor;
     mod look_alikes;
+    mod marks_behind_a_filter;
     mod path_bar_leaves;
     mod prefilled_fields;
     mod stale_rows;
@@ -9506,6 +9861,32 @@ mod tests {
         });
     }
 
+    /// In a window of any width a footer is as wide as its panel. (It was
+    /// as narrow as its text in a panel that happened to be exactly as wide as
+    /// the path above it, and said only "\u{2026}".)
+    #[gpui::test]
+    fn a_footer_is_as_wide_as_its_panel_at_every_width(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let root = tempfile::tempdir().unwrap();
+            // Long enough to be shortened to about the width there is.
+            let dir = root
+                .path()
+                .join("a/quite/long/path/to/the/place/where/files/are/and/more");
+            std::fs::create_dir_all(&dir).unwrap();
+            for ix in 0..40 {
+                std::fs::write(dir.join(format!("f{ix:02}.txt")), "x").unwrap();
+            }
+            focus_left_panel_at(&workspace, vcx, &dir);
+            for width in (640..=860).step_by(2) {
+                vcx.simulate_resize(gpui::size(px(width as f32), px(500.)));
+                let panel = vcx.debug_bounds("workspace-left-panel").expect("drawn");
+                let footer = vcx.debug_bounds("panel-footer-left").expect("drawn");
+                let narrower = panel.size.width - footer.size.width;
+                assert!(narrower < px(4.), "{width}: {footer:?} {panel:?}");
+            }
+        });
+    }
+
     /// In every view: a window made lower keeps the footers, the command line
     /// and the function keys in sight, and a footer is as wide as its panel.
     #[gpui::test]
@@ -9516,11 +9897,18 @@ mod tests {
                 std::fs::write(dir.path().join(format!("f{ix:02}.txt")), "x").unwrap();
             }
             focus_left_panel_at(&workspace, vcx, dir.path());
-            for keys in ["ctrl-1", "ctrl-3", "ctrl-f10", "ctrl-2"] {
+            let views = ["ctrl-1", "ctrl-3", "ctrl-f10", "ctrl-2"];
+            let rounds = [false, true].map(|stacked| views.map(|keys| (stacked, keys)));
+            for (stacked, keys) in rounds.concat() {
+                workspace.update(vcx, |ws, cx| {
+                    if (ws.orientation == PanelOrientation::Stacked) != stacked {
+                        ws.toggle_panel_orientation(cx);
+                    }
+                });
                 vcx.simulate_resize(gpui::size(px(1024.), px(700.)));
                 vcx.simulate_keystrokes(keys);
                 for (width, height) in [(1024., 700.), (1000., 480.), (640., 420.), (1024., 700.)] {
-                    let at = format!("{keys} {width}x{height}");
+                    let at = format!("{keys} {width}x{height}, stacked: {stacked}");
                     vcx.simulate_resize(gpui::size(px(width), px(height)));
                     let bounds = |vcx: &mut VisualTestContext, what: &'static str| {
                         vcx.debug_bounds(what).expect("drawn")
@@ -9989,6 +10377,7 @@ mod tests {
 
     // Notices drawn over the window.
     mod notices;
+    mod palette_file_commands;
     mod pastes;
 
     #[gpui::test]
@@ -10162,11 +10551,11 @@ mod tests {
             let notifications_before = vcx.update(|window, cx| window.notifications(cx).len());
 
             workspace.update_in(vcx, |ws, window, cx| {
-                // `ops.copy` is a real, registered catalogue command with
-                // no real implementation to dispatch to yet.
+                // `tool.multi_rename` is a real, registered catalogue
+                // command with no real implementation to dispatch to yet.
                 ws.dispatch_palette_command(
-                    &CommandId::new("ops.copy").unwrap(),
-                    "Copy selection to the target panel",
+                    &CommandId::new("tool.multi_rename").unwrap(),
+                    "Multi-rename",
                     window,
                     cx,
                 );
@@ -10313,6 +10702,11 @@ mod tests {
                     ws.search_dialog = None;
                     ws.open_with = None;
                     ws.operation_manager = None;
+                    ws.copy_move_dialog = None;
+                    ws.delete_dialog = None;
+                    ws.mkdir_dialog = None;
+                    ws.rename_dialog = None;
+                    ws.link_dialog = None;
                     ws.last_active_side = PanelSide::Left;
                     // Nothing runs in a folder that is not the test's own.
                     let table = ws.left_panel.read(cx).active_table().clone();
@@ -10644,7 +11038,10 @@ mod tests {
             vcx.run_until_parked();
 
             let (entries, path) = workspace.read_with(vcx, |ws, _| {
-                (ws.hotlist_entries.clone(), ws.hotlist_path.clone())
+                (
+                    ws.hotlist_entries.clone(),
+                    duet_config::paths::hotlist_path().ok(),
+                )
             });
             assert_eq!(
                 entries,
@@ -10695,7 +11092,10 @@ mod tests {
             vcx.run_until_parked();
 
             let (entries, path) = workspace.read_with(vcx, |ws, _| {
-                (ws.hotlist_entries.clone(), ws.hotlist_path.clone())
+                (
+                    ws.hotlist_entries.clone(),
+                    duet_config::paths::hotlist_path().ok(),
+                )
             });
             assert_eq!(
                 entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
@@ -10759,7 +11159,10 @@ mod tests {
             vcx.run_until_parked();
 
             let (entries, path) = workspace.read_with(vcx, |ws, _| {
-                (ws.hotlist_entries.clone(), ws.hotlist_path.clone())
+                (
+                    ws.hotlist_entries.clone(),
+                    duet_config::paths::hotlist_path().ok(),
+                )
             });
             assert_eq!(entries.len(), 1);
 
@@ -10788,9 +11191,11 @@ mod tests {
     fn save_now(path: &Path, patch: duet_config::SettingsPatch) {
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = failed.clone();
-        let writer = duet_config::SettingsWriter::spawn(path.to_path_buf(), move |err| {
-            tracing::error!("settings writer failed: {err}");
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let writer = duet_config::SettingsWriter::spawn(path.to_path_buf(), move |saved| {
+            if let Err(err) = saved {
+                tracing::error!("settings writer failed: {err}");
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         })
         .unwrap();
         writer.send(patch);
@@ -14133,9 +14538,18 @@ mod tests {
     /// time it opens the manager and drives Pause/Resume through it -- a
     /// real (fast, tmpfs-backed) copy of a couple of small files finishes
     /// too quickly for that window to be reliably observable otherwise.
+    ///
+    /// A delay is over when it is over, however long the test took to look:
+    /// what must be seen while the job runs is seen under [`hold_file`].
     struct SlowLocalFs {
         inner: LocalFs,
         delay: Duration,
+    }
+
+    /// A job reading `file` through a [`SlowLocalFs`] does not get past it
+    /// until this is dropped, so it is running until then.
+    fn hold_file(file: &Path) -> crate::file_table::listing_gate::Held {
+        crate::file_table::listing_gate::hold(file)
     }
 
     #[async_trait::async_trait]
@@ -14169,6 +14583,10 @@ mod tests {
         ) -> duet_types::Result<Box<dyn duet_vfs::AsyncReadSeek>> {
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
+            }
+            // Until the test lets go of the file (`hold_file`).
+            if let Ok(file) = duet_vfs::local::local_path(p) {
+                crate::file_table::listing_gate::pass(&file).await;
             }
             self.inner.open_read(p).await
         }
@@ -14261,7 +14679,7 @@ mod tests {
             let id = queue.enqueue(JobKind::Copy, plan, 0, fs_for_plan, state_dir, 1, None);
             let _ = tx.send(id);
         });
-        rx.recv_timeout(Duration::from_secs(5))
+        rx.recv_timeout(WAIT_UNTIL_DEADLINE)
             .expect("plan_copy + enqueue must complete quickly even with a slowed FileSystem")
     }
 
@@ -14403,7 +14821,7 @@ mod tests {
             );
 
             // The notice names the filesystem holding the destination.
-            let expected = crate::space_pause::filesystem_label(&dst_a);
+            let expected = crate::space_pause::full_drive(&dst_a).name;
             wait_until(vcx, |vcx| {
                 workspace.read_with(vcx, |ws, _| {
                     ws.space_pause.is_paused() && ws.space_pause.notice_text().contains(&expected)
@@ -14621,6 +15039,7 @@ mod tests {
             let source_dir = tempfile::tempdir().unwrap();
             let dest_dir = tempfile::tempdir().unwrap();
             std::fs::write(source_dir.path().join("a.bin"), vec![0u8; 256]).unwrap();
+            let held = hold_file(&source_dir.path().join("a.bin"));
 
             let (queue, state_dir, tokio_handle) = workspace.read_with(vcx, |ws, _| {
                 (
@@ -14633,7 +15052,7 @@ mod tests {
             });
             let fs: Arc<dyn FileSystem> = Arc::new(SlowLocalFs {
                 inner: LocalFs,
-                delay: Duration::from_millis(200),
+                delay: Duration::ZERO,
             });
             let src = crate::file_table::local_vpath(source_dir.path()).unwrap();
             let dst = crate::file_table::local_vpath(dest_dir.path()).unwrap();
@@ -14642,6 +15061,7 @@ mod tests {
             wait_until(vcx, |vcx| {
                 workspace.read_with(vcx, |ws, _| ws.operations_tray_text(true).is_some())
             });
+            drop(held);
 
             wait_until(vcx, |_vcx| {
                 matches!(
@@ -14760,13 +15180,14 @@ mod tests {
 
             let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
             std::fs::write(dirs[0].path().join("a.bin"), vec![0u8; 256]).unwrap();
+            let _held = hold_file(&dirs[0].path().join("a.bin"));
             let (queue, state_dir, tokio_handle) = workspace.read_with(vcx, |ws, _| {
                 let state_dir = ws.state_dir.clone().expect("a test has one");
                 (ws.queue.clone(), state_dir, ws.tokio_handle.clone())
             });
             let fs: Arc<dyn FileSystem> = Arc::new(SlowLocalFs {
                 inner: LocalFs,
-                delay: Duration::from_millis(1500),
+                delay: Duration::ZERO,
             });
             let [src, dst] =
                 [0, 1].map(|n| crate::file_table::local_vpath(dirs[n].path()).unwrap());
@@ -14803,6 +15224,54 @@ mod tests {
             workspace.read_with(vcx, |ws, cx| ws.left_panel.read(cx).active_focus_handle(cx));
         vcx.update(|window, _cx| window.focus(&left_handle));
         let _ = vcx.update(|window, cx| window.draw(cx));
+    }
+
+    /// On a machine that draws slower than a running job reports its progress
+    /// (every 100 ms), a key pressed in a test still returns while the job
+    /// runs: gpui's test executor has always something to do then, and does
+    /// not wait for it to end.
+    #[gpui::test]
+    fn slow_draws_do_not_keep_a_key_until_the_job_is_over(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            let file = dirs[0].path().join("a.bin");
+            std::fs::write(&file, vec![0u8; 256]).unwrap();
+            let held = hold_file(&file);
+            // Rather a wrong answer than a hang.
+            let (let_go, wanted) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                let _ = wanted.recv_timeout(Duration::from_secs(40));
+                drop(held);
+            });
+            let (queue, state_dir, tokio_handle) = workspace.read_with(vcx, |ws, _| {
+                let state_dir = ws.state_dir.clone().expect("a test has one");
+                (ws.queue.clone(), state_dir, ws.tokio_handle.clone())
+            });
+            let fs: Arc<dyn FileSystem> = Arc::new(SlowLocalFs {
+                inner: LocalFs,
+                delay: Duration::ZERO,
+            });
+            let [src, dst] =
+                [0, 1].map(|n| crate::file_table::local_vpath(dirs[n].path()).unwrap());
+            focus_left_panel(&workspace, vcx);
+            let id = enqueue_slow_copy(&tokio_handle, queue.clone(), fs, src, dst, state_dir);
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.job_progress_snapshot(id).is_some())
+            });
+            SLOW_DRAWS.set(Duration::from_millis(150));
+            for _ in 0..3 {
+                vcx.dispatch_action(OpenOperationManager);
+                vcx.run_until_parked();
+            }
+            let state = queue.job(id).expect("listed").state;
+            assert!(matches!(state, JobState::Running { .. }), "{state:?}");
+            assert!(workspace.read_with(vcx, |ws, _| ws.operation_manager.is_some()));
+            // What is only left for later is done later.
+            let_go.send(()).unwrap();
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.operations_tray_text(true).is_none())
+            });
+        });
     }
 
     /// (b) `Ctrl+O` opens the manager, and it lists a real job from
@@ -14980,6 +15449,7 @@ mod tests {
                 std::fs::write(source_dir.path().join(format!("f{i}.bin")), vec![0u8; 4096])
                     .unwrap();
             }
+            let held = [0, 1, 2].map(|i| hold_file(&source_dir.path().join(format!("f{i}.bin"))));
 
             let (queue, state_dir, tokio_handle) = workspace.read_with(vcx, |ws, _| {
                 (
@@ -14992,12 +15462,7 @@ mod tests {
             });
             let fs: Arc<dyn FileSystem> = Arc::new(SlowLocalFs {
                 inner: LocalFs,
-                // Wide enough that a draw or two on a slow machine cannot
-                // eat the whole first file's delay before the manager gets
-                // to observe `Running`; small enough that the Pause/Resume
-                // round trip (resume restarts the interrupted file) still
-                // finishes well inside the 5s `wait_until` deadlines.
-                delay: Duration::from_millis(700),
+                delay: Duration::ZERO,
             });
             let src = crate::file_table::local_vpath(source_dir.path()).unwrap();
             let dst = crate::file_table::local_vpath(dest_dir.path()).unwrap();
@@ -15008,15 +15473,6 @@ mod tests {
             let state = workspace
                 .read_with(vcx, |ws, _| ws.operation_manager.clone())
                 .expect("Ctrl+O must open the manager");
-            // Enqueue only now, with the manager already open: everything
-            // above draws at least twice, and on a slow machine (a 4-core
-            // CI runner; this workstation pinned to 4 cores) those draws
-            // alone take longer than the fixture's whole artificial
-            // delay, so a job enqueued first was already `Terminal` by the
-            // first check below (instrumented 2026-09-04: `Completed, 3
-            // files` at t=75ms). The manager reads the live queue snapshot
-            // on every render, so a job that appears after it opened is
-            // observed exactly the same way.
             let job_id = enqueue_slow_copy(&tokio_handle, queue.clone(), fs, src, dst, state_dir);
 
             // The manager must observe the job actually `Running` ...
@@ -15037,6 +15493,8 @@ mod tests {
             // Pause via the manager's own keyboard control -- the cursor
             // defaults to row 0, and this is the only job in the queue.
             vcx.dispatch_action(OperationManagerPauseSelected);
+            // (It pauses after the files in hand.)
+            drop(held);
             wait_until(vcx, |_vcx| {
                 matches!(
                     queue.job(job_id).map(|j| j.state),
@@ -15208,7 +15666,7 @@ mod tests {
             );
             let _ = tx.send(id);
         });
-        rx.recv_timeout(Duration::from_secs(5))
+        rx.recv_timeout(WAIT_UNTIL_DEADLINE)
             .expect("plan_copy + enqueue must complete quickly")
     }
 
@@ -16300,6 +16758,7 @@ mod tests {
                 vcx.dispatch_action(ConfirmDelete);
                 let _ = wait_for_write_protected_prompt(&workspace, vcx);
 
+                questions_take_keys(vcx);
                 vcx.dispatch_action(crate::delete_dialog::DeleteWriteProtectedToo);
                 wait_until(vcx, |vcx| {
                     !free.exists()
@@ -16362,6 +16821,7 @@ mod tests {
                 let _ = wait_for_write_protected_prompt(&workspace, vcx);
                 assert!(free.exists() && guarded.exists());
 
+                questions_take_keys(vcx);
                 vcx.dispatch_action(crate::delete_dialog::SkipWriteProtected);
                 wait_until(vcx, |vcx| {
                     !free.exists() && workspace.read_with(vcx, |ws, _| ws.delete_dialog.is_none())
@@ -16392,6 +16852,7 @@ mod tests {
                 vcx.dispatch_action(ToggleTrashPermanent);
                 state.read_with(vcx, |s, _| assert!(s.permanent()));
 
+                questions_take_keys(vcx);
                 vcx.dispatch_action(crate::delete_dialog::SkipWriteProtected);
                 wait_until(vcx, |vcx| {
                     !free.exists() && workspace.read_with(vcx, |ws, _| ws.delete_dialog.is_none())
@@ -17897,7 +18358,7 @@ mod tests {
             );
             let _ = tx.send(id);
         });
-        rx.recv_timeout(Duration::from_secs(5))
+        rx.recv_timeout(WAIT_UNTIL_DEADLINE)
             .expect("plan_delete + enqueue must complete quickly")
     }
 
@@ -17930,7 +18391,7 @@ mod tests {
             let id = queue.enqueue(JobKind::Copy, plan, 0, fs, state_dir, 1, None);
             let _ = tx.send(id);
         });
-        rx.recv_timeout(Duration::from_secs(5))
+        rx.recv_timeout(WAIT_UNTIL_DEADLINE)
             .expect("plan_copy + enqueue must complete quickly")
     }
 
@@ -18077,8 +18538,8 @@ mod tests {
                         "each row must name its own path: {line}"
                     );
                     assert!(
-                        line.contains("permission denied"),
-                        "and classify it: {line}"
+                        line.contains("Duet isn\u{2019}t allowed to use"),
+                        "and say what is wrong: {line}"
                     );
                 }
                 assert!(state.skip_lines().is_empty());
@@ -18331,6 +18792,7 @@ mod tests {
         wait_until(vcx, |vcx| {
             workspace.read_with(vcx, |ws, _| ws.recovery_dialog.is_some())
         });
+        questions_take_keys(vcx);
         workspace
             .read_with(vcx, |ws, _| ws.recovery_dialog.clone())
             .expect("the recovery dialog must be open by now")
@@ -19180,6 +19642,47 @@ mod tests {
                 wait_until(vcx, |vcx| {
                     state.read_with(vcx, |s, _| s.entries().len() == 1)
                 });
+            },
+        );
+    }
+
+    /// There is no job for such an item, whose report would say why it stays.
+    #[gpui::test]
+    fn an_item_that_no_job_can_delete_is_told_of_and_stays(cx: &mut TestAppContext) {
+        use std::os::unix::ffi::OsStrExt as _;
+        with_configured_workspace(
+            cx,
+            Some(&delete_settings("trash", "always", true)),
+            |workspace, vcx, data_dir| {
+                let dir = tempfile::tempdir().unwrap();
+                seed_trashed_file(&workspace, vcx, dir.path(), "a.txt");
+                let content = data_dir.join(std::ffi::OsStr::from_bytes(b"odd\xff"));
+                std::fs::write(&content, "odd").unwrap();
+                vcx.dispatch_action(OpenTrashDialog);
+                let state = trash_dialog_state(&workspace, vcx);
+                // (A name that is no text stands for a mounted drive.)
+                state.update(vcx, |s, cx| {
+                    let mut entries = s.entries().to_vec();
+                    assert_eq!(entries.len(), 1);
+                    let mut odd = entries[0].clone();
+                    odd.content_path = content.clone();
+                    entries.push(odd);
+                    s.finish_loading(entries, Vec::new(), cx);
+                });
+                workspace.update(vcx, |ws, _| ws.told.clear());
+                vcx.dispatch_action(TrashDialogEmpty);
+                vcx.dispatch_action(TrashDialogEmpty);
+                let mut told = Vec::new();
+                wait_until(vcx, |vcx| {
+                    told.extend(workspace.update(vcx, |ws, _| std::mem::take(&mut ws.told)));
+                    state.read_with(vcx, |s, _| s.entries().len() == 1 && !s.busy())
+                });
+                vcx.run_until_parked();
+                told.extend(workspace.update(vcx, |ws, _| std::mem::take(&mut ws.told)));
+                let why = told.iter().find(|why| why.contains("is not valid UTF-8"));
+                let why = why.unwrap_or_else(|| panic!("{told:?}"));
+                assert!(why.starts_with("Couldn't delete the item"), "{why}");
+                assert!(content.exists());
             },
         );
     }

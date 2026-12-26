@@ -46,13 +46,19 @@ pub enum ConfigError {
 
     /// The document parsed as TOML but did not match the expected typed
     /// shape (e.g. a field with the wrong type).
-    #[error("failed to interpret {path} as its expected schema: {source}")]
+    #[error(
+        "failed to interpret {path} as its expected schema at line {line}, column {column}: {source}"
+    )]
     Deserialize {
         /// The file whose contents didn't match the schema.
         path: PathBuf,
+        /// 1-based line number of the value that doesn't match, 0 if unknown.
+        line: usize,
+        /// 1-based column number of that value, 0 if unknown.
+        column: usize,
         /// The underlying deserialization error.
         #[source]
-        source: toml_edit::de::Error,
+        source: Box<toml_edit::de::Error>,
     },
 
     /// A migration step declared a `(from_version, to_version)` pair that
@@ -159,10 +165,47 @@ pub enum ConfigError {
         supported: u32,
     },
 
+    /// The file is written, but the folder could not be synced: a crash (of the
+    /// system) may bring the old one back.
+    #[error("{path} is written, but a crash may still undo that: {source}")]
+    NotSynced {
+        /// The file that was written.
+        path: PathBuf,
+        /// Why the folder was not synced.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The file is not the one that was read any more (or is there by now, and
+    /// was not), so what was made of the older text was not written.
+    #[error("{path} was changed since it was read; not written")]
+    Changed {
+        /// The file that was not written.
+        path: PathBuf,
+    },
+
     /// A miscellaneous OS-level failure with no more specific variant above
     /// (e.g. the watcher's background thread failed to spawn).
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl ConfigError {
+    /// Whether there is no such file.
+    pub fn is_missing(&self) -> bool {
+        matches!(self, Self::Read { source, .. }
+            if source.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// Whether the file is there but can't be used as it is: its text has a
+    /// mistake, or it can't be read. (Not one that is missing.)
+    pub fn is_a_broken_file(&self) -> bool {
+        match self {
+            Self::Read { .. } => !self.is_missing(),
+            Self::Parse { .. } | Self::Deserialize { .. } | Self::NoMigrationPath { .. } => true,
+            _ => false,
+        }
+    }
 }
 
 /// Convenience alias used throughout this crate.

@@ -315,6 +315,7 @@ use std::time::{Duration, SystemTime};
 use duet_types::{EntryKind, ErrorKind, MetaPatch, Metadata, Result, Timestamp, VPath, VfsError};
 use duet_vfs::mount::ArchiveChanged;
 use duet_vfs::{FileSystem, Mode, RemoveKind, RenameFlags, WriteOpts};
+use futures_util::FutureExt as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
@@ -338,6 +339,8 @@ use crate::step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 mod in_order;
 mod its_archive;
 pub(crate) mod one_folder;
+mod panicked;
+pub(crate) use panicked::what as what_panicked;
 mod reading;
 pub(crate) mod sources;
 
@@ -448,6 +451,8 @@ const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 struct ExecutorContext {
     fs: Arc<dyn FileSystem>,
     job_id: JobId,
+    /// It deletes, and a rename is one into the trash.
+    into_trash: bool,
     journal: JournalHandle,
     control: ExecutionControl,
     counters: Arc<ProgressCounters>,
@@ -655,6 +660,8 @@ struct OwnOutputs {
     /// and the running steps that have a place there ([`enter_group`]).
     groups: Arc<Groups>,
     in_group: Mutex<HashMap<u32, Member>>,
+    /// A step panicked ([`panicked`]): the journal is left as after a crash.
+    broken: AtomicBool,
     /// Steps that left what was there because a write failed before
     /// ([`not_given_up`]).
     left_alone: Mutex<HashSet<u32>>,
@@ -1023,15 +1030,19 @@ async fn not_given_up(ctx: &ExecutorContext, step_index: u32, dest: &VPath) -> O
     let folder = dest.parent()?;
     let is_refused = ctx.folders.is_in_vain(&*ctx.fs, &ctx.plan, dest).await
         || drives::is_broken(&*ctx.fs, &folder).await;
-    is_refused.then(|| {
-        ctx.own.left_alone.lock().unwrap().insert(step_index);
-        StepAttempt::Refused(StepFailure {
-            step_index,
-            path: Some(dest.clone()),
-            kind: ErrorKind::Fatal,
-            message: NOT_GIVEN_UP.to_string(),
-        })
-    })
+    if !is_refused {
+        return None;
+    }
+    ctx.own.left_alone.lock().unwrap().insert(step_index);
+    let mend = drives::Mend::of(&folder).await.said();
+    let mend = mend.replacen(" it", " the drive", 1);
+    let not_given_up = format!("{NOT_GIVEN_UP}. {mend}, then try again");
+    Some(StepAttempt::Refused(StepFailure {
+        step_index,
+        path: Some(dest.clone()),
+        kind: ErrorKind::Fatal,
+        message: not_given_up,
+    }))
 }
 
 /// Whether `step_index`, about to replace what is at `dest`, has to
@@ -1094,8 +1105,7 @@ async fn enter_group(
 }
 
 const NOT_GIVEN_UP: &str = "not replaced, and what was there is still there: a write to this \
-     drive failed before, so the new one could be lost. Unmount the drive and mount it again \
-     (unplug a USB drive), then try again";
+     drive failed before, so the new one could be lost";
 
 /// The turn a replace of `dest` holds ([`replace_turn`]).
 enum Turn<'a> {
@@ -1142,7 +1152,8 @@ impl<'a> EntryTurn<'a> {
 impl Drop for EntryTurn<'_> {
     fn drop(&mut self) {
         self.held.take();
-        let mut turns = self.turns.lock().unwrap();
+        // (Also while a step panics: a second panic would end the process.)
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         // The map's and this one's: nobody else holds it or waits for it
         // (a waiter clones it from the map, under this same lock).
         if Arc::strong_count(&self.turn) == 2 {
@@ -1353,13 +1364,14 @@ async fn is_still_ours(ctx: &ExecutorContext, published: &VPath) -> Result<()> {
 /// just made.
 ///
 /// Otherwise (`needed` is false) it is done only for a link or folder that took
-/// the place of something else ([`enter_group`]).
+/// the place of something else ([`enter_group`]). `began`: before it was made.
 async fn flush_created(
     ctx: &ExecutorContext,
     step_index: u32,
     planned: &VPath,
     attempt: StepAttempt,
     needed: bool,
+    began: drives::Moment,
 ) -> StepAttempt {
     let needed = needed || ctx.own.is_in_group(step_index);
     if !needed || !matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
@@ -1375,7 +1387,11 @@ async fn flush_created(
         .unwrap_or_else(|| planned.clone());
     // Writing, not stalled, for the progress estimate.
     let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
-    let made = make_published_durable(ctx, &at).await;
+    let made = match make_published_durable(ctx, &at).await {
+        // One of those flushed beside it may have been told instead.
+        Ok(()) => drives::none_failed_since(&*ctx.fs, &at, began).await,
+        made => made,
+    };
     ctx.folders.published(&*ctx.fs, &at, None, &made).await;
     match made {
         Ok(()) => {
@@ -2703,11 +2719,49 @@ pub async fn execute(
     control: ExecutionControl,
     resolver: Option<Arc<dyn ConflictResolver>>,
 ) -> JobReport {
-    let started_at = Timestamp::from(SystemTime::now());
     // (Not always the job's: `Journal::create`.)
     let journal_id = journal.job_id();
     let journal = JournalHandle::spawn(journal);
+    let mut report = JobReport::default();
+    let job = run_job(
+        fs,
+        job_id,
+        journal_id,
+        kind,
+        plan,
+        journal.clone(),
+        concurrency,
+        events.clone(),
+        control.clone(),
+        resolver,
+        &mut report,
+    );
+    // (A step's own panic does not come here: `run_step`.)
+    if let Err(panic) = std::panic::AssertUnwindSafe(job).catch_unwind().await {
+        let what = panicked::what(&*panic);
+        drop(panic);
+        panicked::end_job(job_id, what, &journal, &events, &control, &mut report).await;
+    }
+    report
+}
 
+/// [`execute`] without its last resort. `report` is filled as it goes, so that a
+/// panic does not cost what is in it; it has a start once the job is on record.
+#[allow(clippy::too_many_arguments)]
+async fn run_job(
+    fs: Arc<dyn FileSystem>,
+    job_id: JobId,
+    journal_id: JobId,
+    kind: JobKind,
+    plan: Plan,
+    journal: JournalHandle,
+    concurrency: usize,
+    events: mpsc::UnboundedSender<JobEvent>,
+    control: ExecutionControl,
+    resolver: Option<Arc<dyn ConflictResolver>>,
+    report: &mut JobReport,
+) {
+    let started_at = Timestamp::from(SystemTime::now());
     // For the journal, so that whoever goes on with the job knows.
     let mut plan = plan;
     let began_on = plan.drives.began_on.clone();
@@ -2731,7 +2785,7 @@ pub async fn execute(
         // right now could never recover context for.
         journal.let_go().await;
         let finished_at = Timestamp::from(SystemTime::now());
-        let report = JobReport {
+        *report = JobReport {
             files_completed: 0,
             bytes_completed: 0,
             skipped: Vec::new(),
@@ -2752,8 +2806,9 @@ pub async fn execute(
             outcome: JobOutcome::Failed,
             report: report.clone(),
         });
-        return report;
+        return;
     }
+    report.started_at = Some(started_at);
     // From here on a crash finds the job: whoever hands over to it counts on
     // that (`QueueManager::enqueue_resumed`).
     let _ = events.send(JobEvent::Started { job_id });
@@ -2802,6 +2857,7 @@ pub async fn execute(
     let ctx = ExecutorContext {
         fs,
         job_id,
+        into_trash: kind == JobKind::Delete { permanent: false },
         journal,
         control,
         counters: Arc::new(counters),
@@ -2830,8 +2886,7 @@ pub async fn execute(
     };
 
     let totals = regime_totals(&plan.steps);
-    // Held in an abort-on-drop guard: if a worker panics (its `expect`
-    // below re-raises the panic here) or this future is dropped, the
+    // Held in an abort-on-drop guard: if this panics or is dropped, the
     // sampler must not live on, sending samples for a job that is gone.
     let sampler = SamplerGuard(Some(spawn_progress_sampler(
         job_id,
@@ -2840,17 +2895,6 @@ pub async fn execute(
         totals,
     )));
 
-    let mut report = JobReport {
-        files_completed: 0,
-        bytes_completed: 0,
-        skipped: Vec::new(),
-        errors: Vec::new(),
-        started_at: Some(started_at),
-        finished_at: None,
-        renamed: Vec::new(),
-        landed: Vec::new(),
-        no_destination: false,
-    };
     let mut cancelled = false;
 
     // Nothing is moved or copied onto itself through a second mount.
@@ -2897,7 +2941,7 @@ pub async fn execute(
                         failure: failure.clone(),
                     });
                 }
-                apply_outcome(&mut report, step_index, step, outcome);
+                apply_outcome(report, step_index, step, outcome);
             }
             break;
         }
@@ -2908,8 +2952,7 @@ pub async fn execute(
             index += 1;
         }
         if index > batch_start {
-            let outcome =
-                run_batch(&ctx, &plan, batch_start, index, concurrency, &mut report).await;
+            let outcome = run_batch(&ctx, &plan, batch_start, index, concurrency, report).await;
             if outcome == ControlState::Cancelled {
                 cancelled = true;
                 break;
@@ -2945,7 +2988,7 @@ pub async fn execute(
                 for (i, step) in plan.steps[index..window_end].iter().enumerate() {
                     let step_index = (index + i) as u32;
                     apply_outcome(
-                        &mut report,
+                        report,
                         step_index,
                         step,
                         StepOutcome::Failed(StepFailure {
@@ -2962,8 +3005,8 @@ pub async fn execute(
             for (i, partial_name) in partials.into_iter().enumerate() {
                 let step_index = (index + i) as u32;
                 let step = &plan.steps[index + i];
-                match run_step_with_retry(&ctx, step_index, step, Some(partial_name), None).await {
-                    StepRun::Done(outcome) => apply_outcome(&mut report, step_index, step, outcome),
+                match run_step(&ctx, step_index, step, Some(partial_name), None).await {
+                    StepRun::Done(outcome) => apply_outcome(report, step_index, step, outcome),
                     StepRun::FollowsSkip => {}
                     StepRun::Cancelled => {
                         cancelled = true;
@@ -2978,9 +3021,9 @@ pub async fn execute(
         // A single barrier step of a kind that must keep the strict
         // one-awaited-fsync-per-record protocol (see `redo_safe`).
         let step_index = index as u32;
-        match run_step_with_retry(&ctx, step_index, &plan.steps[index], None, None).await {
+        match run_step(&ctx, step_index, &plan.steps[index], None, None).await {
             StepRun::Done(outcome) => {
-                apply_outcome(&mut report, step_index, &plan.steps[index], outcome)
+                apply_outcome(report, step_index, &plan.steps[index], outcome)
             }
             StepRun::FollowsSkip => {}
             StepRun::Cancelled => {
@@ -3034,13 +3077,18 @@ pub async fn execute(
     // Awaited: this is also what makes every fire-and-forget `Completion`
     // before it durable (the writer is FIFO). A failure here is the one
     // place a poisoned journal (a batch that failed to write) surfaces.
-    if let Err(e) = ctx
-        .journal
-        .append(JournalRecord::JobFinished {
-            outcome: job_outcome,
-            finished_at,
-        })
-        .await
+    // Not written after a panic: what the step left is for a resume to look at,
+    // as after a crash. (A job the user cancelled is over all the same; the
+    // step's own `Intent` is still offered.)
+    let is_over = cancelled || !ctx.own.broken.load(Ordering::Relaxed);
+    if is_over
+        && let Err(e) = ctx
+            .journal
+            .append(JournalRecord::JobFinished {
+                outcome: job_outcome,
+                finished_at,
+            })
+            .await
     {
         report.errors.push(StepFailure {
             step_index: plan.steps.len() as u32,
@@ -3055,8 +3103,6 @@ pub async fn execute(
         outcome: job_outcome,
         report: report.clone(),
     });
-
-    report
 }
 
 /// `true` for the step kinds [`execute`]'s batching treats as eligible for
@@ -3179,15 +3225,20 @@ async fn run_batch(
         };
         let step_index = i as u32;
         handles.push(tokio::spawn(async move {
-            let outcome =
-                run_step_with_retry(&ctx, step_index, &step, Some(partial_name), Some(&lane)).await;
+            let outcome = run_step(&ctx, step_index, &step, Some(partial_name), Some(&lane)).await;
             (step_index, step, outcome)
         }));
     }
 
     let mut cancelled = false;
-    for handle in handles {
-        let (step_index, step, outcome) = handle.await.expect("worker task panicked");
+    for (i, handle) in (start..).zip(handles) {
+        // (Its panics are caught: only one while it was being dropped, or the end
+        // of the runtime, comes here. The others are waited for all the same.)
+        let (step_index, step, outcome) = handle.await.unwrap_or_else(|e| {
+            let step = plan.steps[i].clone();
+            let failed = panicked::stop_job(ctx, i as u32, &step, &e.to_string());
+            (i as u32, step, StepRun::Done(failed))
+        });
         match outcome {
             StepRun::Done(outcome) => apply_outcome(report, step_index, &step, outcome),
             StepRun::FollowsSkip => {}
@@ -3274,6 +3325,33 @@ enum StepRun {
     /// again by following the dependency (`plan_from_report`).
     FollowsSkip,
     Cancelled,
+}
+
+/// [`run_step_with_retry`], where a panic, of the step or of the window that was to
+/// flush its copy, is the step's failure and stops the job ([`panicked`]).
+async fn run_step(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    step: &Step,
+    journaled_intent: Option<Option<String>>,
+    lane: Option<&CopyLane>,
+) -> StepRun {
+    let run = run_step_with_retry(ctx, step_index, step, journaled_intent, lane);
+    match std::panic::AssertUnwindSafe(run).catch_unwind().await {
+        Ok(run) => {
+            if matches!(run, StepRun::Done(StepOutcome::Failed(_)))
+                && let Some(window) = &ctx.sync_window
+                && let Some(what) = window.panicked()
+            {
+                panicked::stop_after(ctx, step, what);
+            }
+            run
+        }
+        Err(panic) => {
+            let what = panicked::what(&*panic);
+            StepRun::Done(panicked::stop_job(ctx, step_index, step, &what))
+        }
+    }
 }
 
 /// Runs `step` (journaling `Intent` before, `Completion` after), retrying
@@ -3488,10 +3566,10 @@ async fn run_step_with_retry(
                         // freed helps.
                         let mut free = String::new();
                         duet_types::write_byte_count(&mut free, room.bytes);
+                        let mend = room.mend.said();
                         let message = format!(
                             "{e}. But the drive shows {free} free, and a write to it failed \
-                             before: it can no longer tell what is free. Unmount it and mount it \
-                             again (unplug a USB drive), then try again"
+                             before: it can no longer tell what is free. {mend}, then try again"
                         );
                         StepOutcome::Failed(StepFailure {
                             step_index,
@@ -3589,7 +3667,13 @@ async fn run_step_with_retry(
             step_index,
             outcome: outcome.clone(),
         };
-        if redo_safe(step) {
+        // The window panicked, perhaps with the copy at its final name already:
+        // that is for a resume to find out, so the step stays open ([`panicked`]).
+        let window = ctx.sync_window.as_ref();
+        let is_open = matches!(outcome, StepOutcome::Failed(_))
+            && window.is_some_and(|window| window.panicked().is_some());
+        if is_open {
+        } else if redo_safe(step) {
             // Durable by the next awaited append at the latest; a crash
             // before that costs a redundant redo, nothing more -- see
             // `redo_safe`.
@@ -4058,8 +4142,9 @@ async fn dispatch_step(
 ) -> Result<StepAttempt> {
     match step {
         Step::CreateDir { dest, mode } => {
+            let began = drives::now();
             let attempt = create_dir_step(ctx, step_index, dest, *mode).await?;
-            Ok(flush_created(ctx, step_index, dest, attempt, false).await)
+            Ok(flush_created(ctx, step_index, dest, attempt, false, began).await)
         }
         Step::CopyFile {
             source,
@@ -4091,7 +4176,12 @@ async fn dispatch_step(
             dest,
             conflict,
             ..
-        } => rename_step(ctx, step_index, *conflict, source, dest).await,
+        } => {
+            if ctx.into_trash {
+                refuse_mounted_since(&*ctx.fs, source).await?;
+            }
+            rename_step(ctx, step_index, *conflict, source, dest).await
+        }
         Step::SetMeta {
             target,
             patch,
@@ -5176,6 +5266,7 @@ async fn link_step(
     dest: &VPath,
     partial_name: Option<&str>,
 ) -> Result<StepAttempt> {
+    let began = drives::now();
     let attempt = match publishing(
         ctx,
         step_index,
@@ -5196,7 +5287,7 @@ async fn link_step(
         Err(e) => return Err(e),
     };
     // A move removes this name's source on the strength of this step.
-    Ok(flush_created(ctx, step_index, dest, attempt, ctx.durable_publish).await)
+    Ok(flush_created(ctx, step_index, dest, attempt, ctx.durable_publish, began).await)
 }
 
 async fn apply_link_conflict_resolution(
@@ -5443,6 +5534,7 @@ async fn symlink_step(
     link_path: &VPath,
     partial_name: Option<&str>,
 ) -> Result<StepAttempt> {
+    let began = drives::now();
     let attempt = match publishing(
         ctx,
         step_index,
@@ -5469,7 +5561,7 @@ async fn symlink_step(
         }
         Err(e) => return Err(e),
     };
-    let attempt = flush_created(ctx, step_index, link_path, attempt, false).await;
+    let attempt = flush_created(ctx, step_index, link_path, attempt, false, began).await;
     // On disk only once `settle_made_entry` says so (unless it replaced
     // something, above), which a cross-device
     // move asks before it removes the source link (FR-OPS-01; `mover`'s
@@ -5628,6 +5720,29 @@ async fn write_trash_info(fs: &dyn FileSystem, info_path: &VPath, content: &str)
     // T-10.2.1 crash point: the sidecar's bytes are staged, not published.
     duet_vfs::failpoint::hit("trashinfo.before_commit", 0);
     writer.commit().await.map(|_| ())
+}
+
+/// Refuses `source` for the trash if something was mounted in it since the plan
+/// was made: the rename would take the drive along.
+async fn refuse_mounted_since(fs: &dyn FileSystem, source: &VPath) -> Result<()> {
+    // (A file with something mounted on it cannot be renamed.)
+    if !matches!(fs.stat(source, false).await, Ok(meta) if meta.is_dir()) {
+        return Ok(());
+    }
+    let Some((_, mount)) = fs.mount_inside(std::slice::from_ref(source)).await? else {
+        return Ok(());
+    };
+    let is = match mount.as_str() {
+        "" => "This folder is a mounted drive".to_string(),
+        mount => format!("\u{201c}{mount}\u{201d} is a mounted drive inside this folder"),
+    };
+    let why = format!(
+        "{is}. The folder was not moved to the trash. Unmount the drive, then delete the folder \
+         again"
+    );
+    Err(Box::new(
+        VfsError::new(ErrorKind::CrossMount, why).with_path(source.clone()),
+    ))
 }
 
 /// After a move into the trash that came to nothing (another user's file in
@@ -5825,8 +5940,8 @@ async fn verify_step(
                 None,
             ));
             let (source_result, dest_result) = tokio::join!(source_task, dest_task);
-            let source_attempt = source_result.expect("hash task panicked")?;
-            let dest_attempt = dest_result.expect("hash task panicked")?;
+            let source_attempt = panicked::result_of(source_result)?;
+            let dest_attempt = panicked::result_of(dest_result)?;
             match (source_attempt, dest_attempt) {
                 (HashAttempt::Interrupted, _) | (_, HashAttempt::Interrupted) => {
                     Ok(StepAttempt::Interrupted)
@@ -10365,6 +10480,7 @@ mod tests {
         let ctx = ExecutorContext {
             fs,
             job_id: JobIdT(1),
+            into_trash: false,
             journal,
             control: control.clone(),
             counters: Arc::clone(&counters),
@@ -10920,6 +11036,7 @@ mod tests {
         let ctx = ExecutorContext {
             fs,
             job_id: JobIdT(1),
+            into_trash: false,
             journal,
             control: control.clone(),
             counters: Arc::new(ProgressCounters::default()),
@@ -11163,6 +11280,7 @@ mod tests {
         let ctx = ExecutorContext {
             fs: Arc::new(LocalFs),
             job_id,
+            into_trash: false,
             journal,
             control: ExecutionControl::new(),
             counters: Arc::new(ProgressCounters::default()),
@@ -12899,6 +13017,7 @@ mod tests {
         let ctx = ExecutorContext {
             fs,
             job_id: JobIdT(1),
+            into_trash: false,
             journal,
             control: ExecutionControl::new(),
             counters: Arc::clone(&counters),

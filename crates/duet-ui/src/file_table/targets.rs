@@ -81,9 +81,66 @@ pub(crate) struct FileTargets {
     pub(crate) chosen: Chosen,
     /// Those that are marked, but were other files then.
     replaced: Vec<String>,
+    /// How many are marked besides, but the quick filter hides them. No
+    /// command touches those, or takes the cursor's file for them.
+    hidden: usize,
+    /// The same for marks that a branch view being read again has not come
+    /// to yet.
+    to_come: usize,
 }
 
+/// Said when a command finds only marks that the quick filter hides.
+pub(crate) const MARKS_ARE_HIDDEN: &str =
+    "The marked files are hidden by the filter. Press Esc to see them.";
+
+/// Said when a command finds only marks that are still being read.
+pub(crate) const MARKS_ARE_TO_COME: &str = "The marked files are still being read; nothing was \
+                                            done. Wait until they are listed, or press Esc to \
+                                            stop reading.";
+
 impl FileTargets {
+    /// `count` marks are not listed yet.
+    pub(super) fn with_marks_to_come(mut self, count: usize) -> Self {
+        self.to_come = count;
+        if count > 0 && self.chosen != Chosen::Marks {
+            self.files.clear();
+            self.chosen = Chosen::Marks;
+        }
+        self
+    }
+
+    /// Why there is nothing to act on though something is marked.
+    pub(crate) fn why_nothing(&self) -> Option<&'static str> {
+        if !self.files.is_empty() {
+            None
+        } else if self.hidden > 0 {
+            Some(MARKS_ARE_HIDDEN)
+        } else {
+            (self.to_come > 0).then_some(MARKS_ARE_TO_COME)
+        }
+    }
+
+    /// The marked files that a command leaves out, for one that has no
+    /// dialog to say it in and leaves all files as they are.
+    pub(crate) fn left_out(&self) -> Vec<String> {
+        let mut said = Vec::new();
+        match self.hidden {
+            0 => {}
+            1 => said.push("1 marked file is hidden by the filter and was left out.".to_string()),
+            n => said.push(format!(
+                "{n} marked files are hidden by the filter and were left out."
+            )),
+        }
+        match self.to_come {
+            0 => {}
+            1 => said.push("1 marked file is still being read and was left out.".to_string()),
+            n => said.push(format!(
+                "{n} marked files are still being read and were left out."
+            )),
+        }
+        said
+    }
+
     pub(crate) fn names(&self) -> Vec<String> {
         self.files.iter().map(|file| file.name.clone()).collect()
     }
@@ -93,14 +150,39 @@ impl FileTargets {
         self.files.iter().map(|f| f.key().into_owned()).collect()
     }
 
-    /// Whether these are the files the user chose. If not, [`Self::why`].
+    /// Whether these are the files the user chose, and all of them. If not,
+    /// [`Self::why`].
     pub(crate) fn are_the_users_choice(&self) -> bool {
-        self.replaced.is_empty() && !matches!(self.chosen, Chosen::ByItself { .. })
+        self.replaced.is_empty()
+            && self.hidden == 0
+            && self.to_come == 0
+            && !matches!(self.chosen, Chosen::ByItself { .. })
     }
 
     /// Why the command is about this file though the user did not choose
-    /// it, for its dialog; nothing if they did. A sentence each.
+    /// it, and what they chose but it is not about, for its dialog; nothing
+    /// if they did. A sentence each.
     pub(crate) fn why(&self) -> Vec<String> {
+        let mut why = self.why_these();
+        match self.hidden {
+            0 => {}
+            1 => why.push("1 marked file is hidden by the filter and stays as it is.".to_string()),
+            n => why.push(format!(
+                "{n} marked files are hidden by the filter and stay as they are."
+            )),
+        }
+        match self.to_come {
+            0 => {}
+            1 => why.push("1 marked file is still being read and stays as it is.".to_string()),
+            n => why.push(format!(
+                "{n} marked files are still being read and stay as they are."
+            )),
+        }
+        why
+    }
+
+    /// The first half of [`Self::why`].
+    pub(crate) fn why_these(&self) -> Vec<String> {
         let mut why = Vec::new();
         match self.replaced.as_slice() {
             [] => {}
@@ -407,9 +489,11 @@ impl Place {
 
 impl FileTableDelegate {
     /// What a command acts on: every marked entry in view, in the order
-    /// shown, or else the cursor's; folders included, `..` never. `Insert`
-    /// marks and moves the cursor on, so the cursor is normally *not* on a
-    /// marked row when the user has finished marking.
+    /// shown, or, if nothing is marked at all, the cursor's; folders
+    /// included, `..` never. `Insert` marks and moves the cursor on, so the
+    /// cursor is normally *not* on a marked row when the user has finished
+    /// marking. With marks that the quick filter hides there is nothing to
+    /// act on: the cursor's file is never taken for them.
     pub(crate) fn file_targets(&self) -> FileTargets {
         let file = |ix: u32| self.target(EntryId::new(ix));
         let order = self.model.order();
@@ -418,9 +502,11 @@ impl FileTableDelegate {
             .filter(|&&ix| self.model.is_selected(EntryId::new(ix)))
             .map(|&ix| file(ix))
             .collect();
-        if !files.is_empty() {
+        if !self.model.selection().is_empty() {
             let replaced = &self.unchosen.replaced;
             return FileTargets {
+                hidden: self.model.selected_out_of_view() as usize,
+                to_come: 0,
                 replaced: files
                     .iter()
                     .filter(|file| replaced.contains(file.key().as_ref()))
@@ -449,6 +535,8 @@ impl FileTableDelegate {
             files: under_cursor.map(|&ix| file(ix)).into_iter().collect(),
             chosen,
             replaced: Vec::new(),
+            hidden: 0,
+            to_come: 0,
         }
     }
 
@@ -478,6 +566,8 @@ impl FileTableDelegate {
             files: self.cursor_target().into_iter().collect(),
             chosen: Chosen::ByItself { moved, lost: None },
             replaced: Vec::new(),
+            hidden: 0,
+            to_come: 0,
         }
         .why()
     }
@@ -1091,6 +1181,41 @@ mod tests {
         assert!(chosen(&delegate(&[])).0.is_empty());
     }
 
+    /// Whatever the filter hides is still marked: the cursor's file is not
+    /// taken for it.
+    #[test]
+    fn marks_behind_the_filter_are_not_the_cursors_file() {
+        let mut files = delegate(&["a1", "b1", "c2", "d2"]);
+        mark(&mut files, &["a1"]);
+        filter_by(&mut files, "2");
+        assert!(files.select_row_by_name("c2"));
+        let none = files.file_targets();
+        assert_eq!((none.names(), &none.chosen), (Vec::new(), &Chosen::Marks));
+        assert_eq!(none.why_nothing(), Some(MARKS_ARE_HIDDEN));
+        assert!(!none.are_the_users_choice());
+
+        mark(&mut files, &["d2"]);
+        let one = files.file_targets();
+        assert_eq!(one.names(), ["d2"]);
+        assert_eq!(one.why_nothing(), None);
+        assert!(!one.are_the_users_choice(), "asked");
+        assert_eq!(
+            one.why(),
+            ["1 marked file is hidden by the filter and stays as it is."]
+        );
+        files.leave_quick_search();
+        mark(&mut files, &["b1"]);
+        filter_by(&mut files, "2");
+        assert_eq!(
+            files.file_targets().why(),
+            ["2 marked files are hidden by the filter and stay as they are."]
+        );
+        files.leave_quick_search();
+        let all = files.file_targets();
+        assert!(all.are_the_users_choice() && all.why().is_empty());
+        assert_eq!(all.names(), ["a1", "b1", "d2"]);
+    }
+
     /// The question says why it is asked.
     #[test]
     fn each_reason_has_its_sentence() {
@@ -1278,10 +1403,23 @@ mod tests {
                 })
                 .collect();
             let asked = !targets.are_the_users_choice();
+            // Marked, but behind the filter: they stay as they are.
+            let hidden = match &targets.chosen {
+                Chosen::Marks => {
+                    let mut marks = self.files.selected_names();
+                    marks.retain(|name| !names.contains(name));
+                    marks
+                }
+                _ => HashSet::new(),
+            };
+            assert_eq!(targets.hidden, hidden.len(), "{what}");
+            if targets.why_nothing().is_some() {
+                return;
+            }
             match &targets.chosen {
                 _ if asked => {
                     assert!(
-                        self.user.surprised || names.is_empty(),
+                        self.user.surprised || names.is_empty() || !hidden.is_empty(),
                         "{what}: asked about {names:?} for no reason"
                     );
                     assert!(!targets.why().is_empty());
@@ -1289,7 +1427,7 @@ mod tests {
                         self.user.at = files.first().cloned();
                         self.files.accept_cursor();
                     }
-                    self.user.marked.clear();
+                    self.user.marked.retain(|name, _| hidden.contains(name));
                 }
                 Chosen::Marks => {
                     let unknown = files

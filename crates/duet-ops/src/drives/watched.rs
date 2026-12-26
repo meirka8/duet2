@@ -30,6 +30,9 @@ enum Call {
     Flush,
     /// It changes something. Refusals are common, and mean nothing.
     Change,
+    /// It only changes what a file or folder has besides content and name. Some
+    /// drivers answer `EIO` to what they cannot do (ntfs-3g to permissions).
+    SetMeta,
 }
 
 /// Whether something that was written can be missing on the drive after `e`.
@@ -46,7 +49,7 @@ fn lost_a_write(call: Call, e: &VfsError) -> bool {
 /// looks like one that failed.)
 fn is_so_by_choice(call: Call, e: &VfsError, at: &VPath) -> bool {
     errno(e) == Some(libc::EROFS)
-        && read_only(at).is_some_and(|is| is.mount && (call == Call::Change || !is.drive))
+        && read_only(at).is_some_and(|is| is.mount && (call != Call::Flush || !is.drive))
 }
 
 /// Whether the backend itself refused the call, without asking the drive: a
@@ -108,7 +111,8 @@ fn means_a_lost_write(call: Call, kind: ErrorKind, errno: Option<i32>) -> bool {
             kind,
             ErrorKind::NotFound | ErrorKind::Conflict | ErrorKind::CrossMount
         ),
-        (Call::Change, errno) => matches!(
+        (Call::SetMeta, Some(libc::EIO)) => false,
+        (Call::Change | Call::SetMeta, errno) => matches!(
             errno,
             Some(
                 libc::EIO
@@ -408,7 +412,7 @@ where
     async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> Result<()> {
         let on = self.drive_of(around(p)).await;
         let set = self.fs.set_meta(p, m).await;
-        self.note(Call::Change, &on, set).await
+        self.note(Call::SetMeta, &on, set).await
     }
 
     fn watch(&self, p: &VPath) -> Result<BoxStream<'_, ChangeEvent>> {
@@ -477,6 +481,10 @@ where
 
     async fn journal_is_certain(&self, p: &VPath) -> bool {
         self.fs.journal_is_certain(p).await
+    }
+
+    async fn mount_inside(&self, folders: &[VPath]) -> Result<Option<(usize, String)>> {
+        self.fs.mount_inside(folders).await
     }
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
@@ -664,6 +672,8 @@ mod tests {
     fn refusals_and_what_is_not_there_are_no_lost_writes() {
         for (call, errno, lost) in [
             (Call::Flush, libc::EIO, true),
+            (Call::SetMeta, libc::EIO, false),
+            (Call::SetMeta, libc::EROFS, true),
             (Call::Flush, libc::ENOSPC, true),
             (Call::Flush, libc::EROFS, true),
             (Call::Flush, libc::EINVAL, true),

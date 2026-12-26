@@ -170,6 +170,10 @@ impl FileSystem for LocalFs {
         UNCONFINED.journal_is_certain(p).await
     }
 
+    async fn mount_inside(&self, folders: &[VPath]) -> Result<Option<(usize, String)>> {
+        UNCONFINED.mount_inside(folders).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         UNCONFINED.sync_fs(p).await
     }
@@ -575,6 +579,10 @@ impl FileSystem for Confined {
             matches!((st, statfs), (Ok(st), Ok(statfs))
                 if super::settle::journal_is_certain(statfs.f_type, st.st_dev))
         })
+    }
+
+    async fn mount_inside(&self, folders: &[VPath]) -> Result<Option<(usize, String)>> {
+        super::submount::first_with_mount(folders, |p| self.roots.resolve(p))
     }
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
