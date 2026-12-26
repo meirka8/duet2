@@ -486,6 +486,11 @@ pub struct SameNameRename {
 }
 
 impl Plan {
+    /// The interrupted job this one takes the place of, if any.
+    pub fn goes_on_with(&self) -> Option<crate::JobId> {
+        self.goes_on_with
+    }
+
     /// Builds a `Plan` from an already-produced step list, computing
     /// `totals` from the steps themselves so callers (including this
     /// crate's own tests) never have to keep a hand-maintained total in

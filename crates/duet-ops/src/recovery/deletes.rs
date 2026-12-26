@@ -35,14 +35,6 @@ pub(crate) fn is_left_by_a_delete(reason: &str) -> bool {
     [STILL_THERE, IN_THE_TRASH, PARTLY, NOTE].contains(&reason) || reason.starts_with(CANNOT_TELL)
 }
 
-/// Whether a job of this kind removes for good what the user chose.
-pub(super) fn deletes_for_good(kind: JobKind) -> bool {
-    matches!(
-        kind,
-        JobKind::Delete { permanent: true } | JobKind::PurgeTrash
-    )
-}
-
 /// Whether step `index` removes a `.trashinfo`, and the step that removes what it is
 /// about, if there is one. (By name: a journal can be from before the one waited for
 /// the other.)

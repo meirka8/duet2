@@ -286,7 +286,7 @@ impl JobReportDialogState {
         let work = async move {
             let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
             let again = run_again(&*fs, &plan, &report, &state_dir).await;
-            let again = again.map_err(|why| NotPrepared::new(not_again(&why)))?;
+            let again = again.map_err(|why| NotPrepared::new(not_again(kind, &why)))?;
             Ok::<_, NotPrepared>(Prepared {
                 kind,
                 plan: again.plan,
@@ -317,17 +317,22 @@ impl Focusable for JobReportDialogState {
 }
 
 /// Why nothing was run again.
-fn not_again(why: &NotAgain) -> String {
-    const LATER: &str = "Nothing was re-run. Duet offers to go on with this job the next time it \
-                         starts.";
+fn not_again(kind: JobKind, why: &NotAgain) -> String {
+    let later = match kind.deletes_for_good() {
+        true => {
+            "Nothing was re-run. Duet offers the list of what is left the next time it starts, and \
+             deletes nothing more."
+        }
+        false => "Nothing was re-run. Duet offers to go on with this job the next time it starts.",
+    };
     match why {
         NotAgain::NotTaken(NotTaken::Closed) => {
             "This job was already continued or discarded, so nothing was re-run.".to_string()
         }
-        NotAgain::NotTaken(why) => format!("This job can't be continued now: {why}. {LATER}"),
+        NotAgain::NotTaken(why) => format!("This job can't be continued now: {why}. {later}"),
         NotAgain::NotResumed(why) => {
             let why = crate::plain_errors::in_plain_words(&why.to_string(), None);
-            format!("This job can't be continued now: {why}. {LATER}")
+            format!("This job can't be continued now: {why}. {later}")
         }
         NotAgain::NeverBegan => "This job never began: nothing was changed, and there is nothing \
                                  to continue. Close this and start it again."
@@ -543,6 +548,20 @@ mod tests {
     use duet_types::{ErrorKind, UnixPathBuf, VPath};
 
     use super::*;
+
+    #[test]
+    fn a_delete_that_cannot_be_gone_on_with_is_not_promised_to_be() {
+        for (kind, lists) in [
+            (JobKind::Delete { permanent: true }, true),
+            (JobKind::PurgeTrash, true),
+            (JobKind::Delete { permanent: false }, false),
+            (JobKind::Move, false),
+        ] {
+            let said = not_again(kind, &NotAgain::NotTaken(NotTaken::InUse));
+            assert_eq!(said.contains("the list of what is left"), lists, "{said}");
+            assert_eq!(said.contains("go on with this job"), !lists, "{said}");
+        }
+    }
 
     fn vpath(p: &str) -> VPath {
         VPath::local(UnixPathBuf::new(p).unwrap())

@@ -324,6 +324,12 @@ fn a_re_run_of_a_cancelled_delete_does_not_say_that_all_is_done() {
     let mut spec = Scenario::planned(PERMANENT, plan.clone()).spec(&world, Backend::Local);
     spec.concurrency = 1;
     let report = panic_at(&world, &spec, "step.after_effect@3");
+    // Nor is it promised that it goes on.
+    let said = &report.errors[0].message;
+    assert!(
+        said.contains("lists what is left and deletes nothing more"),
+        "{said}"
+    );
     let report = crate::panics::then_cancelled(&world, report, false);
     let before = world.capture();
     let again = crate::panics::re_run(&world, PERMANENT, &plan, &report);
