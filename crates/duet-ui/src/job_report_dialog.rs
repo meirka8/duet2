@@ -99,10 +99,11 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use duet_ops::{
-    ConflictResolver, DriveCheck, JobKind, JobReport, Plan, QueueManager, SkipEntry, StepFailure,
-    plan_from_report,
+    ConflictResolver, DriveCheck, JobId, JobKind, JobReport, Plan, QueueManager, SkipEntry,
+    StepFailure, plan_from_report,
 };
 use duet_widgets::input::Escape;
 use duet_widgets::theme::TokenPalette;
@@ -113,6 +114,7 @@ use gpui::{
     WeakEntity, Window, actions, div, px,
 };
 
+use crate::delete_dialog::ENTER_HELD;
 use crate::dialog_job::{
     Handover, JobStart, Planning, Plans, hint_or_preparing, planning_cover, prepare, start_job,
 };
@@ -151,6 +153,8 @@ pub(crate) fn bind_job_report_dialog_keys(cx: &mut App) {
 /// constructor call site, and it has already established that the job is
 /// terminal and that its report has something worth showing.
 pub(crate) struct JobReportDialogState {
+    /// The finished job.
+    job: JobId,
     /// The finished job's own kind, so the re-run enqueues the same kind
     /// of job the user originally asked for (a retried copy is still a
     /// copy) and the title can name it.
@@ -168,6 +172,9 @@ pub(crate) struct JobReportDialogState {
     /// [`commands_of`] it, one on each line.
     commands: String,
     copied: bool,
+    /// The second Enter of a double one in the operation manager, which opened this,
+    /// is no answer to it ([`Self::is_an_answer`]).
+    keys_held_until: Instant,
     focus_handle: FocusHandle,
     /// Whether the job is being prepared.
     planning: Planning,
@@ -198,6 +205,7 @@ impl Plans for JobReportDialogState {
 impl JobReportDialogState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        job: JobId,
         kind: JobKind,
         plan: Arc<Plan>,
         report: JobReport,
@@ -215,12 +223,14 @@ impl JobReportDialogState {
         // rather than deferred to the next render.
         window.focus(&focus_handle);
         Self {
+            job,
             kind,
             plan,
             rows: rows(&report),
             to_check: asks_for_a_check(&report),
             commands: commands_of(&report).join("\n"),
             copied: false,
+            keys_held_until: cx.background_executor().now() + ENTER_HELD,
             report,
             focus_handle,
             planning: Planning::default(),
@@ -274,9 +284,16 @@ impl JobReportDialogState {
         });
     }
 
+    /// Whether a key is one for this report: pressed after the user has had
+    /// [`ENTER_HELD`] to see it, and not one that is held down.
+    fn is_an_answer(&self, cx: &App) -> bool {
+        let was_seen = cx.background_executor().now() >= self.keys_held_until;
+        was_seen && !duet_widgets::compat::key_is_held(cx)
+    }
+
     /// `C`.
     fn copy_commands(&mut self, cx: &mut Context<Self>) {
-        if !self.commands.is_empty() {
+        if self.is_an_answer(cx) && !self.commands.is_empty() {
             crate::clipboard::write_text(cx, self.commands.clone());
             self.copied = true;
             cx.notify();
@@ -296,7 +313,8 @@ impl JobReportDialogState {
     /// retry job itself (this app's own "dialog closes, operation proceeds
     /// in background" convention); on failure it stays open and says why.
     fn rerun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.planning.takes_enter(cx) || !has_anything_to_report(&self.report) {
+        let is_for_it = self.is_an_answer(cx) && self.planning.takes_enter(cx);
+        if !is_for_it || !has_anything_to_report(&self.report) {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
@@ -317,7 +335,7 @@ impl JobReportDialogState {
             tokio_handle: self.tokio_handle.clone(),
             queue: self.queue.clone(),
             workspace: self.workspace.clone(),
-            handover: Handover::new(),
+            handover: Handover::new().rerun_of(self.job),
         };
         let started = |workspace: &mut Workspace, _, cx: &mut Context<Workspace>| {
             workspace.close_job_report_dialog_deferred(cx)
@@ -430,9 +448,15 @@ fn error_path(failure: &StepFailure) -> String {
 /// (its `thiserror` `Display`, e.g. "permission denied") plus the
 /// executor's own message. Both, not one or the other: the kind is what
 /// makes fifty rows scannable as *one* problem, the message is what makes
-/// any single row actionable.
+/// any single row actionable. What the system said is put in plain words,
+/// which say both.
 fn error_detail(failure: &StepFailure) -> String {
-    format!("{} \u{2014} {}", failure.kind, failure.message)
+    let why = crate::plain_errors::why_it_failed(failure);
+    let says_it_all = failure.kind == duet_types::ErrorKind::CrossMount;
+    if says_it_all || why != failure.message {
+        return why;
+    }
+    format!("{} \u{2014} {why}", failure.kind)
 }
 
 /// A skip row's first line -- a `SkipEntry`'s path is non-optional, unlike
@@ -741,6 +765,21 @@ mod tests {
             error_detail(&f),
             "permission denied \u{2014} EACCES on unlinkat"
         );
+    }
+
+    #[test]
+    fn a_folder_kept_for_a_mounted_drive_says_so_once() {
+        let mut f = failure(Some("/a b"), ErrorKind::CrossMount, "");
+        let why =
+            "\u{201c}x\u{201d} is a mounted drive inside this folder. Nothing on it was deleted";
+        let e = duet_types::VfsError::new(ErrorKind::CrossMount, why);
+        f.message = e.with_path(f.path.clone().unwrap()).to_string();
+        assert!(f.message.contains("file:///"), "{}", f.message);
+        assert_eq!(error_detail(&f), why);
+        // The notice that the job failed says the same.
+        assert_eq!(crate::plain_errors::why_it_failed(&f), why);
+        f.message = why.to_string();
+        assert_eq!(error_detail(&f), why);
     }
 
     #[test]

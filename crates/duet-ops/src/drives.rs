@@ -561,6 +561,21 @@ pub(crate) struct ShowsRoom {
     /// A write to it failed before, so that it is not believed; without that
     /// there can be a quota, or a folder that takes no more names.
     pub(crate) is_broken: bool,
+    /// How to check it then.
+    pub(crate) check: DriveCheck,
+}
+
+/// Whether `folder` is on a drive of this computer that the system runs from or the
+/// user's own files are on.
+pub(crate) async fn is_on_own_disk(folder: &VPath) -> bool {
+    let Ok(folder) = duet_vfs::local::local_path(folder) else {
+        return false;
+    };
+    let ask = move || {
+        let home = place::home();
+        place::is_the_systems(&folder, home.as_deref()) && !place::is_remote(&folder)
+    };
+    tokio::task::spawn_blocking(ask).await.unwrap_or(false)
 }
 
 /// Room to spare for what a filesystem needs besides the content.
@@ -598,6 +613,10 @@ pub(crate) async fn says_full(
     is_enough.then_some(ShowsRoom {
         bytes: shows.available_bytes,
         is_broken,
+        check: match is_broken {
+            true => DriveCheck::of_a_failing(&folder).await,
+            false => DriveCheck::UNKNOWN,
+        },
     })
 }
 
@@ -643,7 +662,7 @@ pub(crate) async fn why_kept(
             ));
         }
         if failed.is_some() {
-            let check = DriveCheck::of(at).of_a_failed_one();
+            let check = DriveCheck::of_a_failing(at).await;
             return Some(format!(
                 "a write to the drive {at} is on failed, and Duet can't tell whether more is \
                  missing there. Before you copy or delete anything there, check it for errors: {}. \

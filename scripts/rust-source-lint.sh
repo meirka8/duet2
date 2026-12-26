@@ -2,7 +2,8 @@
 # What the checks that read the Rust sources share: sourced by
 # check-local-path.sh, whose --self-test covers it, and
 # check-ops-backend-agnostic.sh. Needs perl. Textual: no more of the language
-# is known than strings, comments and brackets.
+# is known than strings, comments and brackets. A block comment in a block
+# comment is not known: what follows the inner one is read as code.
 
 # The source files under the given folders, NUL-terminated. Not `tests.rs`, nor
 # those in a `tests` folder under `src`: by convention these are the bodies of
@@ -24,7 +25,7 @@ some_files() {
 # shellcheck disable=SC2016
 RUST_PERL='
     use strict; use warnings;
-    my $string = qr{ \br(\#*)".*?"\g{-1} | "(?:[^"\\]|\\.)*"
+    my $string = qr{ \b[bc]?r(\#*)".*?"\g{-1} | "(?:[^"\\]|\\.)*"
                    | \x27(?:[^\x27\\\n]|\\[^\n]{1,9}?)\x27 }xs;
     # As many lines, with nothing on them.
     sub blank { my $t = shift; $t =~ s/[^\n]//g; $t }
@@ -52,8 +53,15 @@ RUST_PERL='
                 $depth += $2 eq "[" ? 1 : -1 if defined $2;
             }
         }
-        # In a declaration a "," is one of its generics or bounds.
-        my $declares = $s =~ /\G\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async|const|enum|extern|fn|impl|let|macro_rules|mod|static|struct|trait|type|union|unsafe|use)\b/gc;
+        # In a declaration a "," is one of its generics or bounds. Some of the
+        # words also begin a block, a closure or the type of a function.
+        my $declares = $s =~ m{
+            \G\s* (?:pub(?:\s*\([^)]*\))?\s+)?
+            (?: (?:enum|impl|let|mod|static|struct|trait|type|use)\b
+              | macro_rules\s*! | union\s+\w | extern\s+crate\b
+              | const\s+\w+\s*:
+              | (?:(?:async|const|unsafe|extern(?:\s*"[^"]*")?)\s+)* (?:fn\s+\w|(?:impl|trait|mod)\b)
+              | (?:unsafe\s+)? extern\s*(?:"[^"]*"\s*)?\{ ) }gcx;
         my $depth = 0;
         while ($s =~ /\G(?:$string|([(\[{])|([)\]}])|([;,])|.)/gcs) {
             if (defined $2) {
@@ -81,7 +89,7 @@ scan() {
             # `#[cfg(test)]`, or `all(...)` with a bare `test` in it, and what
             # it is on.
             my ($out, $from) = ("", 0);
-            while ($s =~ /\#\[cfg\((?:test|all\((?:[^()\n]*,)?\s*test\s*(?:,[^\n]*)?\))\)\]/g) {
+            while ($s =~ /(?:$string)(*SKIP)(*FAIL)|\#\[cfg\((?:test|all\((?:[^()\n]*,)?\s*test\s*(?:,[^\n]*)?\))\)\]/g) {
                 my ($at, $end) = ($-[0], end_of($s, $+[0]));
                 $out .= substr($s, $from, $at - $from) . blank(substr($s, $at, $end - $at));
                 pos($s) = $from = $end;

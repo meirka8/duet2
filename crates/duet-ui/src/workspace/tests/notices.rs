@@ -361,8 +361,19 @@ fn c_copies_the_commands_of_a_job_report(cx: &mut TestAppContext) {
                 ws.open_job_report_dialog(job, window, cx)
             });
             draw(vcx);
+            let in_clipboard = |vcx: &mut VisualTestContext| {
+                vcx.update(|_, cx| cx.read_from_clipboard().unwrap().text())
+            };
+            // Too early, and held down.
             vcx.simulate_keystrokes("c");
-            let text = vcx.update(|_, cx| cx.read_from_clipboard().unwrap().text());
+            questions_take_keys(vcx);
+            vcx.simulate_event(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("c").unwrap(),
+                is_held: true,
+            });
+            assert_eq!(in_clipboard(vcx).as_deref(), Some("before"));
+            vcx.simulate_keystrokes("c");
+            let text = in_clipboard(vcx);
             assert_eq!(text.as_deref(), Some(&*copied));
             assert!(workspace.read_with(vcx, |ws, _| ws.job_report_dialog.is_some()));
             vcx.simulate_keystrokes("escape");

@@ -93,6 +93,8 @@ pub(crate) struct RenameDialogState {
     shown: Option<AsShown>,
     /// See [`crate::file_table::FileTargets::why`].
     why: Vec<String>,
+    /// See [`crate::own_removals::started_from`].
+    panel: Option<gpui::EntityId>,
     /// Whether the job is being prepared.
     planning: Planning,
     workspace: WeakEntity<Workspace>,
@@ -113,6 +115,11 @@ impl Plans for RenameDialogState {
 }
 
 impl RenameDialogState {
+    /// See the `panel` field.
+    pub(crate) fn set_panel(&mut self, panel: gpui::EntityId) {
+        self.panel = Some(panel);
+    }
+
     /// T-6.1.13: see the `flat` field.
     pub(crate) fn set_flat_source(&mut self, flat: Option<FlatSource>) {
         self.flat = flat;
@@ -163,6 +170,7 @@ impl RenameDialogState {
             name_input,
             shown: None,
             why: Vec::new(),
+            panel: None,
             planning: Planning::default(),
             workspace,
             tokio_handle,
@@ -279,7 +287,7 @@ impl RenameDialogState {
             self.flat.clone().map(|flat| (flat, vec![source.clone()])),
             move |_fs| async move { plan_rename_in_place(&source, &new_name, PlanOptions::default()) },
         );
-        let handover = Handover::new();
+        let handover = Handover::new().of_panel(self.panel);
         let work = checked::<NotPrepared, _>(self.shown.clone(), work, handover.token().clone());
         let start = JobStart {
             tokio_handle: self.tokio_handle.clone(),

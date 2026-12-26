@@ -69,6 +69,12 @@
 //! why they too bind plain, unmodified letters (`T`, `R`, `P`/`R`/`C`/`O`)
 //! in their own key contexts. `D` for discard follows the same pattern.
 //!
+//! None of them acts in the first 300 ms (`takes_no_key`), nor in the first
+//! 300 ms with the next job under the cursor, or after a dialog that lay over
+//! the list is gone ([`RecoveryDialogState::came_back`]): the dialog comes by itself, while
+//! the user may be typing for something else, and Enter can go on deleting.
+//! Enter and `D` held down since before never do.
+//!
 //! # Escape: closes without resolving anything, deliberately
 //!
 //! Escape here does *not* call `Journal::resolve` on anything still in
@@ -144,6 +150,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use duet_ops::{
     AnchorRole, ConflictResolver, Discarded, DriveCheck, Interrupted, JobId, JobKind, NotTaken,
@@ -160,6 +167,8 @@ use gpui::{
 };
 
 use crate::copy_move_dialog::JOB_CONCURRENCY;
+use crate::delete_dialog::ENTER_HELD;
+use crate::follow_cursor::{FollowCursor, least_height};
 use crate::operation_manager::describe_kind;
 use crate::workspace::{NoticeLevel, Workspace};
 
@@ -298,6 +307,7 @@ pub(crate) struct RecoveryDialogState {
     /// The selected row, as an index into `reports` -- see the module doc
     /// comment's "mirrors `crate::operation_manager`" section.
     cursor: usize,
+    follow_cursor: FollowCursor,
     /// Whether the cursor row's detail is expanded -- see the module doc
     /// comment's "Inspect is an inline toggle" section.
     inspecting: bool,
@@ -312,7 +322,6 @@ pub(crate) struct RecoveryDialogState {
     /// Its commands were copied.
     copied: bool,
     refused_scroll: ScrollHandle,
-    list_scroll: ScrollHandle,
     focus_handle: FocusHandle,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
@@ -324,6 +333,9 @@ pub(crate) struct RecoveryDialogState {
     /// that module).
     state_dir: PathBuf,
     conflict_resolver: Arc<dyn ConflictResolver>,
+    was_drawn: bool,
+    /// See [`Self::takes_no_key`]; `None` until the list is on the screen.
+    keys_held_until: Option<Instant>,
 }
 
 impl RecoveryDialogState {
@@ -347,19 +359,48 @@ impl RecoveryDialogState {
         Self {
             reports,
             cursor: 0,
+            follow_cursor: FollowCursor::default(),
             inspecting: false,
             busy: false,
             refused: None,
             copied: false,
             refused_scroll: ScrollHandle::new(),
-            list_scroll: ScrollHandle::new(),
             focus_handle,
             workspace,
             tokio_handle,
             queue,
             state_dir,
             conflict_resolver,
+            was_drawn: false,
+            keys_held_until: None,
         }
+    }
+
+    /// Whether the user has had [`ENTER_HELD`] to see the job under the cursor,
+    /// as in `ConflictDialogState`.
+    fn was_seen(&self, cx: &App) -> bool {
+        let now = cx.background_executor().now();
+        self.keys_held_until.is_some_and(|until| now >= until)
+    }
+
+    /// No key and no click is for this dialog before it was seen, nor once
+    /// more after the job under the cursor left the list. Of the keys held
+    /// down only Enter, `D` and `C` go nowhere ([`Self::is_an_answer`]); the arrows
+    /// may repeat.
+    pub(crate) fn takes_no_key(&self, cx: &App) -> bool {
+        !self.was_seen(cx)
+    }
+
+    /// Something lay over the list and is gone: as if it had just come.
+    pub(crate) fn came_back(&mut self, cx: &mut Context<Self>) {
+        self.was_drawn = false;
+        self.keys_held_until = None;
+        cx.notify();
+    }
+
+    /// Whether an Enter, `D` or `C` is one for the job under the cursor.
+    fn is_an_answer(&self, cx: &App) -> bool {
+        self.was_seen(cx) && !duet_widgets::compat::key_is_held(cx)
     }
 
     /// Test-only accessors -- same reasoning as every sibling dialog's own
@@ -386,7 +427,6 @@ impl RecoveryDialogState {
     /// establish for a plain row cursor.
     fn cursor_up(&mut self, cx: &mut Context<Self>) {
         self.cursor = self.cursor.saturating_sub(1);
-        self.list_scroll.scroll_to_item(self.cursor);
         cx.notify();
     }
 
@@ -394,7 +434,6 @@ impl RecoveryDialogState {
         let len = self.reports.len();
         if len > 0 {
             self.cursor = (self.cursor + 1).min(len - 1);
-            self.list_scroll.scroll_to_item(self.cursor);
         }
         cx.notify();
     }
@@ -643,8 +682,9 @@ impl RecoveryDialogState {
                             this.refused = Some((job_id, refusal));
                             this.copied = false;
                             this.refused_scroll = ScrollHandle::new();
-                            this.list_scroll.scroll_to_item(this.cursor);
-                            cx.notify();
+                            // It is new, and moves the list: the second Enter of a
+                            // double one is not for it.
+                            this.came_back(cx);
                         }
                     }
                 });
@@ -664,9 +704,10 @@ impl RecoveryDialogState {
     /// (see the module doc comment). Looks the report up by `job_id` rather than assuming it
     /// is still at `self.cursor`: the async gap between firing the action
     /// and this landing means the cursor may have moved on to a different
-    /// report in the meantime. Clamps the cursor into the shrunk list, and
-    /// closes the dialog once nothing is left to review.
+    /// report in the meantime, which then stays under it. Otherwise clamps
+    /// the cursor into the shrunk list, and closes the dialog once nothing is left to review.
     fn retire(&mut self, job_id: JobId, window: &mut Window, cx: &mut Context<Self>) {
+        let at_cursor = self.reports.get(self.cursor).map(|r| r.job_id);
         self.reports.retain(|r| r.job_id != job_id);
         if self.reports.is_empty() {
             let workspace = self.workspace.clone();
@@ -675,8 +716,14 @@ impl RecoveryDialogState {
             });
             return;
         }
-        self.cursor = self.cursor.min(self.reports.len() - 1);
-        cx.notify();
+        // The user may have gone on to another one meanwhile.
+        let same = self
+            .reports
+            .iter()
+            .position(|r| Some(r.job_id) == at_cursor);
+        self.cursor = same.unwrap_or(self.cursor.min(self.reports.len() - 1));
+        // Another job is under the cursor, or at least the rows have moved.
+        self.came_back(cx);
     }
 }
 
@@ -764,18 +811,31 @@ fn path_str(p: &VPath) -> &str {
 
 impl Render for RecoveryDialogState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !std::mem::replace(&mut self.was_drawn, true) {
+            // This frame first.
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.keys_held_until = Some(cx.background_executor().now() + ENTER_HELD);
+                });
+            })
+            .detach();
+        }
+        // The row that is looked into, the cursor's, is higher.
+        let count = self.reports.len();
+        let shape = match self.inspecting {
+            true => (self.cursor + 1) * (count + 1) + count,
+            false => count,
+        };
+        let has_refusal = self.refusal().is_some();
+        // (The list is lower then.)
+        let shape = shape * 2 + usize::from(has_refusal);
+        let scroll = self
+            .follow_cursor
+            .follow(self.cursor, shape, window, cx)
+            .clone();
         let tokens = TokenPalette::current(cx);
-        // Where the card begins (`workspace::recovery_dialog_overlay`), and some
-        // space below it.
-        let room = window.viewport_size().height - px(96. + 8.);
         let refusal = self.refusal();
         let has_commands = refusal.is_some_and(|refusal| !refusal.commands.is_empty());
-        let has_refusal = refusal.is_some();
-        let list_height = if has_refusal {
-            px(56.)
-        } else {
-            crate::workspace::list_height(window, 320., 110.)
-        };
         let refusal = refusal.map(|refusal| render_refusal(refusal, &self.refused_scroll, tokens));
         let title = format!(
             "{} interrupted operation{} \u{2014} review",
@@ -820,19 +880,24 @@ impl Render for RecoveryDialogState {
             .flex_col()
             .gap_2()
             .p_3()
-            .max_h(room)
+            .max_h(crate::workspace::dialog_height(window))
             .child(div().flex_none().font_weight(FontWeight::BOLD).child(title))
             .children(refusal)
             .child(
                 div()
                     .id("recovery-dialog-list")
+                    .debug_selector(|| "recovery-dialog-list".into())
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .max_h(list_height)
-                    .when(has_refusal, |this| this.flex_none())
+                    .map(|this| match has_refusal {
+                        // The refusal is what has to be read, and gives way: it
+                        // scrolls.
+                        true => this.flex_none().max_h(px(60.)),
+                        false => this.min_h(least_height(self.reports.len())).max_h(px(320.)),
+                    })
                     .overflow_y_scroll()
-                    .track_scroll(&self.list_scroll)
+                    .track_scroll(&scroll)
                     .children(rows),
             )
             .child(
@@ -862,13 +927,19 @@ impl Render for RecoveryDialogState {
                 }),
             )
             .on_action(cx.listener(|this, _: &RecoveryDialogResume, window, cx| {
-                this.resume_selected(window, cx);
+                if this.is_an_answer(cx) {
+                    this.resume_selected(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &RecoveryDialogDiscard, window, cx| {
-                this.discard_selected(window, cx);
+                if this.is_an_answer(cx) {
+                    this.discard_selected(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &RecoveryDialogCopyCommands, _, cx| {
-                this.copy_commands(cx);
+                if this.is_an_answer(cx) {
+                    this.copy_commands(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &RecoveryDialogScrollUp, _, cx| {
                 this.scroll_refusal(-1., cx);
@@ -934,7 +1005,8 @@ fn render_report_row(
         .px_2()
         .py_1()
         .when(selected, |this| {
-            this.bg(tokens.color.selection_bg)
+            this.debug_selector(|| "recovery-dialog-cursor".into())
+                .bg(tokens.color.selection_bg)
                 .text_color(tokens.color.selection_fg)
         })
         .child(
@@ -1050,9 +1122,12 @@ fn left_behind(discarded: &Discarded, check: impl Fn(&VPath) -> DriveCheck) -> O
         let (steps, last) = numbered(&check_unclear);
         let steps = [steps, last].into_iter().filter(|step| !step.is_empty());
         let otherwise = check_unclear.otherwise();
-        let otherwise = otherwise.map(|told| format!("\n{told}")).unwrap_or_default();
+        let otherwise = otherwise
+            .map(|told| format!("\n{told}"))
+            .unwrap_or_default();
         format!(
-            "Don't delete {it} or copy to that drive yet. Check it first:\n{}\nKeep your originals: \
+            "Don't delete {it} or copy to that drive yet. Check it first:\n{}\nKeep your \
+             originals: \
              the check can empty a finished copy.{otherwise}",
             Vec::from_iter(steps).join("\n")
         )
@@ -1358,21 +1433,30 @@ mod tests {
              (/mnt/stick/dst) again. Nothing was changed.\n\nCheck the drive before you copy to it \
              or delete from it. After a power cut or unplugging, two files can share the same \
              space, and deleting one damages the other.\n\n1. Plug the drive in if it isn't. \
-             Unmount the drive everywhere (don't eject it).\n2. In a terminal, run “lsblk -o PATH,SIZE,FSTYPE,LABEL,MOUNTPOINTS”. Find your drive's line by its label, or by \
-             its size if it has none. It shows vfat or exfat and a path like \
+             Unmount the drive everywhere (don't eject it).\n2. In a terminal, run “lsblk -o \
+             PATH,SIZE,FSTYPE,LABEL,MOUNTPOINTS”. Find your drive's line by its label, or by \
+             its size if it has none, but not a line with others below it. It shows vfat or exfat \
+             and a path like \
              /dev/sdb1, and its MOUNTPOINTS column must be empty. If you \
              aren't sure which line it is, don't run the check. Run \
-             the first line below for vfat, the second for exfat, with that path in place of all of \
+             the first line below for vfat, the second for exfat, with that path in place of all \
+             of \
              “/dev/…”. If it says “Still mounted”, unmount the drive and run the \
              line again. If it says “This is not …”, that's another \
-             drive: look again. If it reports errors, run it again until it reports no more. The terminal asks for your password and shows nothing as you type. Paste \
-             with Ctrl+Shift+V.\nsudo sh -c 't=$(blkid -p -o value -s TYPE \"$1\"); \
-             m=$(lsblk -no MOUNTPOINT \"$1\") && case $t:$m in *:*[![:space:]]*) echo \
-             Still mounted: unmount it first;; vfat:*) fsck.vfat -a -w \"$1\";; *) echo This is \
-             not a vfat drive;; esac' sh /dev/…\nsudo sh -c 't=$(blkid -p -o value -s TYPE \"$1\"); \
-             m=$(lsblk -no MOUNTPOINT \"$1\") && case $t:$m in *:*[![:space:]]*) echo \
-             Still mounted: unmount it first;; exfat:*) fsck.exfat -y \"$1\";; *) echo This is \
-             not an exfat drive;; esac' sh /dev/…\n3. Mount it again.\n\nThen press D, and F5 again with “Overwrite”. Keep \
+             drive: look again. If it reports errors, run it again until it reports no more. The \
+             terminal asks for your password and shows nothing as you type. Paste \
+             with Ctrl+Shift+V.\nsudo sh -c 't=$(blkid -p -o value -s TYPE \"$1\"); set -- \"$1\" \
+             $(lsblk -no PATH \"$1\"); \
+             m=$(lsblk -no MOUNTPOINT \"$1\") && case $t:$#:$m in *:*:*[![:space:]]*) echo \
+             Still mounted: unmount it first;; vfat:2:*) fsck.vfat -a -w \"$1\";; vfat:*) echo \
+             This is not it: lsblk shows others below it;; *) echo This is \
+             not a vfat drive;; esac' sh /dev/…\nsudo sh -c 't=$(blkid -p -o value -s TYPE \
+             \"$1\"); set -- \"$1\" $(lsblk -no PATH \"$1\"); \
+             m=$(lsblk -no MOUNTPOINT \"$1\") && case $t:$#:$m in *:*:*[![:space:]]*) echo \
+             Still mounted: unmount it first;; exfat:2:*) fsck.exfat -y \"$1\";; exfat:*) echo \
+             This is not it: lsblk shows others below it;; *) echo This is \
+             not an exfat drive;; esac' sh /dev/…\n3. Mount it again.\n\nThen press D, and F5 \
+             again with “Overwrite”. Keep \
              your originals until you have compared the copies, even after the check: the check \
              itself can empty a finished copy."
         );
@@ -1443,14 +1527,18 @@ mod tests {
             one.text,
             "Job discarded. An unfinished file may be left: /mnt/stick/.duet-partial-1-a. Don't \
              delete it or copy to that drive yet. Check it first:\n1. Plug the drive in if it \
-             isn't. Unmount the drive everywhere (don't eject it).\n2. In a terminal, run “lsblk -o PATH,SIZE,FSTYPE,LABEL,MOUNTPOINTS”. Find your drive's line by its label, or by \
-             its size if it has none. It shows vfat or exfat and a path like \
+             isn't. Unmount the drive everywhere (don't eject it).\n2. In a terminal, run “lsblk \
+             -o PATH,SIZE,FSTYPE,LABEL,MOUNTPOINTS”. Find your drive's line by its label, or by \
+             its size if it has none, but not a line with others below it. It shows vfat or exfat \
+             and a path like \
              /dev/sdb1, and its MOUNTPOINTS column must be empty. If you \
              aren't sure which line it is, don't run the check. Run \
-             the first line below for vfat, the second for exfat, with that path in place of all of \
+             the first line below for vfat, the second for exfat, with that path in place of all \
+             of \
              “/dev/…”. If it says “Still mounted”, unmount the drive \
              and run the line again. If it says “This is not …”, that's another \
-             drive: look again. If it reports errors, run it again until it reports no more.\n3. Mount it again.\nKeep your originals: the check can \
+             drive: look again. If it reports errors, run it again until it reports no more.\n3. \
+             Mount it again.\nKeep your originals: the check can \
              empty a finished copy.\nNTFS: run “chkdsk X: /f” in Windows instead. Other kinds: \
              their own fsck."
         );

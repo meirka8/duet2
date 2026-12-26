@@ -256,6 +256,10 @@ impl ListDelegate for CommandPaletteDelegate {
         window: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) {
+        // Enter held down since what opened this list is not meant for it.
+        if duet_widgets::compat::key_is_held(cx) {
+            return;
+        }
         let Some(entry) = self.selected.and_then(|ix| self.matches.get(ix)) else {
             return;
         };

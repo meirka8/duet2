@@ -12,6 +12,9 @@
 #       lazily by the kernel after mounting (whose background writes would
 #       otherwise land in the middle of a test).
 #   loop-down   <mountpoint>
+#   ext4-error  <mountpoint>
+#       Makes the kernel count an error in that ext4 filesystem (loop-up,
+#       flakey-up).
 #   ntfs-up     <image> <mountpoint> <size-mb> [no-owner]
 #       A small NTFS filesystem in an image file, mounted with ntfs-3g (a
 #       FUSE driver) for the caller. Taken down with loop-down.
@@ -58,6 +61,12 @@
 #   flakey-mount <name> <mountpoint>
 #       Mount it again after bind-down, the device as it is (FAT, exFAT).
 #   flakey-down <name> <mountpoint>
+#
+#   partitioned-up <name> <image> <size-mb> <vfat|exfat|ext4|btrfs|xfs|f2fs>
+#       A disk with one partition, not mounted, on which a header of the same
+#       kind is left from before it was partitioned. Which device it is, is in
+#       /run/duet-data-safety/<name>.
+#   partitioned-down <name>
 #
 #   private-up  <directory>
 #       Makes the directory a mount of its own that shares nothing, so that
@@ -118,6 +127,12 @@ loop-up)
     mkdir -p "$mnt"
     mount -o loop "$image" "$mnt"
     chown "$owner_uid:$owner_gid" "$mnt"
+    ;;
+ext4-error)
+    dev=$(findmnt -n -o SOURCE --mountpoint "$1")
+    [[ "$dev" =~ ^/dev/(loop[0-9]+|mapper/duet-ds-[a-z0-9-]+)$ ]] || die "refusing '$dev'"
+    dev=$(readlink -f "$dev")
+    echo "made by the data-safety suite" > "/sys/fs/ext4/${dev#/dev/}/trigger_fs_error"
     ;;
 ntfs-up)
     image=$1; mnt=$2; size_mb=$3; owner=${4:-}
@@ -300,6 +315,33 @@ flakey-down)
         rm -f "$state_dir/$name" "$state_dir/$name.mount"
     fi
     ;;
+partitioned-up)
+    name=$1; image=$2; size_mb=$3; kind=$4
+    check_name "$name"
+    case $kind in
+    vfat|exfat) force= ;;
+    ext4) force=-F ;;
+    btrfs|xfs|f2fs) force=-f ;;
+    *) die "not a kind of filesystem: $kind" ;;
+    esac
+    make_image "$image" "$size_mb"
+    "mkfs.$kind" $force "$image" >/dev/null 2>&1 || die "mkfs.$kind failed"
+    echo 2048,, | sfdisk -q --wipe never --label dos "$image"
+    loopdev=$(losetup --find --show --partscan "$image")
+    mkdir -p "$state_dir"
+    echo "$loopdev" > "$state_dir/$name"
+    "mkfs.$kind" $force "${loopdev}p1" >/dev/null 2>&1 || die "mkfs.$kind failed"
+    sync "$loopdev" "${loopdev}p1"
+    ;;
+partitioned-down)
+    name=$1
+    check_name "$name"
+    if [ -f "$state_dir/$name" ]; then
+        read -r loopdev < "$state_dir/$name"
+        losetup -d "$loopdev"
+        rm -f "$state_dir/$name"
+    fi
+    ;;
 bind-up)
     src=$1; mnt=$2
     for dir in "$src" "$mnt"; do
@@ -329,6 +371,6 @@ bind-down)
     umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
     ;;
 *)
-    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|fat-again|drop-caches|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-btrfs|flakey-up-f2fs|flakey-up-ntfs3|flakey-up-ntfs-3g|flakey-mode|flakey-remount|flakey-mount|flakey-down|bind-up|bind-down|private-up|mount-move ..."
+    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|fat-again|drop-caches|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-btrfs|flakey-up-f2fs|flakey-up-ntfs3|flakey-up-ntfs-3g|flakey-mode|flakey-remount|flakey-mount|flakey-down|bind-up|bind-down|private-up|mount-move|partitioned-up|partitioned-down ..."
     ;;
 esac

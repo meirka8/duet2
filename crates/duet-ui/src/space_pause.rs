@@ -24,7 +24,7 @@
 //! the filesystem's name comes back. The name is the mount point of the
 //! path the failing operation reported (`QueuePausedForSpace::path`),
 //! found by walking up from it and comparing `st_dev`. That is filesystem
-//! I/O, so [`filesystem_label`] runs on the core Tokio runtime
+//! I/O, so [`full_drive`] runs on the core Tokio runtime
 //! (`Workspace::on_queue_paused_for_space`) and the label comes back
 //! through a channel; the UI thread does no I/O. A lookup carries the
 //! pause's generation, so one that lands after the queue was resumed (or
@@ -34,12 +34,17 @@
 //! FAT's top folder); then the notice says that too, because freeing space may
 //! not be what helps (`QueuePausedForSpace::shows_free`).
 //!
+//! An ext4 drive whose lists of what is used are damaged says the same; where the
+//! kernel has counted errors on it, the notice says that instead
+//! ([`duet_vfs::local::is_damaged`]).
+//!
 //! Limitation: `st_dev` changes at every btrfs subvolume (and is shared by
 //! a bind mount and its source), so on btrfs the name is the subvolume's
 //! root, which may sit below the mount point.
 
 use std::path::{Path, PathBuf};
 
+use duet_ops::DriveCheck;
 use duet_types::VPath;
 use duet_widgets::layout::WindowExt as _;
 use duet_widgets::toast;
@@ -64,6 +69,8 @@ pub(crate) struct SpacePause {
     filesystems: Vec<String>,
     /// Those of them that show enough free space all the same, and how much.
     showing_room: Vec<(String, u64)>,
+    /// Those of them that are damaged.
+    damaged: Vec<(String, DriveCheck)>,
     /// The toast does not say what it should (or is not shown yet).
     outdated: bool,
     /// The toast was put up and not taken down since.
@@ -98,15 +105,21 @@ impl SpacePause {
     pub(crate) fn resolved(
         &mut self,
         generation: u64,
-        filesystem: Option<String>,
+        drive: Option<FullDrive>,
         shows_free: Option<u64>,
     ) {
         if !self.paused || generation != self.generation {
             return;
         }
-        let Some(name) = filesystem else {
+        let Some(FullDrive { name, damaged }) = drive else {
             return;
         };
+        if let Some(check) = damaged
+            && !self.is_damaged(&name)
+        {
+            self.damaged.push((name.clone(), check));
+            self.outdated = true;
+        }
         if let Some(bytes) = shows_free
             && !self.showing_room.iter().any(|(known, _)| *known == name)
         {
@@ -119,9 +132,45 @@ impl SpacePause {
         }
     }
 
-    /// What to add to the names: a sentence for each drive with room.
+    fn is_damaged(&self, name: &str) -> bool {
+        self.damaged.iter().any(|(damaged, _)| damaged == name)
+    }
+
+    /// After a restart there is no queue to resume, but the jobs are offered.
+    fn needs_restart(&self) -> bool {
+        self.damaged.iter().any(|(_, check)| check.is_the_systems())
+    }
+
+    /// What the user does before Shift+R, and after.
+    fn what_first(&self) -> (&'static str, &'static str) {
+        let sound = self.filesystems.iter().any(|name| !self.is_damaged(name));
+        let unmounted = self
+            .damaged
+            .iter()
+            .any(|(_, check)| !check.is_the_systems());
+        match (sound || self.filesystems.is_empty(), unmounted) {
+            (true, _) => ("free some space, then ", ""),
+            // (Freeing space would not help.)
+            (false, true) => ("", " afterwards"),
+            (false, false) => ("", ""),
+        }
+    }
+
+    /// What to add to the names: for each drive that is damaged or has room.
     fn room_text(&self) -> String {
-        let room = self.showing_room.iter().map(|(name, bytes)| {
+        let damaged = self.damaged.iter().map(|(name, check)| {
+            let which = match &self.filesystems[..] {
+                [_] => "The drive",
+                _ => name,
+            };
+            let check = match check.is_the_systems() {
+                true => RESTART,
+                false => "Unmount it everywhere it is mounted and check it with fsck.",
+            };
+            format!(" {which} is damaged and may only seem full. {check}")
+        });
+        let is_sound = |(name, _): &&(String, u64)| !self.is_damaged(name);
+        let room = self.showing_room.iter().filter(is_sound).map(|(name, bytes)| {
             let mut free = String::new();
             write_byte_count(&mut free, *bytes);
             format!(
@@ -129,7 +178,7 @@ impl SpacePause {
                  may take no more entries."
             )
         });
-        room.collect()
+        damaged.chain(room).collect()
     }
 
     /// The queue was resumed: forget the pause and take the toast down.
@@ -137,6 +186,7 @@ impl SpacePause {
         self.paused = false;
         self.filesystems.clear();
         self.showing_room.clear();
+        self.damaged.clear();
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -146,10 +196,14 @@ impl SpacePause {
             "No space left on the destination disk. All operations are paused: free some \
              space, then press Shift+R in the operation manager (Ctrl+O) to resume them."
                 .to_string()
+        } else if self.needs_restart() {
+            let (full, room) = (self.filesystems.join(", "), self.room_text());
+            format!("No space left on {full}.{room} All operations are paused.")
         } else {
+            let (first, then) = self.what_first();
             format!(
-                "No space left on {}.{} All operations are paused: free some space, then press \
-                 Shift+R in the operation manager (Ctrl+O) to resume them.",
+                "No space left on {}.{} All operations are paused: {first}press Shift+R in the \
+                 operation manager (Ctrl+O){then} to resume them.",
                 self.filesystems.join(", "),
                 self.room_text()
             )
@@ -166,10 +220,16 @@ impl SpacePause {
             "Paused: no space left on the destination disk. Free some space, then press \
              Shift+R to resume the queue."
                 .to_string()
+        } else if self.needs_restart() {
+            let (full, room) = (self.filesystems.join(", "), self.room_text());
+            format!("Paused: no space left on {full}.{room}")
         } else {
+            let (first, then) = match self.what_first() {
+                ("", then) => ("Press", then),
+                (_, then) => ("Free some space, then press", then),
+            };
             format!(
-                "Paused: no space left on {}.{} Free some space, then press Shift+R to resume \
-                 the queue.",
+                "Paused: no space left on {}.{} {first} Shift+R{then} to resume the queue.",
                 self.filesystems.join(", "),
                 self.room_text()
             )
@@ -212,16 +272,34 @@ impl SpacePause {
     }
 }
 
-/// How the notice names the filesystem holding `path`: its mount point
-/// for a local path, the address itself otherwise. Does blocking I/O
-/// (`stat` up the ancestor chain): call it off the UI thread.
-pub(crate) fn filesystem_label(path: &VPath) -> String {
+/// (A drive whose sixth field in fstab is 0 is not checked.)
+const RESTART: &str = "Restart the computer, which usually checks it while starting. Duet offers \
+                       the unfinished jobs again when you open it.";
+
+/// What the notice says of a drive that is full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FullDrive {
+    /// Its mount point for a local path, the address itself otherwise.
+    pub(crate) name: String,
+    /// How to check it, if the kernel has found errors on it.
+    damaged: Option<DriveCheck>,
+}
+
+/// The one that holds `path`. Does blocking I/O (`stat` up the ancestor
+/// chain, `/sys`): call it off the UI thread.
+pub(crate) fn full_drive(path: &VPath) -> FullDrive {
     if let Ok(local) = duet_vfs::local::local_path(path)
         && let Some(mount) = mount_point_of(&local)
     {
-        return mount.display().to_string();
+        return FullDrive {
+            name: mount.display().to_string(),
+            damaged: DriveCheck::of_a_damaged(&mount),
+        };
     }
-    path.to_string()
+    FullDrive {
+        name: path.to_string(),
+        damaged: None,
+    }
 }
 
 /// The mount point of the filesystem holding `path`: the highest ancestor
@@ -255,6 +333,72 @@ mod tests {
 
     use super::*;
 
+    fn sound(name: &str) -> Option<FullDrive> {
+        Some(FullDrive {
+            name: name.to_string(),
+            damaged: None,
+        })
+    }
+
+    #[test]
+    fn a_damaged_drive_is_to_be_checked() {
+        let mut pause = SpacePause::default();
+        let generation = pause.begin();
+        pause.resolved(generation, sound("/mnt/a"), Some(40 << 20));
+        assert_eq!(pause.notice_change(false), Some(true));
+        let damaged = FullDrive {
+            name: "/mnt/a".to_string(),
+            damaged: Some(DriveCheck::UNKNOWN),
+        };
+        pause.resolved(generation, Some(damaged), Some(40 << 20));
+        assert_eq!(pause.notice_change(false), Some(true));
+        let check = "is damaged and may only seem full. Unmount it everywhere it is mounted and \
+                     check it with fsck.";
+        for text in [pause.notice_text(), pause.banner_text().unwrap()] {
+            assert!(
+                text.contains(&format!("on /mnt/a. The drive {check}")),
+                "{text}"
+            );
+            assert!(!text.contains("quota"), "{text}");
+            assert!(!text.to_lowercase().contains("free some"), "{text}");
+            assert!(text.contains(" afterwards to resume"), "{text}");
+        }
+        pause.resolved(generation, sound("/mnt/b"), None);
+        assert!(pause.notice_text().contains("free some space"));
+        assert!(pause.banner_text().unwrap().contains("Free some space"));
+        assert!(
+            pause
+                .notice_text()
+                .contains(&format!("/mnt/b. /mnt/a {check}"))
+        );
+        pause.clear();
+        pause.begin();
+        assert!(!pause.notice_text().contains("damaged"));
+    }
+
+    /// Nobody can unmount it.
+    #[test]
+    fn the_drive_of_the_system_is_to_be_checked_when_it_starts() {
+        let mut pause = SpacePause::default();
+        let generation = pause.begin();
+        let system = FullDrive {
+            name: "/".to_string(),
+            damaged: Some(DriveCheck::of_the_system_for_tests()),
+        };
+        pause.resolved(generation, Some(system), None);
+        assert_eq!(
+            pause.banner_text().unwrap(),
+            "Paused: no space left on /. The drive is damaged and may only seem full. Restart \
+             the computer, which usually checks it while starting. Duet offers the unfinished \
+             jobs again when you open it."
+        );
+        let text = pause.notice_text();
+        assert!(
+            !text.contains("nmount") && !text.contains("Shift+R"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn a_non_local_path_is_named_by_its_address() {
         let path = VPath::new(
@@ -264,7 +408,7 @@ mod tests {
             },
             UnixPathBuf::new("/srv/f").unwrap(),
         );
-        assert_eq!(filesystem_label(&path), path.to_string());
+        assert_eq!(full_drive(&path), sound(&path.to_string()).unwrap());
     }
 
     #[test]
@@ -305,9 +449,9 @@ mod tests {
         assert_eq!(pause.begin(), generation);
         // A second report does not show it again.
         assert_eq!(pause.notice_change(false), None);
-        pause.resolved(generation, Some("/mnt/a".to_string()), None);
-        pause.resolved(generation, Some("/mnt/a".to_string()), None);
-        pause.resolved(generation, Some("/mnt/b".to_string()), None);
+        pause.resolved(generation, sound("/mnt/a"), None);
+        pause.resolved(generation, sound("/mnt/a"), None);
+        pause.resolved(generation, sound("/mnt/b"), None);
         assert!(
             pause
                 .notice_text()
@@ -328,11 +472,11 @@ mod tests {
     fn a_full_drive_that_shows_room_is_said_to() {
         let mut pause = SpacePause::default();
         let generation = pause.begin();
-        pause.resolved(generation, Some("/mnt/a".to_string()), None);
+        pause.resolved(generation, sound("/mnt/a"), None);
         assert!(!pause.notice_text().contains("quota"));
         assert_eq!(pause.notice_change(false), Some(true));
         // Another job there needs less.
-        pause.resolved(generation, Some("/mnt/a".to_string()), Some(40 << 20));
+        pause.resolved(generation, sound("/mnt/a"), Some(40 << 20));
         assert_eq!(pause.notice_change(false), Some(true));
         for text in [pause.notice_text(), pause.banner_text().unwrap()] {
             assert!(
@@ -356,15 +500,15 @@ mod tests {
         let mut pause = SpacePause::default();
         let stale = pause.begin();
         pause.clear();
-        pause.resolved(stale, Some("/mnt/a".to_string()), None);
+        pause.resolved(stale, sound("/mnt/a"), None);
         assert_eq!(pause.notice_change(false), None);
         assert!(pause.filesystems.is_empty());
         // Nor in a later pause.
         let current = pause.begin();
         assert_ne!(current, stale);
-        pause.resolved(stale, Some("/mnt/a".to_string()), None);
+        pause.resolved(stale, sound("/mnt/a"), None);
         assert!(pause.filesystems.is_empty());
-        pause.resolved(current, Some("/mnt/b".to_string()), None);
+        pause.resolved(current, sound("/mnt/b"), None);
         assert_eq!(pause.filesystems, vec!["/mnt/b".to_string()]);
     }
 }
