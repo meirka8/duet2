@@ -481,7 +481,7 @@ fn an_undo_in_the_rename_dialog_keeps_the_line_break(cx: &mut TestAppContext) {
             for _ in 0..4 {
                 vcx.dispatch_action(Undo);
             }
-            assert_eq!(dialog.read_with(vcx, |d, cx| d.stem_value(cx)), at.name);
+            assert_eq!(dialog.read_with(vcx, |d, cx| d.name_value(cx)), at.name);
             vcx.simulate_input(more);
             press_enter(vcx);
             wait_until(vcx, |vcx| {

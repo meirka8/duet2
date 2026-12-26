@@ -149,8 +149,8 @@ const NOT_AFTER_A_CUT: [&str; 6] = [
     "not deleted (delete it again to be asked",
 ];
 
-/// Whether `text` advises to delete a file.
-fn advises_to_delete(text: &str) -> bool {
+/// Whether `text` advises to delete a file, and names no check before that.
+fn deletes_unchecked(text: &str) -> bool {
     let text = text.to_lowercase();
     let advice = [
         "delete it",
@@ -159,23 +159,34 @@ fn advises_to_delete(text: &str) -> bool {
         "delete the one",
         "delete either",
         "delete that",
+        "delete the file",
+        "delete this",
+        "delete both",
         "can be deleted",
+        "can be removed",
+        "can delete",
+        "can remove",
+        "by hand",
     ];
-    advice.iter().any(|advice| text.contains(advice))
+    let first = advice.iter().filter_map(|advice| text.find(advice)).min();
+    first.is_some_and(|at| !text[..at].contains("check"))
 }
 
 /// On a drive that lost its power or was pulled out, deleting what a job left
 /// can destroy a finished file, and so can a new copy
 /// (`duet_ops::DriveCheck`): what a job or its recovery says has to name the
-/// check too.
+/// check, and before the deletion.
 #[test]
 fn no_text_of_a_job_says_to_delete_leftovers_without_a_check() {
     for bad in [
         "you can delete them.",
         "look at it, then rename or delete it",
+        "Delete it. If it was unplugged, check the drive first.",
     ] {
-        assert!(advises_to_delete(bad), "{bad}");
+        assert!(deletes_unchecked(bad), "{bad}");
     }
+    let good = "Check the drive before you delete it.";
+    assert!(!deletes_unchecked(good));
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = vec![crates.join("duet-ui/src/recovery_dialog.rs")];
     rust_files(&crates.join("duet-ops/src"), &mut files);
@@ -186,7 +197,7 @@ fn no_text_of_a_job_says_to_delete_leftovers_without_a_check() {
             // (As it is shown: without the breaks of its lines in the source.)
             let lines = text.split("\\\n").map(str::trim_start);
             let text = lines.collect::<String>();
-            if !advises_to_delete(&text) || text.to_lowercase().contains("check") {
+            if !deletes_unchecked(&text) {
                 continue;
             }
             if NOT_AFTER_A_CUT.iter().any(|known| text.contains(known)) {

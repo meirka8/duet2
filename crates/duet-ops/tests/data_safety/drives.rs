@@ -114,6 +114,14 @@ impl Drive {
         }
     }
 
+    /// One without a journal and without a fault.
+    pub fn sound(mounted: u64) -> Drive {
+        Drive {
+            mounted,
+            ..Drive::new()
+        }
+    }
+
     fn mounted_again(self) -> Drive {
         Drive {
             mounted: self.mounted + 1,
@@ -1485,6 +1493,86 @@ fn a_drive_that_breaks_and_then_says_it_is_full_does_not_make_the_job_wait() {
     };
     let ran = moved.try_on(drive, JOB, To::Symlink, false);
     failed_as_a_broken_drive(To::Symlink, &ran);
+}
+
+/// Links and symlinks over ten files of the user's, on a drive that makes none, or
+/// that makes them and cannot rename them: every file stays, whether the drive
+/// was known to have failed or not, and whether the job waits or goes on.
+#[test]
+fn files_that_links_cannot_replace_stay() {
+    let mut mounted = 680_000;
+    for to in [To::Symlink, To::Link, To::Rename] {
+        for (errno, known) in [libc::ENOSPC, libc::EIO]
+            .into_iter()
+            .flat_map(|errno| [(errno, false), (errno, true)])
+        {
+            mounted += 1;
+            if known {
+                let moved = Moved::new();
+                let broken = Drive {
+                    failing: Some(1),
+                    fails: Fails::CreateDir,
+                    ..Drive::sound(mounted)
+                };
+                let fs = Arc::new(DriveFs::new(broken));
+                let state = &moved.world.state;
+                run_job(fs, state, 710, JobKind::Move, moved.plan(broken), 1);
+            }
+            let world = World::with_second_device();
+            let src = world.root.join("src");
+            let into = world.far().join(MARKER);
+            write_file(&src.join("a first"), b"one content");
+            for i in 0..10 {
+                let name = src.join(format!("n{i}"));
+                if to == To::Symlink || (to == To::Rename && i % 2 == 0) {
+                    std::os::unix::fs::symlink("x", &name).unwrap();
+                } else {
+                    std::fs::hard_link(src.join("a first"), &name).unwrap();
+                }
+                let old = format!("the user's file {i}");
+                write_file(&into.join(format!("src/n{i}")), old.as_bytes());
+            }
+            let drive = Drive {
+                full: Some(Full {
+                    to,
+                    errno,
+                    ..PLENTY
+                }),
+                ..Drive::sound(mounted)
+            };
+            let options = PlanOptions {
+                default_conflict: ConflictPolicy::Overwrite,
+                ..PlanOptions::default()
+            };
+            let sound = DriveFs::new(Drive::sound(mounted));
+            let (from, to_folder, cancel) = ([vp(&src)], vp(&into), CancelToken::new());
+            let plan = plan_copy(&sound, &from, &to_folder, options, &cancel);
+            let plan = block_on(plan).unwrap();
+            // Of the names of one file the first is copied, not linked.
+            let copied = |name: &Path| {
+                to == To::Link
+                    && plan.steps.iter().any(
+                        |step| matches!(step, duet_ops::Step::CopyFile { dest, .. } if *dest == vp(name)),
+                    )
+            };
+            let copied: Vec<bool> = (0..10)
+                .map(|i| copied(&into.join(format!("src/n{i}"))))
+                .collect();
+            let fs = Arc::new(DriveFs::new(drive));
+            let (report, waited) = wait_or_fail(fs, &world.state, JOB, plan, JobKind::Copy, false);
+            let what = format!("{to:?} {errno} {known}: {report:?}");
+            assert_eq!(waited.is_empty(), errno == libc::EIO || known, "{what}");
+            for (i, copied) in copied.into_iter().enumerate() {
+                let now = std::fs::read(into.join(format!("src/n{i}"))).expect(&what);
+                let old = match copied {
+                    true => "one content".to_string(),
+                    false => format!("the user's file {i}"),
+                };
+                assert_eq!(now, old.as_bytes(), "{what}");
+            }
+            assert!(world.capture().partials().is_empty(), "{what}");
+        }
+    }
 }
 
 /// Such a drive may not let go of what was staged on it: nothing waits, and what

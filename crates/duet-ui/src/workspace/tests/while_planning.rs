@@ -51,7 +51,7 @@ fn open(which: &str, workspace: &Entity<Workspace>, vcx: &mut VisualTestContext,
         "rename" => {
             vcx.dispatch_action(RenameDialog);
             open_rename_dialog_state(workspace, vcx)
-                .update_in(vcx, |d, window, cx| d.set_stem_value("b", window, cx));
+                .update_in(vcx, |d, window, cx| d.set_name_value("b.txt", window, cx));
         }
         "symlink" => vcx.dispatch_action(SymlinkDialog),
         "hardlink" => vcx.dispatch_action(HardlinkDialog),
@@ -68,7 +68,7 @@ fn open(which: &str, workspace: &Entity<Workspace>, vcx: &mut VisualTestContext,
 }
 
 /// What the open dialog's fields and switches say; `None` without one.
-fn chosen(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Option<String> {
+pub(super) fn chosen(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Option<String> {
     vcx.run_until_parked();
     workspace.read_with(vcx, |ws, cx| {
         let copy_move = ws.copy_move_dialog.as_ref();
@@ -78,7 +78,7 @@ fn chosen(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Option<
         let attributes = ws.attributes_dialog.as_ref();
         None.or(copy_move.map(|d| d.read(cx).chosen(cx)))
             .or(mkdir.map(|d| d.read(cx).destination_value(cx)))
-            .or(rename.map(|d| d.read(cx).stem_value(cx)))
+            .or(rename.map(|d| d.read(cx).name_value(cx)))
             .or(link.map(|d| d.read(cx).link_path_value(cx)))
             .or(attributes.map(|d| {
                 let d = d.read(cx);
@@ -101,6 +101,27 @@ fn planning(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Optio
             let planning = d.planning();
             planning.is_running().then(|| planning.said())
         })
+    }
+    vcx.run_until_parked();
+    workspace.update(vcx, |ws, cx| {
+        None.or(of(&ws.copy_move_dialog, cx))
+            .or(of(&ws.mkdir_dialog, cx))
+            .or(of(&ws.rename_dialog, cx))
+            .or(of(&ws.link_dialog, cx))
+            .or(of(&ws.attributes_dialog, cx))
+            .or(of(&ws.delete_dialog, cx))
+            .or(of(&ws.job_report_dialog, cx))
+    })
+}
+
+/// What the open dialog says of a job that could not be prepared.
+pub(super) fn failure(
+    workspace: &Entity<Workspace>,
+    vcx: &mut VisualTestContext,
+) -> Option<String> {
+    fn of<D: Plans>(dialog: &Option<Entity<D>>, cx: &mut App) -> Option<String> {
+        let dialog = dialog.as_ref()?;
+        dialog.update(cx, |d, _| d.planning().failure().map(str::to_string))
     }
     vcx.run_until_parked();
     workspace.update(vcx, |ws, cx| {
@@ -274,12 +295,13 @@ fn a_dialog_whose_job_cannot_be_prepared_is_as_it_was(cx: &mut TestAppContext) {
             std::fs::remove_file(left.path().join("a.txt")).unwrap();
             drop(held);
             wait_until(vcx, |vcx| planning(&workspace, vcx).is_none());
-            let said = told(&workspace, vcx);
-            assert_eq!(said.len(), 1, "{which}: {said:?}");
-            assert!(
-                said[0].starts_with("Couldn't plan the operation"),
-                "{said:?}"
-            );
+            let said = failure(&workspace, vcx).expect(which);
+            assert!(said.starts_with("Couldn't plan the operation"), "{said}");
+            assert_eq!(told(&workspace, vcx), Vec::<String>::new(), "{which}");
+            draw(vcx);
+            let at = vcx.debug_bounds("dialog-not-prepared").expect(which);
+            assert!(at.size.height > px(0.) && at.left() >= over.left());
+            assert!(at.right() <= over.right(), "{which}: {at:?} {over:?}");
             assert_eq!(chosen(&workspace, vcx).as_ref(), Some(&asked), "{which}");
             vcx.simulate_keystrokes("end");
             vcx.simulate_input("~");
@@ -526,7 +548,9 @@ fn open_over(what: &str, workspace: &Entity<Workspace>, vcx: &mut VisualTestCont
         });
         assert!(vcx.update(|window, _| handle.is_focused(window)));
     } else {
-        vcx.simulate_keystrokes("ctrl-o");
+        // As a click on the jobs in the status bar does it; Ctrl+O is not the
+        // dialog's.
+        workspace.update_in(vcx, |ws, window, cx| ws.open_operation_manager(window, cx));
         assert!(workspace.read_with(vcx, |ws, _| ws.operation_manager.is_some()));
     }
     draw(vcx);
@@ -657,4 +681,87 @@ fn closing_the_window_gives_a_delete_without_a_question_up(cx: &mut TestAppConte
         assert_eq!(queue.snapshot().len(), 0);
         assert!(left.path().join("a.txt").exists());
     });
+}
+
+/// What is no name is said in the dialog, not in a notice beside it, until
+/// the text is another one.
+#[gpui::test]
+fn a_name_that_is_none_is_refused_in_the_dialog(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (left, _right) = two_folders(&workspace, vcx);
+        std::fs::create_dir(left.path().join("sub")).unwrap();
+        open("rename", &workspace, vcx, left.path());
+        let dialog = open_rename_dialog_state(&workspace, vcx);
+        told(&workspace, vcx);
+        for (name, why) in [
+            ("../a.txt", "can\u{2019}t contain \u{201c}/\u{201d}"),
+            ("sub/x", "can\u{2019}t contain \u{201c}/\u{201d}"),
+            ("..", "can\u{2019}t be names"),
+            ("", "A new name is required."),
+        ] {
+            dialog.update_in(vcx, |d, window, cx| d.set_name_value(name, window, cx));
+            vcx.run_until_parked();
+            assert_eq!(failure(&workspace, vcx), None, "{name}: typed anew");
+            press_enter(vcx);
+            let said = failure(&workspace, vcx).expect(name);
+            assert!(said.contains(why), "{name}: {said}");
+            vcx.executor().advance_clock(Duration::from_millis(310));
+        }
+        assert_eq!(told(&workspace, vcx), Vec::<String>::new());
+        assert_eq!(jobs(&workspace, vcx), 0);
+        // While the next one is prepared the old failure is no more.
+        dialog.update_in(vcx, |d, window, cx| d.set_name_value("..", window, cx));
+        vcx.run_until_parked();
+        press_enter(vcx);
+        vcx.executor().advance_clock(Duration::from_millis(310));
+        dialog.update_in(vcx, |d, window, cx| {
+            d.set_name_value("b.txt", window, cx);
+        });
+        let held = hold(Where::Waiting);
+        press_enter(vcx);
+        assert_eq!(failure(&workspace, vcx), None);
+        let_go(vcx, held);
+        wait_until(vcx, |_| left.path().join("b.txt").exists());
+    });
+}
+
+/// The answer about write-protected files comes to nothing: the dialog says
+/// so, a second press right after is not taken, and Enter plans it again.
+#[gpui::test]
+fn a_failed_answer_leaves_a_dialog_that_works(cx: &mut TestAppContext) {
+    use crate::dialog_job::Plans as _;
+    let settings = delete_settings("permanent", "always", true);
+    with_configured_workspace(cx, Some(&settings), |workspace, vcx, _| {
+        let dir = tempfile::tempdir().unwrap();
+        let (free, guarded) = select_a_free_and_a_write_protected_file(&workspace, vcx, dir.path());
+        vcx.dispatch_action(DeleteDialog);
+        press_enter_in_the_delete_dialog(vcx);
+        let dialog = wait_for_write_protected_prompt(&workspace, vcx);
+        // Nobody can say any more what they were.
+        let nobody = tokio::sync::watch::channel(None).1;
+        let seen = dialog.update(vcx, |d, _| d.exchange_seen(Some(nobody)));
+        vcx.simulate_keystrokes("enter");
+        let failure = |vcx: &mut VisualTestContext| {
+            dialog.update(vcx, |d, _| d.planning().failure().map(str::to_string))
+        };
+        wait_until(vcx, |vcx| failure(vcx).is_some());
+        vcx.simulate_keystrokes("enter");
+        assert!(failure(vcx).is_some() && !dialog.read_with(vcx, |d, _| d.is_busy()));
+        assert!(dialog.read_with(vcx, |d, _| d.write_protected_paths().is_none()));
+        assert!(free.exists() && guarded.exists());
+
+        dialog.update(vcx, |d, _| d.exchange_seen(seen));
+        vcx.executor().advance_clock(Duration::from_millis(310));
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(failure(vcx), None);
+        let _ = wait_for_write_protected_prompt(&workspace, vcx);
+        vcx.simulate_keystrokes("enter");
+        wait_until(vcx, |_| !free.exists());
+        assert!(guarded.exists(), "skipped");
+    });
+}
+
+fn press_enter_in_the_delete_dialog(vcx: &mut VisualTestContext) {
+    vcx.executor().advance_clock(Duration::from_millis(310));
+    vcx.simulate_keystrokes("enter");
 }

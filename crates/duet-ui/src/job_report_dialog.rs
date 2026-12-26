@@ -113,7 +113,7 @@ use crate::dialog_job::{
     Handover, JobStart, Planning, Plans, hint_or_preparing, planning_cover, prepare, start_job,
 };
 use crate::operation_manager::describe_kind;
-use crate::workspace::{NoticeLevel, Workspace};
+use crate::workspace::Workspace;
 
 // This dialog's own two actions. See the module doc comment for why both
 // chords are this codebase's own disclosed defaults rather than verified
@@ -157,7 +157,7 @@ pub(crate) struct JobReportDialogState {
     /// `duet_config::paths::duet_state_dir()`'s result, captured at open
     /// time -- `None` under the same rare XDG-resolution failure every
     /// sibling dialog already tolerates. [`Self::rerun`] refuses to
-    /// enqueue (with a toast, dialog left open) rather than guessing a
+    /// enqueue (and the dialog says why) rather than guessing a
     /// location for the retry job's crash-safety journal.
     state_dir: Option<PathBuf>,
     /// The live, interactive resolver (T-5.2.3) -- passed to the retry
@@ -261,21 +261,14 @@ impl JobReportDialogState {
     ///
     /// On success the dialog closes immediately without waiting for the
     /// retry job itself (this app's own "dialog closes, operation proceeds
-    /// in background" convention); on failure it stays open with the error
-    /// surfaced as a toast.
+    /// in background" convention); on failure it stays open and says why.
     fn rerun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning.is_running() || !has_anything_to_report(&self.report) {
+        if !self.planning.takes_enter(cx) || !has_anything_to_report(&self.report) {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
-            let workspace = self.workspace.clone();
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.push_pending_notice(
-                    NoticeLevel::Error,
-                    crate::dialog_job::NO_STATE_DIR.to_string(),
-                    cx,
-                );
-            });
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            cx.notify();
             return;
         };
 

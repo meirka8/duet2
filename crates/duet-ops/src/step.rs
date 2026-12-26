@@ -341,6 +341,25 @@ impl Step {
         }
     }
 
+    /// The path beside which the step makes its entry under a scratch name
+    /// (`Intent`'s `partial_name`) before it gets this one. A link only does
+    /// where it replaces something, or has to copy the file after all.
+    pub(crate) fn staged_beside(&self) -> Option<&VPath> {
+        match self {
+            Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } | Step::Link { dest, .. } => {
+                Some(dest)
+            }
+            Step::Symlink { link_path, .. } => Some(link_path),
+            Step::CreateDir { .. }
+            | Step::Rename { .. }
+            | Step::WriteTrashInfo { .. }
+            | Step::SetMeta { .. }
+            | Step::Remove { .. }
+            | Step::Verify { .. }
+            | Step::Skip { .. } => None,
+        }
+    }
+
     /// Points [`Step::written_path`] at `path` -- what a resume checks for
     /// a step the journal says was published under an alternate name
     /// ([`crate::Plan::landed`]). A no-op for kinds without one.

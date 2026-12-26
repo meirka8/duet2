@@ -106,13 +106,15 @@ use gpui::{
     Window, actions, div, px,
 };
 
-use crate::delete_dialog::{ENTER_HELD, hint_line};
+use crate::as_shown::AsShown;
+use crate::delete_dialog::{ENTER_HELD, hint_line, why_line};
 use crate::dialog_job::{
-    Handover, JobStart, Planning, Plans, hint_or_preparing, planning_cover, prepare, start_job,
+    Handover, JobStart, NotPrepared, Planning, Plans, checked, hint_or_preparing, planning_cover,
+    prepare, start_job,
 };
 use crate::file_table::{civil_from_unix, unix_from_civil, write_date};
 use crate::flat_source::FlatSource;
-use crate::workspace::{NoticeLevel, Workspace};
+use crate::workspace::Workspace;
 
 // This dialog's one option. `Ctrl+R` is **this codebase's own reasonable
 // default, not a verified TC chord**: `docs/keymap-tc.csv` has no row for
@@ -201,6 +203,10 @@ pub(crate) struct AttributesDialogState {
     /// task's AC: "recursive apply runs through the operation queue, not
     /// synchronously").
     recursive: bool,
+    /// What the files were when the key was pressed.
+    as_shown: Option<AsShown>,
+    /// See [`crate::file_table::FileTargets::why`].
+    why: Vec<String>,
     /// Whether the job is being prepared.
     planning: Planning,
     workspace: WeakEntity<Workspace>,
@@ -251,6 +257,21 @@ impl AttributesDialogState {
     /// T-6.1.13: see the `flat` field.
     pub(crate) fn set_flat_source(&mut self, flat: Option<FlatSource>) {
         self.flat = flat;
+    }
+
+    /// Why the dialog is about a file the user did not choose, if it is.
+    pub(crate) fn set_why(&mut self, why: Vec<String>) {
+        self.why = why;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn why(&self) -> &[String] {
+        &self.why
+    }
+
+    /// What the panel showed of the files.
+    pub(crate) fn set_shown(&mut self, shown: AsShown) {
+        self.as_shown = Some(shown);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -345,6 +366,8 @@ impl AttributesDialogState {
             modified,
             accessed,
             recursive: false,
+            as_shown: None,
+            why: Vec::new(),
             planning: Planning::default(),
             workspace,
             tokio_handle,
@@ -461,7 +484,10 @@ impl AttributesDialogState {
     ) {
         match event {
             InputEvent::PressEnter { .. } => self.confirm(window, cx),
-            InputEvent::Change => self.sync_symbolic_from_octal(window, cx),
+            InputEvent::Change => {
+                self.forget_failure(cx);
+                self.sync_symbolic_from_octal(window, cx);
+            }
             _ => {}
         }
     }
@@ -475,7 +501,10 @@ impl AttributesDialogState {
     ) {
         match event {
             InputEvent::PressEnter { .. } => self.confirm(window, cx),
-            InputEvent::Change => self.sync_octal_from_symbolic(window, cx),
+            InputEvent::Change => {
+                self.forget_failure(cx);
+                self.sync_octal_from_symbolic(window, cx);
+            }
             _ => {}
         }
     }
@@ -489,8 +518,16 @@ impl AttributesDialogState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let InputEvent::PressEnter { .. } = event {
-            self.confirm(window, cx);
+        match event {
+            InputEvent::PressEnter { .. } => self.confirm(window, cx),
+            InputEvent::Change => self.forget_failure(cx),
+            _ => {}
+        }
+    }
+
+    fn forget_failure(&mut self, cx: &mut Context<Self>) {
+        if self.planning.forget_failure() {
+            cx.notify();
         }
     }
 
@@ -551,7 +588,7 @@ impl AttributesDialogState {
     /// to arbitrate a real disagreement.
     ///
     /// A field that is non-empty but doesn't parse is a *refusal*, with a
-    /// toast and the dialog left open, not a silent "treat it as blank":
+    /// refusal and the dialog left open, not a silent "treat it as blank":
     /// silently ignoring text a user deliberately typed would apply a patch
     /// they didn't ask for. (The live sync makes an unparseable field
     /// reachable only by typing into one and pressing Enter before fixing
@@ -566,7 +603,7 @@ impl AttributesDialogState {
     /// plan for it anyway; there is simply no reason to journal a job whose
     /// every step would be a no-op.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning.is_running() {
+        if !self.planning.takes_enter(cx) {
             return;
         }
         let too_soon = self
@@ -618,8 +655,8 @@ impl AttributesDialogState {
         };
 
         let modified = match self.parse_timestamp_field(
-            &self.modified,
-            &self.shown.modified,
+            &self.modified.clone(),
+            &self.shown.modified.clone(),
             "Modified",
             cx,
         ) {
@@ -627,8 +664,8 @@ impl AttributesDialogState {
             Err(()) => return,
         };
         let accessed = match self.parse_timestamp_field(
-            &self.accessed,
-            &self.shown.accessed,
+            &self.accessed.clone(),
+            &self.shown.accessed.clone(),
             "Accessed",
             cx,
         ) {
@@ -677,11 +714,13 @@ impl AttributesDialogState {
             self.flat.clone().map(|flat| (flat, targets.clone())),
             move |fs| async move { plan_attributes(fs.as_ref(), &targets, patch, recursive).await },
         );
+        let handover = Handover::new();
+        let work = checked::<NotPrepared, _>(self.as_shown.clone(), work, handover.token().clone());
         let start = JobStart {
             tokio_handle: self.tokio_handle.clone(),
             queue: self.queue.clone(),
             workspace: self.workspace.clone(),
-            handover: Handover::new(),
+            handover,
         };
         let started = |workspace: &mut Workspace, _, cx: &mut Context<Workspace>| {
             workspace.close_attributes_dialog_deferred(cx)
@@ -691,10 +730,10 @@ impl AttributesDialogState {
 
     /// `Ok(None)` for a blank field or one still as `shown` ("leave it
     /// alone"), `Ok(Some(t))` for a
-    /// parseable one, `Err(())` after toasting an unparseable one -- in
+    /// parseable one, `Err(())` after saying so for an unparseable one -- in
     /// which case the caller returns and the dialog stays open.
     fn parse_timestamp_field(
-        &self,
+        &mut self,
         field: &Entity<InputState>,
         shown: &str,
         label: &str,
@@ -719,15 +758,10 @@ impl AttributesDialogState {
         }
     }
 
-    /// Surfaces a validation failure as a toast, leaving the dialog open so
-    /// the user can fix what they typed. Goes through
-    /// `Workspace::push_pending_notice` for the same reason every sibling
-    /// dialog does -- see that method's own doc comment.
-    fn reject(&self, message: String, cx: &mut Context<Self>) {
-        let workspace = self.workspace.clone();
-        let _ = workspace.update(cx, |workspace, cx| {
-            workspace.push_pending_notice(NoticeLevel::Warning, message, cx);
-        });
+    /// What was typed is no good: the dialog says so and stays open.
+    fn reject(&mut self, message: String, cx: &mut Context<Self>) {
+        self.planning.refuse(message, cx);
+        cx.notify();
     }
 }
 
@@ -941,6 +975,7 @@ impl Render for AttributesDialogState {
             .gap_2()
             .p_3()
             .child(div().font_weight(FontWeight::BOLD).child(title))
+            .children(self.why.iter().cloned().map(|why| why_line(why, tokens)))
             .child(field_row("Permissions (octal)", &self.mode_octal, tokens))
             .child(field_row("Symbolic", &self.mode_symbolic, tokens))
             .child(field_row("Modified", &self.modified, tokens))

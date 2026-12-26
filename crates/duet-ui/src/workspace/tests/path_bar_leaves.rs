@@ -122,21 +122,21 @@ fn the_path_bar_closes_when_its_panel_navigates(cx: &mut TestAppContext) {
 fn ctrl_l_on_an_open_path_bar_focuses_it_and_selects_its_text(cx: &mut TestAppContext) {
     with_workspace(cx, |workspace, vcx| {
         let (_dir, bar) = after_a_failed_path(&workspace, vcx);
-        for focus_elsewhere in [false, true] {
-            if focus_elsewhere {
-                // Somewhere that does not close it.
+        for after_the_drive_menu in [false, true] {
+            if after_the_drive_menu {
+                // It does not close the bar, and only its own keys act in it.
                 workspace.update_in(vcx, |ws, window, cx| {
                     ws.toggle_drive_menu(PanelSide::Left, window, cx);
                 });
                 draw(vcx);
+                vcx.simulate_keystrokes("ctrl-l");
+                draw(vcx);
                 assert!(!vcx.update(|window, cx| bar.read(cx).is_focused(window, cx)));
+                vcx.simulate_keystrokes("escape");
+                draw(vcx);
             }
             let before = bar.read_with(vcx, |bar, cx| bar.value(cx));
-            if focus_elsewhere {
-                vcx.dispatch_action(GotoPath);
-            } else {
-                vcx.simulate_keystrokes("ctrl-l");
-            }
+            vcx.simulate_keystrokes("ctrl-l");
             draw(vcx);
             let now = workspace.read_with(vcx, |ws, _| ws.path_bar.clone());
             assert_eq!(now.as_ref(), Some(&bar), "the same bar");

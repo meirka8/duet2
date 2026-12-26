@@ -42,7 +42,7 @@ fn typed(
         let attributes = ws.attributes_dialog.as_ref();
         None.or(copy_move.map(|d| d.read(cx).destination_value(cx)))
             .or(mkdir.map(|d| d.read(cx).destination_value(cx)))
-            .or(rename.map(|d| d.read(cx).stem_value(cx)))
+            .or(rename.map(|d| d.read(cx).name_value(cx)))
             .or(link.map(|d| d.read(cx).link_path_value(cx)))
             .or(attributes.map(|d| d.read(cx).mode_octal_value(cx)))
     });
@@ -67,7 +67,6 @@ fn typing_in_a_new_dialog(cx: &mut TestAppContext) {
         for (key, text, replaced) in [
             ("f5", there.clone(), true),
             ("f6", there.clone(), true),
-            ("shift-f6", "a".to_string(), true),
             ("ctrl-a", mode, true),
             ("f7", format!("{here}/"), false),
             ("ctrl-shift-s", in_there.clone(), false),
@@ -79,6 +78,9 @@ fn typing_in_a_new_dialog(cx: &mut TestAppContext) {
             assert_eq!(typed(vcx, ""), at_once, "{key}");
             assert_eq!(typed(vcx, "end"), after, "{key}");
             assert_eq!(typed(vcx, "home"), format!("~{text}"), "{key}");
+        }
+        for (keys, text) in [("", "~.txt"), ("end", "a.txt~"), ("home", "~a.txt")] {
+            assert_eq!(typed(&workspace, vcx, "shift-f6", keys), text);
         }
     });
 }
@@ -116,7 +118,7 @@ fn typing_a_new_name_for_a_taken_one(cx: &mut TestAppContext) {
 }
 
 /// What is for the panels does not open while a dialog is: it would lie under
-/// it with the keyboard. The operation manager lies over it.
+/// it with the keyboard. Nor does the operation manager, which lies over it.
 #[gpui::test]
 fn nothing_opens_under_a_dialog(cx: &mut TestAppContext) {
     with_workspace(cx, |workspace, vcx| {
@@ -128,13 +130,14 @@ fn nothing_opens_under_a_dialog(cx: &mut TestAppContext) {
         for (dialog, name) in [("f5", "copy/move"), ("f7", "mkdir"), ("f9", "search")] {
             vcx.simulate_keystrokes(dialog);
             draw(vcx);
-            for key in ["ctrl-shift-p", "ctrl-d", "alt-f1", "alt-f2"] {
+            for key in ["ctrl-shift-p", "ctrl-d", "alt-f1", "alt-f2", "ctrl-o"] {
                 let focused = vcx.update(|window, cx| window.focused(cx));
                 vcx.simulate_keystrokes(key);
                 assert!(!covered(vcx), "{key} over {name}");
                 assert_eq!(vcx.update(|window, cx| window.focused(cx)), focused);
             }
-            vcx.simulate_keystrokes("ctrl-o");
+            // A click on the jobs opens it.
+            workspace.update_in(vcx, |ws, window, cx| ws.open_operation_manager(window, cx));
             assert!(covered(vcx), "{name}");
             draw(vcx);
             for key in ["ctrl-shift-p", "ctrl-d", "alt-f1"] {

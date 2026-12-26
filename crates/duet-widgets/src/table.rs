@@ -20,3 +20,7 @@ pub use gpui_component::table::*;
 /// (T-4.1.3) because it exists specifically to insulate against upstream
 /// churn, not just to rename something.
 pub use crate::compat::TableRow;
+
+/// What a cell of the default size leaves empty at its left and right,
+/// together (`Size::table_cell_padding`).
+pub const CELL_PADDING: f32 = 16.;

@@ -14,7 +14,10 @@ use duet_platform::clipboard::FileClipboard;
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::dialog_job::{Handover, SAID_AFTER, prepare, prepare_and_queue, stop_late};
+use crate::as_shown::{Act, AsShown, Replaced};
+use crate::dialog_job::{
+    Handover, NoPlan, SAID_AFTER, checked, prepare, prepare_and_queue, stop_late,
+};
 
 pub(super) struct StartingPaste {
     seq: u64,
@@ -72,16 +75,59 @@ fn cancelled(pastes: &[JobKind], all: bool) -> Option<String> {
     })
 }
 
+/// Why nothing is pasted.
+struct NotPasted {
+    /// Without what could not be done.
+    message: String,
+    /// Or `message` is all there is to say.
+    whole: bool,
+    /// Files that were cut are not the ones that are there.
+    replaced: bool,
+}
+
+impl From<String> for NotPasted {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            whole: false,
+            replaced: false,
+        }
+    }
+}
+
+impl From<NoPlan> for NotPasted {
+    fn from(why: NoPlan) -> Self {
+        match why {
+            NoPlan::Because(why) => why.into(),
+            NoPlan::Whole(message) => Self {
+                message,
+                whole: true,
+                replaced: false,
+            },
+        }
+    }
+}
+
+impl From<Replaced> for NotPasted {
+    fn from(Replaced(message): Replaced) -> Self {
+        Self {
+            message,
+            whole: false,
+            replaced: true,
+        }
+    }
+}
+
 impl Workspace {
     /// Copies or moves `sources`, those of the clipboard's `files` that are
-    /// not there yet, into `dest`: prepared off the UI thread and then put in
+    /// not there yet, into `dest`, the folder the panel shows: prepared off the UI thread and then put in
     /// the queue, as the copy/move dialog does.
     pub(super) fn start_paste(
         &mut self,
         kind: JobKind,
         files: FileClipboard,
         sources: Vec<VPath>,
-        dest: VPath,
+        (dest, dest_shown): (VPath, Option<ShownFolder>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -112,18 +158,26 @@ impl Workspace {
             ..PlanOptions::default()
         };
         let handover = Handover::new();
+        // Another file of the name, put there since, was not cut.
+        let shown = files.cut.then(|| {
+            let listed = CutMarks::listed(cx);
+            let cut = sources
+                .iter()
+                .filter_map(|path| Some((path.clone(), *listed.get(path)?)));
+            AsShown::new(Arc::new(cut.collect()), Act::PasteCut)
+        });
         let resolver: Arc<dyn ConflictResolver> = self.conflict_resolver.clone();
         let work = {
             let cancel = handover.token().clone();
             let (sources, dest) = (sources.clone(), dest.clone());
-            prepare(kind, state_dir, resolver, None, move |fs| async move {
+            let work = prepare(kind, state_dir, resolver, None, move |fs| async move {
+                let to = Target::from(&dest).starting_from(&dest, dest_shown);
                 match kind {
-                    JobKind::Move => {
-                        plan_move(fs.as_ref(), &sources, &dest, options, &cancel).await
-                    }
-                    _ => plan_copy(fs.as_ref(), &sources, &dest, options, &cancel).await,
+                    JobKind::Move => plan_move(fs.as_ref(), &sources, to, options, &cancel).await,
+                    _ => plan_copy(fs.as_ref(), &sources, to, options, &cancel).await,
                 }
-            })
+            });
+            checked::<NotPasted, _>(shown, work, handover.token().clone())
         };
         let (wanted, given_up) = oneshot::channel();
         self.dialogs_prepared += 1;
@@ -166,9 +220,20 @@ impl Workspace {
                 this.show_paste_notice(window, cx);
                 let job = match outcome {
                     Ok(Ok(job)) => job,
-                    Ok(Err(message)) => {
-                        let message = format!("Couldn't paste: {message}");
+                    Ok(Err(why)) => {
+                        let message = if why.whole {
+                            why.message
+                        } else {
+                            format!("Couldn't paste: {}", why.message)
+                        };
                         this.push_pending_notice(NoticeLevel::Error, message, cx);
+                        if why.replaced {
+                            // Nor compared with a later cut of the same path,
+                            // which another program may make. The panel may
+                            // not know of the new file, for that cut.
+                            this.cut_is_over(files, marks, window, cx);
+                            this.request_panel_refresh(cx);
+                        }
                         return;
                     }
                     Err(_) => {
@@ -189,17 +254,17 @@ impl Workspace {
                     this.push_pending_notice(level, message, cx);
                 }
                 if files.cut {
-                    this.cut_is_pasted(files, marks, window, cx);
+                    this.cut_is_over(files, marks, window, cx);
                 }
             });
         })
         .detach();
     }
 
-    /// The move of the cut `files` is queued: they are not cut any more, and
-    /// off the clipboard, unless the user has put something else there since
-    /// the marks were `marks`.
-    fn cut_is_pasted(
+    /// The move of the cut `files` is queued, or refused as others have their
+    /// place: they are not cut any more, and off the clipboard, unless the
+    /// user has put something else there since the marks were `marks`.
+    fn cut_is_over(
         &mut self,
         files: FileClipboard,
         marks: u64,

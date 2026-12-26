@@ -97,6 +97,8 @@ use duet_vfs::{FileSystem, ListFields, ListOpts};
 use futures_util::StreamExt;
 
 use crate::anchor::AnchorBuilder;
+use crate::destination::{Destination, Target};
+use crate::job::JobKind;
 use crate::plan::{Plan, PlanOptions};
 use crate::planner::{
     CancelToken, Carry, HardlinkGraph, PlannerError, TopLevel, metadata_to_patch, non_regular_step,
@@ -154,8 +156,9 @@ struct DeferredLink {
     depends_on: u32,
 }
 
-/// Walks `sources` (each moved as a child of `dest_dir`, keeping its own
-/// basename — mirroring `plan_copy`'s own convention) and returns the
+/// Walks `sources` (each moved as a child of `dest`, keeping its own
+/// basename, or the only one to the new name `dest` is — mirroring
+/// `plan_copy`'s own convention) and returns the
 /// materialised, totalled [`Plan`] a `JobKind::Move` job would run. Async
 /// and cancellable per design.md §9.3, via the same [`CancelToken`]
 /// `plan_copy` uses.
@@ -168,21 +171,16 @@ struct DeferredLink {
 pub async fn plan_move(
     fs: &dyn FileSystem,
     sources: &[VPath],
-    dest_dir: &VPath,
+    dest: impl Into<Target<'_>>,
     options: PlanOptions,
     cancel: &CancelToken,
 ) -> Result<Plan, PlannerError> {
-    let mut steps: Vec<Step> = Vec::new();
-    // Of the folder itself: a link to it can be on another drive.
-    let dest_dev = fs
-        .stat(dest_dir, true)
-        .await
-        .map_err(PlannerError::Vfs)?
-        .dev;
+    let destination = Destination::new(fs, sources, dest.into(), cancel).await?;
+    let mut steps = destination.steps();
     // The folders this job works in and their devices, so the executor
     // can stop it if one is unmounted underneath it (`crate::anchor`).
     let mut anchors = AnchorBuilder::default();
-    anchors.destination(fs, dest_dir).await;
+    anchors.destination(fs, &destination.there).await;
 
     // Phase 1: same-device vs cross-device, per top-level source.
     let mut cross_device: Vec<CrossDeviceEntry> = Vec::new();
@@ -190,7 +188,9 @@ pub async fn plan_move(
     // planned for them -- see `crate::planner`'s "Items with the same
     // name": a move of `a/mod.rs` and `b/mod.rs` must not end with one file.
     let (top_level, renamed) =
-        top_level_destinations(fs, sources, dest_dir, "moved", cancel).await?;
+        top_level_destinations(fs, sources, &destination, JobKind::Move, cancel).await?;
+    // Of the folder itself: a link to it can be on another drive.
+    let dest_dev = destination.dev;
     for TopLevel {
         source,
         dest,
@@ -491,12 +491,14 @@ pub async fn plan_move(
         });
     }
 
-    Ok(Plan::new(steps, options)
+    let plan = Plan::new(steps, options)
         .with_anchors(anchors.finish())
-        .with_roots(crate::plan::roots_of(sources, Some(dest_dir)))
+        .with_roots(crate::plan::roots_of(sources, Some(&destination.there)))
+        .with_first_made(destination.makes_first())
         .with_renamed(renamed)
         .with_recorded_roots(fs)
-        .await)
+        .await;
+    destination.confirm(plan)
 }
 
 #[cfg(test)]

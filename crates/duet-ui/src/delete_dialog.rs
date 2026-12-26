@@ -97,7 +97,7 @@ use duet_ops::{
     plan_delete, skip_write_protected, write_protected_targets,
 };
 use duet_search::FileNumbers;
-use duet_types::{FileIdentity, FileKey, VPath};
+use duet_types::{EntryKind, FileIdentity, FileKey, VPath};
 use duet_vfs::{FileSystem, ListOpts, LocalFs};
 use duet_widgets::theme::TokenPalette;
 use futures_util::StreamExt as _;
@@ -111,12 +111,12 @@ use tokio::sync::watch;
 
 use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
 use crate::dialog_job::{
-    Handover, Planning, Plans, begin_planning, hint_or_preparing, report_job_outcome,
-    tell_stopped_late,
+    Handover, Planning, Plans, begin_planning, hint_or_preparing, outcome_of, tell_stopped_late,
 };
+use crate::file_table::TargetFile;
 use crate::flat_source::{FlatSource, STILL_LISTING, check_flat, scope_lines, single_name};
 use crate::location::{escape_to_tell_apart, name_for_title, title_line};
-use crate::workspace::{NoticeLevel, Workspace};
+use crate::workspace::Workspace;
 
 // This dialog's own three actions. Enter/Escape are the same
 // confirm/cancel keys every dialog in this app already uses. `Ctrl+T` for
@@ -203,7 +203,7 @@ pub(crate) struct DeleteDialogState {
     /// `duet_config::paths::duet_state_dir()`'s result, captured at open
     /// time -- `None` under the same rare XDG-resolution failure
     /// `Workspace`'s other config paths already tolerate. [`Self::confirm`]
-    /// refuses to enqueue (with a toast, dialog left open) rather than
+    /// refuses to enqueue (and the dialog says why) rather than
     /// guessing a location for a job's crash-safety journal.
     state_dir: Option<PathBuf>,
     /// Set once planning found write-protected files: the dialog then
@@ -212,6 +212,8 @@ pub(crate) struct DeleteDialogState {
     write_protected: Option<WriteProtectedPrompt>,
     /// T-6.1.13: the flat listing the targets come from, if any.
     flat: Option<FlatSource>,
+    /// See [`crate::own_removals::started_from`].
+    panel: Option<gpui::EntityId>,
     /// See [`crate::file_table::FileTargets::why`].
     why: Vec<String>,
     /// What the user knows about the targets.
@@ -348,6 +350,7 @@ impl DeleteDialogState {
             state_dir,
             write_protected: None,
             flat: None,
+            panel: None,
             why: Vec::new(),
             known,
             replaced: Vec::new(),
@@ -361,6 +364,11 @@ impl DeleteDialogState {
     /// path, and lists where several come from.
     pub(crate) fn set_flat_source(&mut self, flat: Option<FlatSource>) {
         self.flat = flat;
+    }
+
+    /// The panel the files are in.
+    pub(crate) fn set_panel(&mut self, panel: Option<gpui::EntityId>) {
+        self.panel = panel;
     }
 
     /// What the panel showed of the targets. `full_unsaid`: a folder with
@@ -539,6 +547,12 @@ impl DeleteDialogState {
         self.planning.is_running()
     }
 
+    /// What is known of the targets, for a request that cannot check them.
+    #[cfg(test)]
+    pub(crate) fn exchange_seen(&mut self, seen: Option<Seen>) -> Option<Seen> {
+        std::mem::replace(&mut self.known.seen, seen)
+    }
+
     #[cfg(test)]
     pub(crate) fn permanent(&self) -> bool {
         self.permanent
@@ -632,10 +646,10 @@ impl DeleteDialogState {
     /// and bridges the result back with `cx.spawn`. On success the dialog
     /// closes immediately without waiting for the job itself (TC's own
     /// "dialog closes, operation proceeds in background" convention); on
-    /// failure it stays open with the error surfaced as a toast. With the
+    /// failure it stays open and says why. With the
     /// write-protected prompt showing, Enter takes its focused answer.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.planning.is_running() {
+        if !self.planning.takes_enter(cx) {
             return;
         }
         let too_soon = self
@@ -653,18 +667,12 @@ impl DeleteDialogState {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
-            let workspace = self.workspace.clone();
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.push_pending_notice(
-                    NoticeLevel::Error,
-                    crate::dialog_job::NO_STATE_DIR.to_string(),
-                    cx,
-                );
-            });
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            cx.notify();
             return;
         };
 
-        let handover = Handover::new();
+        let handover = Handover::new().of_panel(self.panel);
         let rx = spawn_delete_job(
             &self.tokio_handle,
             self.request(self.permanent),
@@ -677,7 +685,7 @@ impl DeleteDialogState {
 
     /// Marks a request as running and bridges its outcome back: a new
     /// question re-opens the prompt, an enqueued job closes the dialog, a
-    /// failure is a toast with the dialog left open, and a cancelled
+    /// failure is said in the dialog, which stays open, and a cancelled
     /// request changes nothing (the dialog is already gone).
     fn await_request(
         &mut self,
@@ -732,12 +740,22 @@ impl DeleteDialogState {
                 Ok(Err(message)) => Ok(Err(message)),
                 Err(e) => Err(e),
             };
+            let outcome = outcome_of(outcome);
+            let done = outcome.is_ok();
             let covered = this.update_in(cx, |this, window, cx| {
-                this.planning.end();
+                match outcome {
+                    Ok(_) => this.planning.end(),
+                    Err(why) => {
+                        this.planning.fail(why, cx);
+                        // Its plan is spent: Enter plans the delete again,
+                        // and asks again.
+                        this.write_protected = None;
+                    }
+                }
                 cx.notify();
                 !this.focus_handle.is_focused(window)
             });
-            if report_job_outcome(outcome, &workspace, cx) {
+            if done {
                 let _ = workspace.update(cx, |workspace, cx| {
                     workspace.close_delete_dialog_deferred(cx);
                     workspace.focus_restore_waits = covered.unwrap_or(false);
@@ -779,6 +797,8 @@ impl DeleteDialogState {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            cx.notify();
             return;
         };
         let Some(prompt) = &mut self.write_protected else {
@@ -794,7 +814,7 @@ impl DeleteDialogState {
         } else {
             WriteProtectedAnswer::DeleteToo(asked)
         };
-        let handover = Handover::new();
+        let handover = Handover::new().of_panel(self.panel);
         let request = self.request(permanent);
         let rx = spawn_answer(
             &self.tokio_handle,
@@ -884,9 +904,8 @@ pub(crate) fn check_and_enqueue(
     if !handover.hand_over() {
         return Ok(DeleteStart::Cancelled);
     }
-    Ok(DeleteStart::Enqueued(enqueue_delete(
-        queue, permanent, plan, state_dir, checked,
-    )))
+    let job = handover.queue(|| enqueue_delete(queue, permanent, plan, state_dir, checked));
+    Ok(DeleteStart::Enqueued(job))
 }
 
 /// Acts on an answer to the write-protected prompt on the core runtime:
@@ -958,9 +977,9 @@ pub(crate) struct Known {
 /// What the user said may go when asked about it once more.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Accepted {
-    file: FileIdentity,
+    pub(crate) file: FileIdentity,
     /// Not for the first time.
-    again: bool,
+    pub(crate) again: bool,
 }
 
 /// What a panel showed of a target.
@@ -968,18 +987,26 @@ pub(crate) struct Accepted {
 pub(crate) struct Listed {
     /// Which file it was, if the listing says ([`FileIdentity::key`]).
     pub(crate) id: Option<FileKey>,
-    pub(crate) folder: bool,
+    pub(crate) kind: EntryKind,
 }
 
 impl Listed {
+    pub(crate) fn of(file: &TargetFile) -> Self {
+        Self {
+            id: file.id,
+            kind: file.kind,
+        }
+    }
+
     /// Whether that was `now`, as far as it can be told.
-    fn is(&self, now: &FileIdentity) -> bool {
-        self.id.is_none_or(|id| id.is_same_file(now.key())) && (self.folder || !now.kind.is_dir())
+    pub(crate) fn is(&self, now: &FileIdentity) -> bool {
+        self.id.is_none_or(|id| id.is_same_file(now.key()))
+            && (self.kind.is_dir() || !now.kind.is_dir())
     }
 }
 
 /// Which file `path` leads to. Blocking.
-fn identity_of(path: &VPath, numbers: &mut FileNumbers) -> Option<FileIdentity> {
+pub(crate) fn identity_of(path: &VPath, numbers: &mut FileNumbers) -> Option<FileIdentity> {
     let path = duet_vfs::local::local_path(path).ok()?;
     let meta = std::fs::symlink_metadata(&path).ok()?;
     numbers.metadata(&path, &meta).identity()
@@ -1054,7 +1081,7 @@ async fn check_targets(
             } && listed.is_none_or(|listed| listed.is(&now));
             let was_folder = listed.map_or_else(
                 || then.is_some_and(|then| then.kind.is_dir()),
-                |listed| listed.folder,
+                |listed| listed.kind.is_dir(),
             );
             Some((path, now, same, was_folder))
         };
@@ -1572,7 +1599,7 @@ pub(crate) fn spawn_delete_job(
 /// `duet_platform::trash` once per target to resolve (and create, as
 /// needed) each one's actual trash destination, since different targets in
 /// one job may live on different filesystems. Any failure here becomes the
-/// same user-facing "couldn't plan the operation" toast a planner error
+/// same "couldn't plan the operation" a planner error
 /// would.
 async fn resolve_delete_mode(permanent: bool) -> Result<DeleteMode, String> {
     if permanent {
@@ -1707,7 +1734,7 @@ mod tests {
         };
         let listed = Listed {
             id: Some(rclone(100, 5).key()),
-            folder: false,
+            kind: EntryKind::File,
         };
         assert!(listed.is(&rclone(100, 5)));
         assert!(!listed.is(&rclone(101, 5)));
@@ -1873,7 +1900,7 @@ mod tests {
         let other = crate::file_table::local_vpath(dir.path()).unwrap();
         let listed = Listed {
             id: identity_of(&other, &mut FileNumbers::default()).map(|other| other.key()),
-            folder: false,
+            kind: EntryKind::File,
         };
         let request = DeleteRequest {
             targets: vec![path.clone()],
