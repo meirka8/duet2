@@ -5360,7 +5360,13 @@ impl FileTable {
         let inert = self.state.read(cx).delegate().left_rows.is_some();
         let geometry = self.brief_geometry(cx);
         let viewport_w = f32::from(self.viewport.width);
-        let offset_x = f32::from(self.brief_scroll.offset().x);
+        // GPUI would do this as it lays the columns out, after they were
+        // chosen here by the old offset.
+        let offset = f32::from(self.brief_scroll.offset().x);
+        let offset_x = geometry.offset_within(offset, viewport_w);
+        if offset_x != offset {
+            self.brief_scroll.set_offset(point(px(offset_x), px(0.0)));
+        }
         let columns = geometry.visible_columns(offset_x, viewport_w);
         let content_w = geometry.content_width().max(viewport_w);
         let this = cx.weak_entity();
@@ -7268,7 +7274,15 @@ impl FileTable {
 
     /// Shows `message` as a non-modal notice in this tab's window.
     fn live_notice(&mut self, message: String, kind: Notice, cx: &mut Context<Self>) {
-        tracing::info!(target: "duet_ui::file_table", "{message}");
+        if matches!(self.location, PanelLocation::Local(_)) {
+            tracing::info!(target: "duet_ui::file_table", "{message}");
+        }
+        self.archive_notice(message, kind, cx);
+    }
+
+    /// The same, for what may have a name out of an archive in it: those can
+    /// be encrypted, so the log does not get it.
+    fn archive_notice(&mut self, message: String, kind: Notice, cx: &mut Context<Self>) {
         self.record_notice(&message);
         #[cfg(test)]
         {

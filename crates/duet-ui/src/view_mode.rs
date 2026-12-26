@@ -142,6 +142,13 @@ impl BriefGeometry {
         }
     }
 
+    /// `offset_x`, or the nearest one that leaves no room empty beside the
+    /// last column: a wider or higher viewport needs less of it.
+    pub(crate) fn offset_within(&self, offset_x: f32, viewport_width: f32) -> f32 {
+        let most = (self.content_width() - viewport_width).max(0.0);
+        offset_x.clamp(-most, 0.0)
+    }
+
     /// How many items one PageUp/PageDown moves: a viewport's worth of
     /// whole columns.
     pub(crate) fn page(&self, viewport_width: f32) -> usize {
@@ -211,6 +218,17 @@ mod tests {
         // Too short for even one row still gives one.
         assert_eq!(BriefGeometry::new(5, 10.0).rows, 1);
         assert_eq!(BriefGeometry::new(0, 100.0).columns, 0);
+    }
+
+    #[test]
+    fn brief_scroll_leaves_no_empty_room() {
+        let g = BriefGeometry::new(40, 100.0); // 10 columns, 2400 px
+        assert_eq!(g.offset_within(-460.0, 500.0), -460.0);
+        assert_eq!(g.offset_within(-1900.0, 500.0), -1900.0);
+        // Wider: less is left to scroll by, and then nothing.
+        assert_eq!(g.offset_within(-1900.0, 1000.0), -1400.0);
+        assert_eq!(g.offset_within(-1900.0, 3000.0), 0.0);
+        assert_eq!(g.offset_within(5.0, 500.0), 0.0);
     }
 
     #[test]

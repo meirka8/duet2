@@ -976,6 +976,13 @@ impl Panel {
                     let (location, cursor_name, unchosen) = t.remembered_place(cx);
                     let here = location.clone();
                     let inside = here.inside_archive(cursor_name.as_deref());
+                    // What the user put behind a password is on the disk
+                    // under it only: no name out of there. `here` may be the
+                    // folder a tab is locked at, and the table elsewhere.
+                    let inside = match table.names_are_confidential(&here) {
+                        true => here.archive_name().map(|name| format!("{name}/\u{2026}")),
+                        false => inside,
+                    };
                     let mut place = location.session_place(cursor_name);
                     // The format holds only paths that are valid text, and
                     // with another one nothing would be saved.
@@ -987,7 +994,7 @@ impl Panel {
                     // What it says is about the folder the tab is in. From an
                     // archive the cursor goes to the whole of it.
                     let cursor_moved_from = if here == PanelLocation::Local(place.0.clone()) {
-                        unchosen.moved_from()
+                        unchosen.moved_from().map(FileTable::for_the_session)
                     } else {
                         inside
                     };

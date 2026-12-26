@@ -7,7 +7,7 @@
 # hands `p.inner().as_str()` to a system call acts on that real file; code
 # that goes through `local_path` gets an error.
 #
-# So, outside test code (`#[cfg(test)]` items, `src/**/tests/`) and comments,
+# So, outside test code (`#[cfg(test)]`, `src/**/tests/`, `tests.rs`) and comments,
 # this forbids:
 #   1. `.inner()` and `VPath::inner` (called or passed as a function), unless
 #      `.file_name()` follows: one name, never a path. What is done with it
@@ -46,6 +46,7 @@ crates/duet-ops/src/executor.rs | own_key | 1 | hashed together with the mount
 crates/duet-ops/src/executor/one_folder.rs | relative | 2 | names below a folder, joined to another VPath; is_within compares the mounts
 crates/duet-ops/src/executor/one_folder.rs | moved_folders_around | 1 | names, joined to another VPath and compared
 crates/duet-ops/src/plan.rs | is_within | 2 | compared; the mounts are compared too
+crates/duet-ops/src/planner/foreign.rs | folders_above | 2 | counted; the mounts are compared first
 crates/duet-ops/src/recovery.rs | roots_are_there | 1 | shown in the message
 crates/duet-ops/src/recovery.rs | why_untouchable | 1 | compared: the deepest root above a path (is_within compares the mounts)
 crates/duet-platform/src/clipboard.rs | path_from_file_uri | 1 | a file: URI another program put on the clipboard, no VPath
@@ -73,102 +74,17 @@ EXEMPT='
 crates/duet-platform/src/mounts/udisks.rs | D-Bus values
 '
 
-# The source files under the given folders, NUL-terminated. Not those in a
-# `tests` folder under `src`: they are the bodies of `#[cfg(test)] mod`s.
-sources() {
-    find "$@" -path '*/src/*' -name '*.rs' ! -path '*/src/*/tests/*' ! -path '*/src/tests/*' \
-        -print0 2>/dev/null || true
-}
+# What is looked for (see `scan`).
+# shellcheck disable=SC2034
+PATTERN='
+    \.\s*inner\s*\(\s*\)(?!\s*\.\s*file_name\s*\()
+  | \bVPath\s*>?\s*::\s*inner\b
+  | (?:strip_prefix|trim_start_matches)\s*\(\s*"file:
+  | \br?split(?:_once|n|_terminator|_inclusive)?\s*\(\s*(?:\d+\s*,\s*)?["\x27]!
+'
 
-# Prints "<file> | <function> | <line> | <text>" for every use in the given
-# files.
-scan() {
-    perl -e '
-        use strict; use warnings;
-        for my $file (@ARGV) {
-            open my $fh, "<", $file or die "$file: $!";
-            local $/; my $s = <$fh>; close $fh;
-            my $blank = sub { my $t = shift; $t =~ s/[^\n]//g; $t };
-            # Comments, also at the end of a line; not those in a string.
-            $s =~ s{
-                    ( \br(\#*)".*?"\2 | "(?:[^"\\]|\\.)*"
-                    | \x27(?:[^\x27\\\n]|\\[^\n]{1,9}?)\x27 )
-                  | //[^\n]* | /\*.*?\*/
-                }{ defined $1 ? $1 : $blank->($&) }gsex;
-            my @lines = split /\n/, $s, -1;
-            # Test items: `#[cfg(test)]`, or `all(...)` with a bare `test` in
-            # it, to the end of the item: a line at the indentation of the
-            # attribute (rustfmt puts it there) that closes a brace, or ends
-            # in a semicolon before any brace.
-            for (my $i = 0; $i < @lines; $i++) {
-                next unless $lines[$i] =~ /^([ \t]*)\#\[cfg\((?:test|all\((?:[^()]*,)?\s*test\s*(?:,.*)?\))\)\]\s*$/;
-                my $in = $1;
-                my ($open, $end) = (0, $i + 1);
-                for (; $end < $#lines; $end++) {
-                    my $l = $lines[$end];
-                    next if !$open && $l =~ /^\s*(?:\#\[.*)?$/;
-                    if ($l =~ /^\Q$in\E\S/) {
-                        last if $open && $l =~ /^\s*\}/;
-                        last if $l =~ /;\s*$/ || $l =~ /\{.*\}\s*,?\s*$/;
-                    }
-                    $open = 1 if $l =~ /\{\s*$/;
-                }
-                $lines[$_] = "" for $i .. $end;
-                $i = $end;
-            }
-            $s = join "\n", @lines;
-            while ($s =~ /
-                    \.\s*inner\s*\(\s*\)(?!\s*\.\s*file_name\s*\()
-                  | \bVPath\s*>?\s*::\s*inner\b
-                  | (?:strip_prefix|trim_start_matches)\s*\(\s*"file:
-                  | \br?split(?:_once|n|_terminator|_inclusive)?\s*\(\s*(?:\d+\s*,\s*)?["\x27]!
-                /gx) {
-                my $n = substr($s, 0, $-[0]) =~ tr/\n//;
-                my $text = $lines[$n]; $text =~ s/^\s+|\s+$//g;
-                my $fn = "-";
-                for (my $i = $n; $i >= 0; $i--) {
-                    if ($lines[$i] =~ /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+|async\s+|unsafe\s+|extern\s+"[^"]*"\s+)*fn\s+(\w+)/) {
-                        $fn = $1; last;
-                    }
-                }
-                printf "%s | %s | %d | %s\n", $file, $fn, $n + 1, $text;
-            }
-        }' "$@"
-}
-
-# Compares the uses on stdin with the allowlist in $1: fails on more uses in
-# a function than it allows, and notes fewer.
-compare() {
-    perl -e '
-        use strict; use warnings;
-        my (%allowed, %found, $bad);
-        for (split /\n/, shift) {
-            next unless /\S/;
-            my ($file, $fn, $n, $why) = split /\s*\|\s*/, $_, 4;
-            die "ALLOWED: not \"file | function | number | reason\": $_\n"
-                unless defined $why && $why =~ /\S/ && $n =~ /^[1-9]\d*$/;
-            die "ALLOWED: twice: $file | $fn\n" if $allowed{"$file | $fn"};
-            $allowed{"$file | $fn"} = $n;
-        }
-        while (<STDIN>) {
-            next unless /\S/;
-            my ($file, $fn, $line, $text) = split / \| /, $_, 4;
-            push @{ $found{"$file | $fn"} }, "    $line: $text";
-        }
-        for (sort keys %found) {
-            my ($have, $may) = (scalar @{ $found{$_} }, $allowed{$_} // 0);
-            next if $have <= $may;
-            print "VIOLATION: $_: $have use(s), $may allowed:\n", @{ $found{$_} };
-            $bad = 1;
-        }
-        for (sort keys %allowed) {
-            my $have = @{ $found{$_} // [] };
-            print "NOTE: $_: $allowed{$_} allowed, only $have there; lower the number.\n"
-                if $have < $allowed{$_};
-        }
-        exit($bad ? 1 : 0);
-    ' "$1"
-}
+# shellcheck source=scripts/rust-source-lint.sh
+source scripts/rust-source-lint.sh
 
 self_test() {
     local dir
@@ -237,6 +153,71 @@ fn v(p: &VPath) {
         .components();
 }
 RS
+    # What a `cfg(test)` is on ends where it does, so that nothing after it is
+    # hidden.
+    cat >"$dir/ends.rs" <<'RS'
+struct S {
+    #[cfg(test)]
+    full: bool,
+    a: fn(&VPath) = VPath::inner, // BAD
+    #[cfg(test)]
+    map: HashMap<A, B>,
+}
+fn a(p: &VPath) { p.inner(); } // BAD
+fn b(p: &VPath) -> S {
+    let s = S {
+        #[cfg(test)]
+        full: { p.inner(); false },
+        a: p.inner(), // BAD
+        #[cfg(test)]
+        last: S { p: p.inner(), q: ')' }
+    };
+    p.inner(); // BAD
+    #[cfg(test)]
+    if x {
+        p.inner();
+    } else {
+        p.inner();
+    }
+    p.inner(); // BAD
+    #[cfg(test)]
+    let gate = {
+        p.inner()
+    };
+    #[cfg(test)]
+    let y = f(p.inner())
+        .g(";}", '}', r#"}"#, p.inner());
+    p.inner(); // BAD
+    match s {
+        #[cfg(test)]
+        A => p.inner(),
+        #[cfg(test)]
+        B => {
+            p.inner();
+        }
+        C => p.inner(), // BAD
+    }
+}
+#[cfg(test)]
+thread_local! {
+    static X: fn(&VPath) = VPath::inner;
+}
+fn c(p: &VPath) { p.inner(); } // BAD
+#[cfg(test)]
+#[path = "a;b.rs"]
+mod tests;
+fn d(p: &VPath) { p.inner(); } // BAD
+#[cfg(test)]
+impl<A, B> X for S
+where
+    A: C,
+    B: D,
+{
+    fn t(p: &VPath) { p.inner(); }
+}
+fn e(p: &VPath) { p.inner(); } // BAD
+#[cfg(test)] fn f(p: &VPath) { p.inner(); }
+RS
     cat >"$dir/good.rs" <<'RS'
 /// `p.inner().as_str()` in a comment.
 fn a(p: &VPath) { local_path(p); p.inner().file_name(); m.into_inner(); }
@@ -288,13 +269,15 @@ pub fn only_in_tests(p: &VPath) {
     p.inner().as_str();
 }
 RS
-    local got want
-    got=$(scan "$dir/bad.rs" | awk -F' [|] ' '{ print $3 }' | tr '\n' ' ')
-    want=$(grep -n '// BAD' "$dir/bad.rs" | cut -d: -f1 | tr '\n' ' ')
-    if [[ "$got" != "$want" ]]; then
-        echo "SELF-TEST FAILED: found lines '$got' in bad.rs, expected '$want'."
-        exit 1
-    fi
+    local got want name
+    for name in bad.rs ends.rs; do
+        got=$(scan "$dir/$name" | awk -F' [|] ' '{ print $3 }' | tr '\n' ' ')
+        want=$(grep -n '// BAD' "$dir/$name" | cut -d: -f1 | tr '\n' ' ')
+        if [[ "$got" != "$want" ]]; then
+            echo "SELF-TEST FAILED: found lines '$got' in $name, expected '$want'."
+            exit 1
+        fi
+    done
     got=$(scan "$dir/good.rs")
     if [[ -n "$got" ]]; then
         echo "SELF-TEST FAILED: good.rs flagged: $got"
@@ -307,9 +290,13 @@ RS
     touch "$tree/src/"{lib,tests}.rs "$tree/src/a/tests/"{t,deep/u}.rs "$tree/src/tests/v.rs" \
         "$tree/src/contests/w.rs" "$tree/tests/x.rs"
     got=$(sources "$tree" | tr '\0' '\n' | sed "s|^$tree/||" | LC_ALL=C sort | tr '\n' ' ')
-    want='src/contests/w.rs src/lib.rs src/tests.rs '
+    want='src/contests/w.rs src/lib.rs '
     if [[ "$got" != "$want" ]]; then
         echo "SELF-TEST FAILED: looks at '$got', expected '$want'."
+        exit 1
+    fi
+    if (some_files >/dev/null); then
+        echo "SELF-TEST FAILED: no file at all passes."
         exit 1
     fi
 
@@ -349,6 +336,7 @@ fi
 
 mapfile -d '' files < <(sources crates helpers plugins-sdk |
     grep -zvxF "$(awk -F' [|] ' 'NF { print $1 }' <<<"$EXEMPT")" | sort -z)
+some_files "${files[@]}"
 found=$(scan "${files[@]}")
 
 if [[ "${1:-}" == "--list" ]]; then

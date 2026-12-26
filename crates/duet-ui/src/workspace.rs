@@ -83,6 +83,7 @@ use crate::mkdir_dialog::MkdirDialogState;
 use crate::open_with::OpenWithDelegate;
 use crate::operation_manager::{OperationManagerState, bind_operation_manager_keys};
 use crate::panel::{Panel, bind_panel_keys};
+use crate::password_dialog::{PasswordDialogState, Question};
 use crate::recovery_dialog::{RecoveryDialogState, bind_recovery_dialog_keys};
 use crate::rename_dialog::RenameDialogState;
 use crate::search_dialog::{SearchDialogState, SearchMemory, bind_search_dialog_keys};
@@ -375,6 +376,7 @@ fn bind_all_keys(cx: &mut App) {
     bind_search_dialog_keys(cx);
     bind_mask_dialog_keys(cx);
     bind_drive_menu_keys(cx);
+    crate::password_dialog::bind_password_dialog_keys(cx);
 }
 
 /// Registers the workspace's own keybindings. Called once from [`run`],
@@ -1103,6 +1105,29 @@ const SESSION_PERIODIC_SAVE_INTERVAL: Duration = Duration::from_secs(3);
 /// knob, not a correctness one.
 const COPY_MOVE_QUEUE_MAX_CONCURRENT: usize = 2;
 
+/// The window's workspace, for a tab that has to ask for a password.
+pub(crate) struct PasswordAsker(gpui::WeakEntity<Workspace>);
+
+impl gpui::Global for PasswordAsker {}
+
+impl PasswordAsker {
+    pub(crate) fn current(cx: &gpui::AsyncApp) -> Option<Entity<Workspace>> {
+        cx.try_read_global(|asker: &Self, _| asker.0.upgrade())?
+    }
+}
+
+/// Who asks for a password ([`Workspace::ask_password`]).
+pub(crate) enum Asking<'a> {
+    Panel {
+        table: &'a Entity<FileTable>,
+        /// The archive was asked for with a path: `cd`, the path bar, the
+        /// hotlist.
+        by_path: bool,
+    },
+    /// The F3 viewer, or the quick view.
+    Viewer { embedded: bool },
+}
+
 /// The root workspace view: the dual-pane splitter, the function-key bar,
 /// and the command-line row (T-4.1.4), themed live by
 /// [`ThemeController`] (T-4.1.5).
@@ -1429,6 +1454,8 @@ pub struct Workspace {
     /// The field that had the focus last in the open dialog.
     layer_focus: Option<(Layer, FocusHandle)>,
     was_drawn: bool,
+    /// See [`Self::drop_stray_keys`].
+    stray_keys_until: Option<Instant>,
     _keys_go_to_the_layer: Subscription,
     /// What the notice about them says, while there is one.
     paste_notice: Option<String>,
@@ -1458,6 +1485,11 @@ pub struct Workspace {
     /// `close_mkdir_dialog`/`close_mkdir_dialog_deferred` -- same reasoning
     /// as `copy_move_dialog_previous_focus`.
     mkdir_dialog_previous_focus: Option<FocusHandle>,
+    /// The question for an archive's password ([`Self::ask_password`]).
+    password_dialog: Option<Entity<PasswordDialogState>>,
+    password_dialog_previous_focus: Option<FocusHandle>,
+    /// That of the open password dialog's field.
+    password_field_focus: Option<FocusHandle>,
 
     /// `Some` while the Num + / Num − mask dialog is open (FR-SEL-03);
     /// see `crate::mask_dialog`.
@@ -1929,6 +1961,8 @@ impl Workspace {
         // exists to show it in (see that field's doc comment). All of it
         // was read by `StartupConfig::load`, before the window opened.
 
+        let asker = PasswordAsker(cx.weak_entity());
+        cx.set_global(asker);
         let left_panel = cx.new(|cx| {
             Panel::new(
                 left_tabs,
@@ -2187,16 +2221,14 @@ impl Workspace {
                         }
                         JobEvent::ConflictDetected { job_id, prompt } => {
                             // A real interactive answer is T-5.2.3's own
-                            // scope, not this task's -- logged (deliberately
-                            // just the step index and source path, not the
-                            // full `Metadata` payload `prompt` also
-                            // carries) so a conflict occurring today isn't
-                            // entirely silent in the meantime.
+                            // scope, not this task's -- logged so a conflict
+                            // occurring today isn't entirely silent in the
+                            // meantime. Without the source, whose name can be
+                            // out of an encrypted archive.
                             tracing::debug!(
                                 target: "duet_ui::workspace",
                                 job_id = job_id.0,
                                 step_index = prompt.step_index,
-                                source = %prompt.source,
                                 "conflict detected with no live prompt UI yet"
                             );
                         }
@@ -2286,6 +2318,7 @@ impl Workspace {
             starting_pastes: Vec::new(),
             layer_focus: None,
             was_drawn: false,
+            stray_keys_until: None,
             _keys_go_to_the_layer: layers::keys_go_to_the_layer(window, cx),
             paste_notice: None,
             pasted_cuts: Vec::new(),
@@ -2297,6 +2330,9 @@ impl Workspace {
             delete_dialog_previous_focus: None,
             mkdir_dialog: None,
             mkdir_dialog_previous_focus: None,
+            password_dialog: None,
+            password_dialog_previous_focus: None,
+            password_field_focus: None,
             mask_dialog: None,
             mask_dialog_previous_focus: None,
             mask_history,
@@ -5022,6 +5058,116 @@ impl Workspace {
         .detach();
     }
 
+    /// Asks for the password of an archive. `false`, and nobody is asked, if
+    /// something else has the keyboard, or if what needs it is not what the
+    /// user looks at: an archive that took long to open must not ask in the
+    /// middle of something else, a line typed on the same side, say.
+    pub(crate) fn ask_password(
+        &mut self,
+        question: Question,
+        who: Asking,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let covered = match who {
+            Asking::Panel { table, by_path } => {
+                self.is_covered()
+                    || !self.shows(self.active_side(cx), table, cx)
+                    || !(table.focus_handle(cx).contains_focused(window, cx)
+                        || (by_path && self.only_waits_for_the_path(window, cx)))
+            }
+            // The viewer may be over the search dialog.
+            Asking::Viewer { embedded: false } => {
+                self.another_dialog_is_open() || self.a_list_is_open()
+            }
+            Asking::Viewer { embedded: true } => {
+                self.a_dialog_is_open() || self.an_overlay_is_open()
+            }
+        };
+        if covered {
+            return false;
+        }
+        self.password_dialog_previous_focus = window.focused(cx);
+        // What is typed has a field again.
+        self.stray_keys_until = None;
+        let workspace = cx.entity().downgrade();
+        let runtime = self.tokio_handle.clone();
+        let state = cx.new(|cx| PasswordDialogState::new(question, runtime, workspace, window, cx));
+        self.password_field_focus = Some(state.read(cx).field().focus_handle(cx));
+        self.show_dialog(|ws| &mut ws.password_dialog, state, cx);
+        true
+    }
+
+    /// Whether the keyboard is in the field that a path under way was typed
+    /// into, and nothing was typed there since.
+    fn only_waits_for_the_path(&self, window: &Window, cx: &App) -> bool {
+        self.command_line.read(cx).only_waits_for_cd(window, cx)
+            || self
+                .path_bar
+                .as_ref()
+                .is_some_and(|bar| bar.read(cx).only_waits(window, cx))
+    }
+
+    /// The password dialog is about to close by itself, and nobody told the
+    /// user, who may go on typing: not into a field, whose text could be run
+    /// and kept in a history. Unless the keyboard was in another dialog.
+    pub(crate) fn password_dialog_goes(&mut self, cx: &mut Context<Self>) {
+        if self.has_drawn_the_keyboard_in(Layer::Password) {
+            self.drop_stray_keys(cx);
+        }
+        let back = match (&self.viewer, self.last_active_side) {
+            (Some(viewer), _) => viewer.focus_handle(cx),
+            (None, PanelSide::Left) => self.left_panel.read(cx).active_focus_handle(cx),
+            (None, PanelSide::Right) => self.right_panel.read(cx).active_focus_handle(cx),
+        };
+        self.password_dialog_previous_focus = Some(back);
+    }
+
+    /// `fits`: a password was given, and a quick view that waits for one
+    /// tries it.
+    pub(crate) fn close_password_dialog(
+        &mut self,
+        fits: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let elsewhere = self.another_has_the_keyboard(Layer::Password, window);
+        self.password_dialog = None;
+        let field = self.password_field_focus.take();
+        if let Some(back) = self.password_dialog_previous_focus.take() {
+            if elsewhere {
+                self.leave_the_keyboard_to(field, back);
+            } else {
+                window.focus(&back);
+            }
+        }
+        if fits && let Some(qv) = &self.quick_view {
+            qv.viewer.update(cx, |viewer, cx| viewer.try_unlocked(cx));
+        }
+        cx.notify();
+    }
+
+    /// A dialog closed under another one that has the keyboard. That one keeps
+    /// it, and gives it to `back` instead of to `gone`, the field of the
+    /// dialog that closed.
+    fn leave_the_keyboard_to(&mut self, gone: Option<FocusHandle>, back: FocusHandle) {
+        let over_it = [
+            &mut self.conflict_dialog_previous_focus,
+            &mut self.recovery_dialog_previous_focus,
+            &mut self.trash_dialog_previous_focus,
+            &mut self.job_report_dialog_previous_focus,
+            &mut self.operation_manager_previous_focus,
+        ];
+        let mut over_it = over_it.into_iter();
+        match over_it.find(|previous| gone.is_some() && **previous == gone) {
+            Some(previous) => *previous = Some(back),
+            None => {
+                self.pending_focus_restore = Some(back);
+                self.focus_restore_waits = true;
+            }
+        }
+    }
+
     /// Mirrors `close_copy_move_dialog` exactly -- always has a live
     /// `Window`.
     pub(crate) fn close_mkdir_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7102,6 +7248,13 @@ impl Render for Workspace {
             .when_some(self.mkdir_dialog.clone(), |this, state| {
                 this.child(Layer::Mkdir.over_all(mkdir_dialog_overlay(&state, cx)))
             })
+            .when_some(self.password_dialog.clone(), |this, state| {
+                this.child(Layer::Password.over_all(password_dialog_overlay(
+                    &state,
+                    window.viewport_size().height,
+                    cx,
+                )))
+            })
             .when_some(self.mask_dialog.clone(), |this, state| {
                 this.child(Layer::Mask.over_all(mask_dialog_overlay(&state, cx)))
             })
@@ -7508,6 +7661,42 @@ fn mkdir_dialog_overlay(
                 .on_click_outside(cx.listener(|this, _event, window, cx| {
                     this.close_mkdir_dialog(window, cx);
                 })),
+        )
+}
+
+/// The password question, in the same frame. A click beside it does nothing:
+/// what was typed on would go to the panel, and be on the screen.
+fn password_dialog_overlay(
+    state: &Entity<PasswordDialogState>,
+    viewport_height: Pixels,
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement {
+    let tokens = TokenPalette::current(cx);
+    gpui::div()
+        .id("password-dialog-backdrop")
+        .absolute()
+        .size_full()
+        .occlude()
+        .flex()
+        .items_start()
+        .justify_center()
+        .pt(px(96.))
+        .bg(gpui::hsla(0., 0., 0., 0.5))
+        .child(
+            gpui::div()
+                .id("password-dialog-card")
+                .debug_selector(|| "password-dialog-card".into())
+                .occlude()
+                .w(px(480.))
+                // Whole in the lowest window.
+                .max_h(viewport_height - px(96. + 8.))
+                .flex()
+                .flex_col()
+                .bg(tokens.color.panel_bg_active)
+                .border_1()
+                .border_color(tokens.color.border_focus)
+                .rounded_md()
+                .child(state.clone()),
         )
 }
 
@@ -8018,6 +8207,12 @@ pub(crate) fn not_a_folder(err: &OpenError, path: &Path) -> Option<String> {
         )),
         OpenError::NotAnArchive => Some(format!(
             "Not a folder or an archive: {}",
+            crate::location::escape_for_display(&name)
+        )),
+        // The panel stayed elsewhere: there is no archive in it to press
+        // Enter on.
+        err if err.password_need().is_some() => Some(format!(
+            "\u{201c}{}\u{201d} is password-protected. Enter its path again to type the password.",
             crate::location::escape_for_display(&name)
         )),
         err => err.message(&name),
@@ -8836,6 +9031,7 @@ mod tests {
 
     use super::*;
 
+    mod brief_columns;
     mod broken_settings;
     mod command_lines;
     mod cursor_nobody_placed;
@@ -8917,6 +9113,15 @@ mod tests {
     /// environment it happens to run in. Same real-multi-thread-Tokio-
     /// runtime rationale as `panel.rs`'s `with_panel`: both panels'
     /// `FileTable`s spawn real background listing loads.
+    ///
+    /// # What the width of a text says here
+    ///
+    /// No font is loaded in a test: GPUI's stand-in gives every character
+    /// 0.6 em, in every font (1.2 em outside the BMP, as emoji are). The
+    /// interface's text on a real screen is narrower, so that a text of Latin
+    /// letters is about 40 % too wide here. If it fits in a test, it fits;
+    /// where a test sees it cut or wrapped, it may be whole on the screen.
+    /// CJK characters are 1 em wide on the screen: too narrow here.
     fn with_workspace(
         cx: &mut TestAppContext,
         f: impl FnOnce(Entity<Workspace>, &mut VisualTestContext),
@@ -14123,6 +14328,9 @@ mod tests {
         fn caps(&self) -> duet_types::Caps {
             self.inner.caps()
         }
+        fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+            self.inner.caps_for(p)
+        }
         fn read_dir(
             &self,
             p: &VPath,
@@ -14255,6 +14463,9 @@ mod tests {
         }
         fn caps(&self) -> duet_types::Caps {
             self.inner.caps()
+        }
+        fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+            self.inner.caps_for(p)
         }
         fn read_dir(
             &self,
@@ -15097,6 +15308,14 @@ mod tests {
         }
     }
 
+    /// Past the time in which a question that just came takes no key.
+    fn questions_take_keys(vcx: &mut VisualTestContext) {
+        vcx.run_until_parked();
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        vcx.run_until_parked();
+        vcx.executor().advance_clock(Duration::from_millis(310));
+    }
+
     /// Opens a [`ConflictDialogState`] directly against `prompt`, bypassing
     /// the real executor/`InteractiveConflictResolver` round trip --
     /// exactly the shape [`Workspace::spawn_conflict_dialog_entity`]
@@ -15126,6 +15345,7 @@ mod tests {
             state
         });
         let _ = vcx.update(|window, cx| window.draw(cx));
+        questions_take_keys(vcx);
         (state, response_rx)
     }
 

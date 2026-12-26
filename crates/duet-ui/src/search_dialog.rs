@@ -56,13 +56,15 @@
 //! cursor on it (TC's "Go to file"). F3 views it: the viewer covers the
 //! dialog, which is there again when it closes. When a search finishes with results
 //! while the focus is still in a field, the focus moves to the list, as
-//! in TC.
+//! in TC; not when something was typed since the search began, which may be
+//! half of the next one.
 //!
 //! In a dialog too low for the whole form, the form is folded to one line
 //! while the keyboard is in a list with results, and the list has the room.
 //! Tab, Shift+Tab, a switch's key or a click on the line unfold it, with the
 //! focus in a field. A click on a row doesn't fold it: the rows would move
-//! between the two clicks of a double click.
+//! between the two clicks of a double click. The next key that moves the
+//! cursor does.
 //!
 //! # Archives
 //!
@@ -647,8 +649,13 @@ pub(crate) struct SearchDialogState {
     generation: u64,
     started: Option<Instant>,
     /// Set when a search finishes with results; the next render moves the
-    /// focus to the list if it is still in a field (TC's behaviour).
+    /// focus to the list if it is still in a field (TC's behaviour) and
+    /// [`Self::has_typed`] doesn't say no.
     pending_focus_results: bool,
+    /// Whether a field was edited since the search began, and what was in
+    /// the fields then.
+    is_edited: bool,
+    searched: SearchFields,
     /// Whether the list had the focus at the start of this render --
     /// `render_row` paints the cursor row by it.
     results_focus_is_focused: bool,
@@ -740,6 +747,8 @@ impl SearchDialogState {
             generation: 0,
             started: None,
             pending_focus_results: false,
+            is_edited: false,
+            searched: SearchFields::default(),
             results_focus_is_focused: false,
             workspace,
             _subscriptions,
@@ -806,6 +815,11 @@ impl SearchDialogState {
         &mut self.options
     }
 
+    #[cfg(test)]
+    pub(crate) fn field(&self, ix: usize) -> &NameField {
+        &self.inputs[ix]
+    }
+
     /// Test-only: sets a field the way typing would (see
     /// `MkdirDialogState::set_destination_value` for why tests don't
     /// simulate keystrokes into a focused input).
@@ -823,10 +837,21 @@ impl SearchDialogState {
     ) {
         match event {
             InputEvent::PressEnter { .. } => self.start(window, cx),
-            // What searching archives costs depends on the text field.
-            InputEvent::Change if self.options.in_archives => cx.notify(),
+            InputEvent::Change => {
+                self.is_edited = true;
+                // What searching archives costs depends on the text field.
+                if self.options.in_archives {
+                    cx.notify();
+                }
+            }
             _ => {}
         }
+    }
+
+    /// Whether something was typed since the search began. A text an input
+    /// method is still composing is in the field, but was no edit yet.
+    fn has_typed(&self, cx: &App) -> bool {
+        self.is_edited || self.fields(cx) != self.searched
     }
 
     /// Enter: (re)starts the search from the fields. See the module doc
@@ -891,6 +916,9 @@ impl SearchDialogState {
         self.cursor = 0;
         self.progress = SearchProgress::default();
         self.phase = Phase::Running;
+        self.pending_focus_results = false;
+        self.is_edited = false;
+        self.searched = self.fields(cx);
         self.started = Some(Instant::now());
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SearchEvent>();
@@ -1339,6 +1367,8 @@ impl SearchDialogState {
         scroll.scroll_to_item(*cursor, ScrollStrategy::Center);
         // It was about the entry the cursor was on.
         self.form_error = None;
+        // After a click on a row the form is still there.
+        self.may_fold = true;
         cx.notify();
     }
 
@@ -1368,6 +1398,17 @@ impl SearchDialogState {
         // Its place among the children of the form.
         let item = [1, 3, 4].get(ix).copied().unwrap_or(ix + 3);
         self.form_scroll.scroll_to_item(item);
+    }
+
+    /// Brings the field with the focus into sight once this frame is drawn:
+    /// the form has its new height only then.
+    fn follow_focus(&self, window: &Window, cx: &mut Context<Self>) {
+        cx.defer_in(window, |this, window, cx| {
+            if let Some(Stop::Field(ix)) = this.current_stop(window, cx) {
+                this.scroll_to_field(ix);
+                cx.notify();
+            }
+        });
     }
 
     fn focus_stop(&mut self, stop: Stop, window: &mut Window, cx: &mut Context<Self>) {
@@ -1449,10 +1490,10 @@ impl SearchDialogState {
             };
         }
         let is_resized = std::mem::replace(&mut self.window_size, size) != size;
-        if let Some(Stop::Field(ix)) = self.current_stop(window, cx) {
+        if let Some(Stop::Field(_)) = self.current_stop(window, cx) {
             self.may_fold = false;
             if is_resized {
-                self.scroll_to_field(ix);
+                self.follow_focus(window, cx);
             }
         }
         let has_rows = if self.lists_skipped {
@@ -1977,6 +2018,7 @@ impl Render for SearchDialogState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.pending_focus_results)
             && matches!(self.current_stop(window, cx), Some(Stop::Field(_)))
+            && !self.has_typed(cx)
         {
             window.focus(&self.results_focus);
             self.may_fold = true;
@@ -1996,12 +2038,7 @@ impl Render for SearchDialogState {
         // it has its new height. One that unfolds has none before it is drawn.
         let below = (refusal.is_some(), self.form_error.is_some(), folded);
         if std::mem::replace(&mut self.drawn_below, below) != below {
-            cx.defer_in(window, |this, window, cx| {
-                if let Some(Stop::Field(ix)) = this.current_stop(window, cx) {
-                    this.scroll_to_field(ix);
-                    cx.notify();
-                }
-            });
+            self.follow_focus(window, cx);
         }
         let tokens = TokenPalette::current(cx);
         let o = self.options;

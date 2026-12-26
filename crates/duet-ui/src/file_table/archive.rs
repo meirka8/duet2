@@ -20,11 +20,13 @@ use duet_vfs::MountLease;
 
 use super::*;
 use crate::archives::{
-    Archives, Arrival, Destination, OpenError, OpenTicket, Opened, Refreshed, container_path,
-    enter_opens, list_nearest,
+    Archives, Arrival, Destination, OpenError, OpenTicket, Opened, PasswordNeed, Refreshed,
+    ToUnlock, Unlocked, container_path, enter_opens, list_nearest,
 };
 use crate::location::escape_for_display;
+use crate::password_dialog::Question;
 use crate::viewer::ViewPlace;
+use crate::workspace::{Asking, PasswordAsker};
 
 /// An opening shorter than this shows nothing.
 const SHOW_OPENING_AFTER: Duration = Duration::from_millis(300);
@@ -101,6 +103,8 @@ pub(super) struct Opening {
     /// What the tab showed when it was asked for is gone
     /// ([`FileTable::keeping_opening`]).
     left_behind: bool,
+    /// While its password is asked for: dropped, the question goes too.
+    asking: Option<tokio::sync::watch::Sender<()>>,
 }
 
 impl Drop for Opening {
@@ -129,6 +133,30 @@ impl FileTable {
     /// The archive this tab stands in, kept open.
     pub(crate) fn mount(&self) -> Option<&MountLease> {
         self.mount.as_ref()
+    }
+
+    /// Whether the names at `place`, in an archive, are nobody else's
+    /// business: it, or one around it, is encrypted. Also when that is not
+    /// known, as this tab does not have it open (any more).
+    pub(crate) fn names_are_confidential(&self, place: &PanelLocation) -> bool {
+        match (place, &self.mount) {
+            (PanelLocation::Local(_), _) => false,
+            (PanelLocation::Virtual(at), Some(lease)) if self.holds(at) => {
+                lease.fs().content_traits(at).confidential
+            }
+            _ => true,
+        }
+    }
+
+    /// `from`, what the cursor was on before it came to where it is now, as
+    /// `session.json` has it: only the folder or archive it was in, which is
+    /// all that is said of it. The rest may be a name out of an encrypted
+    /// archive the tab has left.
+    pub(crate) fn for_the_session(from: String) -> String {
+        match from.split_once('/') {
+            Some((top, _)) => format!("{top}/\u{2026}"),
+            None => from,
+        }
     }
 
     /// Whether `at` is in the archive this tab has open.
@@ -257,6 +285,7 @@ impl FileTable {
             shown: false,
             holds_commands: false,
             left_behind: false,
+            asking: None,
         });
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SHOW_OPENING_AFTER).await;
@@ -269,7 +298,9 @@ impl FileTable {
                         return false;
                     };
                     opening.shown = true;
-                    cx.notify();
+                    if opening.asking.is_none() {
+                        cx.notify();
+                    }
                     true
                 });
                 if !running.unwrap_or(false) {
@@ -280,11 +311,23 @@ impl FileTable {
         })
         .detach();
         cx.spawn_in(window, async move |this, cx| {
-            let result = rx.await.unwrap_or(Err(OpenError::Cancelled));
+            let mut result = rx.await.unwrap_or(Err(OpenError::Cancelled));
+            let need = result.as_ref().err().and_then(OpenError::password_need);
+            let mut gave_up = false;
+            if let Some(need) = need
+                && let Some(answer) = Self::ask_password(&this, seq, need, cx).await
+            {
+                gave_up = matches!(answer, Err(OpenError::Cancelled));
+                result = answer;
+            }
             let ended = this.update_in(cx, |this, window, cx| {
                 if this.opening_seq != seq {
                     // Cancelled, or another navigation took over. What was
                     // opened, if it was, closes here.
+                    return Err(OpenError::Cancelled);
+                }
+                if gave_up {
+                    this.cancel_opening(cx);
                     return Err(OpenError::Cancelled);
                 }
                 let opening = this.opening.take();
@@ -304,7 +347,7 @@ impl FileTable {
                         };
                         this.arrive(arrival, history, next_cursor, in_place, window, cx);
                         if let Some(message) = gone {
-                            this.live_notice(message, Notice::Info, cx);
+                            this.archive_notice(message, Notice::Info, cx);
                         }
                         Ok(())
                     }
@@ -330,6 +373,56 @@ impl FileTable {
             }
         })
         .detach();
+    }
+
+    /// Asks for the password without which the archive cannot be opened, and
+    /// opens it with that: how it ended, or `None` if it cannot be asked for
+    /// now ([`Workspace::ask_password`](crate::workspace::Workspace)).
+    async fn ask_password(
+        this: &WeakEntity<Self>,
+        seq: u64,
+        need: PasswordNeed,
+        cx: &mut gpui::AsyncWindowContext,
+    ) -> Option<Result<Arrival, OpenError>> {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let (asking, wanted) = tokio::sync::watch::channel(());
+        let what = this.update(cx, |this, cx| {
+            let opening = this.opening.as_mut().filter(|_| this.opening_seq == seq)?;
+            // What it was in is gone: nobody looks at it any more.
+            if opening.left_behind || this.live.relocating.is_some() {
+                return None;
+            }
+            opening.asking = Some(asking);
+            cx.notify();
+            Some((ToUnlock::Open(opening.to.clone()), opening.by_path))
+        });
+        let (what, by_path) = what.ok()??;
+        let question = Question {
+            need,
+            what,
+            answer,
+            wanted,
+        };
+        let (table, asker) = (this.upgrade()?, PasswordAsker::current(cx)?);
+        let asked = asker.update_in(cx, |workspace, window, cx| {
+            let table = &table;
+            workspace.ask_password(question, Asking::Panel { table, by_path }, window, cx)
+        });
+        drop(table);
+        let answer = match asked {
+            Ok(true) => Some(match answered.await {
+                Ok(Ok(Unlocked::Open(arrival))) => Ok(arrival),
+                Ok(Err(err)) => Err(err),
+                Ok(Ok(Unlocked::Read)) | Err(_) => Err(OpenError::Cancelled),
+            }),
+            _ => None,
+        };
+        let _ = this.update(cx, |this, _| {
+            if let Some(opening) = this.opening.as_mut().filter(|_| this.opening_seq == seq) {
+                opening.asking = None;
+            }
+        });
+        answer
     }
 
     fn arrive(
@@ -399,7 +492,7 @@ impl FileTable {
     fn tell_hidden(&mut self, lease: &MountLease, cx: &mut Context<Self>) {
         let hidden = lease.hidden_members();
         if hidden > 0 {
-            self.live_notice(hidden_text(hidden), Notice::Warning, cx);
+            self.archive_notice(hidden_text(hidden), Notice::Warning, cx);
         }
     }
 
@@ -460,7 +553,7 @@ impl FileTable {
                             )),
                         };
                         if let Some(message) = message {
-                            this.live_notice(message, Notice::Error, cx);
+                            this.archive_notice(message, Notice::Error, cx);
                         }
                     }
                 }
@@ -484,7 +577,7 @@ impl FileTable {
         });
         let message = moved_up_text(wanted, &found);
         self.location = PanelLocation::Virtual(found);
-        self.live_notice(message, Notice::Info, cx);
+        self.archive_notice(message, Notice::Info, cx);
         cx.emit(FileTableEvent::DirectoryChanged);
     }
 
@@ -507,7 +600,7 @@ impl FileTable {
                 let message = format!(
                     "\u{201c}{name}\u{201d} isn\u{2019}t an archive Duet can open. F3 views it."
                 );
-                self.live_notice(message, Notice::Info, cx);
+                self.archive_notice(message, Notice::Info, cx);
                 return;
             }
             (other, _) => other,
@@ -532,7 +625,8 @@ impl FileTable {
             OnFailure::Stay | OnFailure::Launch(_) | OnFailure::RefuseLaunch => {}
         }
         if let Some(message) = err.message(name) {
-            self.live_notice(message, Notice::Error, cx);
+            tracing::info!(target: "duet_ui::file_table", err = ?err.log_text(), "not opened");
+            self.archive_notice(message, Notice::Error, cx);
         }
     }
 
@@ -681,6 +775,9 @@ impl FileTable {
     pub(crate) fn archive_status_text(&self) -> Option<String> {
         if let Some(opening) = self.opening.as_ref().filter(|o| o.shown) {
             let name = escape_for_display(&opening.name);
+            if opening.asking.is_some() {
+                return Some(format!("\u{201c}{name}\u{201d} waits for its password"));
+            }
             return Some(match opening.ticket.percent() {
                 Some(percent) => {
                     format!("Opening \u{201c}{name}\u{201d}\u{2026} {percent}% (Esc cancels)")
@@ -866,11 +963,18 @@ impl FileTable {
                             && let Some(name) = this.archive_name()
                         {
                             tracing::info!(target: "duet_ui::file_table", err = ?err.log_text(), "archive not read again");
-                            let message = format!(
-                                "\u{201c}{name}\u{201d} changed and can\u{2019}t be read now; \
-                                 the panel shows it as it was. F2 tries again."
-                            );
-                            this.live_notice(message, Notice::Warning, cx);
+                            let message = match err.password_need() {
+                                Some(_) => format!(
+                                    "\u{201c}{name}\u{201d} changed and needs another password \
+                                     now; the panel shows it as it was. Leave it and enter it \
+                                     again to type the password."
+                                ),
+                                None => format!(
+                                    "\u{201c}{name}\u{201d} changed and can\u{2019}t be read \
+                                     now; the panel shows it as it was. F2 tries again."
+                                ),
+                            };
+                            this.archive_notice(message, Notice::Warning, cx);
                         }
                         this.archive_stale = true;
                     }
@@ -927,7 +1031,7 @@ impl FileTable {
             && let Some(name) = self.archive_name()
         {
             let message = format!("\u{201c}{name}\u{201d} was replaced; marks cleared.");
-            self.live_notice(message, Notice::Info, cx);
+            self.archive_notice(message, Notice::Info, cx);
         }
         // A listing of the old version still on its way is of no use.
         let generation = self
@@ -1022,7 +1126,7 @@ impl FileTable {
                 this.show_opened(opened, History::Keep, NextCursor::Parent, cx);
             }
         });
-        self.live_notice(message, Notice::Info, cx);
+        self.archive_notice(message, Notice::Info, cx);
     }
 }
 
