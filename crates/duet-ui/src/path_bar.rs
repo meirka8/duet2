@@ -877,6 +877,8 @@ pub(crate) fn breadcrumb_header(
     let accent = tokens.color.accent;
     let muted = tokens.color.statusbar_fg;
     let hover_bg = tokens.color.tab_active_bg;
+    // `accent` and `header_fg` are too faint on it.
+    let hover_fg = tokens.color.panel_fg_active;
     let count = crumbs.shown.len();
     let elided = crumbs.elided;
     let on_edit_for_bar = on_edit.clone();
@@ -908,7 +910,7 @@ pub(crate) fn breadcrumb_header(
                         .rounded_sm()
                         .cursor_pointer()
                         .when(is_last, |this| this.text_color(accent))
-                        .hover(move |style| style.bg(hover_bg))
+                        .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             on_segment(&all.shown[i].target, window, cx);
@@ -926,7 +928,7 @@ pub(crate) fn breadcrumb_header(
                     .ml_2()
                     .rounded_sm()
                     .bg(hover_bg)
-                    .text_color(accent)
+                    .text_color(hover_fg)
                     .child(badge),
             )
         })
@@ -939,7 +941,7 @@ pub(crate) fn breadcrumb_header(
                 .px_1()
                 .text_color(muted)
                 .cursor_pointer()
-                .hover(move |style| style.bg(hover_bg))
+                .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     on_edit(window, cx);

@@ -376,9 +376,15 @@ pub(crate) fn archive_trouble(message: &str, partly: bool) -> String {
     let Some((rest, file)) = format else {
         return escape_for_display(message).into_owned();
     };
-    let is_damaged = ["not a", "it is not a", "corrupt "]
-        .iter()
-        .any(|start| rest.starts_with(start));
+    let is_damaged = [
+        "not a ",
+        "not an ",
+        "it is not a ",
+        "it is not an ",
+        "corrupt ",
+    ]
+    .iter()
+    .any(|start| rest.starts_with(start));
     if !is_damaged {
         return escape_for_display(rest).into_owned();
     }
@@ -1143,6 +1149,16 @@ mod tests {
                 "its end is missing",
             ),
             (
+                "RAR archive: it is not a RAR archive",
+                "it is damaged or isn\u{2019}t a RAR file.",
+                "it is damaged.",
+            ),
+            (
+                "disc image: not available now",
+                "not available now",
+                "not available now",
+            ),
+            (
                 "tar archive: corrupt tar archive at offset 9: a continuation (not supported)",
                 "a continuation (not supported)",
                 "a continuation (not supported)",
@@ -1158,21 +1174,45 @@ mod tests {
         }
     }
 
-    /// The messages come from another crate: a file of rubbish by the name of
-    /// each format gives the sentence for it.
+    /// The messages come from another crate: a damaged file of each format
+    /// gives the sentence for it. (Not RAR, which is no folder yet.)
     #[test]
     fn rubbish_is_said_to_be_no_file_of_its_format() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let (dir, _, archives) = fixture(&runtime);
-        for (name, magic, file) in [
-            ("a.zip", &b"PK\x03\x04"[..], "a zip file"),
-            ("a.cab", b"MSCF\0\0\0\0", "a cabinet file"),
-            ("a.a", b"!<arch>\nrubbish", "an ar archive"),
-            ("a.rpm", b"\xed\xab\xee\xdb", "an RPM package"),
+        // One member, and rubbish after it.
+        let mut tar = vec![0u8; 512];
+        tar[0] = b'a';
+        tar[100..107].copy_from_slice(b"0000644");
+        tar[124..135].copy_from_slice(b"00000000000");
+        tar[148..156].copy_from_slice(b"        ");
+        tar[156] = b'0';
+        tar[257..265].copy_from_slice(b"ustar\x0000");
+        let sum: u32 = tar.iter().map(|&b| u32::from(b)).sum();
+        tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        // Its volume descriptor is where it should be, and that is all.
+        let mut image = vec![0u8; 16 * 2048];
+        image.extend(b"\x01CD001\x01");
+        let damaged = |file: &str| format!("it is damaged or isn\u{2019}t {file}.");
+        let cut = "its end is missing. It may be an incomplete download, or one part of a \
+                   split archive";
+        for (name, begins, why) in [
+            ("a.zip", &b"PK\x03\x04"[..], damaged("a zip file")),
+            ("a.cab", b"MSCF\0\0\0\0", damaged("a cabinet file")),
+            ("a.a", b"!<arch>\nrubbish", damaged("an ar archive")),
+            (
+                "a.deb",
+                b"!<arch>\ndebian-binary   ",
+                damaged("a Debian package"),
+            ),
+            ("a.rpm", b"\xed\xab\xee\xdb", damaged("an RPM package")),
+            ("a.tar", &tar, damaged("a tar file")),
+            ("a.iso", &image, damaged("a disc image")),
+            ("a.7z", b"7z\xbc\xaf\x27\x1c", cut.to_string()),
         ] {
             let path = dir.path().canonicalize().unwrap().join(name);
-            let mut bytes = magic.to_vec();
-            bytes.resize(700, b'x');
+            let mut bytes = begins.to_vec();
+            bytes.resize(begins.len() + 4096, b'x');
             std::fs::write(&path, bytes).unwrap();
             let to = Destination::Container(container_path(&path).unwrap());
             let ticket = OpenTicket::default();
@@ -1182,8 +1222,8 @@ mod tests {
                 Ok(_) => panic!("{name} was opened"),
             };
             let said = err.message(name).unwrap();
-            let end = format!("it is damaged or isn\u{2019}t {file}.");
-            assert!(said.ends_with(&end), "{said}: {}", err.log_text());
+            let expected = format!("\u{201c}{name}\u{201d} can\u{2019}t be opened: {why}");
+            assert_eq!(said, expected, "{}", err.log_text());
         }
     }
 
