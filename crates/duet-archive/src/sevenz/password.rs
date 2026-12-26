@@ -10,6 +10,7 @@ use sevenz_rust2::Password;
 use tokio::runtime::Handle;
 use zeroize::Zeroizing;
 
+use super::key::KeyedPassword;
 use super::stream::{Ctx, Key};
 use super::worker::Failure;
 use super::{Info, SevenZFormat, SevenZState, fatal};
@@ -19,12 +20,19 @@ use crate::zip::{MAX_ATTEMPTS, ask};
 /// The most that is unpacked to check a password before a file is read.
 pub const PASSWORD_TRIAL: u64 = 16 << 20;
 
+/// The longest password a 7z is tried with, in bytes of UTF-8. The work of
+/// making a key grows with the length, and the archive says by how much.
+pub const LONGEST_PASSWORD: usize = 512;
+
 /// Unpacked per step of a password trial.
 const TRIAL_STEP: usize = 256 * 1024;
 
 /// The password as 7z hashes it; `None` for one that cannot be right.
-pub(super) fn utf16(secret: &Secret) -> Option<Password> {
+pub(super) fn utf16(secret: &Secret) -> Option<KeyedPassword> {
     let text = std::str::from_utf8(secret.expose()).ok()?;
+    if text.len() > LONGEST_PASSWORD {
+        return None;
+    }
     // The capacity is never outgrown, so no copy is left behind.
     let mut bytes = Zeroizing::new(Vec::with_capacity(text.len() * 2));
     let mut unit = [0u16; 2];
@@ -33,7 +41,7 @@ pub(super) fn utf16(secret: &Secret) -> Option<Password> {
             bytes.extend_from_slice(&u.to_le_bytes());
         }
     }
-    (!bytes.is_empty()).then(|| Password::from_raw(&bytes))
+    (!bytes.is_empty()).then(|| Password::from_raw(&bytes).into())
 }
 
 /// Sets a flag when dropped: ends a password trial whose caller is gone.
@@ -196,5 +204,8 @@ mod tests {
         assert_eq!(p.as_slice(), [0x61, 0, 0xe9, 0, 0x3d, 0xd8, 0x00, 0xde]);
         assert!(utf16(&Secret::from_slice(b"")).is_none());
         assert!(utf16(&Secret::from_slice(b"\xff")).is_none());
+        let long = |n| utf16(&Secret::from_slice("w".repeat(n).as_bytes()));
+        assert!(long(LONGEST_PASSWORD).is_some());
+        assert!(long(LONGEST_PASSWORD + 1).is_none());
     }
 }

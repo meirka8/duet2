@@ -148,6 +148,9 @@ on X11 `KeyDownEvent::is_held` was always `false`.
   or with a release that `process_x11_events` drops, whatever the delay.
   Kept when the window loses the keyboard. A key held down while the window
   is without the keyboard for more than 1 s counts as pressed anew.
+- `x11/client.rs`, `process_x11_events`: it puts a release off until the next
+  event, and lost it when that was another release (Y, then Alt, of Alt+Y),
+  so that the next Y passed for a repeat; `held_key::put_off` keeps both.
 
 Wayland needs nothing: gpui repeats keys itself there and says so. Drop the
 hunks if upstream passes `is_held` on to interceptors or actions.

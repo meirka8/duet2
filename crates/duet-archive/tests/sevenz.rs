@@ -1177,8 +1177,8 @@ async fn a_password_trial_ends_with_its_caller() {
     {
         let open = raw.try_open("f");
         tokio::pin!(open);
-        // Until the trial's decoder is running.
-        while live() == 0 {
+        // Until the trial's decoder is running, past making its key.
+        while raw.state.decoded_bytes() == 0 {
             assert!(pending(open.as_mut()).await);
             tokio::task::yield_now().await;
         }
@@ -1192,6 +1192,53 @@ async fn a_password_trial_ends_with_its_caller() {
     }
     assert_eq!(raw.state.idle_decoders(), 1);
     assert!(raw.state.decoded_bytes() < 12 << 20);
+}
+
+/// The longest password with the highest work factor takes many seconds.
+/// Neither whoever stops waiting nor the end of the runtime waits for it.
+#[test]
+fn nobody_waits_for_a_dear_key() {
+    use sevenz_rust2::encoder_options::AesEncoderOptions;
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, Password, SourceReader};
+    use std::time::{Duration, Instant};
+    let archive = |names: bool| {
+        let mut w = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+        let mut aes = AesEncoderOptions::new(Password::new("right"));
+        aes.num_cycles_power = 24;
+        w.set_content_methods(vec![aes.into()]);
+        w.set_encrypt_header(names);
+        let data = SourceReader::new(std::io::Cursor::new(pattern(5000, 1)));
+        w.push_archive_entries(vec![ArchiveEntry::new_file("f")], vec![data])
+            .unwrap();
+        w.finish().unwrap().into_inner()
+    };
+    let long = "w".repeat(duet_archive::sevenz::LONGEST_PASSWORD);
+    for names in [true, false] {
+        let bytes = archive(names);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let start = runtime.block_on(async {
+            let wait = Duration::from_millis(300);
+            if names {
+                let w = put(&bytes);
+                w.table.set_secret_source(Some(Arc::new(cache(&long))));
+                let at = root();
+                let mount = w.table.mount(at.mount(), "tab");
+                assert!(tokio::time::timeout(wait, mount).await.is_err());
+            } else {
+                let raw = encrypted_raw(&bytes, &counting(&long)).await;
+                let open = raw.try_open("f");
+                assert!(tokio::time::timeout(wait, open).await.is_err());
+            }
+            Instant::now()
+        });
+        drop(runtime);
+        let waited = start.elapsed();
+        assert!(waited < Duration::from_secs(2), "{names}: {waited:?}");
+    }
 }
 
 #[tokio::test]

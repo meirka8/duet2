@@ -156,6 +156,12 @@ impl PanelLocation {
         inside.contains('/').then(|| inside.to_string())
     }
 
+    /// The name of the (outermost) archive this place is in.
+    pub(crate) fn archive_name(&self) -> Option<String> {
+        let archive = self.container_on_disk()?;
+        Some(archive.file_name()?.to_string_lossy().into_owned())
+    }
+
     /// The folder on disk whose drive this place is on. Only to find the
     /// drive or to watch: an action on files must ask [`Self::local_dir`].
     pub(crate) fn folder_on_disk(&self) -> Option<PathBuf> {

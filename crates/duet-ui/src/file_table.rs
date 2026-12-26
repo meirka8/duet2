@@ -7261,7 +7261,15 @@ impl FileTable {
 
     /// Shows `message` as a non-modal notice in this tab's window.
     fn live_notice(&mut self, message: String, kind: Notice, cx: &mut Context<Self>) {
-        tracing::info!(target: "duet_ui::file_table", "{message}");
+        if matches!(self.location, PanelLocation::Local(_)) {
+            tracing::info!(target: "duet_ui::file_table", "{message}");
+        }
+        self.archive_notice(message, kind, cx);
+    }
+
+    /// The same, for what may have a name out of an archive in it: those can
+    /// be encrypted, so the log does not get it.
+    fn archive_notice(&mut self, message: String, kind: Notice, cx: &mut Context<Self>) {
         self.record_notice(&message);
         #[cfg(test)]
         {

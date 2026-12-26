@@ -32,6 +32,8 @@ workspace = true
 # call site.
 gpui = "0.2.2"
 gpui-component = "0.5.1"
+# `password.rs` wipes what was typed; the version the graph already holds.
+zeroize = "1.9"
 # Where a text may be cut (`cut.rs`); the version gpui builds already.
 unicode-segmentation = "1"
 

@@ -100,6 +100,8 @@ pub(crate) struct VerifyingFs {
     pub(crate) identity: ContainerIdentity,
     /// The container as the user opened it, for the error.
     pub(crate) shown: VPath,
+    /// Whether that is a name out of an encrypted archive.
+    pub(crate) confidential: bool,
 }
 
 impl VerifyingFs {
@@ -113,7 +115,12 @@ impl VerifyingFs {
             now.changed = None;
         }
         if now != self.identity {
-            tracing::warn!(container = ?self.shown, "archive changed under a live mount");
+            match self.confidential {
+                true => tracing::warn!("an archive in an encrypted one changed under a live mount"),
+                false => {
+                    tracing::warn!(container = ?self.shown, "archive changed under a live mount");
+                }
+            }
             return Err(changed(&self.shown));
         }
         Ok(())
@@ -165,6 +172,7 @@ impl FileSystem for VerifyingFs {
             path: self.path.clone(),
             identity: self.identity,
             shown: self.shown.clone(),
+            confidential: self.confidential,
         }))
     }
 
@@ -368,6 +376,7 @@ mod tests {
             path: path.clone(),
             identity,
             shown: path.clone(),
+            confidential: false,
         };
         let root = duet_vfs::ConfineRoot::from(vpath(dir.path()));
         let view = fs.confined(&[root]).expect("LocalFs has such a view");
@@ -634,6 +643,7 @@ mod tests {
                         path: path.clone(),
                         identity,
                         shown: path.clone(),
+                        confidential: false,
                     });
                     let fs = if confined {
                         fs.confined(&[vpath(dir.path()).into()]).unwrap()
