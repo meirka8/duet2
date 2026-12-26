@@ -161,15 +161,19 @@ are moved in whole with their old times, snapshots keep numbers and births, cloc
 are wrong. So `recovery/deletes.rs` turns each removal that isn't on record as done
 into a `Step::Skip` with a reason, and the job that goes on only names them. The same
 for journals of an older Duet, for a job that was cancelled as well, and for “Re-run
-failed” after a panic. Such a job has no folders to wait for (`Plan::roots` is empty):
-neither a drive that is away nor another folder at its path keeps the old journal
-from being closed. A move is not meant: its sources are compared with their copies.
+failed” after a panic. Before that, its folders are looked at as for any other job
+(`roots_are_there`): with a drive away, or another one in its place, the resume is
+refused and the journal stays, so that nobody loses the list of what is left. Of a
+delete outside the trash a folder that is only missing does not count as that: the
+user may have deleted it. The job that names has no folders of its own to wait for
+(`Plan::roots` is empty). A move is not meant: its sources are compared with their copies.
 
 | What the resume finds | What it does | Verifying test |
 |---|---|---|
 | The item is not there, and its folder is the recorded one | Counts as done. | `remove_sigkill_after_removal_before_completion_record_recovery_infers_success` |
 | Something is there | It stays, whatever it is, and is named. With an `Intent` and no `Completion`, a folder is said to be perhaps partly deleted. | `left_deletes::data_safety_an_interrupted_delete_takes_nothing_new`, `left_deletes::data_safety_a_re_run_of_a_delete_takes_nothing_new_cancelled_or_not` |
-| The folder is not there or another one, or it can't be looked at | Named: “Duet can't tell whether this is still there”. Never taken for done. | `left_deletes::an_interrupted_delete_says_what_it_cannot_tell`, `drive_trash::restore_and_purge_wait_for_a_drive_that_is_away` |
+| All its folders are other ones by now, or one of the trash or its drive is missing | Refused (`Away`, or `NeverAgain` for FAT and exFAT); the journal stays. | `left_deletes::an_interrupted_delete_waits_for_its_drive`, `drive_trash::restore_and_purge_wait_for_a_drive_that_is_away`, `privileged::fat_a_job_planned_on_one_stick_touches_nothing_on_another` |
+| The folder is missing, or one of several is another one, or it can't be looked at | Named: “Duet can't tell whether this is still there”. Never taken for done. | `left_deletes::an_interrupted_delete_says_what_it_cannot_tell` |
 | A `.trashinfo` without its content | It stays and is named: a program that moves something into the trash writes this first. One whose content stays is not named as well. | `left_deletes::data_safety_an_interrupted_emptying_of_the_trash_takes_nothing_new` |
 | The job that only names is itself interrupted, or run again | Offered again with the same list; “Re-run failed” has nothing to do. | `left_deletes::data_safety_what_an_interrupted_delete_left_is_never_run_again` |
 

@@ -153,8 +153,8 @@ pub fn assert_waits_for_the_drive(report: &RecoveryReport) {
 
 /// The drive is pulled out while a restore or purge is unfinished: its
 /// folder is gone, or empty and another one. The job must not be found
-/// finished ("nothing there any more"). A restore goes on when the drive is back; a
-/// purge removes nothing more, and only says that it can't tell.
+/// finished ("nothing there any more"). When the drive is back, a restore goes on; a
+/// purge removes nothing more, and names what is left.
 #[test]
 fn restore_and_purge_wait_for_a_drive_that_is_away() {
     for purge in [false, true] {
@@ -181,17 +181,7 @@ fn restore_and_purge_wait_for_a_drive_that_is_away() {
         };
         let report = interrupted(kind, plan.unwrap());
         let elsewhere = world.root.join("elsewhere");
-        let waits = || {
-            if !purge {
-                return assert_waits_for_the_drive(&report);
-            }
-            let named = named_only(&report);
-            let [(path, reason)] = &named[..] else {
-                panic!("{named:?}");
-            };
-            assert_eq!(path, &entry.content_path);
-            assert!(reason.starts_with("Duet can't tell whether"), "{reason}");
-        };
+        let waits = || assert_waits_for_the_drive(&report);
         std::fs::rename(&drive, &elsewhere).unwrap();
         waits();
         std::fs::create_dir(&drive).unwrap();

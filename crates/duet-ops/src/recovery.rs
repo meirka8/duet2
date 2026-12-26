@@ -327,10 +327,11 @@ async fn decide(
         plan,
         ..report.clone()
     };
+    // Also for a delete: with the drive back, more can be said of what it left.
+    roots_are_there(fs, report).await?;
     if report.kind.deletes_for_good() {
         return Ok(deletes::decide(fs, report, only).await);
     }
-    roots_are_there(fs, report).await?;
     let mut cleared = clear_up(fs, report).await.map_err(ResumeError::Partial)?;
     if let Some(partial) = cleared.left_alone.pop() {
         return Err(ResumeError::Partial(partial.why));

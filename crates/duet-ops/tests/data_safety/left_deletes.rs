@@ -12,7 +12,7 @@ use duet_ops::{
 };
 use duet_vfs::LocalFs;
 
-use crate::drive_trash::{interrupted, named_only};
+use crate::drive_trash::{assert_waits_for_the_drive, interrupted, named_only};
 use crate::harness::{
     Backend, JOB, World, assert_nothing_left_to_recover, block_on, crash_at, panic_at, resume,
     run_job, vp, write_file,
@@ -278,6 +278,35 @@ fn an_interrupted_delete_says_what_it_cannot_tell() {
     for plan in [plan, old] {
         assert!(named_only(&interrupted(PERMANENT, plan)).is_empty());
     }
+}
+
+/// Another folder is in its place: the one a drive was mounted on, say. The journal
+/// stays, or nobody could say what was left once the drive is back.
+#[test]
+fn an_interrupted_delete_waits_for_its_drive() {
+    let world = World::new();
+    let [drive, disk] = ["drive", "disk"].map(|name| world.root.join(name));
+    let (there, here) = (drive.join("f"), disk.join("f"));
+    [&there, &here].iter().for_each(|at| write_file(at, b""));
+    let report = interrupted(PERMANENT, delete(std::slice::from_ref(&there)));
+    let both = interrupted(PERMANENT, delete(&[there.clone(), here.clone()]));
+    let away = world.root.join("away");
+    std::fs::rename(&drive, &away).unwrap();
+    std::fs::create_dir(&drive).unwrap();
+    assert_waits_for_the_drive(&report);
+    // Of one something can be said: then neither is waited for.
+    let named = named_only(&both);
+    let of = |at: &PathBuf| &named.iter().find(|(path, _)| path == at).unwrap().1;
+    assert_eq!(named.len(), 2, "{named:?}");
+    assert!(of(&there).starts_with("Duet can't tell"), "{named:?}");
+    assert!(of(&here).starts_with("Still there"), "{named:?}");
+
+    std::fs::remove_dir(&drive).unwrap();
+    std::fs::rename(&away, &drive).unwrap();
+    let named = named_only(&report);
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(named[0].1.starts_with("Still there"), "{named:?}");
+    assert!(there.exists() && here.exists());
 }
 
 /// Found by the audit: also if the user had cancelled the job when it panicked, on
