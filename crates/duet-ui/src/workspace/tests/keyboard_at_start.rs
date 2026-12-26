@@ -248,12 +248,12 @@ fn after_a_question_over_it_no_dialog_takes_the_next_key(cx: &mut TestAppContext
         };
         assert_eq!(typed(vcx), path);
         let answered = ask_over_it(&workspace, vcx);
-        vcx.simulate_keystrokes("alt-r q enter e r");
+        vcx.simulate_keystrokes("alt-r q enter enter e r enter");
         assert!(answered.try_recv().is_ok());
-        assert_eq!(typed(vcx), path);
-        questions_take_keys(vcx);
-        vcx.simulate_keystrokes("e r");
+        fast_keys::settle(vcx);
+        // Typed on, but not confirmed.
         assert_eq!(typed(vcx), format!("{path}er"));
+        assert!(!dir.path().join("new").exists() && !dir.path().join("newer").exists());
     });
 }
 

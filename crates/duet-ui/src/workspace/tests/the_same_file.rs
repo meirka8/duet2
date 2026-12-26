@@ -405,6 +405,8 @@ fn going_up_knows_the_folder(cx: &mut TestAppContext) {
                 assert_eq!(asked_about(&workspace, vcx), question("full"));
                 assert!(full.exists());
                 vcx.simulate_keystrokes("escape");
+                // An Enter right after it would be for the dialog.
+                questions_take_keys(vcx);
             } else {
                 wait_until(vcx, |_| !full.exists());
             }

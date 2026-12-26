@@ -2282,10 +2282,27 @@ it was pressed. So for 0.3 s after something new is shown some keys do nothing:
 - **Trash:** Enter, D and E, after it opens and after each of them. "Press D
   again" and "Press E again" want a second press after that time.
 - **A job's report:** Enter and R, after it opens.
-- **After a job's question is answered:** all keys in the panels, and Enter in
-  the command line.
-- **After another dialog or list closed with Enter,** and in a dialog opened
-  from the command palette: Enter.
+- **After a job's question is answered:** all keys in the panels, and Enter and
+  Esc in the command line. In a dialog below it all keys but those that type
+  into a text field.
+- **After another dialog or list closed with Enter,** after a dialog was left
+  with Esc, and in a dialog opened from the command palette: Enter.
+- **On a file,** Enter, "Open" and a double click after the panel went to
+  another folder, and after a program was started. Going into folders and
+  archives does not wait.
+- **In "Open With":** Enter, after the list opens.
+- **In the field for a running command's answer:** Enter while the field is
+  empty, after the command started and after each answer. A question that comes
+  later than that has no time of its own: an Enter pressed just as it appears
+  answers it.
+- **In the hotlist:** Delete, after each Delete.
+- **In the list of operations:** all keys but the arrows, after another job has
+  come under the cursor. That happens only when the list was empty or the job is
+  gone from it: the cursor goes with its job, also down to the finished ones.
+
+The second click of a double click whose first one closed a question or a menu
+does nothing either. The time that Duet takes to draw is not part of the 0.3 s,
+up to 1.5 s in all: Duet knows when it handles a key, not when it was pressed.
 
 Keys held down stop at a change of window, too: an arrow key must be pressed
 again. Except in the delete and the attributes dialog nothing says that a key

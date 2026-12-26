@@ -234,7 +234,7 @@ fn a_file_replaced_by_a_folder_is_said_to_be_one(cx: &mut TestAppContext) {
         let a = dir.path().join("a");
         let ask_again = |vcx: &mut VisualTestContext| {
             let before = dialog.read_with(vcx, |d, _| d.replaced_text());
-            vcx.executor().advance_clock(Duration::from_millis(310));
+            questions_take_keys(vcx);
             vcx.dispatch_action(ConfirmDelete);
             wait_until(vcx, |vcx| {
                 dialog.read_with(vcx, |d, _| !d.is_busy() && d.replaced_text() != before)
@@ -336,7 +336,9 @@ fn enter_typed_ahead_of_the_question_opens_nothing(cx: &mut TestAppContext) {
             assert!(dialog.confirm_for_test(window, cx).is_none(), "taken");
         });
         // Afterwards it is the panel's again.
-        vcx.simulate_keystrokes("escape enter");
+        vcx.simulate_keystrokes("escape");
+        questions_take_keys(vcx);
+        vcx.simulate_keystrokes("enter");
         wait_until(vcx, |vcx| {
             table.read_with(vcx, |t, _| *t.location() == dir.path().join("sub"))
         });

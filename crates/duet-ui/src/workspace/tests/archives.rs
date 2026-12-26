@@ -308,6 +308,38 @@ fn started(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Vec<&'
 /// Deleting asks nothing here, so a delete that got through would run.
 const DELETE_UNASKED: &str = "[operations]\nconfirm_delete = \"never\"\n";
 
+/// Right after the folder was entered, an Enter goes into an archive, and what
+/// is only named like one is not given to a program.
+#[gpui::test]
+fn enter_at_once_opens_an_archive_but_no_program(cx: &mut TestAppContext) {
+    with_configured_workspace(cx, None, |workspace, vcx, _| {
+        install_no_applications(vcx);
+        let z = zip(&[("inside.txt", b"in".as_slice())]);
+        let files = [("fake.zip", b"plain text".to_vec()), ("real.zip", z)];
+        let (_dir, dir) = folder(&files);
+        let table = left_at(&workspace, vcx, &dir);
+        let go = |vcx: &mut VisualTestContext| {
+            table.update_in(vcx, |t, window, cx| {
+                t.navigate_to_path(dir.clone(), window, cx);
+            });
+            wait_at(vcx, &table, &dir);
+            table.update(vcx, |t, _| t.forget_live_notice());
+        };
+        vcx.simulate_keystrokes("backspace");
+        wait_at(vcx, &table, dir.parent().unwrap());
+        go(vcx);
+        press_on(vcx, &table, "fake.zip", "enter");
+        fast_keys::give_it_time(vcx, Duration::from_millis(300));
+        assert_eq!(last_notice(vcx, &table), "");
+        press_on(vcx, &table, "real.zip", "enter");
+        wait_at(vcx, &table, &dir.join("real.zip"));
+        go(vcx);
+        questions_take_keys(vcx);
+        press_on(vcx, &table, "fake.zip", "enter");
+        wait_until_no_draw(vcx, |vcx| !last_notice(vcx, &table).is_empty());
+    });
+}
+
 #[gpui::test]
 fn every_file_key_is_refused_inside_an_archive(cx: &mut TestAppContext) {
     with_configured_workspace(cx, Some(DELETE_UNASKED), |workspace, vcx, _| {
@@ -780,6 +812,7 @@ fn enter_and_ctrl_pgdn_per_kind_of_file(cx: &mut TestAppContext) {
                         "fake.zip" => false,
                         n => key == "ctrl-pagedown" || enters.contains(&n),
                     };
+                    questions_take_keys(vcx);
                     table.update(vcx, |t, _| t.forget_live_notice());
                     press_on(vcx, &table, name, key);
                     if goes_in {

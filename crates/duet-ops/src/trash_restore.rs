@@ -141,11 +141,18 @@ pub async fn plan_trash_restore(
         // comment for why that's the load-bearing choice here, not an
         // omission.
         if let Some(parent) = original.parent() {
-            let mkdir_plan = crate::creators::plan_mkdir(fs, &parent).await?;
+            // (A folder that is reached through a link is there, too: the file
+            // was trashed from there. Not on a drive, whose trash may have
+            // been written elsewhere: nothing goes off it.)
+            let on_drive = drive_root(&content).is_some();
+            let is_there = !on_drive && fs.stat(&parent, true).await.is_ok_and(|m| m.is_dir());
+            let mkdir_plan = match is_there {
+                true => Plan::new(Vec::new(), PlanOptions::default()),
+                false => crate::creators::plan_mkdir(fs, &parent).await?,
+            };
             // The folder the restore writes into: the one its missing
             // folders are created in, or its existing parent.
             // On the trash's own drive, its top folder stands for both.
-            let on_drive = drive_root(&content).is_some();
             if mkdir_plan.roots.is_empty() && !on_drive {
                 roots.push(crate::JobRoot {
                     path: parent,
