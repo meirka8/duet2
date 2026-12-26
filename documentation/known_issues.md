@@ -240,6 +240,17 @@ What stays so:
   also what other programs have written to it, and also when the job is cancelled.
   After that it is done, and Duet asks for a check if the drive is unplugged before
   it has finished. (Not for drives that keep a journal.)
+- If Duet is closed in those seconds, it cannot note that the drive has everything.
+  The files are complete, but Duet asks for a check once the drive was unplugged or
+  the computer restarted, also if the drive had finished writing.
+- **A failed write that only another program was told of.** Linux reports a failed
+  write to one of those that flush the drive. If that is a `sync` of another program
+  just before the end of a job, Duet's own flush succeeds and nothing is noted. In a
+  test on ext2 the next move then destroyed 46 to 53 of 60 files. Holding the drive
+  open since the job began does not help. Neither does the error counter of USB and
+  SATA disks (`ioerr_cnt`): it also counts harmless commands (it rose by 5 on two
+  healthy disks within ten minutes), so that Duet would ask without need after
+  many jobs. The kernel's log (`dmesg`) does show such an error.
 
 **To close this out:** ask before the next job writes to that drive, with "I've
 checked it" as the way on.

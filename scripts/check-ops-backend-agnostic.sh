@@ -33,11 +33,10 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 ALLOWED='
 crates/duet-ops/src/drives.rs | - | 1 | imported for mounted_now
 crates/duet-ops/src/drives.rs | mounted_now | 1 | asks for the device of a place in the kernel table of mounts
-crates/duet-ops/src/drives/cut.rs | - | 1 | imported for the five below
+crates/duet-ops/src/drives/cut.rs | - | 1 | imported for the four below
 crates/duet-ops/src/drives/cut.rs | place | 1 | asks for the drive at a place in the kernel table of mounts
 crates/duet-ops/src/drives/cut.rs | is_back | 1 | asks for the drive at a place in the kernel table of mounts
-crates/duet-ops/src/drives/cut.rs | flush | 1 | writes out a drive at a place in the kernel table of mounts
-crates/duet-ops/src/drives/cut.rs | after_clearing | 1 | the drives on record are ones the kernel has mounted
+crates/duet-ops/src/drives/cut.rs | at_its_place | 1 | writes out a drive at a place in the kernel table of mounts
 crates/duet-ops/src/drives/cut.rs | before_closing | 1 | the drives on record are ones the kernel has mounted
 crates/duet-ops/src/drives/cut.rs | drive | 1 | until recovery uses the router (T-6.1.10): a folder in another mount is on no drive of this computer
 crates/duet-ops/src/drives/cut.rs | written_to | 1 | until recovery uses the router (T-6.1.10): a backend that is away is on no drive of this computer

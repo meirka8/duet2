@@ -975,6 +975,8 @@ pub struct Scanned {
     /// read, and why: a move can trust such a drive until the computer is
     /// restarted.
     pub unreadable_drives: Option<(PathBuf, Box<VfsError>)>,
+    /// Interrupted jobs whose journals were not read again.
+    known: Vec<JobId>,
 }
 
 /// The job whose journal is at `path`.
@@ -982,14 +984,22 @@ fn job_of(path: &Path) -> Option<JobId> {
     path.file_stem()?.to_str()?.parse().ok().map(JobId)
 }
 
-/// The journals of finished jobs that left nothing, with their length, and the
-/// earlier job each goes on with.
-type Finished = HashMap<(PathBuf, u64), Option<JobId>>;
+/// What an earlier look found in a journal that nobody writes to.
+#[derive(Clone, Copy)]
+enum Before {
+    /// Its job finished and left nothing. The earlier job it goes on with.
+    Finished(Option<JobId>),
+    /// Its job was interrupted, and left something.
+    Interrupted,
+}
 
-fn finished<T>(with: impl FnOnce(&mut Finished) -> T) -> T {
-    static FINISHED: Mutex<Option<Finished>> = Mutex::new(None);
-    let mut finished = FINISHED.lock().unwrap_or_else(|e| e.into_inner());
-    with(finished.get_or_insert_default())
+/// By the journal and its length: it is only ever appended to.
+type Seen = HashMap<(PathBuf, u64), Before>;
+
+fn seen<T>(with: impl FnOnce(&mut Seen) -> T) -> T {
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    with(seen.get_or_insert_default())
 }
 
 /// Reads journal files back for crash recovery. A separate type from
@@ -1032,7 +1042,8 @@ impl JournalReader {
     }
 
     /// Looks for the jobs nobody has finished, and where they write to
-    /// ([`crate::drives::cut::found`]). The journal of a finished one is read once.
+    /// ([`crate::drives::cut::found`]). A journal is read again only if something was
+    /// added to it since, and not while its job runs.
     /// Returns those that can still be gone on with, or of which that is not known.
     ///
     /// # Errors
@@ -1045,6 +1056,7 @@ impl JournalReader {
         let left = scanned.reports.iter();
         let left = left.filter(|report| report.was_interrupted() || report.needs_attention());
         jobs.extend(left.map(|report| report.job_id));
+        jobs.extend(scanned.known);
         Ok(jobs)
     }
 
@@ -1052,7 +1064,8 @@ impl JournalReader {
     /// told whether their job goes on with that of `mine`, if there are any. (Not
     /// one with a lower number: a job that goes on with another has a higher one,
     /// `queue::spawn_job`.) `only_open`: without the reports of finished jobs that
-    /// left nothing, as far as they are known from an earlier look.
+    /// left nothing and of those whose drives are known, as far as they are from an
+    /// earlier look.
     fn look(
         state_dir: &Path,
         mine: Option<&Journal>,
@@ -1097,20 +1110,32 @@ impl JournalReader {
                     continue;
                 }
             }
-            // (It is only ever appended to.)
             let known = std::fs::metadata(&path).ok().map(|there| there.len());
             let known = known.map(|length| (path.clone(), length));
-            if only_open
-                && let Some(known) = &known
-                && let Some(goes_on_with) = finished(|finished| finished.get(known).copied())
-            {
-                taken_over.extend(goes_on_with);
-                continue;
-            }
             // Asked on both sides of the reading: it can begin or end meanwhile.
             let runs =
                 || mine.is_none() && std::fs::File::open(&path).is_ok_and(|f| lock::is_held(&f));
+            let before = known.as_ref().filter(|_| only_open);
+            let before = before.and_then(|known| seen(|seen| seen.get(known).copied()));
+            if let Some(Before::Finished(goes_on_with)) = before {
+                taken_over.extend(goes_on_with);
+                continue;
+            }
             let mut running = runs();
+            if only_open
+                && let Some(job) = job
+                && let Some(goes_on_with) = crate::drives::cut::known(state_dir, job)
+                && (running || matches!(before, Some(Before::Interrupted)))
+            {
+                taken_over.extend(goes_on_with);
+                if running {
+                    held.push(job);
+                    scanned.running.push(path);
+                } else {
+                    scanned.known.push(job);
+                }
+                continue;
+            }
             #[cfg(test)]
             tests::looked_at(&path);
             // (Bytes: what a power cut leaves at the end need not be UTF-8.)
@@ -1125,15 +1150,18 @@ impl JournalReader {
                 .and_then(|contents| Self::replay(&path, &contents));
             if !running
                 && let (Some(known), Ok(Some(report))) = (known, &read)
-                && !report.was_interrupted()
-                && !report.needs_attention()
+                && report.was_interrupted() == report.needs_attention()
                 && of != Of::Unknown
             {
                 let goes_on_with = match of {
                     Of::Later(job) => Some(job),
                     _ => None,
                 };
-                finished(|finished| finished.insert(known, goes_on_with));
+                let before = match report.was_interrupted() {
+                    true => Before::Interrupted,
+                    false => Before::Finished(goes_on_with),
+                };
+                seen(|seen| seen.insert(known, before));
             }
             match (of, &read) {
                 (Of::Later(job), _) => taken_over.push(job),
@@ -1159,6 +1187,8 @@ impl JournalReader {
         scanned
             .reports
             .retain(|report| !taken_over.contains(&report.job_id) || !report.needs_attention());
+        scanned.known.retain(|job| !taken_over.contains(job));
+        held.extend(&scanned.known);
         crate::drives::cut::found(state_dir, &scanned.reports, &held, &held_and_read);
         Ok((scanned, unclear))
     }
@@ -1391,6 +1421,90 @@ mod tests {
             outcome: JobOutcome::Cancelled,
             finished_at: Timestamp::EPOCH,
         }
+    }
+
+    /// The look before each question reads a journal again only if it has grown, and
+    /// says the same without.
+    #[test]
+    fn a_journal_that_is_known_is_not_read_again() {
+        let dir = TempDir::new().unwrap();
+        let read = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = std::rc::Rc::clone(&read);
+        ASKED.set(Some(Box::new(move |_| count.set(count.get() + 1))));
+        let look = || {
+            read.set(0);
+            let mut jobs = JournalReader::look_at_open(dir.path()).unwrap();
+            jobs.sort_unstable_by_key(|job| job.0);
+            (jobs, read.get())
+        };
+        let begun = |job: u64, goes_on_with: Option<u64>| {
+            let mut journal = Journal::open(JobId(job), dir.path()).unwrap();
+            let JournalRecord::JobStarted { mut plan, .. } = started(job) else {
+                unreachable!()
+            };
+            plan.goes_on_with = goes_on_with.map(JobId);
+            plan.steps.push(crate::step::Step::Remove {
+                target: test_vpath(1),
+                mode: crate::step::RemoveMode::File,
+                depends_on: None,
+            });
+            let record = JournalRecord::JobStarted {
+                job_id: JobId(job),
+                started_at: Timestamp::EPOCH,
+                plan,
+                kind: JobKind::Copy,
+            };
+            journal.append(&record).unwrap();
+            journal
+        };
+        // It runs, also while its journal grows.
+        let mut first = begun(1, None);
+        assert_eq!(look(), (vec![JobId(1)], 1));
+        let intent = JournalRecord::DriveFailed {
+            mount: crate::drives::Mount {
+                dev: Some(1),
+                ids: Vec::new(),
+                boot: String::new(),
+            },
+        };
+        first.append(&intent).unwrap();
+        assert_eq!(look(), (vec![JobId(1)], 0));
+        // Interrupted.
+        drop(first);
+        assert_eq!(look(), (vec![JobId(1)], 1));
+        assert_eq!(look(), (vec![JobId(1)], 0));
+        assert_eq!(look(), (vec![JobId(1)], 0));
+        // Another job goes on with it.
+        let second = begun(2, Some(1));
+        assert_eq!(look().0, [JobId(2)]);
+        drop(second);
+        assert_eq!(look().0, [JobId(2)]);
+        assert_eq!(look().0, [JobId(2)]);
+        // Another Duet closes that.
+        let mut second = Journal::open(JobId(2), dir.path()).unwrap();
+        second.append(&finished()).unwrap();
+        drop(second);
+        assert_eq!(look().0, []);
+        let (jobs, read) = look();
+        assert_eq!((jobs, read), (vec![], 1), "only the first one, not closed");
+        ASKED.set(None);
+    }
+
+    /// (Nothing is added to it by Duet: another one can have taken its name.)
+    #[test]
+    fn a_finished_journal_that_is_another_one_now_is_read() {
+        let dir = TempDir::new().unwrap();
+        let mut journal = Journal::open(JobId(1), dir.path()).unwrap();
+        journal.append(&started(1)).unwrap();
+        journal.append(&finished()).unwrap();
+        let path = journal.path().to_path_buf();
+        drop(journal);
+        assert_eq!(JournalReader::look_at_open(dir.path()).unwrap(), []);
+        std::fs::remove_file(path).unwrap();
+        let mut journal = Journal::open(JobId(1), dir.path()).unwrap();
+        journal.append(&started(1)).unwrap();
+        drop(journal);
+        assert_eq!(JournalReader::look_at_open(dir.path()).unwrap(), [JobId(1)]);
     }
 
     /// A `Landed` record is folded into the reported plan's
@@ -2106,7 +2220,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let state = dir.path().to_path_buf();
         drop(journal);
-        std::thread::spawn(move || tx.send(JournalReader::scan_each(&state)));
+        std::thread::spawn(move || drop(tx.send(JournalReader::scan_each(&state))));
         let scanned = rx.recv_timeout(Duration::from_secs(20));
         let scanned = scanned.expect("it does not wait for the pipe").unwrap();
         assert_eq!(scanned.reports.len(), 1);

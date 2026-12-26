@@ -2707,8 +2707,8 @@ pub async fn execute(
     crate::drives::remember(&plan.drives.failed);
     plan.drives.failed = crate::drives::known_to_have_failed();
     let written = drives::cut::written_by(&*fs, kind, &plan).await;
-    drives::cut::begins(&state_dir, journal_id, kind, &written);
     plan.drives.written = Some(written);
+    drives::cut::begins(&state_dir, journal_id, kind, &plan);
     if let Err(e) = journal
         .append(JournalRecord::JobStarted {
             job_id: journal_id,
@@ -3036,10 +3036,7 @@ pub async fn execute(
         Ok(()) => ctx.journal.append(finished).await,
         Err(e) => Err(e),
     };
-    match &closed {
-        Ok(()) => drives::cut::closed(&state_dir, journal_id),
-        Err(_) => drives::cut::left_open(&state_dir, journal_id),
-    }
+    drives::cut::closed(&state_dir, journal_id);
     if let Err(e) = closed {
         report.errors.push(StepFailure {
             step_index: plan.steps.len() as u32,

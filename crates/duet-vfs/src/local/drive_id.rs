@@ -12,7 +12,7 @@ use std::path::Path;
 use crate::DriveId;
 
 /// The name of the block device `dev`, and [`crate::OnDrive::attached`].
-pub(super) fn of(dev: u64) -> (Option<DriveId>, Option<u64>) {
+pub fn of(dev: u64) -> (Option<DriveId>, Option<u64>) {
     of_in(Path::new("/"), dev)
 }
 

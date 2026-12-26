@@ -2193,6 +2193,43 @@ mod tests {
         }
     }
 
+    /// Nor does the flush at the end of another job (`drives::cut::write_out`) hide
+    /// one from a window: they take turns, and whichever hears of it notes it first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_flush_at_the_end_of_a_job_hides_no_failed_write_from_a_window() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            told_once: Some(AtomicBool::new(true)),
+            ..CountingFs::default()
+        });
+        let job = || -> Arc<dyn FileSystem> {
+            Arc::new(drives::Watched::new(
+                Arc::clone(&fs),
+                Box::new(|_| Box::pin(async { true })),
+                Vec::new(),
+            ))
+        };
+        let window = SyncWindow::spawn_with(job(), LONG).unwrap();
+        let member = window.join(1).pop().unwrap();
+        let ends: Vec<_> = (0..3)
+            .map(|_| {
+                let dev = Some(fs.own.0 + device(&vp("/a")));
+                let (fs, runtime) = (job(), tokio::runtime::Handle::current());
+                std::thread::spawn(move || drives::cut::write_out(&*fs, &runtime, &vp("/a"), dev))
+            })
+            .collect();
+        let answer = member.park(entry("/a/1"), 0, None);
+        let answer = tokio::time::timeout(Duration::from_secs(20), answer);
+        let answer = answer.await.expect("the turn is given on");
+        assert!(answer.is_err(), "a write failed after the copy began");
+        for end in ends {
+            tokio::task::spawn_blocking(|| end.join().unwrap())
+                .await
+                .unwrap();
+        }
+        assert_eq!(fs.most.load(Ordering::SeqCst), 1, "one at a time");
+    }
+
     /// Flushes that succeeded on a filesystem that has given up its journal
     /// vouch for nothing: neither content nor entries are answered durable,
     /// whichever way the window was flushed.

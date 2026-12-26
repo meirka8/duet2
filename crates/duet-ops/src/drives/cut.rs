@@ -38,13 +38,14 @@ use std::time::Duration;
 
 use duet_platform::mounts::mountinfo;
 use duet_types::{ErrorKind, Result, UnixPathBuf, VPath, VfsError};
-use duet_vfs::local::local_path;
+use duet_vfs::local::{drive_by_number, local_path};
 use duet_vfs::{Drive, DriveId, FileSystem, LocalFs, OnDrive};
 use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-use super::{Mount, failed, learned, place};
+use super::{Moment, Mount, Watched, failed, failed_since, flush_turn, learned, place};
 use crate::anchor::AnchorRole;
 use crate::job::{JobId, JobKind};
 use crate::journal::{JournalReader, RecoveryReport};
@@ -101,7 +102,7 @@ impl WrittenTo {
                 _ => break,
             }
         }
-        for at in places(|dev| Some(dev) == self.mount.dev) {
+        for (_, at) in places(|dev| Some(dev) == self.mount.dev) {
             if let Ok(Drive::Is(now)) = LocalFs.drive_of(&at).await
                 && self.is_same_mount(&now, watched)
             {
@@ -113,19 +114,34 @@ impl WrittenTo {
 
     /// Whether a drive of its name is mounted under another number. An encrypted
     /// one keeps its mapping and its mount when it is pulled out, and gets new ones
-    /// when it is plugged in again.
+    /// when it is plugged in again. (One that does not answer is not asked: the
+    /// system knows the names.)
+    ///
+    /// Without a name it can be any that was plugged in later.
     async fn is_back(&self) -> bool {
-        if self.name.is_none() {
-            return false;
-        }
-        for at in places(|dev| libc::major(dev) != 0 && Some(dev) != self.mount.dev) {
-            if let Ok(Drive::Is(now)) = LocalFs.drive_of(&at).await
-                && name(now.id) == self.name
-            {
+        for (dev, at) in places(|dev| libc::major(dev) != 0 && Some(dev) != self.mount.dev) {
+            let (id, attached) = drive_by_number(dev);
+            let is_it = match &self.name {
+                Some(_) => name(id) == self.name,
+                None if !self.can_be_older_than(attached) => false,
+                None => !matches!(
+                    LocalFs.drive_of(&at).await,
+                    Ok(Drive::Is(now)) if now.journal_is_certain
+                ),
+            };
+            if is_it {
                 return true;
             }
         }
         false
+    }
+
+    /// Whether the one that got the number `attached` can have come after it.
+    fn can_be_older_than(&self, attached: Option<u64>) -> bool {
+        match (self.attached, attached) {
+            (Some(then), Some(now)) => then < now,
+            _ => true,
+        }
     }
 
     fn is_same_mount(&self, now: &OnDrive, watched: bool) -> bool {
@@ -153,14 +169,16 @@ enum Place {
     Local(VPath),
 }
 
-/// Where the drives are mounted whose number `is_one`.
-fn places(is_one: impl Fn(u64) -> bool) -> Vec<VPath> {
+/// Where the drives are mounted whose number `is_one`, each with that.
+fn places(is_one: impl Fn(u64) -> bool) -> Vec<(u64, VPath)> {
     let table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
     let entries = mountinfo::parse_mountinfo(&table).into_iter();
     entries
-        .filter(|entry| is_one(libc::makedev(entry.dev_major, entry.dev_minor)))
-        .filter_map(|entry| UnixPathBuf::new(entry.mount_point.to_str()?).ok())
-        .map(VPath::local)
+        .filter_map(|entry| {
+            let dev = libc::makedev(entry.dev_major, entry.dev_minor);
+            let at = is_one(dev).then(|| entry.mount_point.to_str())??;
+            Some((dev, VPath::local(UnixPathBuf::new(at).ok()?)))
+        })
         .collect()
 }
 
@@ -198,6 +216,8 @@ struct Open {
     kind: JobKind,
     /// In this process.
     runs: bool,
+    /// [`Plan::goes_on_with`].
+    goes_on_with: Option<JobId>,
     drives: Recorded,
 }
 
@@ -230,6 +250,7 @@ impl Open {
             job: report.job_id,
             kind: report.kind,
             runs: false,
+            goes_on_with: plan.goes_on_with,
             drives: match &plan.drives.written {
                 Some(written) => Recorded::Yes(written.clone()),
                 None => Recorded::No(folders_on_record(plan, report.kind)),
@@ -432,7 +453,7 @@ fn places_below(folders: &[VPath]) -> Vec<(VPath, VPath)> {
             continue;
         };
         let real = std::fs::canonicalize(&as_named).unwrap_or_else(|_| as_named.clone());
-        for place in &mounted {
+        for (_, place) in &mounted {
             let below = local_path(place).ok().and_then(|at| {
                 let below = at.strip_prefix(&real).ok()?;
                 (!below.as_os_str().is_empty()).then(|| as_named.join(below))
@@ -444,19 +465,26 @@ fn places_below(folders: &[VPath]) -> Vec<(VPath, VPath)> {
     found
 }
 
-/// A job begins, whose journal has `written`.
-pub(crate) fn begins(state_dir: &Path, job: JobId, kind: JobKind, written: &[WrittenTo]) {
-    if written.is_empty() {
-        return;
-    }
+/// A job begins, whose journal has `plan`.
+pub(crate) fn begins(state_dir: &Path, job: JobId, kind: JobKind, plan: &Plan) {
     let job = Open {
         state_dir: state_dir.to_path_buf(),
         job,
         kind,
         runs: true,
-        drives: Recorded::Yes(written.to_vec()),
+        goes_on_with: plan.goes_on_with,
+        drives: Recorded::Yes(plan.drives.written.clone().unwrap_or_default()),
     };
     open(|open| open.push(job));
+}
+
+/// If it is known what the job writes to, the one it goes on with. (The first record
+/// of its journal says both, which does not change.)
+pub(crate) fn known(state_dir: &Path, job: JobId) -> Option<Option<JobId>> {
+    open(|open| {
+        let is_it = |open: &&Open| open.job == job && open.state_dir == state_dir;
+        open.iter().find(is_it).map(|open| open.goes_on_with)
+    })
 }
 
 /// How long the end of a job waits for a drive to write everything out. Mostly
@@ -470,6 +498,32 @@ enum Flushed {
     Later(oneshot::Receiver<bool>),
 }
 
+/// For a drive that is reached by its place in the kernel's table. A flush that
+/// fails there is remembered as a job's own is.
+fn at_its_place() -> Arc<dyn FileSystem> {
+    let untold = Box::new(|_| Box::pin(async { true }) as BoxFuture<'static, bool>);
+    Arc::new(Watched::new(Arc::new(LocalFs), untold, Vec::new()))
+}
+
+/// Writes out the drive `dev`, which `at` is on. In its turn: the kernel tells only
+/// one of several flushes of a write that failed, and this one must not hear of it
+/// in place of another job's window ([`flush_turn`]). `fs` notes it before the turn
+/// ends ([`Watched`]).
+pub(crate) fn write_out(
+    fs: &dyn FileSystem,
+    runtime: &tokio::runtime::Handle,
+    at: &VPath,
+    dev: Option<u64>,
+) -> bool {
+    let turn = flush_turn(dev);
+    let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+    let flushed = runtime.block_on(fs.flush_drive(at));
+    if let Err(e) = &flushed {
+        tracing::warn!("the drive was not written out at the end of the job: {e}");
+    }
+    flushed.is_ok()
+}
+
 /// Has `drives` write out everything, all at once and at most for `longest`. (Those
 /// that are not mounted any more are left out.) In threads of their own: the runtime
 /// waits for its own ones when Duet is closed, and a drive can hang for minutes.
@@ -479,20 +533,17 @@ async fn flush(fs: &Arc<dyn FileSystem>, drives: &[WrittenTo], longest: Duration
     for drive in drives {
         let (fs, at) = match drive.place(&**fs, true).await {
             Some(Place::Backend(at)) => (Arc::clone(fs), at),
-            Some(Place::Local(at)) => (Arc::new(LocalFs) as Arc<dyn FileSystem>, at),
+            Some(Place::Local(at)) => (at_its_place(), at),
             None => {
                 begun.push(None);
                 continue;
             }
         };
         let runtime = tokio::runtime::Handle::current();
+        let dev = drive.mount.dev;
         let (done, flushed) = oneshot::channel();
         let flush = move || {
-            let flushed = runtime.block_on(fs.flush_drive(&at));
-            if let Err(e) = &flushed {
-                tracing::warn!("the drive was not written out at the end of the job: {e}");
-            }
-            let _ = done.send(flushed.is_ok());
+            let _ = done.send(write_out(&*fs, &runtime, &at, dev));
         };
         // (Without a thread `done` is dropped, which counts as failed.)
         let thread = std::thread::Builder::new().name("flush-drive".into());
@@ -517,7 +568,7 @@ async fn flush(fs: &Arc<dyn FileSystem>, drives: &[WrittenTo], longest: Duration
 
 /// It got to its end, and its journal is about to say so: its drives are flushed,
 /// and what it was cut off from is noted before. It stays known until it is said
-/// that the journal is [`closed`], or [`left_open`].
+/// that the journal is [`closed`].
 ///
 /// # Errors
 /// It cannot be noted: then the journal must stay open.
@@ -532,39 +583,75 @@ pub(crate) async fn ends(
         return Ok(());
     };
     let drives = ended.drives(&**fs).await;
+    finish(fs, &ended, drives, longest).await
+}
+
+/// Whether a write to it is known to have failed.
+fn is_broken(mount: &Mount) -> bool {
+    failed(|failed| failed.broken.iter().any(|known| known.may_be(mount)))
+}
+
+/// Flushes `drives`, which `job` wrote to, and notes the cut of those that are not
+/// certain to have everything.
+async fn finish(
+    fs: &Arc<dyn FileSystem>,
+    job: &Open,
+    drives: Vec<WrittenTo>,
+    longest: Duration,
+) -> Result<()> {
+    if drives.is_empty() {
+        return Ok(());
+    }
+    let since = super::now();
     let flushed = flush(fs, &drives, longest).await;
-    let mut cut = ended.cut(&**fs).await;
-    let mut late = Vec::new();
+    let (mut cut, mut late) = (Vec::new(), Vec::new());
     for (drive, flushed) in drives.into_iter().zip(flushed) {
-        // It stays mounted, perhaps, and is asked about once it was not.
-        let is_broken = {
-            let is_it = |known: &Mount| known.may_be(&drive.mount);
-            failed(|failed| failed.broken.iter().any(is_it))
-        };
-        let drive = ended.cut_from(drive);
-        if cut.contains(&drive) || !is_broken && matches!(flushed, Flushed::Yes) {
+        // One that is broken stays mounted, perhaps, and is asked about once it was
+        // not.
+        let is_sound = drive.is_still_mounted(&**fs, true).await && !is_broken(&drive.mount);
+        if is_sound && matches!(flushed, Flushed::Yes) {
             continue;
         }
-        cut.push(drive.clone());
-        if let (false, Flushed::Later(flush)) = (is_broken, flushed) {
-            late.push((drive, flush));
+        let drive = job.cut_from(drive);
+        if let (true, Flushed::Later(flush)) = (is_sound, flushed) {
+            late.push((drive.clone(), flush));
         }
+        cut.push(drive);
     }
-    note(state_dir, &cut)?;
-    take_back(state_dir, late);
+    if cut.is_empty() {
+        return Ok(());
+    }
+    // (Another Duet can hold up the file.)
+    let state_dir = job.state_dir.clone();
+    let noted = tokio::task::spawn_blocking(move || note(&state_dir, &cut)).await;
+    noted.map_err(|e| Box::new(VfsError::new(ErrorKind::Fatal, e.to_string())))??;
+    take_back(fs, &job.state_dir, late, since);
     Ok(())
 }
 
-/// Once such a flush is done after all, nothing is wrong with the drive.
-fn take_back(state_dir: &Path, late: Vec<(CutDrive, oneshot::Receiver<bool>)>) {
+/// Once such a flush, begun after `since`, is done after all, nothing is wrong with
+/// the drive: if it is still there, and nobody else was told of a failed write.
+fn take_back(
+    fs: &Arc<dyn FileSystem>,
+    state_dir: &Path,
+    late: Vec<(CutDrive, oneshot::Receiver<bool>)>,
+    since: Moment,
+) {
     for (cut, flush) in late {
-        let state_dir = state_dir.to_path_buf();
+        let (fs, state_dir) = (Arc::clone(fs), state_dir.to_path_buf());
         tokio::spawn(async move {
-            if flush.await.is_ok_and(|done| done) {
-                let noted = tokio::task::spawn_blocking(move || drives_checked(&state_dir, &[cut]));
-                if let Ok(Err(e)) = noted.await {
-                    tracing::warn!("a drive will be asked about without need: {e}");
-                }
+            let is_done = flush.await.is_ok_and(|done| done);
+            let (drive, mount) = (&cut.drive, &cut.drive.mount);
+            if !is_done
+                || is_broken(mount)
+                || failed_since(mount.dev, since)
+                || !drive.is_still_mounted(&*fs, true).await
+            {
+                return;
+            }
+            let noted = tokio::task::spawn_blocking(move || drives_checked(&state_dir, &[cut]));
+            if let Ok(Err(e)) = noted.await {
+                tracing::warn!("a drive will be asked about without need: {e}");
             }
         });
     }
@@ -580,24 +667,32 @@ pub(crate) async fn after_clearing(
     report: &RecoveryReport,
     longest: Duration,
 ) -> Result<()> {
+    cleared(&at_its_place(), state_dir, report, longest).await
+}
+
+/// They were removed where the drives are mounted now, which can be again: after a
+/// cut the mounts on record are gone. (Those that are not still have what the job
+/// wrote before Duet was killed.)
+async fn cleared(
+    fs: &Arc<dyn FileSystem>,
+    state_dir: &Path,
+    report: &RecoveryReport,
+    longest: Duration,
+) -> Result<()> {
     let job = Open::of(report, state_dir);
-    let Recorded::Yes(drives) = &job.drives else {
-        return Ok(());
-    };
-    let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
-    let (mut cut, mut late) = (Vec::new(), Vec::new());
-    for (drive, flushed) in drives.iter().zip(flush(&fs, drives, longest).await) {
-        let drive = job.cut_from(drive.clone());
-        match flushed {
-            Flushed::Yes => continue,
-            Flushed::No => {}
-            Flushed::Later(flush) => late.push((drive.clone(), flush)),
+    let mut drives = written_by(&**fs, report.kind, &report.plan).await;
+    if let Recorded::Yes(written) = &job.drives {
+        for drive in written {
+            if drive.is_still_mounted(&**fs, true).await
+                && !drives
+                    .iter()
+                    .any(|now| now.name == drive.name && now.mount == drive.mount)
+            {
+                drives.push(drive.clone());
+            }
         }
-        cut.push(drive);
     }
-    note(state_dir, &cut)?;
-    take_back(state_dir, late);
-    Ok(())
+    finish(fs, &job, drives, longest).await
 }
 
 /// The look at the journals in `state_dir` found the interrupted jobs of
@@ -645,19 +740,10 @@ pub(crate) fn before_closing(state_dir: &Path, report: &RecoveryReport) -> Resul
     note(state_dir, &cut)
 }
 
-/// The journal was closed, or never begun.
+/// The journal was closed, or never begun; or the job ended and that could not be
+/// written to it: then the next look at the journals finds it interrupted.
 pub(crate) fn closed(state_dir: &Path, job: JobId) {
     open(|open| open.retain(|open| open.job != job || open.state_dir != state_dir));
-}
-
-/// The job ended, and that could not be written to its journal.
-pub(crate) fn left_open(state_dir: &Path, job: JobId) {
-    let is_it = |open: &&mut Open| open.job == job && open.state_dir == state_dir;
-    open(|open| {
-        open.iter_mut()
-            .filter(is_it)
-            .for_each(|open| open.runs = false)
-    });
 }
 
 const NAME: &str = "cut-drives";
@@ -811,10 +897,13 @@ impl Unchecked {
     ) -> Result<Unchecked> {
         // Another Duet can have been cut off since the last look. (Before the notes:
         // it writes them before it closes a journal.)
-        JournalReader::look_at_open(state_dir)?;
+        let at = state_dir.to_path_buf();
+        let look = move || JournalReader::look_at_open(&at).and_then(|_| Notes::read(&at));
+        let looked = tokio::task::spawn_blocking(look).await;
+        let notes = looked.map_err(|e| VfsError::new(ErrorKind::Fatal, e.to_string()))??;
         let mut jobs: Vec<Open> = open(|open| open.clone());
         jobs.retain(|open| open.state_dir == state_dir);
-        let Notes { mut cut, checked } = Notes::read(state_dir)?;
+        let Notes { mut cut, checked } = notes;
         let mut of_the_job = Vec::new();
         if let Some(report) = also {
             // What a job that came to its end was cut off from is only noted.
@@ -929,4 +1018,297 @@ pub fn drives_checked(state_dir: &Path, drives: &[CutDrive]) -> Result<()> {
     }
     let checked: Vec<Note> = drives.iter().cloned().map(Note::Checked).collect();
     append(state_dir, &checked)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use async_trait::async_trait;
+    use duet_types::{Caps, MetaPatch, Metadata, Timestamp};
+    use duet_vfs::{
+        AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DeviceIdentity, DirEntry,
+        ListOpts, Mode, RemoveKind, RenameFlags, VolumeStats, WriteOpts,
+    };
+    use futures_util::stream::BoxStream;
+    use tempfile::TempDir;
+
+    use super::super::{Because, FIRST_UNIQUE, failed_now, remember_because};
+    use super::*;
+    use crate::journal::{Journal, JournalRecord};
+    use crate::plan::PlanOptions;
+
+    /// Every path is on it. (Its number no other test has, and no real drive.)
+    struct Stick {
+        dev: u64,
+        /// How often it was plugged in; 0: it is not there.
+        mounted: AtomicU64,
+        fails: AtomicBool,
+        /// While set, a flush does not return.
+        hold: AtomicBool,
+        flushes: AtomicU64,
+    }
+
+    impl Stick {
+        fn new() -> Arc<Stick> {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let minor = NEXT.fetch_add(1, Ordering::SeqCst) as u32;
+            Arc::new(Stick {
+                dev: libc::makedev(4000, minor),
+                mounted: AtomicU64::new(1),
+                fails: AtomicBool::new(false),
+                hold: AtomicBool::new(false),
+                flushes: AtomicU64::new(0),
+            })
+        }
+
+        fn drive(&self) -> VfsResult<Drive> {
+            let mounted = self.mounted.load(Ordering::SeqCst);
+            if mounted == 0 {
+                return unused();
+            }
+            Ok(Drive::Is(OnDrive {
+                mount: DeviceIdentity {
+                    dev: Some(self.dev),
+                    mount_id: Some(FIRST_UNIQUE + mounted),
+                },
+                journal_is_certain: false,
+                id: Some(DriveId {
+                    uuid: format!("{:x}", self.dev),
+                    size: 1 << 30,
+                }),
+                attached: Some(mounted),
+            }))
+        }
+
+        /// An interrupted delete on it, as the journal has it.
+        async fn interrupted(self: &Arc<Self>, state_dir: &Path) -> RecoveryReport {
+            let kind = JobKind::Delete { permanent: true };
+            let step = Step::Remove {
+                target: VPath::local(UnixPathBuf::new("/stick/file").unwrap()),
+                mode: RemoveMode::File,
+                depends_on: None,
+            };
+            let plan = Plan::new(vec![step], PlanOptions::default());
+            let plan = as_begun(&**self, kind, plan).await;
+            assert_eq!(plan.drives.written.as_ref().unwrap().len(), 1);
+            let mut journal = Journal::open(JobId(1), state_dir).unwrap();
+            let started = JournalRecord::JobStarted {
+                job_id: JobId(1),
+                started_at: Timestamp::EPOCH,
+                plan,
+                kind,
+            };
+            journal.append(&started).unwrap();
+            drop(journal);
+            JournalReader::scan(state_dir).unwrap().pop().unwrap()
+        }
+    }
+
+    type VfsResult<T> = duet_types::Result<T>;
+
+    fn unused<T>() -> VfsResult<T> {
+        Err(Box::new(VfsError::new(ErrorKind::Fatal, "not there")))
+    }
+
+    #[async_trait]
+    impl FileSystem for Stick {
+        fn scheme(&self) -> &'static str {
+            "file"
+        }
+        fn caps(&self) -> Caps {
+            Caps::empty()
+        }
+        fn read_dir(&self, _: &VPath, _: ListOpts) -> BoxStream<'_, VfsResult<Vec<DirEntry>>> {
+            Box::pin(futures_util::stream::empty())
+        }
+        async fn stat(&self, _: &VPath, _: bool) -> VfsResult<Metadata> {
+            unused()
+        }
+        async fn volume_stats(&self, _: &VPath) -> VfsResult<VolumeStats> {
+            unused()
+        }
+        async fn open_read(&self, _: &VPath) -> VfsResult<Box<dyn AsyncReadSeek>> {
+            unused()
+        }
+        async fn open_write(
+            &self,
+            _: &VPath,
+            _: WriteOpts,
+        ) -> VfsResult<Box<dyn AsyncWriteCommit>> {
+            unused()
+        }
+        async fn create_dir(&self, _: &VPath, _: Option<Mode>) -> VfsResult<()> {
+            unused()
+        }
+        async fn remove(&self, _: &VPath, _: RemoveKind) -> VfsResult<()> {
+            unused()
+        }
+        async fn rename(&self, _: &VPath, _: &VPath, _: RenameFlags) -> VfsResult<()> {
+            unused()
+        }
+        async fn link(&self, _: &VPath, _: &VPath) -> VfsResult<()> {
+            unused()
+        }
+        async fn symlink(&self, _: &str, _: &VPath) -> VfsResult<()> {
+            unused()
+        }
+        async fn set_meta(&self, _: &VPath, _: &MetaPatch) -> VfsResult<()> {
+            unused()
+        }
+        fn watch(&self, _: &VPath) -> VfsResult<BoxStream<'_, ChangeEvent>> {
+            unused()
+        }
+        async fn server_side_copy(
+            &self,
+            _: &VPath,
+            _: &VPath,
+            _: &(dyn Fn(u64) -> bool + Send + Sync),
+        ) -> VfsResult<CopyOutcome> {
+            Ok(CopyOutcome::Unsupported)
+        }
+        async fn drive_of(&self, _: &VPath) -> VfsResult<Drive> {
+            self.drive()
+        }
+        async fn flush_drive(&self, _: &VPath) -> VfsResult<()> {
+            while self.hold.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            match self.fails.load(Ordering::SeqCst) {
+                true => unused(),
+                false => Ok(()),
+            }
+        }
+    }
+
+    const SOON: Duration = Duration::from_millis(50);
+
+    /// After a cut the mounts on record are gone, and a discard removes files from
+    /// the drive where it is mounted then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_discard_flushes_the_drive_as_it_is_mounted_now() {
+        for fails in [false, true] {
+            let (dir, stick) = (TempDir::new().unwrap(), Stick::new());
+            let report = stick.interrupted(dir.path()).await;
+            stick.mounted.store(2, Ordering::SeqCst);
+            stick.fails.store(fails, Ordering::SeqCst);
+            let fs: Arc<dyn FileSystem> = stick.clone();
+            cleared(&fs, dir.path(), &report, LONGEST).await.unwrap();
+            assert_eq!(stick.flushes.load(Ordering::SeqCst), 1, "fails: {fails}");
+            let cut = Notes::read(dir.path()).unwrap().cut;
+            let mounts: Vec<_> = cut.iter().map(|cut| cut.drive.mount.ids.clone()).collect();
+            let expected = if fails {
+                vec![vec![FIRST_UNIQUE + 2]]
+            } else {
+                vec![]
+            };
+            assert_eq!(mounts, expected, "fails: {fails}");
+        }
+    }
+
+    /// Only killed: the drive has what the job wrote, and perhaps not yet on it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_discard_flushes_a_drive_that_is_still_mounted_once() {
+        let (dir, stick) = (TempDir::new().unwrap(), Stick::new());
+        let report = stick.interrupted(dir.path()).await;
+        let fs: Arc<dyn FileSystem> = stick.clone();
+        cleared(&fs, dir.path(), &report, LONGEST).await.unwrap();
+        assert_eq!(stick.flushes.load(Ordering::SeqCst), 1);
+        assert_eq!(Notes::read(dir.path()).unwrap().cut, []);
+        // Also if the job's folder is on another drive by now.
+        let mut elsewhere = report;
+        elsewhere.plan.steps.clear();
+        let cleared = cleared(&fs, dir.path(), &elsewhere, LONGEST);
+        cleared.await.unwrap();
+        assert_eq!(stick.flushes.load(Ordering::SeqCst), 2);
+    }
+
+    /// The flush took longer than the job waited, and succeeded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_late_flush_answers_only_for_a_drive_that_is_there_and_lost_no_write() {
+        for meanwhile in [
+            "nothing",
+            "pulled out",
+            "plugged in again",
+            "another flush was told of a failed write",
+            "it is known as broken",
+        ] {
+            let (dir, stick) = (TempDir::new().unwrap(), Stick::new());
+            let report = stick.interrupted(dir.path()).await;
+            stick.hold.store(true, Ordering::SeqCst);
+            let fs: Arc<dyn FileSystem> = stick.clone();
+            cleared(&fs, dir.path(), &report, SOON).await.unwrap();
+            let notes = || Notes::read(dir.path()).unwrap();
+            assert_eq!(notes().cut.len(), 1, "{meanwhile}");
+            assert_eq!(notes().checked, [], "{meanwhile}");
+            match meanwhile {
+                "pulled out" => stick.mounted.store(0, Ordering::SeqCst),
+                "plugged in again" => stick.mounted.store(2, Ordering::SeqCst),
+                "another flush was told of a failed write" => failed_now(Some(stick.dev)),
+                "it is known as broken" => {
+                    let broken = notes().cut[0].drive.mount.clone();
+                    remember_because(&[broken], Because::Broken);
+                }
+                _ => {}
+            }
+            stick.hold.store(false, Ordering::SeqCst);
+            let is_taken_back = async {
+                while notes().checked.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let longest = match meanwhile {
+                "nothing" => Duration::from_secs(20),
+                _ => Duration::from_millis(500),
+            };
+            let taken_back = tokio::time::timeout(longest, is_taken_back).await.is_ok();
+            assert_eq!(taken_back, meanwhile == "nothing", "{meanwhile}");
+            assert_eq!(stick.flushes.load(Ordering::SeqCst), 1, "{meanwhile}");
+        }
+    }
+
+    /// Another Duet has the notes locked: the threads of the runtime go on.
+    #[tokio::test]
+    async fn whoever_waits_for_the_notes_holds_up_nobody_else() {
+        let (dir, stick) = (TempDir::new().unwrap(), Stick::new());
+        let report = stick.interrupted(dir.path()).await;
+        stick.mounted.store(2, Ordering::SeqCst);
+        stick.fails.store(true, Ordering::SeqCst);
+        let locked = alone(dir.path()).expect("it has locks");
+        let at = dir.path().to_path_buf();
+        let fs: Arc<dyn FileSystem> = stick.clone();
+        let discard = tokio::spawn(async move { cleared(&fs, &at, &report, LONGEST).await });
+        // (It is the only thread. Held up, it would never get to the end of this,
+        // so another one ends that.)
+        let (free, is_free) = std::sync::mpsc::channel::<()>();
+        let guard = std::thread::spawn(move || {
+            let went_on = is_free.recv_timeout(Duration::from_secs(20)).is_ok();
+            drop(locked);
+            went_on
+        });
+        while stick.flushes.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!discard.is_finished(), "the premise: it waits");
+        free.send(()).ok();
+        assert!(guard.join().unwrap(), "held up");
+        discard.await.unwrap().unwrap();
+        assert_eq!(Notes::read(dir.path()).unwrap().cut.len(), 1);
+    }
+
+    #[test]
+    fn a_drive_without_a_name_can_be_one_that_was_plugged_in_later() {
+        let numbered = |attached| WrittenTo {
+            name: None,
+            mount: Mount::unknown(),
+            attached,
+            at: VPath::local(UnixPathBuf::new("/stick").unwrap()),
+        };
+        assert!(numbered(Some(7)).can_be_older_than(Some(8)));
+        assert!(!numbered(Some(7)).can_be_older_than(Some(6)));
+        assert!(numbered(Some(7)).can_be_older_than(None));
+        assert!(numbered(None).can_be_older_than(Some(6)));
+    }
 }

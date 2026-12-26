@@ -111,7 +111,8 @@
 //! `Interrupted::resolve` call that makes it durable — inside one
 //! `tokio_handle.spawn`'d task on `duet-ui`'s real multi-threaded Tokio
 //! runtime, with no `spawn_blocking` wrapper around the blocking journal/FS
-//! calls (but for `Interrupted::take`, which reads every journal). That is
+//! calls (but for `Interrupted::take`, which reads every journal, and
+//! `Interrupted::resolve`, which another Duet can hold up). That is
 //! not an oversight: `duet_ops::executor`'s own `execute()`
 //! doc comment (its "Operational requirement: needs a genuinely
 //! multi-threaded runtime" section) documents this codebase's actual
@@ -372,8 +373,8 @@ impl RecoveryDialogState {
                 // `Completion` record was lost with the process.
                 let reason =
                     "nothing left to resume: every interrupted step had already taken effect";
-                let resolved = interrupted
-                    .resolve(reason)
+                let resolved = resolve(interrupted, reason)
+                    .await
                     .map(|()| None)
                     .map_err(|e| not_resolved(&e));
                 let _ = tx.send(resolved);
@@ -443,8 +444,8 @@ impl RecoveryDialogState {
                     return;
                 }
             };
-            let resolved = interrupted
-                .resolve("discarded at startup recovery")
+            let resolved = resolve(interrupted, "discarded at startup recovery")
+                .await
                 .map(|()| left_behind(&discarded, DriveCheck::of))
                 .map_err(|e| not_resolved(&e));
             let _ = tx.send(resolved);
@@ -862,6 +863,13 @@ async fn take(job_id: JobId, state_dir: &Path) -> Result<Interrupted, NotTaken> 
     tokio::task::spawn_blocking(move || Interrupted::take(job_id, &state_dir))
         .await
         .expect("a look at the journals does not panic")
+}
+
+/// Closes its journal. Blocking I/O, and another Duet can hold it up.
+async fn resolve(interrupted: Interrupted, reason: &'static str) -> duet_types::Result<()> {
+    tokio::task::spawn_blocking(move || interrupted.resolve(reason))
+        .await
+        .expect("closing a journal does not panic")
 }
 
 /// How an action on a job ends that is not this Duet's (any more). One that

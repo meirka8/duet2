@@ -772,6 +772,7 @@ impl Told {
         let is_untouched = |name: &String| name.starts_with("before ");
         let is_by_the_driver = round.cut.drive == "ntfs3"
             && when == AFTER_THE_CUT
+            && !round.finished
             && number("DUET_POWER_CUTS").is_none();
         if !lost.is_empty() && is_by_the_driver && lost.iter().all(is_untouched) {
             round.keep();

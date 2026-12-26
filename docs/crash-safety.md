@@ -364,17 +364,26 @@ cut is remembered until the user says that the drive was checked
   minute later, and a stick pulled out in that time is as damaged as in the middle
   of the job. All drives at once, for at most 10 s; an error or a longer wait
   counts as a cut. If the drive is done later after all, `Checked` is written for
-  that cut. A discard, and a resume that has nothing left to do, do the same.
+  that cut, unless its mount is gone by then or any write to it was seen to fail
+  meanwhile. Each flush takes its turn on the drive (`drives::flush_turn`, defect 81),
+  so that it does not hear of a failed write in place of another job's window; the
+  wait for the turn is part of the 10 s.
+- **A discard, and a resume that has nothing left to do, do the same** with the
+  drives they removed files from, as those are mounted then: after a cut that is
+  another mount than the one on record. A cut there is noted with the new one.
 - An open journal whose mount is gone says that the drive was cut off. A Duet that
   was only killed has harmed nothing: the mount is still there, by its unique id
   (Linux 6.8; before, that cannot be told, and it counts as gone). A drive that
   was pulled out can stay mounted, and the next one can get its device number:
   `diskseq` tells them apart. The mapping of an encrypted drive outlives it with
   all three: there a mount of the same volume ID under another device number says
-  that the old one is dead. A journal with `JobFinished` is not open, whatever the
+  that the old one is dead. For a drive without a volume ID that is any other one
+  without a certain journal that was plugged in later (`diskseq`; before Linux 5.15
+  any at all). A journal with `JobFinished` is not open, whatever the
   job left behind. One that somebody else works on is: the look at the journals
   reads it too, and is made again before each question, as another Duet can have
-  been cut off since.
+  been cut off since. (It reads only what was added to since the last one: the drives
+  are in the first record.)
 - Before such a journal is closed the cut is appended to `cut-drives`, beside the
   folder `jobs`, and fsync'd. A job that comes to its end does the same if the
   mount is gone or a write to the drive failed. `Cut` and `Checked` are its
@@ -403,6 +412,8 @@ cut is remembered until the user says that the drive was checked
 | `Cut` is fsync'd, the journal not closed (failpoint `drives.cut.noted`) | As before | Both say the same thing, and it is asked once. | `cut::no_kill_makes_duet_forget_that_a_drive_was_cut_off` |
 | `Cut` cannot be written | The journal stays open: a discard or resume fails and says so, a job reports that its record could not be written | It is still known from there. | `cut::an_answer_or_a_note_that_cannot_be_written_or_read_is_an_error` |
 | All steps are done, and the drive is not written out yet, or that fails or takes too long | No `JobFinished`; then `Cut`, then `JobFinished` | It is asked about once it was unplugged. | `cut::a_drive_that_was_not_written_out_at_the_end_is_asked_about`, `cut::a_job_waits_ten_seconds_for_a_slow_drive` |
+| The drive is done after the 10 s, but was pulled out, or another flush was told of a failed write | `Cut`, `JobFinished` | No `Checked`: it is asked about. | `drives::cut::tests::a_late_flush_answers_only_for_a_drive_that_is_there_and_lost_no_write` |
+| Partial files were removed by a discard, the journal is not closed; or that flush fails | As before; `Cut` if it fails | The removals are flushed before the journal is closed, on the mount there is now. Pulled out after that, the files stay gone. | `drives::cut::tests::a_discard_flushes_the_drive_as_it_is_mounted_now`, `privileged::dm_flakey_a_discard_after_a_cut_is_on_the_drive_when_it_is_done` |
 | Pulled out after `JobFinished` | Finished | All of the job is on the drive, and so is what is used: the next job writes over nothing. | `privileged::dm_flakey_a_stick_pulled_out_after_a_move_keeps_its_files_through_the_next`, and the finished moves in `power_cut` |
 | Killed while `cut-drives` is shortened (failpoint `drives.cut.shortened`) | As before | The old file is whole and counts; the new one is replaced the next time. | `cut::a_kill_while_the_notes_are_shortened_loses_none` |
 | Killed while `Cut` or `Checked` is written | | A torn line does not count: the journal is still open, or the question is asked again. | the same |
