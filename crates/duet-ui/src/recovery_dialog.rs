@@ -1358,17 +1358,21 @@ mod tests {
              (/mnt/stick/dst) again. Nothing was changed.\n\nCheck the drive before you copy to it \
              or delete from it. After a power cut or unplugging, two files can share the same \
              space, and deleting one damages the other.\n\n1. Plug the drive in if it isn't. \
-             Unmount the drive everywhere (don't eject it).\n2. In a terminal, run “lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS”. Find your drive's line by its label, or by \
-             its size if it has none. It shows vfat or exfat and a name like \
-             sdb1, and its MOUNTPOINTS column must be empty. If you \
+             Unmount the drive everywhere (don't eject it).\n2. In a terminal, run “lsblk -o PATH,SIZE,FSTYPE,LABEL,MOUNTPOINTS”. Find your drive's line by its label, or by \
+             its size if it has none. It shows vfat or exfat and a path like \
+             /dev/sdb1, and its MOUNTPOINTS column must be empty. If you \
              aren't sure which line it is, don't run the check. Run \
-             the first line below for vfat, the second for exfat, with that name in place of “…”. If it says “Still mounted”, unmount the drive and run the \
-             line again. If it reports errors, run it again until it reports no more. The terminal asks for your password and shows nothing as you type. Paste \
-             with Ctrl+Shift+V.\nsudo sh -c 'm=$(lsblk -no MOUNTPOINT \"$1\") && case $m in \
-             *[![:space:]]*) echo Still mounted: unmount it first;; *) fsck.vfat -a -w \
-             \"$1\";; esac' sh /dev/…\nsudo sh -c 'm=$(lsblk -no MOUNTPOINT \"$1\") && case \
-             $m in *[![:space:]]*) echo Still mounted: unmount it first;; *) fsck.exfat -y \
-             \"$1\";; esac' sh /dev/…\n3. Mount it again.\n\nThen press D, and F5 again with “Overwrite”. Keep \
+             the first line below for vfat, the second for exfat, with that path in place of all of \
+             “/dev/…”. If it says “Still mounted”, unmount the drive and run the \
+             line again. If it says “This is not …”, that's another \
+             drive: look again. If it reports errors, run it again until it reports no more. The terminal asks for your password and shows nothing as you type. Paste \
+             with Ctrl+Shift+V.\nsudo sh -c 't=$(blkid -p -o value -s TYPE \"$1\"); \
+             m=$(lsblk -no MOUNTPOINT \"$1\") && case $t:$m in *:*[![:space:]]*) echo \
+             Still mounted: unmount it first;; vfat:*) fsck.vfat -a -w \"$1\";; *) echo This is \
+             not a vfat drive;; esac' sh /dev/…\nsudo sh -c 't=$(blkid -p -o value -s TYPE \"$1\"); \
+             m=$(lsblk -no MOUNTPOINT \"$1\") && case $t:$m in *:*[![:space:]]*) echo \
+             Still mounted: unmount it first;; exfat:*) fsck.exfat -y \"$1\";; *) echo This is \
+             not an exfat drive;; esac' sh /dev/…\n3. Mount it again.\n\nThen press D, and F5 again with “Overwrite”. Keep \
              your originals until you have compared the copies, even after the check: the check \
              itself can empty a finished copy."
         );
@@ -1439,12 +1443,14 @@ mod tests {
             one.text,
             "Job discarded. An unfinished file may be left: /mnt/stick/.duet-partial-1-a. Don't \
              delete it or copy to that drive yet. Check it first:\n1. Plug the drive in if it \
-             isn't. Unmount the drive everywhere (don't eject it).\n2. In a terminal, run “lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS”. Find your drive's line by its label, or by \
-             its size if it has none. It shows vfat or exfat and a name like \
-             sdb1, and its MOUNTPOINTS column must be empty. If you \
+             isn't. Unmount the drive everywhere (don't eject it).\n2. In a terminal, run “lsblk -o PATH,SIZE,FSTYPE,LABEL,MOUNTPOINTS”. Find your drive's line by its label, or by \
+             its size if it has none. It shows vfat or exfat and a path like \
+             /dev/sdb1, and its MOUNTPOINTS column must be empty. If you \
              aren't sure which line it is, don't run the check. Run \
-             the first line below for vfat, the second for exfat, with that name in place of “…”. If it says “Still mounted”, unmount the drive \
-             and run the line again. If it reports errors, run it again until it reports no more.\n3. Mount it again.\nKeep your originals: the check can \
+             the first line below for vfat, the second for exfat, with that path in place of all of \
+             “/dev/…”. If it says “Still mounted”, unmount the drive \
+             and run the line again. If it says “This is not …”, that's another \
+             drive: look again. If it reports errors, run it again until it reports no more.\n3. Mount it again.\nKeep your originals: the check can \
              empty a finished copy.\nNTFS: run “chkdsk X: /f” in Windows instead. Other kinds: \
              their own fsck."
         );

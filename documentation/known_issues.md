@@ -207,7 +207,7 @@ checked first.
 **What to do,** before anything is copied to such a drive or deleted from it: keep
 the originals, unmount the drive everywhere it is mounted (don't eject it: the
 check needs its device), check it, and mount it again.
-`lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS` shows its kind and its device; look
+`lsblk -o PATH,SIZE,FSTYPE,LABEL,MOUNTPOINTS` shows its kind and its device; look
 each time, as the name changes when a drive is plugged in again. Find it by the
 label, or by the size if it has none: the partition the computer starts from is
 often `vfat` too. If in doubt, don't run the check.
@@ -215,7 +215,10 @@ often `vfat` too. If in doubt, don't run the check.
 files on it. The lines below only say "Still mounted" then, also if something on the
 drive is mounted: a partition of a whole disk, an opened LUKS drive, a RAID. They
 look after the password was typed. If `lsblk` fails or is not installed, they check
-nothing. They can't see three cases, so unmount the drive the plain way: after
+nothing. They also run on a drive of their own kind only:
+`xfs_repair` with the name of another drive can overwrite a healthy one that was XFS
+once. So a drive too damaged for `blkid` to tell its kind is refused as well; its tool
+has to be started by hand then. They can't see three cases, so unmount the drive the plain way: after
 `umount -l` with a program still using the drive (close that program first), in a
 container or another mount namespace that still has it (or without `/proc`, from
 which `lsblk` knows what is mounted), and a drive that is mounted
@@ -227,10 +230,10 @@ read-only.
 
 | Drive | Check |
 |---|---|
-| FAT, FAT32 | `sudo sh -c 'm=$(lsblk -no MOUNTPOINT "$1") && case $m in *[![:space:]]*) echo Still mounted: unmount it first;; *) fsck.vfat -a -w "$1";; esac' sh /dev/…` |
-| exFAT | `sudo sh -c 'm=$(lsblk -no MOUNTPOINT "$1") && case $m in *[![:space:]]*) echo Still mounted: unmount it first;; *) fsck.exfat -y "$1";; esac' sh /dev/…` |
-| `ext2`, `ext4` made without a journal | `sudo sh -c 'm=$(lsblk -no MOUNTPOINT "$1") && case $m in *[![:space:]]*) echo Still mounted: unmount it first;; *) e2fsck -f "$1";; esac' sh /dev/…` |
-| btrfs, XFS, F2FS that failed a write | the same with `btrfs check` (it only reports), `xfs_repair` (never with `-L`) or `fsck.f2fs -f` |
+| FAT, FAT32 | `sudo sh -c 't=$(blkid -p -o value -s TYPE "$1"); m=$(lsblk -no MOUNTPOINT "$1") && case $t:$m in *:*[![:space:]]*) echo Still mounted: unmount it first;; vfat:*) fsck.vfat -a -w "$1";; *) echo This is not a vfat drive;; esac' sh /dev/…` |
+| exFAT | `sudo sh -c 't=$(blkid -p -o value -s TYPE "$1"); m=$(lsblk -no MOUNTPOINT "$1") && case $t:$m in *:*[![:space:]]*) echo Still mounted: unmount it first;; exfat:*) fsck.exfat -y "$1";; *) echo This is not an exfat drive;; esac' sh /dev/…` |
+| `ext2`, `ext4` made without a journal | `sudo sh -c 't=$(blkid -p -o value -s TYPE "$1"); m=$(lsblk -no MOUNTPOINT "$1") && case $t:$m in *:*[![:space:]]*) echo Still mounted: unmount it first;; ext[234]:*) e2fsck -f "$1";; *) echo This is not an ext2, ext3 or ext4 drive;; esac' sh /dev/…` |
+| btrfs, XFS, F2FS that failed a write | the same with that kind (`btrfs`, `xfs`, `f2fs`), and `btrfs check` (it only reports: copy your files to another drive if there are errors), `xfs_repair` (never with `-L`) or `fsck.f2fs -f` |
 | NTFS | in Windows: `chkdsk X: /f` |
 
 **The check itself can empty a finished file:** of two names for the same data

@@ -660,6 +660,8 @@ fn dm_fat_the_check_does_nothing_while_the_drive_is_mounted() {
         let nth = usize::from(kind == "exfat");
         let unfilled = by_link.commands().swap_remove(nth);
         assert_eq!(&unfilled.replacen("/dev/…", &name, 1), named);
+        let wrong = by_link.commands().swap_remove(1 - nth);
+        let wrong = wrong.replacen("/dev/…", &name, 1);
         // What it is on, as a whole disk is what its partition is on.
         let state = Path::new("/run/duet-data-safety").join(&fs.name);
         let state = std::fs::read_to_string(state).unwrap();
@@ -705,6 +707,10 @@ fn dm_fat_the_check_does_nothing_while_the_drive_is_mounted() {
             unmount();
             let (said, why) = run(shell, &path, named);
             assert!(said.contains(tool), "{kind} {shell}: {said}{why}");
+            // With the line for the other kind it is taken for another drive.
+            let (said, why) = run(shell, &path, &wrong);
+            let refused = said.starts_with("This is not a") && said.ends_with(" drive\n");
+            assert!(refused, "{kind} {shell}: {said}{why}");
             assert_eq!(run(shell, &slow, named).0, still, "{kind} {shell}");
             // (Which has mounted it.)
             assert!(std::fs::read(&good).unwrap() == content, "{kind} {shell}");
