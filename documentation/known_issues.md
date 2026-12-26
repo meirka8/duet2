@@ -1588,6 +1588,20 @@ step's `Completion`, and have the startup scan offer them alongside
 orphaned partials; or add a "clean up stale `.duet-partial-*` files
 here" command.
 
+## FR-OPS-07: unfinished files in the panels
+
+**Behavior:** what a running job of this Duet is still writing
+(`.duet-partial-*`) is in no panel, branch view or search result, whatever is
+set for hidden files: it can't be marked, filtered or counted there. The
+panel's footer says how many such files the folder has, where it is wide enough
+(not in a branch view). It is
+listed as soon as its step is over and it is still there, or if Duet was
+killed, so that it can be found and deleted. (The panels are read again when
+a job ends; until then a file left by one step of a longer job may not show.)
+Still shown are the unfinished files of another Duet, which can't be told
+from leftovers. Deleting, copying or moving the folder, and its size (Space),
+take in everything that is in it, unfinished files too.
+
 ## FR-OPS-07 / T-10.2.1: narrower recovery limitations
 
 **Found during:** T-10.2.1. (A third, "a resumed symlink with a relative
@@ -3508,6 +3522,27 @@ When the shown folder is deleted, the panel moves to the nearest folder that
 exists, with the cursor on `..`. If that folder has an entry with the deleted
 folder's name (for example a file replaced it), the cursor goes onto that
 entry, so a file key pressed at that moment acts on it.
+
+## A `.trashinfo` without a file after a crash and a mounted drive
+
+Duet was killed between writing the `.trashinfo` of a folder and moving that folder to the
+trash, and a drive was mounted in the folder before the job is gone on with: the folder stays,
+with an error that says so, and its `.trashinfo` stays in `Trash/info`. No file is lost; other
+trash programs can clear it away, and a later delete of the folder takes another
+name. (Without the crash the `.trashinfo` is removed again.) The resumed job
+doesn't know that it was the first one's own, and one it can't vouch for is kept, since
+another job could rely on it. To fix it, `prepare_resume` would have to hand over
+which ones the first job wrote.
+
+## A job stopped by a mistake in Duet is offered again even if it was run again
+
+If the code of a step panics, the job ends with an error that names the file, and
+the next start offers to go on with it (`docs/crash-safety.md`, "A step that
+panics"). "Re-run failed" works at once, but doesn't close the first job's record,
+so the job is offered at the next start all the same. Going on with it then changes
+no file that is there already; a move reports the sources that are gone. Discard it
+instead. To fix it, a re-run would have to take the first job over, as a resume does
+(`QueueManager::enqueue_resumed`).
 
 ## Names with a line break in them
 

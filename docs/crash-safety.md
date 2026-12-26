@@ -379,6 +379,30 @@ The same for a resume or discard that was given up on (`Interrupted` dropped).
 Not covered: a Duet from before the lock, which neither takes nor asks for it,
 and a filesystem without locks (`documentation/known_issues.md`).
 
+## A step that panics (not a step kind)
+
+A panic is a mistake in the code of a step, of a backend, or of whoever answers a
+conflict, and ends neither the process nor, by itself, the job. `run_step` catches
+it (`crates/duet-ops/src/executor/panicked.rs`). The step fails, by name, and the
+job stops as for a drive that is gone: copies being made stop and take their scratch files away,
+and the rest is reported as not attempted. Nothing gated on the step runs, so no
+source goes whose copy did not succeed. Turns, slots, the place in a window or a
+group are given back as the step is taken down.
+
+What the step left on disk is not known, as after a crash, and is treated as after
+one: its `Intent` stays without a `Completion`, its scratch file where it is, and no
+`JobFinished` is written. The lock of the journal is given back. So each row above
+for a kill at the same point holds for a panic there, and the next start offers the
+job. (If the user cancelled the job meanwhile, `JobFinished` is written, and only
+steps without a `Completion` are offered.)
+
+| Interruption point | Journal state | On-disk state / invariant satisfied | Verifying test |
+|---|---|---|---|
+| In a step, before, in or after its effect | `Intent` without `Completion`, no `JobFinished`; steps that were not begun have none or a `Completion { Failed }` | As after a kill there. A resume finishes the job, and nothing is copied that is there already. | `panics::data_safety_a_copy_that_panics_ends_its_job_and_can_be_gone_on_with`, `panics::data_safety_a_copy_that_panics_while_it_replaces_a_file_loses_neither`, `panics::data_safety_whatever_step_of_a_move_panics_no_source_goes_without_its_copy`, `panics::data_safety_other_steps_that_panic_leave_what_a_crash_there_leaves`, `panics::data_safety_a_question_nobody_can_answer_ends_the_job_and_the_next_one_runs` |
+| In the flush of a window | The same for every copy that waited for it | Each of them gets an error for an answer. Copies are under their scratch or their final name; none counts as on disk. | `panics::data_safety_a_flush_that_panics_ends_the_job` |
+| Between two steps, or while the job begins or ends | No `JobFinished` | What the finished steps did; the report has what was done so far. | `panics::data_safety_a_panic_that_is_no_steps_ends_the_job_too` |
+| On the thread that writes the journal | Ends there | Every later step that needs a record fails before it does anything. | `panics::data_safety_a_journal_that_panics_ends_the_job` |
+
 ## Table coverage summary
 
 | Step kind | Interruption points enumerated |
@@ -630,6 +654,7 @@ was first run, and each is now pinned by the test named:
 | 83 | A symlink out of an archive was made although it led out of the copy: the planner followed the links on its way as the archive has them, but another entry had that name in other case, or the destination had a folder there. (Found by the audit of the planner; nothing calls that yet.) | A hostile archive could have a program write to, or read, a file beside the copy through a link that looks like part of it. No link is followed any more: one is made only if its text alone keeps it within what is copied. | `duet-archive` `plan_copy::data_safety_what_a_link_goes_through_is_not_relied_on`, `plan_copy::data_safety_no_link_that_is_made_leads_out` |
 | 84 | A drive that takes what is written and says only when that same open file is closed that it could not keep it (sshfs, NFS, other FUSE drivers) was not heard: the copy's descriptor was dropped, and every flush went through another one, which said that all is well. | **Data loss**: a copy, also one over a file, was reported as done and was wrong, with every durability setting; a move to such a drive removed its source. Now every written file is closed by `duet_vfs::local::close_written`, before it is published, and an error there is one of a flush: the staged file is removed, nothing is published, no source removed, the drive counts as failed. `EINTR` too: the descriptor is gone then and the answer is not known. (Not covered: a mount that has a write cache of its own and uploads later, `known_issues.md`.) | `late_errors::data_safety_what_fails_only_at_the_close_is_not_published` with the answer simulated, `late_errors::on_the_given_drive` on a libfuse driver (`scripts/data-safety-fuse.sh late late-close late-range`), `duet-vfs` `local::close::tests::what_was_not_kept_is_not_published`, `drives::watched::tests::a_copy_the_drive_did_not_keep_is_a_lost_write` |
 | 86 | A permanent delete of a folder went on into whatever was mounted inside it. So did deleting such a folder from the trash, and a move to another drive took everything off the mounted one. | **Data loss, no crash needed:** the mounted drive was empty, and then the folder could not be removed ("Device or resource busy"). The same for a bind mount, whose device number does not differ. Now the planner refuses the whole selection and names the drive (`PlannerError::MountedInside`); the walk looks once more before its first removal, and compares the mount id of every folder it opened with its first one's, so that a drive mounted meanwhile, or before a resume, is not touched (`CrossMount`, for that item). If the kernel cannot be asked what is mounted, nothing is removed at all: a move to another drive has no second check. A folder on its way to the trash is looked at again just before its rename, also after a resume: the rename would take the drive along. | `mounted_inside::*`, `privileged::loop_a_drive_mounted_inside_a_folder_is_not_emptied_with_it`, `privileged::dm_flakey_btrfs_subvolumes_are_deleted_as_before` |
+| 87 | A step that panicked took the task of its job with it: `execute` never said `Finished`. | No loss: the other copies went on on their own, nothing gated on them ran. But the queue said "running" until Duet was closed, its slot was taken for good, and the job could be neither cancelled nor gone on with. Found with a conflict resolver that panics. See "A step that panics". | `panics::data_safety_a_question_nobody_can_answer_ends_the_job_and_the_next_one_runs` |
 
 ### What recovery does with a row's journal state
 

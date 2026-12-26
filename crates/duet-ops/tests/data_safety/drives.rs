@@ -1996,7 +1996,7 @@ fn a_failed_flush_stops_no_replace_where_an_entry_is_only_a_name() {
 }
 
 /// A copy panics with a place in a group: the others do not wait for it, and the
-/// job ends as it does anywhere else.
+/// job ends and names it.
 #[test]
 fn a_panic_in_a_group_does_not_hang_the_job() {
     for name in ["src/n05", "src/n20"] {
@@ -2011,13 +2011,17 @@ fn a_panic_in_a_group_does_not_hang_the_job() {
         let state = world.state.clone();
         let (ended, has_ended) = std::sync::mpsc::channel();
         let job = std::thread::spawn(move || {
-            let run = || run_job(Arc::new(fs), &state, JOB, JobKind::Copy, plan, 4);
-            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
-            ended.send(run.is_err()).unwrap();
+            let report = run_job(Arc::new(fs), &state, JOB, JobKind::Copy, plan, 4);
+            ended.send(report).unwrap();
         });
-        let panicked = has_ended.recv_timeout(std::time::Duration::from_secs(30));
-        assert_eq!(panicked, Ok(true), "{name}");
+        let report = has_ended.recv_timeout(std::time::Duration::from_secs(30));
+        let report = report.unwrap_or_else(|e| panic!("{name}: {e}"));
         job.join().unwrap();
+        let its_own = |e: &&duet_ops::StepFailure| e.message.starts_with("a mistake in Duet");
+        let named: Vec<_> = report.errors.iter().filter(its_own).collect();
+        assert_eq!(named.len(), 1, "{name}: {report:?}");
+        let path = named[0].path.as_ref().unwrap().to_string();
+        assert!(path.ends_with(name), "{name}: {path}");
         assert_eq!(old_and_gone(&world).1, 0);
     }
 }
