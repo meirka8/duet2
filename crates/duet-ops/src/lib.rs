@@ -157,7 +157,10 @@ pub use duet_platform::trash::{
     list_trash_entries_with_mounts, list_trash_with_mounts,
 };
 pub use event::{JobEvent, ProgressSnapshot};
-pub use executor::{ControlState, ExecutionControl, execute, suggested_concurrency};
+pub use executor::{
+    ControlState, ExecutionControl, PERMISSIONS_NOT_SET, execute, is_left_closed,
+    suggested_concurrency,
+};
 pub use job::{
     Job, JobId, JobKind, JobOutcome, JobReport, JobState, RenamedEntry, SkipEntry, StepFailure,
 };
@@ -166,7 +169,9 @@ pub use journal::{
     StepOutcome,
 };
 pub use mover::plan_move;
-pub use plan::{Durability, JobRoot, Landing, Plan, PlanOptions, PlanTotals, SameNameRename};
+pub use plan::{
+    Durability, Folders, JobRoot, Landing, Plan, PlanOptions, PlanTotals, SameNameRename,
+};
 pub use planner::{CancelToken, PlannerError, plan_copy};
 pub use published::Published;
 pub use queue::{QueueError, QueueManager, QueueMove};

@@ -398,17 +398,38 @@ open yet as it is to be or its source was removed by the move already
 (`executor::finished`). So does one that was stopped because the drive of its sources
 is gone: a `SetMeta` asks only for the copy's own drive. They are journaled as always:
 killed in the middle of it, the job is offered for a resume. Several run at once, a
-folder after what is in it. After 5 seconds in all, or a second cancel, the job ends,
-also if a call has not returned: those left are in the report as failed, and in the
-journal, so the job is not offered. A new folder that its owner may not write to can be
-written to after that, so that the copy can be made again. A folder that was there before is left alone: its
-`CreateDir` finds it and says so in the journal (`WasThere`), and no run, resume or re-run
-of the job changes its mode, access list or times
-(`private_files::data_safety_a_folder_that_was_there_keeps_its_mode_and_list`)
+folder after what is in it. After 5 seconds in all, or a second cancel (the first, if
+the job was not cancelled before), the job ends, also if a call has not returned: those
+left are in the report as failed, and in the journal, so the job is not offered. A call
+that returns after that does nothing more, and what it had begun it does to the entry it
+opened first, not to what is at the path by then (`duet_vfs::until_given_up`,
+`private_files::data_safety_a_late_call_leaves_a_new_file_alone`). A new folder that its
+owner may not write to can be written to after that, so that the copy can be made again.
+
+**Whose a folder is.** A folder that was there is the user's: no run, resume or re-run of
+the job changes its mode, access list or times. One the job made was made closed and has
+to get them. So the job looks at where its folders go before it writes their `Intent`s,
+and a `WasThere` for each that is there goes to disk in the same batch, ahead of those
+(`executor::folders`). To a resume a folder is the job's own if it has an `Intent` and no
+`WasThere`; a re-run goes by the report, which names the steps that made one. Where it is
+not known (it could not be looked at, came to be there between the look and the `mkdir`,
+or the `mkdir` failed in a way that may have made it), the `WasThere` says `is_unsure`:
+the folder is left as it is, and named in the report. So are all folders in the journal
+of an older Duet, whose plan has no `looks_first`. Not covered: a folder that somebody
+makes at a name the job had looked at and not got to, between the kill and the resume,
+counts as the job's own (at most a window of 64 `Intent`s, and only after a kill).
+(`private_files::data_safety_a_folder_that_was_there_keeps_its_mode_and_list`,
+`private_files::data_safety_a_resume_opens_no_private_folder_of_the_users`,
+`private_files::data_safety_a_re_run_opens_no_private_folder_of_the_users`,
+`private_files::data_safety_a_resume_knows_the_folders_the_job_made`,
+`private_files::data_safety_folders_in_an_older_journal_are_left_and_named`)
+
+For the end of a cancelled job:
 (`private_files::data_safety_a_cancelled_job_leaves_no_finished_copy_closed`,
 `private_files::data_safety_what_a_cancelled_move_removed_has_its_times`,
 `private_files::data_safety_copies_whose_source_is_gone_are_not_left_closed`,
-`private_files::data_safety_what_a_cancelled_job_still_does_has_an_end`).
+`private_files::data_safety_what_a_cancelled_job_still_does_has_an_end`,
+`private_files::data_safety_one_cancel_ends_a_job_that_lost_its_source`).
 
 ## A source in an archive (not a step kind)
 

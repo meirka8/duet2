@@ -16,6 +16,7 @@
 mod copy;
 mod dir_entry;
 mod fs;
+mod given_up;
 mod io;
 mod list_opts;
 mod null;
@@ -44,6 +45,7 @@ pub use fs::{
     ConfineRoot, ContentTraits, DeviceIdentity, EntryIdentity, FileIdentity, FileSystem,
     WriterHold, Writers, known_birth,
 };
+pub use given_up::{go_on, until_given_up};
 pub use io::{AsyncReadSeek, AsyncWriteCommit, CommitOutcome};
 pub use list_opts::{ListFields, ListOpts};
 pub use local::LocalFs;

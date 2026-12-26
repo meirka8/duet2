@@ -97,7 +97,7 @@ use duet_vfs::local::flush_written;
 use serde::{Deserialize, Serialize};
 
 use crate::job::{JobId, JobKind, JobOutcome, StepFailure};
-use crate::plan::Plan;
+use crate::plan::{Folders, Plan, Whose};
 use crate::step::Step;
 use lock::Lock;
 
@@ -112,6 +112,8 @@ use lock::Lock;
 /// matching `Completion` is exactly the crash window FR-OPS-07 has to
 /// cover: "an interrupted operation leaves either the old file intact or a
 /// clearly-marked partial file, never a silently truncated destination."
+// (`JobStarted` is the big one, and there is one per job.)
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum JournalRecord {
     /// First record in the file: the job started, with the full plan it is
@@ -174,9 +176,15 @@ pub enum JournalRecord {
     /// without comparing it ([`RecoveryReport::withdrawn`]). A new `Intent`
     /// of the step ends that.
     Withdrawing { step_index: u32 },
-    /// The folder `step_index` was to make was there already: the user's, which keeps its
-    /// mode, access list and times ([`Plan::were_there`]).
-    WasThere { step_index: u32 },
+    /// The folder `step_index` is to make is there already: the user's, which keeps its
+    /// mode, access list and times ([`Plan::folders`]). Durable before the step's
+    /// `Intent`: a folder with an `Intent` and without this is the job's own.
+    WasThere {
+        step_index: u32,
+        /// It could not be looked at, or came to be there since.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_unsure: bool,
+    },
     /// A write to a drive that is not certain to have a journal failed, or a
     /// flush of it: no copy there is evidence enough to remove its source, in
     /// this job or another, until the drive is mounted again (`crate::drives`).
@@ -1187,7 +1195,9 @@ impl JournalReader {
         let mut landed: Vec<crate::plan::Landing> = Vec::new();
         let mut withdrawn: Vec<u32> = Vec::new();
         let mut drives_failed = Vec::new();
-        let mut were_there = Vec::new();
+        let mut were_there = std::collections::HashMap::new();
+        // Folders, for one: a later `Failed` can say that one is not certainly on disk.
+        let mut once_succeeded = std::collections::HashSet::new();
 
         for record in &records[1..] {
             match record {
@@ -1205,7 +1215,11 @@ impl JournalReader {
                     outcome,
                 } => {
                     completed.insert(*step_index);
-                    succeeded.insert(*step_index, matches!(outcome, StepOutcome::Succeeded));
+                    let is_done = matches!(outcome, StepOutcome::Succeeded);
+                    succeeded.insert(*step_index, is_done);
+                    if is_done {
+                        once_succeeded.insert(*step_index);
+                    }
                 }
                 JournalRecord::Landed { step_index, dest } => {
                     landed
@@ -1215,12 +1229,11 @@ impl JournalReader {
                         dest: dest.clone(),
                     });
                 }
-                JournalRecord::WasThere { step_index } => {
-                    if let Some(crate::Step::CreateDir { dest, .. }) =
-                        plan.steps.get(*step_index as usize)
-                    {
-                        were_there.push(dest.clone());
-                    }
+                JournalRecord::WasThere {
+                    step_index,
+                    is_unsure,
+                } => {
+                    were_there.insert(*step_index, *is_unsure);
                 }
                 JournalRecord::DriveFailed { mount } => drives_failed.push(mount.clone()),
                 JournalRecord::JobFinished { outcome, .. } => {
@@ -1261,10 +1274,28 @@ impl JournalReader {
         landed.sort_by_key(|landing| landing.step_index);
         plan.landed = landed;
         plan.began = Some(*started_at);
-        if !were_there.is_empty() {
-            let all = plan.were_there.get_or_insert_default();
-            all.append(&mut were_there);
+        let mut folders = plan.folders.by_path();
+        for (index, step) in plan.steps.iter().enumerate() {
+            let index = index as u32;
+            let Step::CreateDir { dest, .. } = step else {
+                continue;
+            };
+            if !intents.contains_key(&index) {
+                continue;
+            }
+            // (In a job that ended a folder without a `Completion` was not begun.)
+            let is_open = !completed.contains(&index) && last_outcome.is_none();
+            let is_made = is_open || once_succeeded.contains(&index);
+            let whose = match were_there.get(&index) {
+                Some(false) => Whose::Users,
+                Some(true) => Whose::Unsure,
+                None if folders.get(dest) == Some(&Whose::Own) => Whose::Own,
+                None if plan.looks_first && is_made => Whose::Own,
+                None => Whose::Unsure,
+            };
+            folders.insert(dest.clone(), whose);
         }
+        plan.folders = Folders::of(folders);
         plan.drives.failed.append(&mut drives_failed);
         // For every job of this process, a new one too.
         crate::drives::remember(&plan.drives.failed);

@@ -1042,19 +1042,73 @@ fn a_job_that_skipped_items_is_summed_up_in_whole_words() {
     }
 }
 
-/// A job that did everything says nothing, unless a copy is open to fewer people.
+/// A job that did everything says nothing, unless somebody may miss a copy.
 #[test]
-fn a_job_says_that_a_copy_is_open_to_fewer_people() {
-    let mut report = duet_ops::JobReport::default();
-    assert_eq!(summarize_job_finished(JobOutcome::Completed, &report), None);
-    report.noted.push(duet_ops::SkipEntry {
+fn a_job_says_that_fewer_people_can_read_a_copy() {
+    let entry = || duet_ops::SkipEntry {
         step_index: 0,
         path: VPath::local(UnixPathBuf::new("/a").unwrap()),
         reason: String::new(),
-    });
-    let (level, text) = summarize_job_finished(JobOutcome::Completed, &report).unwrap();
+    };
+    let failed = |message: String| duet_ops::StepFailure {
+        step_index: 0,
+        path: None,
+        kind: duet_types::ErrorKind::Fatal,
+        message,
+    };
+    let report = |noted: usize, closed: usize| duet_ops::JobReport {
+        noted: (0..noted).map(|_| entry()).collect(),
+        errors: (0..closed)
+            .map(|_| failed(format!("{}why", duet_ops::PERMISSIONS_NOT_SET)))
+            .collect(),
+        ..Default::default()
+    };
+    let said = |kind, outcome, report: &_| summarize_job_finished(kind, outcome, report);
+    let (copy, done) = (JobKind::Copy, JobOutcome::Completed);
+    let cancelled = JobOutcome::Cancelled;
+    assert_eq!(said(copy, done, &report(0, 0)), None);
+    assert_eq!(said(copy, cancelled, &report(0, 0)), None);
+    for (kind, outcome, report, text) in [
+        (
+            copy,
+            done,
+            report(1, 0),
+            "Finished. Fewer people can read 1 copy than its original. Ctrl+O, then Enter, shows \
+             which.",
+        ),
+        (
+            JobKind::Move,
+            done,
+            report(2, 0),
+            "Finished. Fewer people can read 2 moved items than before. Ctrl+O, then Enter, shows \
+             which.",
+        ),
+        (
+            copy,
+            cancelled,
+            report(0, 471),
+            "Cancelled. Permissions not set on 471 items. Ctrl+O, then Enter, shows which.",
+        ),
+        (
+            copy,
+            JobOutcome::Failed,
+            duet_ops::JobReport {
+                errors: vec![failed("a drive is gone".into())],
+                ..report(3, 0)
+            },
+            "Failed: a drive is gone. Fewer people can read 3 copies than their originals. \
+             Ctrl+O, then Enter, shows which.",
+        ),
+    ] {
+        assert_eq!(said(kind, outcome, &report).unwrap().1, text);
+    }
+    let remarked = duet_ops::JobReport {
+        remarks: vec![entry()],
+        ..Default::default()
+    };
+    let (level, text) = said(copy, done, &remarked).unwrap();
     assert_eq!(level, NoticeLevel::Warning);
-    assert!(text.contains("1 item lets in fewer people"), "{text}");
+    assert!(text.contains("Others may be unable to read"), "{text}");
 }
 
 /// The cursor's file goes and comes back in a second batch, as when a

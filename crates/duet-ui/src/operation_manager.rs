@@ -841,6 +841,12 @@ fn controls_hint(state: &JobState) -> &'static str {
     }
 }
 
+/// How many finished copies may have stayed closed to others (`duet_ops::is_left_closed`).
+pub(crate) fn left_closed(report: &duet_ops::JobReport) -> usize {
+    let errors = report.errors.iter();
+    errors.filter(|e| duet_ops::is_left_closed(e)).count()
+}
+
 /// The row's second line: live progress for `Running`/`Paused`, a short
 /// status line for `Queued`/`Planning`, or the terminal summary for a
 /// finished job -- the "3 errors"/"N skipped" counts T-5.2.4's own
@@ -858,24 +864,34 @@ fn progress_line(job: &Job, progress: Option<ProgressSnapshot>) -> String {
         },
         JobState::Queued => "Waiting in queue.".to_string(),
         JobState::Planning => "Scanning source...".to_string(),
-        JobState::Terminal { outcome, report } => match outcome {
-            JobOutcome::Completed => {
-                let mut bytes = String::new();
-                write_byte_count(&mut bytes, report.bytes_completed);
-                let noted = match report.noted.len() {
-                    0 => String::new(),
-                    n => format!(" {n} open to fewer people."),
-                };
-                format!("{} file(s), {bytes}.{noted}", report.files_completed)
+        JobState::Terminal { outcome, report } => {
+            let said = match outcome {
+                JobOutcome::Completed => {
+                    let mut bytes = String::new();
+                    write_byte_count(&mut bytes, report.bytes_completed);
+                    format!("{} file(s), {bytes}.", report.files_completed)
+                }
+                JobOutcome::CompletedWithSkips => format!(
+                    "{} file(s) completed, {} skipped.",
+                    report.files_completed,
+                    report.skipped.len()
+                ),
+                JobOutcome::Cancelled => match left_closed(report) {
+                    0 => "Cancelled.".to_string(),
+                    n => format!(
+                        "Cancelled. Permissions not set on {n} item{}: Enter for the report.",
+                        if n == 1 { "" } else { "s" }
+                    ),
+                },
+                JobOutcome::Failed => {
+                    format!("Failed \u{2014} {} error(s).", report.errors.len())
+                }
+            };
+            match crate::job_report_dialog::fewer_people(report) {
+                Some(noted) => format!("{said} {noted}."),
+                None => said,
             }
-            JobOutcome::CompletedWithSkips => format!(
-                "{} file(s) completed, {} skipped.",
-                report.files_completed,
-                report.skipped.len()
-            ),
-            JobOutcome::Cancelled => "Cancelled.".to_string(),
-            JobOutcome::Failed => format!("Failed \u{2014} {} error(s).", report.errors.len()),
-        },
+        }
     }
 }
 
@@ -2501,7 +2517,7 @@ mod tests {
             noted: vec![SkipEntry {
                 step_index: 0,
                 path: VPath::local(duet_types::UnixPathBuf::new("/tmp/y").unwrap()),
-                reason: "Copied, but".to_string(),
+                reason: String::new(),
             }],
             ..Default::default()
         };
@@ -2509,7 +2525,34 @@ mod tests {
         let state = JobState::Terminal { outcome, report };
         assert_eq!(controls_hint(&state), "Enter report");
         let line = progress_line(&job(1, JobKind::Copy, state), None);
-        assert!(line.ends_with(". 1 open to fewer people."), "{line}");
+        assert!(line.ends_with(". 1 readable by fewer people."), "{line}");
+    }
+
+    #[test]
+    fn progress_line_tells_what_a_cancelled_job_left_closed() {
+        let failure = |message: String| StepFailure {
+            step_index: 0,
+            path: None,
+            kind: ErrorKind::Fatal,
+            message,
+        };
+        let closed = || failure(format!("{}why", duet_ops::PERMISSIONS_NOT_SET));
+        for (errors, text) in [
+            (vec![], "Cancelled."),
+            (vec![failure("other".into())], "Cancelled."),
+            (
+                vec![closed(), closed()],
+                "Cancelled. Permissions not set on 2 items: Enter for the report.",
+            ),
+        ] {
+            let report = duet_ops::JobReport {
+                errors,
+                ..Default::default()
+            };
+            let outcome = JobOutcome::Cancelled;
+            let state = JobState::Terminal { outcome, report };
+            assert_eq!(progress_line(&job(1, JobKind::Copy, state), None), text);
+        }
     }
 
     #[test]

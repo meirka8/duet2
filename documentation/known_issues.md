@@ -81,23 +81,28 @@ computer.
 until the job ends, or for good if Duet is killed and the job not resumed: the mode,
 group and access list are set after the last file. Cancelling a job, or losing the
 drive with its sources, sets them on what is finished; the other finished copies then
-keep the time they were made at. That ends after 5 seconds, or when the job is
-cancelled a second time. Copies not reached stay closed; the job's report names them,
-and "Re-run" there sets them. A new folder that you may not write to can be written to
-after that, so that you can copy the rest into it.
+keep the time they were made at. Duet stops setting them after 5 seconds, or when you
+cancel again. Copies not reached stay closed; the job's report names them, and "Re-run"
+there sets them. A new folder that would be read-only for you is left writable, so you
+can copy the rest into it.
 
 **A folder that is there already** keeps its own mode, access list and time when another
-of the same name is copied or moved over it; only what is in it is added. (A job that is
-resumed or run again takes a folder that it had not got to for its own if that has no
-access list and the very mode the job would have made it with.)
+of the same name is copied or moved over it; only what is in it is added. Where Duet
+can't tell whether a folder was there, it leaves its permissions as they are, and the
+job's report names it: after an error in the middle of making it, or when a job is
+resumed that an older Duet began. (One exception: if Duet is killed, and you make a
+folder that the job was just about to make, before you resume the job, then the job takes
+that folder for its own and gives it the permissions of the original.)
 
 **The group or access list of a copy cannot always be kept:** only a member of a group,
 or root, can give it a file, and many network drives take neither. The copy then allows
-to nobody but its owner what only that group was allowed, and the job's report (Ctrl+O)
-names it under "Open to fewer people". The same goes for a file whose access list the
-drive fails to read. A copy does not
-get the access list its new folder has for new files either, if the source has none:
-who shares a folder that way has to give the others access to what is copied into it.
+to nobody but its owner what only that group was allowed, and the job's report (Ctrl+O,
+then Enter) names it under "Fewer people can read these". The same goes for a file whose
+access list the drive fails to read.
+
+**A copy doesn't get the access its new folder normally gives to new files**, so
+colleagues may be unable to read it. Give them access yourself. The job's report says so,
+once per job.
 
 **Extended attributes and SELinux labels of what is inside a copied folder** are not
 copied, only those of the files and folders that were selected themselves. Nothing says

@@ -2218,7 +2218,11 @@ impl Workspace {
                             outcome,
                             report,
                         } => {
-                            let notice = summarize_job_finished(outcome, &report);
+                            let kind = match report.noted.is_empty() {
+                                true => JobKind::Copy,
+                                false => this.queue.job(job_id).map_or(JobKind::Copy, |j| j.kind),
+                            };
+                            let notice = summarize_job_finished(kind, outcome, &report);
                             if let Some((level, message)) = notice {
                                 this.push_pending_notice(level, message, cx);
                             }
@@ -9117,39 +9121,57 @@ fn finished_with_skips(files: u64, skipped: usize) -> String {
     }
 }
 
-/// The toast of a job that did everything, but `noted` items of it let in fewer people
-/// than before (`JobReport::noted`).
-fn finished_with_notes(noted: usize) -> String {
-    match noted {
-        1 => "Finished, but 1 item lets in fewer people than its original. Ctrl+O shows why."
-            .to_string(),
-        n => format!(
-            "Finished, but {n} items let in fewer people than their originals. Ctrl+O shows why."
-        ),
+/// That `noted` items of a job let in fewer people than before (`JobReport::noted`).
+fn fewer_people_can_read(kind: JobKind, noted: usize) -> String {
+    match (kind, noted) {
+        (JobKind::Move, 1) => "Fewer people can read 1 moved item than before.".to_string(),
+        (JobKind::Move, n) => format!("Fewer people can read {n} moved items than before."),
+        (_, 1) => "Fewer people can read 1 copy than its original.".to_string(),
+        (_, n) => format!("Fewer people can read {n} copies than their originals."),
     }
 }
+
+/// Where a toast has no room for the items.
+const SHOWS_WHICH: &str = "Ctrl+O, then Enter, shows which.";
 
 /// Turns a finished T-5.2.1 copy/move job's outcome/report into one
 /// human-readable toast, for `Workspace::new`'s `QueueManager` event-
 /// consumer loop. A job that did everything asked gets none: the panels show
 /// the result, and the operation manager keeps the record. Neither does
-/// `Cancelled` -- the user asked for it. Every other `JobEvent` variant is ignored by
+/// `Cancelled` -- the user asked for it -- unless copies stayed closed to others. Every
+/// other `JobEvent` variant is ignored by
 /// that loop entirely; a live progress UI (T-5.2.2) is a separate, later
 /// task this one deliberately doesn't attempt.
 fn summarize_job_finished(
+    kind: JobKind,
     outcome: JobOutcome,
     report: &JobReport,
 ) -> Option<(NoticeLevel, String)> {
-    match outcome {
-        JobOutcome::Completed if !report.noted.is_empty() => Some((
-            NoticeLevel::Warning,
-            finished_with_notes(report.noted.len()),
-        )),
-        JobOutcome::Completed | JobOutcome::Cancelled => None,
-        JobOutcome::CompletedWithSkips => Some((
+    let fewer = match report.noted.len() {
+        0 => None,
+        n => Some(fewer_people_can_read(kind, n)),
+    };
+    let (level, said) = match outcome {
+        JobOutcome::Completed if fewer.is_some() => (NoticeLevel::Warning, "Finished.".to_string()),
+        JobOutcome::Completed if !report.remarks.is_empty() => {
+            let said = "Finished. Others may be unable to read what is new there. Ctrl+O, then \
+                        Enter, shows why.";
+            return Some((NoticeLevel::Warning, said.to_string()));
+        }
+        JobOutcome::Completed => return None,
+        JobOutcome::Cancelled => match crate::operation_manager::left_closed(report) {
+            0 if fewer.is_none() => return None,
+            0 => (NoticeLevel::Warning, "Cancelled.".to_string()),
+            n => {
+                let items = if n == 1 { "item" } else { "items" };
+                let said = format!("Cancelled. Permissions not set on {n} {items}.");
+                (NoticeLevel::Warning, said)
+            }
+        },
+        JobOutcome::CompletedWithSkips => (
             NoticeLevel::Warning,
             finished_with_skips(report.files_completed, report.skipped.len()),
-        )),
+        ),
         JobOutcome::Failed => {
             let first = report
                 .errors
@@ -9161,8 +9183,23 @@ fn summarize_job_finished(
             } else {
                 String::new()
             };
-            Some((NoticeLevel::Error, format!("Failed: {first}{suffix}")))
+            (NoticeLevel::Error, format!("Failed: {first}{suffix}"))
         }
+    };
+    let is_cancelled = outcome == JobOutcome::Cancelled;
+    let said = match fewer {
+        Some(fewer) => format!("{} {fewer} {SHOWS_WHICH}", ended(&said)),
+        None if is_cancelled => format!("{said} {SHOWS_WHICH}"),
+        None => said,
+    };
+    Some((level, said))
+}
+
+/// `said` as a sentence that another one follows.
+fn ended(said: &str) -> String {
+    match said.ends_with(['.', '!', '?']) {
+        true => said.to_string(),
+        false => format!("{said}."),
     }
 }
 

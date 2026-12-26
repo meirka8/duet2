@@ -185,16 +185,22 @@ pub struct JobReport {
     /// to be on disk does not set this: everything else was done.
     #[serde(default)]
     pub no_destination: bool,
-    /// Folders that things were put into and that were there before: a re-run does not
-    /// take them for the job's own ([`crate::plan_from_report`]).
+    /// Whose the folders are that the job's steps were to make: a re-run takes only those
+    /// for the job's own that this says are ([`crate::plan_from_report`]).
     #[serde(default)]
-    pub were_there: Vec<VPath>,
+    pub folders: crate::plan::Folders<u32>,
     /// What was carried over, but lets in fewer people than its source, as its
     /// group or access list could not be kept. Neither a skip nor an error, and
     /// nothing that running it again would change: [`crate::plan_from_report`]
     /// leaves it alone.
     #[serde(default)]
     pub noted: Vec<SkipEntry>,
+    /// Folders to look at, as others may be unable to read what is in them: one that
+    /// gives new files an access of its own, which copies do not get (at most one per
+    /// job), and any whose permissions were left as they are since it is not known
+    /// whose it is ([`crate::plan::Folders::unsure`]).
+    #[serde(default)]
+    pub remarks: Vec<SkipEntry>,
 }
 
 /// One item of a finished job that was carried over under another name

@@ -972,7 +972,8 @@ mod tests {
             landed: Vec::new(),
             no_destination: false,
             noted: Vec::new(),
-            were_there: Vec::new(),
+            folders: Default::default(),
+            remarks: Vec::new(),
         };
         let rerun = plan_from_report(&plan, &report);
         assert_eq!(rerun.anchors.len(), 2);

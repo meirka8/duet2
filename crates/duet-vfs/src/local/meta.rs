@@ -193,33 +193,109 @@ fn omit_timespec() -> Timespec {
     }
 }
 
-/// `chmod` of the entry `at` names. Linux has no `lchmod`, so by path a
-/// symlink there is followed. Beneath a root (a job's change, which never
-/// aims a mode at a link) the entry is opened `O_PATH | O_NOFOLLOW` first,
-/// a link refused, and the mode set on what was opened, through
-/// `/proc/self/fd`: a link swapped in at the last moment cannot pass the
-/// change on to the file it points at.
-fn chmod_entry(at: &super::beneath::Loc, p: &VPath, mode: u32) -> Result<()> {
-    let mode = RustixMode::from_raw_mode(mode);
-    if !at.is_beneath() {
-        return fs::chmodat(at.dirfd(), at.name(), mode, AtFlags::empty())
-            .map_err(|e| rustix_err("chmodat", p, e));
+/// What [`set_meta_at`] changes, held open from the first call to the last: whatever
+/// is put at the path meanwhile is left alone. A symlink has no mode or attributes of
+/// its own to speak of: by path its mode and lists are those of what it leads to.
+struct Entry<'a> {
+    at: &'a super::beneath::Loc,
+    p: &'a VPath,
+    /// `None` for a symlink.
+    fd: Option<std::os::fd::OwnedFd>,
+}
+
+type Said<T> = std::result::Result<T, Errno>;
+
+impl<'a> Entry<'a> {
+    /// Beneath a root (a job's change, which never aims a mode at a link) a link is
+    /// refused if `has_mode`.
+    fn open(at: &'a super::beneath::Loc, p: &'a VPath, has_mode: bool) -> Result<Entry<'a>> {
+        let flags = fs::OFlags::PATH | fs::OFlags::NOFOLLOW | fs::OFlags::CLOEXEC;
+        let fd = fs::openat(at.dirfd(), at.name(), flags, RustixMode::empty())
+            .map_err(|e| rustix_err("openat(O_PATH)", p, e))?;
+        crate::go_on(p)?;
+        let st = fs::fstat(&fd).map_err(|e| rustix_err("fstat", p, e))?;
+        let is_link = fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::Symlink;
+        if is_link && has_mode && at.is_beneath() {
+            return Err(super::beneath::refused_symlink(p));
+        }
+        let fd = (!is_link).then_some(fd);
+        Ok(Entry { at, p, fd })
     }
-    use std::os::fd::AsRawFd;
-    let fd = fs::openat(
-        at.dirfd(),
-        at.name(),
-        fs::OFlags::PATH | fs::OFlags::NOFOLLOW | fs::OFlags::CLOEXEC,
-        RustixMode::empty(),
-    )
-    .map_err(|e| rustix_err("openat(O_PATH)", p, e))?;
-    let st = fs::fstat(&fd).map_err(|e| rustix_err("fstat", p, e))?;
-    if fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::Symlink {
-        return Err(super::beneath::refused_symlink(p));
+
+    /// The open entry by a path, for the calls that take no `O_PATH` descriptor. It is
+    /// a link, and has to be followed.
+    fn proc(&self) -> Option<std::path::PathBuf> {
+        use std::os::fd::AsRawFd;
+        let fd = self.fd.as_ref()?.as_raw_fd();
+        Some(format!("/proc/self/fd/{fd}").into())
     }
-    let proc = format!("/proc/self/fd/{}", fd.as_raw_fd());
-    fs::chmodat(fs::CWD, proc.as_str(), mode, AtFlags::empty())
-        .map_err(|e| rustix_err("chmod", p, e))
+
+    /// (Linux has no `lchmod`: by path a link is followed.)
+    fn chmod(&self, mode: u32) -> Result<()> {
+        crate::go_on(self.p)?;
+        let mode = RustixMode::from_raw_mode(mode);
+        let done = match self.proc() {
+            Some(path) => fs::chmodat(fs::CWD, &path, mode, AtFlags::empty()),
+            None => fs::chmodat(self.at.dirfd(), self.at.name(), mode, AtFlags::empty()),
+        };
+        done.map_err(|e| rustix_err("chmod", self.p, e))
+    }
+
+    fn chown(&self, uid: Option<u32>, gid: Option<u32>) -> Said<()> {
+        let (uid, gid) = (uid.map(Uid::from_raw), gid.map(Gid::from_raw));
+        match &self.fd {
+            Some(fd) => fs::chownat(fd, "", uid, gid, AtFlags::EMPTY_PATH),
+            None => {
+                let (dir, name) = (self.at.dirfd(), self.at.name());
+                fs::chownat(dir, name, uid, gid, AtFlags::SYMLINK_NOFOLLOW)
+            }
+        }
+    }
+
+    fn owner(&self) -> Said<(u32, u32)> {
+        let now = match &self.fd {
+            Some(fd) => fs::fstat(fd)?,
+            None => fs::statat(self.at.dirfd(), self.at.name(), AtFlags::SYMLINK_NOFOLLOW)?,
+        };
+        Ok((now.st_uid, now.st_gid))
+    }
+
+    fn set_attribute(&self, name: &str, value: &[u8]) -> Said<()> {
+        match self.proc() {
+            Some(path) => fs::setxattr(&path, name, value, XattrFlags::empty()),
+            None => fs::lsetxattr(self.at.path(), name, value, XattrFlags::empty()),
+        }
+    }
+
+    fn remove_attribute(&self, name: &str) -> Said<()> {
+        match self.proc() {
+            Some(path) => fs::removexattr(&path, name),
+            None => fs::lremovexattr(self.at.path(), name),
+        }
+    }
+
+    fn has_attribute(&self, name: &str) -> Said<bool> {
+        let mut nowhere = [0u8; 0];
+        let length = match self.proc() {
+            Some(path) => fs::getxattr(&path, name, &mut nowhere),
+            None => fs::lgetxattr(self.at.path(), name, &mut nowhere),
+        };
+        match length {
+            Ok(_) => Ok(true),
+            Err(Errno::NODATA | Errno::NOTSUP) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn set_times(&self, times: &Timestamps) -> Said<()> {
+        match self.proc() {
+            Some(path) => fs::utimensat(fs::CWD, &path, times, AtFlags::empty()),
+            None => {
+                let (dir, name) = (self.at.dirfd(), self.at.name());
+                fs::utimensat(dir, name, times, AtFlags::SYMLINK_NOFOLLOW)
+            }
+        }
+    }
 }
 
 /// `chmod`, without setuid, setgid and the sticky bit on a drive that refuses those
@@ -400,20 +476,20 @@ fn depends_on_the_owner(mode: u32, has_list: bool) -> bool {
 
 /// `error` from taking the access list `name` away, unless there is none: some drives
 /// refuse to take away what they do not have.
-fn unless_none(path: &Path, name: &str, error: Errno) -> std::result::Result<(), Errno> {
-    match get_xattr_raw(path, name) {
-        Ok(None) if is_posix_acl(name) => Ok(()),
+fn unless_none(name: &str, error: Errno, is_there: Said<bool>) -> Said<()> {
+    match is_there {
+        Ok(false) if is_posix_acl(name) => Ok(()),
         _ => Err(error),
     }
 }
 
 /// [`set_meta`] of `p` acted on where `at` says (by path, or beneath a
-/// job's root: `local::beneath`). The extended attributes, which the
-/// kernel only sets by path, go through [`super::beneath::Loc::path`].
+/// job's root: `local::beneath`), all of it on the one [`Entry`] that is there first.
 /// The order and why: the module's documentation.
 pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatch) -> Result<()> {
     guard::assert_not_ui_thread();
-    let path = at.path();
+    crate::go_on(p)?;
+    let entry = Entry::open(at, p, m.mode.is_some())?;
     let mut warnings: Vec<String> = Vec::new();
     let list = m.set_xattrs.get(ACL_ACCESS_XATTR);
 
@@ -430,26 +506,20 @@ pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatc
         false => mode,
     });
     if let Some(first) = first {
-        chmod_or_less(first, |mode| chmod_entry(at, p, mode))?;
+        chmod_or_less(first, |mode| entry.chmod(mode))?;
     }
     // T-10.2.1 crash point: closed, and nothing else yet.
     crate::failpoint::hit("vfs.set_meta.phase_done", 1);
 
     // 2. Owner and group.
+    crate::go_on(p)?;
     let refused = match (m.uid, m.gid) {
         (None, None) => Refused::default(),
         (uid, gid) => {
-            let (dir, name) = (at.dirfd(), at.name());
-            let chown = |uid: Option<u32>, gid: Option<u32>| {
-                let (uid, gid) = (uid.map(Uid::from_raw), gid.map(Gid::from_raw));
-                fs::chownat(dir, name, uid, gid, AtFlags::SYMLINK_NOFOLLOW)
-            };
-            let now = || {
-                let now = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-                Ok((now.st_uid, now.st_gid))
-            };
             let matters = asked.is_some_and(|mode| depends_on_the_owner(mode, list.is_some()));
-            give(uid, gid, matters, chown, now).map_err(|e| rustix_err("chownat", p, e))?
+            let chown = |uid, gid| entry.chown(uid, gid);
+            give(uid, gid, matters, chown, || entry.owner())
+                .map_err(|e| rustix_err("chownat", p, e))?
         }
     };
     if refused.owner || refused.group {
@@ -465,6 +535,7 @@ pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatc
             .iter()
             .filter(|(n, _)| is_posix_acl(n) == acl_pass)
         {
+            crate::go_on(p)?;
             let access = (name == ACL_ACCESS_XATTR).then(|| AccessList::parse(value));
             let mut cut = None;
             if let Some(Some(list)) = &access {
@@ -484,7 +555,7 @@ pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatc
             // (One that could not be read: [`Metadata::acl`].)
             let set = match access.is_some() && value.is_empty() {
                 true => Err(Errno::NOTSUP),
-                false => fs::lsetxattr(&path, name.as_str(), value, XattrFlags::empty()),
+                false => entry.set_attribute(name, value),
             };
             if let Err(e) = set {
                 // (`EINVAL`: a list that names somebody unknown to a container.)
@@ -492,7 +563,7 @@ pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatc
                 if e == Errno::NOTSUP || e == Errno::PERM || is_unknown {
                     if let Some(list) = access {
                         // (One that was there is not to stand in for it.)
-                        let _ = fs::lremovexattr(&path, name.as_str());
+                        let _ = entry.remove_attribute(name);
                         has_list = false;
                         mode = asked.map(|mode| match list {
                             Some(list) => list.without(mode),
@@ -513,11 +584,13 @@ pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatc
             .iter()
             .filter(|n| is_posix_acl(n) == acl_pass)
         {
-            match fs::lremovexattr(&path, name.as_str()) {
+            crate::go_on(p)?;
+            match entry.remove_attribute(name) {
                 // Not there, or a filesystem that has none.
                 Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => {}
                 Err(e) => {
-                    unless_none(&path, name, e).map_err(|e| rustix_err("lremovexattr", p, e))?
+                    let is_there = entry.has_attribute(name);
+                    unless_none(name, e, is_there).map_err(|e| rustix_err("lremovexattr", p, e))?
                 }
             }
         }
@@ -539,7 +612,7 @@ pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatc
             }
         }
         if first != Some(mode) || list.is_some() {
-            chmod_or_less(mode, |mode| chmod_entry(at, p, mode))?;
+            chmod_or_less(mode, |mode| entry.chmod(mode))?;
         }
     }
     // T-10.2.1 crash point: everything but the times.
@@ -551,7 +624,9 @@ pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatc
             last_access: m.accessed.map(to_timespec).unwrap_or_else(omit_timespec),
             last_modification: m.modified.map(to_timespec).unwrap_or_else(omit_timespec),
         };
-        fs::utimensat(at.dirfd(), at.name(), &times, AtFlags::SYMLINK_NOFOLLOW)
+        crate::go_on(p)?;
+        entry
+            .set_times(&times)
             .map_err(|e| rustix_err("utimensat", p, e))?;
     }
     // T-10.2.1 crash point: everything applied.
@@ -1010,7 +1085,10 @@ mod tests {
         let dir = tmpfs_tempdir().unwrap_or_else(|| TempDir::new().unwrap());
         let path = dir.path().join("it");
         std::fs::write(&path, b"x").unwrap();
-        let refused = |name| unless_none(&path, name, Errno::PERM);
+        let p = vp(&dir, "it");
+        let at = crate::local::beneath::Loc::by_path(&p).unwrap();
+        let entry = Entry::open(&at, &p, false).unwrap();
+        let refused = |name| unless_none(name, Errno::PERM, entry.has_attribute(name));
         assert_eq!(refused(ACL_ACCESS_XATTR), Ok(()));
         assert_eq!(refused("user.other"), Err(Errno::PERM));
         if !stores_lists(dir.path()) {
@@ -1019,8 +1097,75 @@ mod tests {
         let raw = list(&[(1, 4)], 4, 4, 0).raw();
         fs::lsetxattr(&path, ACL_ACCESS_XATTR, &raw, XattrFlags::empty()).unwrap();
         assert_eq!(refused(ACL_ACCESS_XATTR), Err(Errno::PERM));
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(refused(ACL_ACCESS_XATTR), Err(Errno::PERM));
+        let unknown = unless_none(ACL_ACCESS_XATTR, Errno::PERM, Err(Errno::IO));
+        assert_eq!(unknown, Err(Errno::PERM));
+    }
+
+    /// What is put at the path while its predecessor is changed is left alone.
+    #[test]
+    fn a_change_stays_with_what_it_began_on() {
+        let dir = tmpfs_tempdir().unwrap_or_else(|| TempDir::new().unwrap());
+        let (path, p) = (dir.path().join("it"), vp(&dir, "it"));
+        let write = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&path, b"x").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        write(0o644);
+        let at = crate::local::beneath::Loc::by_path(&p).unwrap();
+        let entry = Entry::open(&at, &p, true).unwrap();
+        std::fs::rename(&path, dir.path().join("old")).unwrap();
+        write(0o600);
+        let before = std::fs::metadata(&path).unwrap();
+        let (uid, gid) = entry.owner().unwrap();
+        entry.chown(Some(uid), Some(gid)).unwrap();
+        if stores_lists(dir.path()) {
+            let raw = list(&[(1, 4)], 4, 4, 0).raw();
+            entry.set_attribute(ACL_ACCESS_XATTR, &raw).unwrap();
+            assert_eq!(entry.has_attribute(ACL_ACCESS_XATTR), Ok(true));
+            entry.remove_attribute(ACL_ACCESS_XATTR).unwrap();
+            assert_eq!(entry.has_attribute(ACL_ACCESS_XATTR), Ok(false));
+            entry.set_attribute(ACL_ACCESS_XATTR, &raw).unwrap();
+            assert_eq!(get_xattr_raw(&path, ACL_ACCESS_XATTR), Ok(None));
+        }
+        entry.chmod(0o664).unwrap();
+        let time = to_timespec(Timestamp { secs: 7, nanos: 0 });
+        let times = Timestamps {
+            last_access: time,
+            last_modification: time,
+        };
+        entry.set_times(&times).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let now = std::fs::metadata(&path).unwrap();
+        let all = |m: &std::fs::Metadata| (m.ino(), m.mode(), m.ctime(), m.ctime_nsec(), m.mtime());
+        assert_eq!(all(&now), all(&before));
+        let old = std::fs::metadata(dir.path().join("old")).unwrap();
+        assert_eq!((old.mode() & 0o777, old.mtime()), (0o664, 7));
+    }
+
+    /// Nor does a call begin on anything that nobody waits for any more.
+    #[test]
+    fn a_call_that_was_given_up_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicBool;
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("it"), b"x").unwrap();
+        let path = dir.path().join("it");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let patch = duet_types::MetaPatch {
+            mode: Some(0o664),
+            ..Default::default()
+        };
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        for (is_given_up, then) in [(true, 0o600), (false, 0o664)] {
+            let flag = std::sync::Arc::new(AtomicBool::new(is_given_up));
+            let done = async { set_meta(&vp(&dir, "it"), &patch) };
+            let runtime = tokio::runtime::Builder::new_current_thread();
+            let runtime = { runtime }.build().unwrap();
+            let done = runtime.block_on(crate::until_given_up(flag, done));
+            assert_eq!(done.is_err(), is_given_up);
+            assert_eq!(mode(), then);
+        }
     }
 
     #[test]

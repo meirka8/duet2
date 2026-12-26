@@ -468,8 +468,7 @@ fn data_safety_a_copy_whose_group_is_refused_is_closed_and_reported() {
         noted(&report),
         [(
             to.join("team"),
-            "Copied, but it could not be given to its group (number 0). Only you can open the \
-             copy."
+            "Its group (number 0) couldn't be set. Only you can read the copy."
         )]
     );
 }
@@ -534,12 +533,12 @@ pub fn unknown_group(drive: &Path) {
         let noted = noted(&report);
         assert_eq!(noted.len(), 2, "{noted:?}");
         let what = match has_list {
-            true => "its access list could not be kept",
-            false => "its group (number 998)",
+            true => "Its list of who may read it couldn't be kept",
+            false => "Its group (number 998)",
         };
         for (_, reason) in noted {
             assert!(reason.contains(what), "{reason}");
-            assert!(reason.ends_with("Only you can open the copy."), "{reason}");
+            assert!(reason.ends_with("Only you can read the copy."), "{reason}");
         }
     }
 }
@@ -612,7 +611,15 @@ fn data_safety_copies_whose_source_is_gone_are_not_left_closed() {
             })
         };
         for (name, mode) in there {
-            assert!(*mode == 0o640 || is_left(name), "{what}: {name} {mode:o}");
+            // (Nor is one that the cancel came too soon for, but that is said.)
+            let at = vp(&world.root.join("to").join(name));
+            let mut errors = report
+                .errors
+                .iter()
+                .filter(|e| e.path.as_ref() == Some(&at));
+            let is_told = is_cancelled && errors.any(duet_ops::is_left_closed);
+            let is_right = *mode == 0o640 || is_left(name) || is_told;
+            assert!(is_right, "{what}: {name} {mode:o}");
         }
         for name in &names {
             assert!(from.join(name).exists(), "{what}: {name}");
@@ -677,8 +684,8 @@ fn data_safety_what_a_cancelled_job_still_does_has_an_end() {
             assert_eq!(mode_of(&to.join(name)), 0o600, "{name}");
         }
         let why = match is_cancelled_again {
-            true => "the job was cancelled while it set the permissions",
-            false => "setting the permissions took over 5 s",
+            true => "perhaps only you can read this: you cancelled again.",
+            false => "read this: setting them took more than 5 seconds. Re-run sets them.",
         };
         for error in &report.errors {
             assert!(error.message.contains(why), "{}", error.message);
@@ -811,7 +818,305 @@ fn data_safety_a_copy_is_closed_if_the_list_cannot_be_read() {
         noted(&report),
         [(
             to.join("a"),
-            "Copied, but its access list could not be kept. Only you can open the copy."
+            "Its list of who may read it couldn't be kept. Only you can read the copy."
         )]
     );
+}
+
+/// `count` folders of the user's that nobody else may look into, where those of the
+/// same names go that all may look into.
+fn private_folders(world: &World, count: usize) -> (PathBuf, PathBuf) {
+    let (d, to) = (world.root.join("d"), world.far().join("to"));
+    for i in 0..count {
+        let name = format!("{i:03}");
+        write_file(&d.join(&name).join("in"), b"some");
+        set_mode(&d.join(&name), 0o750);
+        std::fs::create_dir_all(to.join("d").join(&name)).unwrap();
+        set_mode(&to.join("d").join(&name), 0o700);
+    }
+    (d, to)
+}
+
+fn opened(to: &Path, count: usize) -> Vec<usize> {
+    let mode = |i: &usize| mode_of(&to.join(format!("d/{i:03}")));
+    (0..count).filter(|i| mode(i) != 0o700).collect()
+}
+
+/// Found by the audit: what the job had seen of the folders was lost with it, and the
+/// resume took 99 of 100 for the job's own, and opened them.
+#[test]
+fn data_safety_a_resume_opens_no_private_folder_of_the_users() {
+    const COUNT: usize = 100;
+    for kind in [JobKind::Copy, JobKind::Move] {
+        for point in [
+            "step.before_effect@50",
+            "step.after_effect@50",
+            "step.after_effect@0",
+        ] {
+            let world = World::with_second_device();
+            let (d, to) = private_folders(&world, COUNT);
+            let plan = planned(kind, &[&d], &to, PlanOptions::default());
+            let is_folder = matches!(plan.steps[50], Step::CreateDir { .. });
+            assert!(is_folder, "{:?}", plan.steps[50]);
+            let scenario = Scenario::planned(kind, plan);
+            crash_at(&world, &scenario.spec(&world, Backend::Local), point);
+            let resumed = resume(&world, Backend::Local, &world.scan(JOB).unwrap());
+            let report = resumed.report.unwrap();
+            assert!(
+                report.errors.is_empty(),
+                "{kind:?} {point}: {:?}",
+                report.errors
+            );
+            assert_eq!(opened(&to, COUNT), [0; 0], "{kind:?} {point}");
+            assert!(report.remarks.is_empty(), "{:?}", report.remarks);
+            for i in 0..COUNT {
+                assert!(to.join(format!("d/{i:03}/in")).exists(), "{kind:?} {point}");
+            }
+        }
+    }
+}
+
+/// The same after an error, by "Re-run failed".
+#[test]
+fn data_safety_a_re_run_opens_no_private_folder_of_the_users() {
+    const COUNT: usize = 100;
+    for kind in [JobKind::Copy, JobKind::Move] {
+        let world = World::with_second_device();
+        let (d, to) = private_folders(&world, COUNT);
+        let plan = planned(kind, &[&d], &to, PlanOptions::default());
+        let mut fs = DeviceFs::new(Device::Mounted);
+        let folders = AtomicUsize::new(0);
+        fs.at_call = Some(Arc::new(move |op: &str, _: &Path| {
+            let is_folder = op == "create_dir";
+            let count = folders.fetch_add(usize::from(is_folder), Ordering::SeqCst);
+            (is_folder && count >= 47).then(|| rustix::io::Errno::IO.raw_os_error())
+        }));
+        let report = run_job(Arc::new(fs), &world.state, JOB, kind, plan.clone(), 2);
+        assert!(!report.errors.is_empty(), "{kind:?}");
+        let again = duet_ops::plan_from_report(&plan, &report);
+        let again = run_job(Backend::Local.fs(), &world.state, JOB + 1, kind, again, 2);
+        assert!(again.errors.is_empty(), "{kind:?}: {:?}", again.errors);
+        assert_eq!(opened(&to, COUNT), [0; 0], "{kind:?}");
+        for i in 0..COUNT {
+            assert!(to.join(format!("d/{i:03}/in")).exists(), "{kind:?} {i}");
+        }
+    }
+}
+
+/// Found by the review: the job's own folder is not taken for the user's because the
+/// umask, or the list its parent has for new ones, gave it other rights than asked for.
+#[test]
+fn data_safety_a_resume_knows_the_folders_the_job_made() {
+    for (umask, mode, has_list) in [
+        (0o077, 0o777, false),
+        (0o027, 0o777, false),
+        (0o022, 0o750, true),
+    ] {
+        for point in ["step.after_effect@0", "step.after_effect@1"] {
+            let what = format!("{umask:o} {point}");
+            let world = World::new();
+            let (d, to) = (world.root.join("d"), world.root.join("to"));
+            write_file(&d.join("sub/in"), b"some");
+            std::fs::create_dir(&to).unwrap();
+            for folder in [d.join("sub"), d.clone()] {
+                set_mode(&folder, mode);
+                set_mtime(&folder, 1_600_000_000);
+            }
+            if has_list && !set_list(&to, FOR_NEW, list([7, 7, 5, 7, 0])) {
+                return;
+            }
+            let plan = planned(JobKind::Copy, &[&d], &to, PlanOptions::default());
+            let scenario = Scenario::planned(JobKind::Copy, plan);
+            let before = rustix::process::umask(umask.into());
+            crash_at(&world, &scenario.spec(&world, Backend::Local), point);
+            let resumed = resume(&world, Backend::Local, &world.scan(JOB).unwrap());
+            rustix::process::umask(before);
+            assert!(resumed.report.unwrap().errors.is_empty(), "{what}");
+            for folder in [to.join("d"), to.join("d/sub")] {
+                assert_eq!(mode_of(&folder), mode, "{what}");
+                let now = std::fs::metadata(&folder).unwrap();
+                assert_eq!(
+                    std::os::unix::fs::MetadataExt::mtime(&now),
+                    1_600_000_000,
+                    "{what}"
+                );
+            }
+        }
+    }
+}
+
+/// A folder of the user's that has the mode the copy is to get keeps its time too.
+#[test]
+fn data_safety_a_folder_with_the_right_mode_is_still_the_users() {
+    let world = World::new();
+    let (d, to) = (world.root.join("d"), world.root.join("to"));
+    write_file(&d.join("in"), b"some");
+    set_mode(&d, 0o750);
+    set_mtime(&d, 1_600_000_000);
+    std::fs::create_dir_all(to.join("d")).unwrap();
+    set_mode(&to.join("d"), 0o750);
+    let plan = planned(JobKind::Copy, &[&d], &to, PlanOptions::default());
+    let scenario = Scenario::planned(JobKind::Copy, plan);
+    crash_at(
+        &world,
+        &scenario.spec(&world, Backend::Local),
+        "step.after_effect@0",
+    );
+    resume(&world, Backend::Local, &world.scan(JOB).unwrap());
+    let now = std::fs::metadata(to.join("d")).unwrap();
+    assert_ne!(std::os::unix::fs::MetadataExt::mtime(&now), 1_600_000_000);
+}
+
+/// The journal of an older Duet does not say which folders were there: they are left as
+/// they are, and named.
+#[test]
+fn data_safety_folders_in_an_older_journal_are_left_and_named() {
+    let world = World::new();
+    let (d, to) = (world.root.join("d"), world.root.join("to"));
+    write_file(&d.join("in"), b"some");
+    set_mode(&d, 0o755);
+    std::fs::create_dir_all(to.join("d")).unwrap();
+    set_mode(&to.join("d"), 0o700);
+    let plan = planned(JobKind::Copy, &[&d], &to, PlanOptions::default());
+    let scenario = Scenario::planned(JobKind::Copy, plan);
+    crash_at(
+        &world,
+        &scenario.spec(&world, Backend::Local),
+        "step.after_effect@0",
+    );
+    let path = world.state.join(format!("jobs/{JOB}.journal"));
+    let journal = std::fs::read_to_string(&path).unwrap();
+    let older: String = journal
+        .lines()
+        .filter(|line| !line.contains("WasThere"))
+        .map(|line| line.replace(r#","looks_first":true"#, "") + "\n")
+        .collect();
+    assert!(!older.contains("looks_first") && older.len() < journal.len());
+    std::fs::write(&path, older).unwrap();
+    let resumed = resume(&world, Backend::Local, &world.scan(JOB).unwrap());
+    assert_eq!(mode_of(&to.join("d")), 0o700);
+    assert!(to.join("d/in").exists());
+    let remarks = resumed.report.unwrap().remarks;
+    assert_eq!(remarks.len(), 1, "{remarks:?}");
+    assert_eq!(remarks[0].path, vp(&to.join("d")));
+    assert!(remarks[0].reason.contains("couldn't tell"), "{remarks:?}");
+}
+
+/// Found by the audit: a call that returned after the job had ended opened the new
+/// private file that the user had put there meanwhile.
+#[test]
+fn data_safety_a_late_call_leaves_a_new_file_alone() {
+    let world = World::new();
+    let from = world.root.join("from");
+    let mut fs = DeviceFs::new(Device::Mounted);
+    let (names, plan) = shared_files(&fs, &world, JobKind::Copy, &from, 20);
+    let control = ExecutionControl::new();
+    let (cancel, calls) = (control.clone(), AtomicUsize::new(0));
+    let runtime = crate::harness::build_runtime();
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let waits = Arc::clone(&gate);
+    fs.at_call = Some(Arc::new(move |op: &str, _: &Path| {
+        match calls.fetch_add(usize::from(op == "set_meta"), Ordering::SeqCst) {
+            _ if op != "set_meta" => {}
+            0 => cancel.cancel(),
+            1 => {}
+            n => {
+                if n == 4 {
+                    cancel.cancel();
+                }
+                let is_open = waits.0.lock().unwrap();
+                drop(waits.1.wait_while(is_open, |is_open| !*is_open).unwrap());
+            }
+        }
+        None
+    }));
+    let journal = Journal::open(JobId(JOB), &world.state).unwrap();
+    let (events, _seen) = tokio::sync::mpsc::unbounded_channel();
+    let (id, kind) = (JobId(JOB), JobKind::Copy);
+    let job = execute(
+        Arc::new(fs),
+        id,
+        kind,
+        plan,
+        journal,
+        1,
+        events,
+        control,
+        None,
+    );
+    let report = runtime.block_on(job);
+    assert!(!report.errors.is_empty());
+    let to = world.root.join("to");
+    for name in &names {
+        std::fs::remove_file(to.join(name)).unwrap();
+        std::fs::write(to.join(name), "new").unwrap();
+        set_mode(&to.join(name), 0o600);
+    }
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    // (Waits for the calls.)
+    drop(runtime);
+    for name in &names {
+        assert_eq!(mode_of(&to.join(name)), 0o600, "{name}");
+    }
+}
+
+/// A job that lost its source and still sets modes is ended by the first cancel.
+#[test]
+fn data_safety_one_cancel_ends_a_job_that_lost_its_source() {
+    let world = World::new();
+    let from = world.root.join(MOUNT_MARKER);
+    let mut fs = DeviceFs::new(Device::UnmountAfterPublishes(20));
+    let (_, plan) = shared_files(&fs, &world, JobKind::Copy, &from, 40);
+    let control = ExecutionControl::new();
+    let (cancel, calls) = (control.clone(), AtomicUsize::new(0));
+    fs.at_call = Some(Arc::new(move |op: &str, _: &Path| {
+        if op == "set_meta" && calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            cancel.cancel();
+        }
+        None
+    }));
+    let report = run_controlled(Arc::new(fs), &world, JobKind::Copy, plan, control, |_| {});
+    let left = report.errors.iter().filter(|e| duet_ops::is_left_closed(e));
+    let left: Vec<_> = left.map(|e| &e.message).collect();
+    assert!(left.len() >= 5, "{report:?}");
+    for message in left {
+        assert!(message.ends_with("you cancelled the job."), "{message}");
+    }
+}
+
+/// Once per job, and not of a folder that the job made.
+#[test]
+fn data_safety_a_folder_with_a_list_for_new_files_is_remarked_once() {
+    for kind in [JobKind::Copy, JobKind::Move] {
+        let world = World::with_second_device();
+        let (d, to) = (world.root.join("d"), world.far().join("to"));
+        for name in ["a", "b", "sub/c"] {
+            write_file(&d.join(name), b"some");
+        }
+        std::fs::create_dir_all(&to).unwrap();
+        if !set_list(&to, FOR_NEW, list([7, 7, 5, 7, 0])) {
+            return;
+        }
+        let run = |job, to: &Path, name: &str| {
+            let plan = planned(kind, &[&d.join(name)], to, PlanOptions::default());
+            let report = run_job(Backend::Local.fs(), &world.state, job, kind, plan, 2);
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            report.remarks
+        };
+        for (job, name) in [(JOB, "a"), (JOB + 1, "sub")] {
+            let remarks = run(job, &to, name);
+            let [remark] = &remarks[..] else {
+                panic!("{kind:?} {name}: {remarks:?}");
+            };
+            assert_eq!(remark.path, vp(&to));
+            assert!(
+                remark.reason.contains("may be unable to read"),
+                "{remark:?}"
+            );
+        }
+        let other = world.far().join("other");
+        std::fs::create_dir(&other).unwrap();
+        assert!(run(JOB + 2, &other, "b").is_empty(), "{kind:?}");
+    }
 }

@@ -337,6 +337,8 @@ use crate::plan::{Durability, Plan, is_within};
 use crate::step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 
 mod finished;
+pub use finished::{PERMISSIONS_NOT_SET, is_left_closed};
+mod folders;
 mod in_order;
 mod its_archive;
 pub(crate) mod one_folder;
@@ -411,8 +413,7 @@ impl ExecutionControl {
     /// ends that too.
     pub fn cancel(&self) {
         let next = |now| match now {
-            CLOSING | CUT_SHORT => Some(CUT_SHORT),
-            CLOSING_UNCANCELLED => Some(CLOSING),
+            CLOSING | CLOSING_UNCANCELLED | CUT_SHORT => Some(CUT_SHORT),
             _ => Some(CANCELLED),
         };
         let _ = self
@@ -420,8 +421,8 @@ impl ExecutionControl {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, next);
     }
 
-    /// What is finished gets its mode from now on: a cancelled job that is cancelled
-    /// again leaves the rest ([`Self::is_cut_short`]).
+    /// What is finished gets its mode from now on: a cancel (another one, if the job
+    /// was cancelled already) leaves the rest ([`Self::is_cut_short`]).
     fn begin_closing(&self) {
         let next = |now| match now {
             CANCELLED => Some(CLOSING),
@@ -643,8 +644,10 @@ struct OwnOutputs {
     no_destination: std::sync::atomic::AtomicBool,
     /// Files where a folder of the job was to go, which the user chose to keep.
     kept: Mutex<HashSet<VPath>>,
-    /// The folders of the job that were there before ([`finished::was_there`]).
-    were_there: Mutex<HashSet<VPath>>,
+    /// Whose the job's folders are, those that are there ([`folders`]).
+    folders: Mutex<HashMap<VPath, crate::plan::Whose>>,
+    /// Folders of the user's with an access list for what is new in them ([`folders`]).
+    lists_for_new: Mutex<HashSet<VPath>>,
     /// Copies that somebody who may read the source cannot read, for the job's
     /// report ([`finished::closed_to_somebody`]).
     closed: Mutex<Vec<crate::job::SkipEntry>>,
@@ -985,6 +988,9 @@ where
         }
         Identity::After { at, kind } => {
             create.await?;
+            if kind == EntryKind::Directory {
+                folders::made(ctx, at);
+            }
             if let Ok(entry) = ctx.fs.entry_identity(at).await {
                 // Someone may have put a file of theirs there already.
                 if entry.made.is_some_and(|(made, _)| made == kind) {
@@ -2807,6 +2813,7 @@ async fn run_job(
     }
     crate::drives::remember(&plan.drives.failed);
     plan.drives.failed = crate::drives::known_to_have_failed();
+    plan.looks_first = true;
     if let Err(e) = journal
         .append(JournalRecord::JobStarted {
             job_id: journal_id,
@@ -2838,7 +2845,8 @@ async fn run_job(
             landed: Vec::new(),
             no_destination: false,
             noted: Vec::new(),
-            were_there: Vec::new(),
+            folders: Default::default(),
+            remarks: Vec::new(),
         };
         let _ = events.send(JobEvent::Finished {
             job_id,
@@ -2910,7 +2918,7 @@ async fn run_job(
         plan: Arc::clone(&plan),
         guard,
         own: Arc::new(OwnOutputs {
-            were_there: Mutex::new(plan.were_there.iter().flatten().cloned().collect()),
+            folders: Mutex::new(plan.folders.by_path()),
             ..OwnOutputs::default()
         }),
         folders: Arc::new(Folders::of(&plan)),
@@ -2944,6 +2952,8 @@ async fn run_job(
         ctx.guard.stop(reason);
     }
 
+    folders::ask_for_lists(&ctx).await;
+
     let mut index = 0usize;
     'steps: while index < plan.steps.len() {
         if wait_out_pause(&ctx).await == ControlState::Cancelled {
@@ -2961,7 +2971,7 @@ async fn run_job(
             for (i, step) in plan.steps.iter().enumerate().skip(index) {
                 let step_index = i as u32;
                 let is_done = ctx.outcomes.lock().unwrap().contains_key(&step_index);
-                if is_done || finished::is_left_alone(&ctx, i) {
+                if is_done || folders::is_left_alone(&ctx, i) {
                     continue;
                 }
                 ctx.counters.abandon(step);
@@ -2996,7 +3006,7 @@ async fn run_job(
             break;
         }
 
-        if finished::is_left_alone(&ctx, index) {
+        if folders::is_left_alone(&ctx, index) {
             index += 1;
             continue;
         }
@@ -3028,7 +3038,8 @@ async fn run_job(
                 .take_while(|step| !is_copy_class(step) && redo_safe(step))
                 .count();
         if window_end > index {
-            let mut intents = Vec::with_capacity(window_end - index);
+            let window = &plan.steps[index..window_end];
+            let mut intents = folders::look(&ctx, index as u32, window).await;
             let mut partials = Vec::with_capacity(window_end - index);
             for (i, step) in plan.steps[index..window_end].iter().enumerate() {
                 let partial_name = copy_partial_name(step);
@@ -3059,7 +3070,7 @@ async fn run_job(
             }
             for (i, partial_name) in partials.into_iter().enumerate() {
                 let step_index = (index + i) as u32;
-                if finished::is_left_alone(&ctx, index + i) {
+                if folders::is_left_alone(&ctx, index + i) {
                     // (Its folder was found in this window, after the `Intent`.)
                     ctx.journal.append_nowait(JournalRecord::Completion {
                         step_index,
@@ -3139,7 +3150,8 @@ async fn run_job(
     ctx.control.published().settle();
     report.renamed = renamed_items(&plan, &ctx.outcomes.lock().unwrap());
     report.landed = ctx.own.landings();
-    report.were_there = ctx.own.were_there.lock().unwrap().iter().cloned().collect();
+    report.folders = folders::known(&ctx);
+    report.remarks = folders::remarks(&ctx);
     report.no_destination = ctx.own.no_destination.load(Ordering::Relaxed);
 
     // Awaited: this is also what makes every fire-and-forget `Completion`
@@ -4366,7 +4378,7 @@ async fn create_dir_step(
         Err(e) if e.kind() == ErrorKind::Conflict => {
             let existing = ctx.fs.stat(dest, false).await?;
             if existing.is_dir() {
-                finished::was_there(ctx, step_index, dest, mode, &existing);
+                folders::is_there(ctx, step_index, dest).await;
                 return Ok(StepAttempt::Done(StepOutcome::Succeeded));
             }
             // Whatever the policy: nothing can go below a file, nor elsewhere.
@@ -4395,7 +4407,10 @@ async fn create_dir_step(
             }
             attempt
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            folders::failed(ctx, dest, &e);
+            Err(e)
+        }
     }
 }
 
@@ -7177,7 +7192,7 @@ fn journal_failpoints(records: &[JournalRecord], moment: JournalMoment) {
                 "journal.withdrawing.after_fsync",
                 u64::from(*step_index),
             ),
-            JournalRecord::WasThere { step_index } => (
+            JournalRecord::WasThere { step_index, .. } => (
                 "journal.was_there.before_write",
                 "journal.was_there.after_fsync",
                 u64::from(*step_index),

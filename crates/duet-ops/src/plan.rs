@@ -216,11 +216,15 @@ pub struct Plan {
     /// ([`crate::JournalReader::scan_each`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) goes_on_with: Option<crate::JobId>,
-    /// The folders an earlier run of the job found there already, which keep their mode,
-    /// access list and times ([`crate::JobReport::were_there`]). `None` in the plan of a
-    /// job that has not run before: only then is every folder that is there the user's.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) were_there: Option<Vec<VPath>>,
+    /// Whose the folders are that an earlier run of the job came to: the user's keep
+    /// their mode, access list and times, as does any other that is there.
+    #[serde(default, skip_serializing_if = "Folders::is_empty")]
+    pub(crate) folders: Folders,
+    /// In a journal: whether it says which folders were there *before* it says that the
+    /// job is to make them ([`crate::JournalRecord::WasThere`]). Those of an older Duet
+    /// do not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) looks_first: bool,
     /// In a resumed move, how the sources and copies looked just before
     /// they were found to be the same: the job need not read them again if
     /// they still look so. Never written to a journal, since another resume
@@ -230,6 +234,79 @@ pub struct Plan {
     /// When the job began whose journal this plan was read from.
     #[serde(skip)]
     pub(crate) began: Option<Timestamp>,
+}
+
+/// Whose the folders are that a job was to make: paths in a [`Plan`], steps in a report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folders<T = VPath> {
+    /// There before.
+    pub users: Vec<T>,
+    /// Certainly made by the job.
+    pub own: Vec<T>,
+    /// Treated as the user's, and named in the report.
+    pub unsure: Vec<T>,
+}
+
+impl<T> Default for Folders<T> {
+    fn default() -> Self {
+        let (users, own, unsure) = (Vec::new(), Vec::new(), Vec::new());
+        Folders { users, own, unsure }
+    }
+}
+
+/// See [`Folders`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Whose {
+    Users,
+    Own,
+    Unsure,
+}
+
+impl<T> Folders<T> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.users.is_empty() && self.own.is_empty() && self.unsure.is_empty()
+    }
+
+    pub(crate) fn push(&mut self, folder: T, whose: Whose) {
+        let list = match whose {
+            Whose::Users => &mut self.users,
+            Whose::Own => &mut self.own,
+            Whose::Unsure => &mut self.unsure,
+        };
+        list.push(folder);
+    }
+
+    fn all(&self) -> impl Iterator<Item = (&T, Whose)> {
+        let users = self.users.iter().map(|at| (at, Whose::Users));
+        let own = self.own.iter().map(|at| (at, Whose::Own));
+        let unsure = self.unsure.iter().map(|at| (at, Whose::Unsure));
+        users.chain(own).chain(unsure)
+    }
+}
+
+impl Folders {
+    pub(crate) fn by_path(&self) -> HashMap<VPath, Whose> {
+        self.all().map(|(at, whose)| (at.clone(), whose)).collect()
+    }
+
+    pub(crate) fn of(all: HashMap<VPath, Whose>) -> Self {
+        let mut folders = Folders::default();
+        for (at, whose) in all {
+            folders.push(at, whose);
+        }
+        folders
+    }
+
+    /// With what a run of `plan` found out about the folders that `steps` were to make.
+    pub(crate) fn and(&self, plan: &Plan, steps: &Folders<u32>) -> Self {
+        let mut all = self.by_path();
+        for (&step, whose) in steps.all() {
+            if let Some(Step::CreateDir { dest, .. }) = plan.steps.get(step as usize) {
+                all.insert(dest.clone(), whose);
+            }
+        }
+        Self::of(all)
+    }
 }
 
 /// The mode to make a copy with that gets `patch` once it is complete: at no time
@@ -505,7 +582,8 @@ impl Plan {
             drives: Default::default(),
             containers: Vec::new(),
             goes_on_with: None,
-            were_there: None,
+            folders: Folders::default(),
+            looks_first: false,
             looks: Default::default(),
             began: None,
         }

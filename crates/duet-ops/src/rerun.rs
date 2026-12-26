@@ -144,8 +144,7 @@ pub fn plan_from_report(original: &Plan, report: &JobReport) -> Plan {
 
     let copies = copies_of_ungated(original, &redo, &report.landed);
     let mut plan = rebuild_subset(original, redo, &report.landed);
-    let were_there = plan.were_there.get_or_insert_default();
-    were_there.extend(report.were_there.iter().cloned());
+    plan.folders = original.folders.and(original, &report.folders);
     compare_before_removal(plan, &copies)
 }
 
@@ -423,7 +422,7 @@ pub(crate) fn rebuild_subset(
     plan.claimed = claimed;
     plan.drives = crate::drives::Drives::of_the_rest(original);
     plan.containers = original.containers.clone();
-    plan.were_there = Some(original.were_there.clone().unwrap_or_default());
+    plan.folders = original.folders.clone();
     plan
 }
 
