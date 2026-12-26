@@ -339,7 +339,7 @@ async fn decide(
     // is what it was. (The check shortens the one of two files that share a
     // block.) So each is looked at again, whatever the journal says.
     let mut doubted: BTreeSet<u32> = BTreeSet::new();
-    let mut originals_gone: Vec<VPath> = Vec::new();
+    let mut originals_gone: Vec<(VPath, bool)> = Vec::new();
     for index in 0..report.plan.steps.len() as u32 {
         let has_record = !report.incomplete_steps.contains(&index)
             && !report.not_started_steps.contains(&index)
@@ -369,7 +369,7 @@ async fn decide(
                 same_file_content(fs, original, at).await
             }
             Some(_) => {
-                originals_gone.push(at.clone());
+                originals_gone.push((at.clone(), is_absent(fs, at).await));
                 true
             }
             None => already_took_effect(fs, &step).await,
@@ -733,16 +733,26 @@ async fn decide(
                 path,
             }
         }));
-    if let Some(first) = originals_gone.first() {
+    for (path, is_missing) in originals_gone {
+        let reason = if is_missing {
+            "the interrupted job had finished it, and its original is gone. It is not there any \
+             more: its drive was cut off and checked for errors since. The check can have put it \
+             under another name (FILE0000.CHK, FSCK0000.REC)."
+        } else {
+            "the interrupted job had finished it, and its original is gone. Its drive was cut off \
+             and checked for errors since, so nothing says whether it is whole. Look at it: it can also be the older \
+             version, and this one under another name (FILE0000.CHK, FSCK0000.REC)."
+        };
         plan.steps.push(Step::Skip {
-            reason: format!(
-                "the interrupted job had finished this one and {} more on a drive that was cut \
-                 off and checked for errors since, and their originals are gone, so nothing says \
-                 whether they are whole. Look at the files that job made there.",
-                originals_gone.len() - 1
-            ),
-            path: first.clone(),
+            reason: reason.to_string(),
+            path,
         });
+    }
+    if plan.steps.is_empty() {
+        // No job follows that would flush what was removed here.
+        let flushed =
+            crate::drives::cut::after_clearing(state_dir, report, crate::drives::cut::LONGEST);
+        flushed.await.map_err(ResumeError::Partial)?;
     }
     Ok(ResumePlan {
         plan,
@@ -1127,6 +1137,7 @@ async fn discard(
 ) -> Result<Discarded> {
     let unchecked = Unchecked::now(fs, state_dir, Some(report)).await?;
     let cleared = clear_up(fs, report, &unchecked).await?;
+    crate::drives::cut::after_clearing(state_dir, report, crate::drives::cut::LONGEST).await?;
     let mut unseen: Vec<VPath> = cleared.unseen.into_iter().map(|(dir, _)| dir).collect();
     for dir in cleared.gone {
         if !unseen.contains(&dir) {
@@ -1264,7 +1275,12 @@ async fn clear_up(
         {
             // Those that are there: they can be seen.
             let is_one = |n: &str| n == partial_name || is_staging_of(n, partial_name);
-            for file in siblings(fs, &folder, is_one).await? {
+            let mut there = siblings(fs, &folder, is_one).await?;
+            // (`ntfs3` does not list every file of a damaged folder.)
+            if !there.contains(&path) && fs.stat(&path, false).await.is_ok() {
+                there.push(path.clone());
+            }
+            for file in there {
                 left_alone.push(LeftAlone {
                     file,
                     why: Box::new(VfsError::new(why.kind(), why.to_string())),

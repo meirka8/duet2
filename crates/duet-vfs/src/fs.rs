@@ -857,6 +857,23 @@ pub trait FileSystem: Send + Sync {
         Ok(SyncFsOutcome::Unsupported)
     }
 
+    /// Writes out everything the kernel still has for the drive `p` is on, also
+    /// its lists of what is used, and has the drive empty its cache: so that it can
+    /// be unplugged. Can take as long as the drive needs for what any program has
+    /// written to it.
+    ///
+    /// Unlike [`Self::sync_fs`] it is done on every filesystem, as well as that one
+    /// can, and proves nothing about a single file.
+    ///
+    /// # Errors
+    /// `p` cannot be opened, or something could not be written.
+    async fn flush_drive(&self, p: &VPath) -> Result<()> {
+        match self.sync_fs(p).await? {
+            SyncFsOutcome::Synced { .. } => Ok(()),
+            SyncFsOutcome::Unsupported => self.sync(p).await,
+        }
+    }
+
     /// Opens `p` (a regular file just written) for a later, authoritative
     /// check of its content's durability -- see [`SyncHandle`]. `Ok(None)`
     /// when the backend has no such handle (the provided implementation),

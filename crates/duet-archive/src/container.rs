@@ -278,6 +278,10 @@ impl FileSystem for VerifyingFs {
         self.inner.sync_fs(p).await
     }
 
+    async fn flush_drive(&self, p: &VPath) -> Result<()> {
+        self.inner.flush_drive(p).await
+    }
+
     async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
         self.inner.sync_handle(p).await
     }

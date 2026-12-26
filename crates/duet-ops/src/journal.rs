@@ -87,6 +87,7 @@
 
 mod lock;
 
+use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -358,7 +359,7 @@ impl Line {
 }
 
 /// Whether the job of a journal goes on with an earlier one.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Of {
     /// It does not, or it never began.
     New,
@@ -890,7 +891,7 @@ impl Interrupted {
         journal.repair_torn_tail().map_err(NotTaken::Journal)?;
         // All of them: one of the others can be going on with this job.
         let (mut found, unclear) =
-            JournalReader::look(state_dir, Some(&journal)).map_err(NotTaken::Journal)?;
+            JournalReader::look(state_dir, Some(&journal), false).map_err(NotTaken::Journal)?;
         let unreadable = |(path, _): &(PathBuf, _)| *path == journal.path;
         if let Some(at) = found.unreadable.iter().position(unreadable) {
             return Err(NotTaken::Journal(found.unreadable.swap_remove(at).1));
@@ -956,6 +957,21 @@ pub struct Scanned {
     pub unreadable_drives: Option<(PathBuf, Box<VfsError>)>,
 }
 
+/// The job whose journal is at `path`.
+fn job_of(path: &Path) -> Option<JobId> {
+    path.file_stem()?.to_str()?.parse().ok().map(JobId)
+}
+
+/// The journals of finished jobs that left nothing, with their length, and the
+/// earlier job each goes on with.
+type Finished = HashMap<(PathBuf, u64), Option<JobId>>;
+
+fn finished<T>(with: impl FnOnce(&mut Finished) -> T) -> T {
+    static FINISHED: Mutex<Option<Finished>> = Mutex::new(None);
+    let mut finished = FINISHED.lock().unwrap_or_else(|e| e.into_inner());
+    with(finished.get_or_insert_default())
+}
+
 /// Reads journal files back for crash recovery. A separate type from
 /// [`Journal`] (rather than a method on it) because a startup recovery scan
 /// is read-only and needs no write access to the state directory — it runs
@@ -992,16 +1008,35 @@ impl JournalReader {
     /// # Errors
     /// `Permission`/`Fatal`: `state_dir` itself could not be read.
     pub fn scan_each(state_dir: &Path) -> Result<Scanned> {
-        Ok(Self::look(state_dir, None)?.0)
+        Ok(Self::look(state_dir, None, false)?.0)
+    }
+
+    /// Looks for the jobs nobody has finished, and where they write to
+    /// ([`crate::drives::cut::found`]). The journal of a finished one is read once.
+    /// Returns those that can still be gone on with, or of which that is not known.
+    ///
+    /// # Errors
+    /// As [`Self::scan_each`].
+    pub(crate) fn look_at_open(state_dir: &Path) -> Result<Vec<JobId>> {
+        let scanned = Self::look(state_dir, None, true)?.0;
+        let unreadable = scanned.unreadable.iter().map(|(path, _)| path);
+        let by_path = scanned.running.iter().chain(unreadable);
+        let mut jobs: Vec<JobId> = by_path.filter_map(|path| job_of(path)).collect();
+        let left = scanned.reports.iter();
+        let left = left.filter(|report| report.was_interrupted() || report.needs_attention());
+        jobs.extend(left.map(|report| report.job_id));
+        Ok(jobs)
     }
 
     /// `mine`: held by who asks. Also one of the journals of which it cannot be
     /// told whether their job goes on with that of `mine`, if there are any. (Not
     /// one with a lower number: a job that goes on with another has a higher one,
-    /// `queue::spawn_job`.)
+    /// `queue::spawn_job`.) `only_open`: without the reports of finished jobs that
+    /// left nothing, as far as they are known from an earlier look.
     fn look(
         state_dir: &Path,
         mine: Option<&Journal>,
+        only_open: bool,
     ) -> Result<(Scanned, Option<(PathBuf, String)>)> {
         let dir = jobs_dir(state_dir);
         let entries = match std::fs::read_dir(&dir) {
@@ -1017,17 +1052,16 @@ impl JournalReader {
         }
         let mut taken_over = Vec::new();
         let mut unclear = None;
+        let (mut held, mut held_and_read) = (Vec::new(), Vec::new());
         for entry in entries {
             let entry = entry.map_err(io_error)?;
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("journal") {
                 continue;
             }
-            let number = path
-                .file_stem()
-                .and_then(|name| name.to_str()?.parse().ok());
-            let can_go_on = match (mine, number) {
-                (Some(mine), Some(number)) => mine.job_id < JobId(number),
+            let job = job_of(&path);
+            let can_go_on = match (mine, job) {
+                (Some(mine), Some(job)) => mine.job_id < job,
                 _ => true,
             };
             let mine = mine.filter(|mine| mine.path == path);
@@ -1042,6 +1076,16 @@ impl JournalReader {
                     scanned.unreadable.push((path, e));
                     continue;
                 }
+            }
+            // (It is only ever appended to.)
+            let known = std::fs::metadata(&path).ok().map(|there| there.len());
+            let known = known.map(|length| (path.clone(), length));
+            if only_open
+                && let Some(known) = &known
+                && let Some(goes_on_with) = finished(|finished| finished.get(known).copied())
+            {
+                taken_over.extend(goes_on_with);
+                continue;
             }
             // Asked on both sides of the reading: it can begin or end meanwhile.
             let runs =
@@ -1059,13 +1103,29 @@ impl JournalReader {
             let read = contents
                 .map_err(io_error)
                 .and_then(|contents| Self::replay(&path, &contents));
+            if !running
+                && let (Some(known), Ok(Some(report))) = (known, &read)
+                && !report.was_interrupted()
+                && !report.needs_attention()
+                && of != Of::Unknown
+            {
+                let goes_on_with = match of {
+                    Of::Later(job) => Some(job),
+                    _ => None,
+                };
+                finished(|finished| finished.insert(known, goes_on_with));
+            }
             match (of, &read) {
                 (Of::Later(job), _) => taken_over.push(job),
                 (Of::Unknown, Err(e)) if can_go_on => unclear = Some((path.clone(), e.to_string())),
                 _ => {}
             }
             match read {
-                _ if running => scanned.running.push(path),
+                read if running => {
+                    held.extend(job);
+                    held_and_read.extend(read.ok().flatten());
+                    scanned.running.push(path);
+                }
                 Ok(report) => scanned.reports.extend(report),
                 Err(e) => scanned.unreadable.push((path, e)),
             }
@@ -1073,7 +1133,7 @@ impl JournalReader {
         scanned
             .reports
             .retain(|report| !taken_over.contains(&report.job_id) || !report.needs_attention());
-        crate::drives::cut::found(state_dir, &scanned.reports);
+        crate::drives::cut::found(state_dir, &scanned.reports, &held, &held_and_read);
         Ok((scanned, unclear))
     }
 

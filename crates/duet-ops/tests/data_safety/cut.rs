@@ -14,10 +14,10 @@ use duet_ops::{
 };
 use duet_types::VPath;
 
-use crate::drives::{Drive, DriveFs, Fails, MARKER, Moved, NAMES};
+use crate::drives::{AtTheEnd, Drive, DriveFs, Fails, MARKER, Moved, NAMES};
 use crate::harness::{Backend, JOB, RESUME_JOB, block_on, crash_at, pattern, resume, run_job, vp};
 use crate::harness::{discard, write_file};
-use crate::model::real;
+use crate::model::{read_journal, real};
 
 fn stick(mounted: u64) -> Drive {
     Drive {
@@ -88,7 +88,11 @@ fn partials(moved: &Moved) -> Vec<PathBuf> {
 }
 
 fn cleared(moved: &Moved, drive: Drive) -> Discarded {
-    let taken = Interrupted::take(JobId(JOB), &moved.world.state).unwrap();
+    cleared_of(JOB, moved, drive)
+}
+
+fn cleared_of(job: u64, moved: &Moved, drive: Drive) -> Discarded {
+    let taken = Interrupted::take(JobId(job), &moved.world.state).unwrap();
     let discarded = block_on(taken.discard_orphaned_partials(&DriveFs::new(drive))).unwrap();
     taken.resolve("discarded").unwrap();
     discarded
@@ -322,7 +326,14 @@ fn a_resume_waits_for_the_check_and_then_compares_what_was_finished() {
     });
     let at = format!("copy.before_publish@{}", last.expect("a copy"));
     let mut tried = 0;
-    for damage in ["none", "a finished file", "the partial file"] {
+    // (As long as the new one.)
+    let old_version = pattern(78, 9000);
+    for damage in [
+        "none",
+        "a finished file",
+        "the partial file",
+        "the old version",
+    ] {
         let is_there = |moved: &Moved| real(&moved.to).join("src/a.bin").exists();
         // (The files are copied at the same time: the first is mostly there.)
         let mut kills = (0..20).map(|_| killed(drive, &at));
@@ -340,6 +351,11 @@ fn a_resume_waits_for_the_check_and_then_compares_what_was_finished() {
         match damage {
             "a finished file" => std::fs::write(&finished, b"").unwrap(),
             "the partial file" => write_file(&left[0], &pattern(77, 5000)),
+            // `fsck.exfat` keeps the first of two entries with one name.
+            "the old version" => {
+                std::fs::rename(&finished, finished.with_file_name("FILE0000000.CHK")).unwrap();
+                write_file(&finished, &old_version);
+            }
             _ => {}
         }
         let report = moved.world.scan(JOB).unwrap();
@@ -352,7 +368,9 @@ fn a_resume_waits_for_the_check_and_then_compares_what_was_finished() {
         let resumed = resume(&moved.world, Backend::Drive(again), &report);
         let resumed = resumed.report.expect("work was left");
         assert_eq!(moved.sources(), sources, "{damage}: {resumed:?}");
-        assert!(moved.all_arrived(), "{damage}: {resumed:?}");
+        if damage != "the old version" || sources.contains(&"a.bin") {
+            assert!(moved.all_arrived(), "{damage}: {resumed:?}");
+        }
         let told = |what: &str| {
             resumed
                 .skipped
@@ -368,9 +386,14 @@ fn a_resume_waits_for_the_check_and_then_compares_what_was_finished() {
             told("does not agree with its source"),
             damage == "the partial file"
         );
-        if damage == "a finished file" && sources.contains(&"a.bin") {
+        let content: Option<&[u8]> = match damage {
+            "a finished file" => Some(b""),
+            "the old version" => Some(&old_version),
+            _ => None,
+        };
+        if let Some(content) = content.filter(|_| sources.contains(&"a.bin")) {
             tried += 1;
-            assert_eq!(std::fs::read(&finished).unwrap(), b"", "not overwritten");
+            assert_eq!(std::fs::read(&finished).unwrap(), content, "overwritten");
             let why = match on_record {
                 true => "or damaged when its drive was cut off",
                 false => "perhaps a damaged copy left by the interrupted job",
@@ -379,7 +402,7 @@ fn a_resume_waits_for_the_check_and_then_compares_what_was_finished() {
         }
         if !sources.contains(&"a.bin") {
             tried += 1;
-            assert!(told("their originals are gone"), "{resumed:?}");
+            assert!(told("its original is gone"), "{resumed:?}");
         }
     }
     assert!(tried > 0);
@@ -420,7 +443,7 @@ fn a_resumed_copy_makes_no_claim_about_a_finished_file_it_did_not_compare() {
         let resumed = resumed.report.expect("one file is to be made or reported");
         if damage == "its original is gone" {
             let told = |skip: &duet_ops::SkipEntry| {
-                skip.path == vp(&finished) && skip.reason.contains("their originals are gone")
+                skip.path == vp(&finished) && skip.reason.contains("its original is gone")
             };
             assert!(resumed.skipped.iter().any(told), "{resumed:?}");
             continue;
@@ -469,4 +492,346 @@ fn a_discard_leaves_the_files_on_a_drive_that_nobody_has_checked() {
     let plan = moved.plan(drive);
     run_job(fs, &moved.world.state, RESUME_JOB, JobKind::Move, plan, 1);
     assert!(moved.sources().is_empty());
+}
+
+/// All of a job is done, and it is not known whether the drive has all of it.
+#[test]
+fn a_drive_that_was_not_written_out_at_the_end_is_asked_about() {
+    let drive = Drive {
+        at_the_end: AtTheEnd::Fail,
+        ..stick(62_000)
+    };
+    let end = |moved: &Moved| {
+        let (fs, state) = (Arc::new(DriveFs::new(drive)), &moved.world.state);
+        run_job(fs, state, JOB, JobKind::Move, moved.plan(drive), 1)
+    };
+    let moved = Moved::new();
+    let report = end(&moved);
+    assert!(report.errors.is_empty() && moved.sources().is_empty());
+    assert_eq!(asked(&moved, drive), [], "it is still mounted");
+    assert_eq!(asked(&moved, plugged_in_again(drive)).len(), 1);
+
+    // Nor can that be noted: then the job stays open, which knows it too.
+    let moved = Moved::new();
+    let notes = moved.world.state.join("cut-drives");
+    std::fs::create_dir(&notes).unwrap();
+    let report = end(&moved);
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    let journal = read_journal(&moved.world.state, JOB);
+    let is_end = |record: &duet_ops::JournalRecord| {
+        matches!(record, duet_ops::JournalRecord::JobFinished { .. })
+    };
+    assert!(!journal.iter().any(is_end), "{journal:?}");
+    std::fs::remove_dir(&notes).unwrap();
+    assert_eq!(asked(&moved, plugged_in_again(drive)).len(), 1);
+}
+
+/// The job does not wait for ever, and the question is taken back once the drive
+/// is done.
+#[test]
+fn a_job_waits_ten_seconds_for_a_slow_drive() {
+    let drive = Drive {
+        at_the_end: AtTheEnd::TakeLong(14),
+        ..stick(63_000)
+    };
+    let moved = Moved::new();
+    let (plan, state) = (moved.plan(drive), moved.world.state.clone());
+    block_on(async {
+        let journal = duet_ops::Journal::create(JobId(JOB), &state).unwrap();
+        let (events, _told) = tokio::sync::mpsc::unbounded_channel();
+        let fs = Arc::new(DriveFs::new(drive));
+        let begun = std::time::Instant::now();
+        let control = duet_ops::ExecutionControl::new();
+        let kind = JobKind::Move;
+        duet_ops::execute(
+            fs,
+            JobId(JOB),
+            kind,
+            plan,
+            journal,
+            1,
+            events,
+            control,
+            None,
+        )
+        .await;
+        let took = begun.elapsed().as_secs();
+        assert!((10..14).contains(&took), "{took} s");
+        let notes = || std::fs::read_to_string(state.join("cut-drives")).unwrap();
+        assert!(notes().contains("\"Cut\"") && !notes().contains("\"Checked\""));
+        let until = begun + std::time::Duration::from_secs(40);
+        while !notes().contains("\"Checked\"") {
+            assert!(std::time::Instant::now() < until, "never taken back");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    });
+    assert_eq!(asked(&moved, plugged_in_again(drive)), []);
+}
+
+/// It came to its end, although steps are missing.
+#[test]
+fn a_cancelled_job_raises_no_question() {
+    let drive = stick(64_000);
+    let mut open = 0;
+    for after in 1..12 {
+        let moved = Moved::new();
+        let (plan, state) = (moved.plan(drive), moved.world.state.clone());
+        block_on(async {
+            let journal = duet_ops::Journal::create(JobId(JOB), &state).unwrap();
+            let (events, mut told) = tokio::sync::mpsc::unbounded_channel();
+            let control = duet_ops::ExecutionControl::new();
+            let fs = Arc::new(DriveFs::new(drive));
+            let stop = control.clone();
+            let job = duet_ops::execute(
+                fs,
+                JobId(JOB),
+                JobKind::Move,
+                plan,
+                journal,
+                4,
+                events,
+                control,
+                None,
+            );
+            let cancel = async {
+                let mut steps = 0;
+                while let Some(event) = told.recv().await {
+                    steps += usize::from(matches!(event, duet_ops::JobEvent::StepStarted { .. }));
+                    if steps == after {
+                        stop.cancel();
+                    }
+                }
+            };
+            tokio::join!(job, cancel);
+        });
+        let report = moved.world.scan(JOB);
+        open += usize::from(report.is_some_and(|report| !report.was_interrupted()));
+        let asked = asked_now(
+            &moved,
+            plugged_in_again(drive),
+            JobKind::Copy,
+            &moved.plan(drive),
+        );
+        assert_eq!(asked, [], "cancelled after {after} steps");
+    }
+    assert!(open > 0, "the premise: none of them left anything");
+}
+
+/// Somebody works on the interrupted job, and it was found by no look before.
+#[test]
+fn a_job_whose_journal_is_held_is_not_forgotten() {
+    let drive = stick(65_000);
+    let moved = cut_in_the_middle(drive);
+    let again = plugged_in_again(drive);
+    let plan = moved.plan(again);
+    // (By another name of the folder, as by a Duet that has not looked at it yet.)
+    let ask_anew = |name: &str| {
+        let state = moved.world.root.join(name);
+        std::os::unix::fs::symlink(&moved.world.state, &state).unwrap();
+        let fs = DriveFs::new(again);
+        let asked = unchecked_drives(&fs, &state, JobKind::Move, &plan);
+        block_on(asked).unwrap().len()
+    };
+    assert_eq!(ask_anew("another Duet"), 1, "nobody works on it");
+    let taken = Interrupted::take(JobId(JOB), &moved.world.state).unwrap();
+    assert_eq!(ask_anew("a third one"), 1, "somebody does");
+    for _ in 0..2 {
+        let cut = asked_now(&moved, again, JobKind::Move, &plan);
+        assert_eq!(cut.len(), 1, "{cut:?}");
+    }
+    let refused = block_on(taken.prepare_resume(&DriveFs::new(again)));
+    assert!(matches!(refused, Err(ResumeError::Unchecked(_))));
+    // Nor if a newer Duet writes to it, which this one cannot read.
+    let journal = moved.world.state.join(format!("jobs/{JOB}.journal"));
+    let was = std::fs::read(&journal).unwrap();
+    std::fs::write(&journal, [&was[..], b"{\"New\":1}\n{\"New\":2}\n"].concat()).unwrap();
+    assert_eq!(asked_now(&moved, again, JobKind::Move, &plan).len(), 1);
+    std::fs::write(&journal, was).unwrap();
+    drop(taken);
+    assert_eq!(asked_now(&moved, again, JobKind::Move, &plan).len(), 1);
+}
+
+/// What a killed trashing and a killed rename on the drive leave there. The drive
+/// had been cut off before that job, or was during it.
+#[test]
+fn private_files_on_a_drive_that_nobody_has_checked_stay() {
+    const LATER: u64 = 700;
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Left {
+        TrashInfo,
+        SetAside,
+    }
+    for (left, cut_before) in [
+        (Left::TrashInfo, true),
+        (Left::TrashInfo, false),
+        (Left::SetAside, true),
+        (Left::SetAside, false),
+    ] {
+        let context = format!("{left:?}, cut off before: {cut_before}");
+        let drive = stick(66_000);
+        let (moved, on) = match cut_before {
+            true => (cut_in_the_middle(drive), plugged_in_again(drive)),
+            false => (Moved::new(), drive),
+        };
+        let folder = real(&moved.to).join("here");
+        write_file(&folder.join("file"), b"mine");
+        let (fs, cancel) = (DriveFs::new(on), duet_ops::CancelToken::new());
+        let options = duet_ops::PlanOptions::default();
+        let from = [vp(&folder.join("file"))];
+        let (kind, plan, at) = match left {
+            Left::TrashInfo => {
+                let data_home = vp(&real(&moved.to).join("home"));
+                let mode = duet_ops::DeleteMode::Trash { data_home };
+                let plan = duet_ops::plan_delete(&fs, &from, mode, options, &cancel);
+                let kind = JobKind::Delete { permanent: false };
+                (kind, block_on(plan).unwrap(), "vfs.write.before_publish@0")
+            }
+            Left::SetAside => {
+                let to = real(&moved.to).join("there");
+                std::fs::create_dir(&to).unwrap();
+                let to = vp(&to);
+                let plan = duet_ops::plan_move(&fs, &from, &to, options, &cancel);
+                (
+                    JobKind::Move,
+                    block_on(plan).unwrap(),
+                    "step.before_effect@0",
+                )
+            }
+        };
+        let spec = crate::harness::ChildSpec {
+            job_id: LATER,
+            kind,
+            plan,
+            ..moved.spec(on)
+        };
+        crash_at(&moved.world, &spec, at);
+        let private = match left {
+            Left::TrashInfo => {
+                let mut found = partials(&moved);
+                found.retain(|path| path.to_string_lossy().ends_with(".trashinfo"));
+                assert_eq!(found.len(), 1, "{context}: {found:?}");
+                found.remove(0)
+            }
+            Left::SetAside => {
+                let aside = folder.join(".duet-partial-1f-file.renamed");
+                std::fs::hard_link(folder.join("file"), &aside).unwrap();
+                aside
+            }
+        };
+        let now = match cut_before {
+            true => on,
+            false => plugged_in_again(on),
+        };
+        let journal = moved.world.state.join(format!("jobs/{LATER}.journal"));
+        let open = std::fs::read(&journal).unwrap();
+        let discarded = cleared_of(LATER, &moved, now);
+        assert!(private.exists(), "{context}: removed");
+        let dir = vp(private.parent().unwrap());
+        assert_eq!(discarded.unseen, [dir], "{context}: {discarded:?}");
+
+        // The same once the drive was checked.
+        std::fs::write(&journal, open).unwrap();
+        let plan = moved.plan(now);
+        let cut = asked_now(&moved, now, JobKind::Move, &plan);
+        assert!(!cut.is_empty(), "{context}");
+        drives_checked(&moved.world.state, &cut).unwrap();
+        let discarded = cleared_of(LATER, &moved, now);
+        assert_eq!(discarded.unseen, [], "{context}");
+        // What that holds is not known any more; a second name is one still.
+        let stays = left == Left::TrashInfo && !cut_before;
+        assert_eq!(private.exists(), stays, "{context}: {discarded:?}");
+        let named: Vec<VPath> = stays.then(|| vp(&private)).into_iter().collect();
+        assert_eq!(discarded.partials, named, "{context}");
+    }
+}
+
+/// The notes do not grow for ever, and nothing that is still needed goes.
+#[test]
+fn answered_questions_are_left_out_of_the_notes() {
+    let drive = stick(67_000);
+    let again = plugged_in_again(drive);
+    let moved = cut_in_the_middle(drive);
+    let state = &moved.world.state;
+    let notes = state.join("cut-drives");
+    let cut = asked(&moved, again);
+    drives_checked(state, &cut).unwrap();
+    let answer = std::fs::read_to_string(&notes).unwrap();
+    let noted = answer.replace("\"Checked\"", "\"Cut\"");
+    // The answered ones of 500 jobs, and 60 that nobody has answered for.
+    let of = |line: &str, job: u64| line.replace("\"job\":1,", &format!("\"job\":{job},"));
+    let mut text = String::new();
+    for job in 1000..1500 {
+        text += &(of(&noted, job) + &of(&answer, job));
+    }
+    for job in 2000..2060 {
+        text += &of(&noted, job);
+    }
+    assert!(text.contains("\"job\":2059,"), "{noted}");
+    let long = answer.clone() + &text;
+    assert!(long.len() > 100_000);
+
+    // Killed on the way: nothing has changed. (A leftover is no obstacle.)
+    std::fs::write(&notes, &long).unwrap();
+    std::fs::write(state.join("cut-drives.new"), b"torn").unwrap();
+    let plan = moved.plan(again);
+    let left = asked_now(&moved, again, JobKind::Move, &plan);
+    assert_eq!(left.len(), 60);
+    // Several say something at once.
+    std::thread::scope(|threads| {
+        for some in left[..56].chunks(7) {
+            threads.spawn(move || {
+                for one in some {
+                    drives_checked(state, std::slice::from_ref(one)).unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(
+        asked_now(&moved, again, JobKind::Move, &plan),
+        left[56..].to_vec()
+    );
+    let now = std::fs::read_to_string(&notes).unwrap();
+    assert!(now.len() < long.len() / 2, "{}", now.len());
+    assert!(!state.join("cut-drives.new").exists());
+    // The job that can still be gone on with knows that it was cut off.
+    let of_the_job = |line: &&str| line.contains("\"job\":1,") && line.contains("\"Checked\"");
+    assert_eq!(now.lines().filter(of_the_job).count(), 1, "{now}");
+}
+
+#[test]
+fn a_kill_while_the_notes_are_shortened_loses_none() {
+    let drive = stick(68_000);
+    let again = plugged_in_again(drive);
+    let moved = cut_in_the_middle(drive);
+    let state = &moved.world.state;
+    let cut = asked(&moved, again);
+    drives_checked(state, &cut).unwrap();
+    let notes = state.join("cut-drives");
+    let answer = std::fs::read_to_string(&notes).unwrap();
+    let other = answer
+        .replace("\"Checked\"", "\"Cut\"")
+        .replace("\"job\":1,", "\"job\":3000,");
+    std::fs::write(&notes, answer.repeat(400) + &other).unwrap();
+    let (plan, another) = (moved.plan(again), moved.world.root.join("src/another"));
+    // The next job fails, which is noted.
+    let failing = Drive {
+        at_the_end: AtTheEnd::Fail,
+        ..again
+    };
+    let spec = crate::harness::ChildSpec {
+        job_id: 700,
+        ..moved.spec(failing)
+    };
+    for at in ["drives.cut.shortened@0", "drives.cut.noted@0"] {
+        write_file(&another, b"to be moved next");
+        let spec = crate::harness::ChildSpec {
+            plan: moved.plan(failing),
+            ..spec.clone()
+        };
+        crash_at(&moved.world, &spec, at);
+        std::fs::remove_file(state.join("jobs/700.journal")).unwrap();
+        let left = asked_now(&moved, plugged_in_again(again), JobKind::Move, &plan);
+        let noted = usize::from(at == "drives.cut.noted@0");
+        assert_eq!(left.len(), 1 + noted, "{at}: {left:?}");
+    }
 }

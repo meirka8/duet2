@@ -178,6 +178,10 @@ impl FileSystem for LocalFs {
         UNCONFINED.sync_fs(p).await
     }
 
+    async fn flush_drive(&self, p: &VPath) -> Result<()> {
+        UNCONFINED.flush_drive(p).await
+    }
+
     async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
         UNCONFINED.sync_handle(p).await
     }
@@ -630,6 +634,16 @@ impl FileSystem for Confined {
             rustix::fs::fsync(&fd).map_err(|e| super::pathutil::rustix_err("fsync", p, e))?;
         }
         Ok(SyncFsOutcome::Synced { device })
+    }
+
+    async fn flush_drive(&self, p: &VPath) -> Result<()> {
+        super::guard::assert_not_ui_thread();
+        super::pathutil::check_local(p)?;
+        let fd = open_for_sync(&self.roots.resolve(p)?, p, "openat(syncfs)")?;
+        rustix::fs::syncfs(&fd).map_err(|e| super::pathutil::rustix_err("syncfs", p, e))?;
+        // ext2, FAT, exFAT and NTFS hand everything to the drive with that, and
+        // tell it to empty its own cache only with this.
+        rustix::fs::fsync(&fd).map_err(|e| super::pathutil::rustix_err("fsync", p, e))
     }
 
     async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {

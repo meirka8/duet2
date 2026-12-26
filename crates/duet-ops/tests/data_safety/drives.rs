@@ -77,6 +77,16 @@ pub struct Drive {
     pub id: Option<u64>,
     /// How often a device was plugged in.
     pub attached: Option<u64>,
+    pub at_the_end: AtTheEnd,
+}
+
+/// What it does when all of it is to be written out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AtTheEnd {
+    Flush,
+    Fail,
+    /// Takes so many seconds for it.
+    TakeLong(u64),
 }
 
 /// It says that it is full.
@@ -118,6 +128,7 @@ impl Drive {
             full: None,
             id: None,
             attached: None,
+            at_the_end: AtTheEnd::Flush,
         }
     }
 
@@ -417,6 +428,20 @@ impl FileSystem for DriveFs {
         LocalFs.sync_fs(p).await?;
         let device = self.stat(p, true).await?.dev;
         Ok(SyncFsOutcome::Synced { device })
+    }
+    async fn flush_drive(&self, p: &VPath) -> VfsResult<()> {
+        assert!(on_drive(p), "{p}: a drive with a journal needs none");
+        match self.drive.at_the_end {
+            AtTheEnd::Flush => self.sync(p).await,
+            AtTheEnd::Fail => {
+                let e = std::io::Error::from_raw_os_error(libc::EIO);
+                Err(Box::new(VfsError::from_io(e)))
+            }
+            AtTheEnd::TakeLong(seconds) => {
+                std::thread::sleep(std::time::Duration::from_secs(seconds));
+                Ok(())
+            }
+        }
     }
     async fn entry_identity(&self, p: &VPath) -> VfsResult<duet_vfs::EntryIdentity> {
         let mut entry = LocalFs.entry_identity(p).await?;

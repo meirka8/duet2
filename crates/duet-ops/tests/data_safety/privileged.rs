@@ -320,6 +320,12 @@ impl FlakeyFs {
     fn remount(&self) {
         device(&["flakey-remount", &self.name, self.mnt.to_str().unwrap()]);
     }
+
+    /// Plugged in again: nobody repairs it.
+    fn plugged_in_again(&self) {
+        let mnt = self.mnt.to_str().unwrap();
+        device(&["flakey-remount", &self.name, mnt, "unchecked"]);
+    }
 }
 
 impl Drop for FlakeyFs {
@@ -1812,7 +1818,7 @@ fn bind_mount_unmounted_under_a_paused_copy_or_move_lands_nothing_underneath() {
         // The drive is back: re-running what failed finishes the job.
         let _mounted = BindMount::new(&drive_dir, &mnt);
         let finished = run_job(
-            Arc::new(LocalFs),
+            std::sync::Arc::new(LocalFs),
             &world.state,
             RESUME_JOB,
             kind,
@@ -2991,6 +2997,210 @@ fn dm_flakey_a_drive_that_was_cut_off_is_asked_about_until_it_was_checked() {
         duet_ops::drives_checked(&world.state, &cut).unwrap();
         assert_eq!(asked(&world, &to), [], "{}: checked", fs.kind);
     }
+}
+
+/// A move ends without an error, and a second later the stick is pulled out. What
+/// the kernel had not written by then are the lists of what is used: the next move
+/// to it would write over the files of the first, whose originals are gone.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_flakey_a_stick_pulled_out_after_a_move_keeps_its_files_through_the_next() {
+    const FILES: u64 = 60;
+    let content = |seed: u64, i: u64| pattern(seed + i, 3000 + i as usize * 2500);
+    let moved = |world: &World, from: &str, seed: u64, to: &Path| {
+        let src = world.root.join(from);
+        for i in 0..FILES {
+            write_file(&src.join(format!("d{}/f{i}", i % 5)), &content(seed, i));
+        }
+        let (cancel, options) = (CancelToken::new(), PlanOptions::default());
+        let (src, to) = ([vp(&src)], vp(to));
+        block_on(plan_move(&LocalFs, &src, &to, options, &cancel)).unwrap()
+    };
+    let kinds: [fn() -> Option<FlakeyFs>; 5] = [
+        || Some(FlakeyFs::ext2(64)),
+        || Some(FlakeyFs::without_journal(64)),
+        || Some(FlakeyFs::vfat(64)),
+        || Some(FlakeyFs::exfat(64)),
+        || FlakeyFs::ntfs3(64),
+    ];
+    let mut damaged = Vec::new();
+    for make in kinds {
+        for wait in [1000, 7000] {
+            let Some(fs) = make() else {
+                eprintln!("skipped: no tool to make this one");
+                continue;
+            };
+            let context = format!("{}, {wait} ms after the end", fs.kind);
+            let world = World::new();
+            fs.settle();
+            let run = |job: u64, from: &str, seed: u64| {
+                let plan = moved(&world, from, seed, &fs.mnt);
+                let fs = std::sync::Arc::new(LocalFs);
+                let report = run_job(fs, &world.state, job, JobKind::Move, plan, 4);
+                assert!(report.errors.is_empty(), "{context}: {report:?}");
+            };
+            run(JOB, "first", 100);
+            std::thread::sleep(Duration::from_millis(wait));
+            fs.mode("drop");
+            fs.plugged_in_again();
+            run(JOB + 1, "second", 500);
+            write_out(&fs.mnt);
+            fs.plugged_in_again();
+            for (from, seed) in [("first", 100), ("second", 500)] {
+                let is_whole = |i: &u64| {
+                    let at = fs.mnt.join(from).join(format!("d{}/f{i}", i % 5));
+                    std::fs::read(at).ok() == Some(content(seed, *i))
+                };
+                let whole = (0..FILES).filter(is_whole).count() as u64;
+                if whole < FILES {
+                    let count = FILES - whole;
+                    damaged.push(format!("{context}: {count} files of the {from} move"));
+                }
+            }
+        }
+    }
+    assert!(damaged.is_empty(), "{damaged:#?}");
+}
+
+/// A move within such a drive flushes nothing before its end, and all of it then.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_flakey_a_stick_pulled_out_after_a_move_within_it_has_the_new_names() {
+    let sticks = [
+        Some(FlakeyFs::vfat(64)),
+        Some(FlakeyFs::exfat(64)),
+        FlakeyFs::ntfs3(64),
+        FlakeyFs::ntfs_3g(64),
+    ];
+    for fs in sticks.into_iter().flatten() {
+        let (world, to) = (World::new(), fs.mnt.join("to"));
+        std::fs::create_dir(&to).unwrap();
+        let from: Vec<PathBuf> = (0..100).map(|i| fs.mnt.join(format!("f{i}"))).collect();
+        for (i, file) in from.iter().enumerate() {
+            write_file(file, &pattern(i as u64, 2000));
+        }
+        write_out(&fs.mnt);
+        fs.settle();
+        let (from, cancel) = (
+            from.iter().map(|p| vp(p)).collect::<Vec<_>>(),
+            CancelToken::new(),
+        );
+        let to_there = vp(&to);
+        let plan = plan_move(&LocalFs, &from, &to_there, PlanOptions::default(), &cancel);
+        let plan = block_on(plan).unwrap();
+        let local = std::sync::Arc::new(LocalFs);
+        let report = run_job(local, &world.state, JOB, JobKind::Move, plan, 4);
+        assert!(report.errors.is_empty(), "{}: {report:?}", fs.kind);
+        fs.mode("drop");
+        fs.remount();
+        let is_there = |i: &u64| {
+            std::fs::read(to.join(format!("f{i}"))).ok() == Some(pattern(*i, 2000))
+                && !fs.mnt.join(format!("f{i}")).exists()
+        };
+        assert_eq!((0..100).filter(is_there).count(), 100, "{}", fs.kind);
+    }
+}
+
+/// Which mounts a job of `kind` with this plan says it writes to.
+fn written_to(kind: JobKind, plan: duet_ops::Plan) -> usize {
+    let plan = block_on(duet_ops::as_begun(&LocalFs, kind, plan));
+    let drives = serde_json::to_value(&plan.drives).unwrap();
+    drives["written"].as_array().map_or(0, Vec::len)
+}
+
+/// Another drive is mounted in the job's folder, whatever way that is named.
+#[test]
+#[ignore = "needs root (bind mount): run by CI's data-safety (privileged) job"]
+fn bind_mount_a_stick_mounted_inside_a_jobs_folder_is_one_it_writes_to() {
+    let stick = LoopFs::fat("vfat");
+    let world = World::new();
+    let inside = world.root.join("real/holder/on the way");
+    write_file(&stick.mnt.join("there/f"), b"x");
+    let _bind = BindMount::new(&stick.mnt.join("there"), &inside);
+    std::os::unix::fs::symlink(world.root.join("real"), world.root.join("link")).unwrap();
+    let from = world.root.join("holder");
+    write_file(&from.join("on the way/new"), b"x");
+    let other = world.root.join("other/file");
+    write_file(&other, b"x");
+    let own = written_to(
+        JobKind::Copy,
+        copy_of(&other, &world.root.join("real/holder")),
+    );
+    for via in ["real", "link"] {
+        let folder = world.root.join(via);
+        let count = written_to(JobKind::Copy, copy_of(&from, &folder));
+        assert_eq!(count, own + 1, "a copy into it, through {via}");
+        let cancel = CancelToken::new();
+        let deleted = [vp(&folder.join("holder"))];
+        let (mode, options) = (duet_ops::DeleteMode::Permanent, PlanOptions::default());
+        let plan = duet_ops::plan_delete(&LocalFs, &deleted, mode, options, &cancel);
+        let kind = JobKind::Delete { permanent: true };
+        let count = written_to(kind, block_on(plan).unwrap());
+        assert_eq!(count, own + 1, "deleted with all in it, through {via}");
+    }
+    assert_eq!(
+        own, 0,
+        "the folder of the test is on a drive without a journal"
+    );
+}
+
+fn copy_of(from: &Path, to: &Path) -> duet_ops::Plan {
+    let cancel = CancelToken::new();
+    let options = PlanOptions {
+        default_conflict: duet_ops::ConflictPolicy::Overwrite,
+        ..PlanOptions::default()
+    };
+    block_on(plan_copy(&LocalFs, &[vp(from)], &vp(to), options, &cancel)).unwrap()
+}
+
+/// An encrypted drive that is pulled out leaves its mapping and its mount behind,
+/// with the number they had. Plugged in again it gets new ones.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_error_a_mount_left_behind_does_not_say_that_the_drive_is_still_there() {
+    if !std::fs::read_dir("/run/udev/data").is_ok_and(|mut all| all.next().is_some()) {
+        eprintln!("skipped: without udev no drive has a name");
+        return;
+    }
+    let fs = FlakeyFs::vfat(64);
+    let world = World::new();
+    let to = fs.mnt.join("dst");
+    std::fs::create_dir(&to).unwrap();
+    write_file(&world.root.join("src/f"), &pattern(1, 9000));
+    let cancel = CancelToken::new();
+    let (from, options) = ([vp(&world.root.join("src"))], PlanOptions::default());
+    let to = vp(&to);
+    let plan = block_on(plan_move(&LocalFs, &from, &to, options, &cancel)).unwrap();
+    let spec = ChildSpec {
+        plan,
+        kind: JobKind::Move,
+        job_id: JOB,
+        state_dir: world.state.clone(),
+        concurrency: 1,
+        backend: Backend::Local,
+        linger: false,
+    };
+    crash_at(&world, &spec, "step.after_effect@0");
+    write_out(&fs.mnt);
+    let asked = |to: &Path| {
+        let plan = copy_of(&world.root.join("src"), to);
+        let asked = duet_ops::unchecked_drives(&LocalFs, &world.state, JobKind::Copy, &plan);
+        block_on(asked).unwrap().len()
+    };
+    assert_eq!(asked(&fs.mnt), 0, "only killed");
+    // The same drive under another number; the mount of before stays.
+    let again = fs._scratch.path().join("again");
+    let image = fs._scratch.path().join("again.img");
+    std::fs::create_dir(&again).unwrap();
+    std::fs::copy(fs._scratch.path().join("fs.img"), &image).unwrap();
+    fs.mode("error");
+    let (image, at) = (image.to_str().unwrap(), again.to_str().unwrap());
+    device(&["fat-again", image, at, "vfat"]);
+    let _again = LoopFs {
+        _scratch: scratch(),
+        mnt: again.clone(),
+    };
+    assert_eq!(asked(&again), 1);
 }
 
 /// Every entry below `dir`.

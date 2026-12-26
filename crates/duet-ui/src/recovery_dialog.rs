@@ -951,6 +951,21 @@ fn how_to_finish(report: &RecoveryReport) -> &'static str {
     }
 }
 
+/// How to check the drives `places` are on: each its own, as one answer is for all.
+fn checks_of(places: &[&VPath], how: impl Fn(Option<&VPath>) -> String) -> String {
+    if let [] | [_] = places {
+        return format!("To check it, {}.", how(places.first().copied()));
+    }
+    let one = |place: &&VPath| {
+        format!(
+            "To check the one with {}, {}.",
+            path_str(place),
+            how(Some(place))
+        )
+    };
+    places.iter().map(one).collect::<Vec<_>>().join(" ")
+}
+
 /// What the user is told when a resume of the job of `job` was refused and
 /// nothing was run. `check`: how to check the drive a path is on. Each of these
 /// can come after a cut, and what they say to do next writes to the drive.
@@ -983,15 +998,22 @@ fn not_resumed(
             )
         }
         ResumeError::Unchecked(drives) => {
-            let first = drives.first().map(|drive| drive.at());
+            let mut places: Vec<&VPath> = Vec::new();
+            for place in drives.iter().map(|drive| drive.at()) {
+                if !places.contains(&place) {
+                    places.push(place);
+                }
+            }
+            let at: Vec<&str> = places.iter().map(|place| path_str(place)).collect();
+            let checks = checks_of(&places, how);
             format!(
-                "Can't resume: a drive this operation writes to ({}) lost power or was unplugged \
-                 while Duet was writing to it. Nothing was changed.\n\nCheck the drive first, \
-                 before you copy anything to it or delete anything from it: that can destroy \
-                 other files there, even ones that look fine. To check it, {}. Keep your \
+                "Can't resume: a drive this operation writes to may have lost power or been \
+                 unplugged while Duet was writing to it ({}). Nothing was changed.\n\nCheck the \
+                 drive first, before you copy anything to it or delete anything from it: that can \
+                 destroy other files there, even ones that look fine. {checks} Run the \
+                 check again until it reports no more errors. Keep your \
                  originals until you have looked at the copies this job made.\n\n{}",
-                first.map(path_str).unwrap_or_default(),
-                how(first),
+                at.join(", "),
                 how_to_finish(job),
             )
         }
@@ -1091,6 +1113,18 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn every_drive_that_was_cut_off_is_to_be_checked() {
+        let how = |at: Option<&VPath>| format!("look at {}", at.map_or("it", path_str));
+        let (a, b) = (vpath("/mnt/a"), vpath("/mnt/b"));
+        assert_eq!(checks_of(&[&a], how), "To check it, look at /mnt/a.");
+        assert_eq!(
+            checks_of(&[&a, &b], how),
+            "To check the one with /mnt/a, look at /mnt/a. \
+             To check the one with /mnt/b, look at /mnt/b."
+        );
     }
 
     #[test]

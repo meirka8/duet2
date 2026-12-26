@@ -457,6 +457,12 @@ where
         self.note(Call::Flush, &on, flushed).await
     }
 
+    async fn flush_drive(&self, p: &VPath) -> Result<()> {
+        let on = self.drive_of(here(p)).await;
+        let flushed = self.fs.flush_drive(p).await;
+        self.note(Call::Flush, &on, flushed).await
+    }
+
     async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
         let Some(inner) = self.fs.sync_handle(p).await? else {
             return Ok(None);

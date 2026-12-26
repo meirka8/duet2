@@ -354,16 +354,34 @@ cut is remembered until the user says that the drive was checked
   (`Drives::written`): volume ID and size (`FileSystem::drive_of`), mount, and the
   number the kernel gives a device each time it is plugged in (`diskseq`). All of
   it is asked of one open folder. Network and FUSE drives are left out, and so is
-  what is not on a block device; `fuseblk` (ntfs-3g) is on one.
+  what is not on a block device; `fuseblk` (ntfs-3g) is on one. A drive mounted
+  inside a folder of the job counts if a step reaches it, also through a symlink
+  above that folder, or if a folder around it is removed as a whole.
+- **At its end a job has those drives written out** (`FileSystem::flush_drive`:
+  `syncfs`, then the `fsync` that empties the drive's own cache), before the cut is
+  looked for and before `JobFinished`, however it ended. Its files are durable long
+  before, but the lists of what is used are written by the kernel up to half a
+  minute later, and a stick pulled out in that time is as damaged as in the middle
+  of the job. All drives at once, for at most 10 s; an error or a longer wait
+  counts as a cut. If the drive is done later after all, `Checked` is written for
+  that cut. A discard, and a resume that has nothing left to do, do the same.
 - An open journal whose mount is gone says that the drive was cut off. A Duet that
   was only killed has harmed nothing: the mount is still there, by its unique id
   (Linux 6.8; before, that cannot be told, and it counts as gone). A drive that
   was pulled out can stay mounted, and the next one can get its device number:
-  `diskseq` tells them apart.
+  `diskseq` tells them apart. The mapping of an encrypted drive outlives it with
+  all three: there a mount of the same volume ID under another device number says
+  that the old one is dead. A journal with `JobFinished` is not open, whatever the
+  job left behind. One that somebody else works on is: the look at the journals
+  reads it too, and is made again before each question, as another Duet can have
+  been cut off since.
 - Before such a journal is closed the cut is appended to `cut-drives`, beside the
   folder `jobs`, and fsync'd. A job that comes to its end does the same if the
   mount is gone or a write to the drive failed. `Cut` and `Checked` are its
-  records; the answer holds for exactly the cuts it names.
+  records; the answer holds for exactly the cuts it names. From 64 KiB on the file
+  is shortened before the next record: the new one is written beside it, fsync'd
+  and renamed over it, under a lock on the state folder that every writer takes.
+  What was answered goes, unless its job can still be gone on with.
 - `unchecked_drives` says what to ask before a job. A drive or a cut without a
   volume ID can be any. A journal from before the field names none.
 - `prepare_resume` touches nothing while the answer is missing
@@ -373,7 +391,9 @@ cut is remembered until the user says that the drive was checked
   shortens the second of two files that share blocks, and that can be the finished
   one. A resume compares every finished copy and link there with its original. One
   that differs is reported and not overwritten, one that is gone is made again,
-  and of those whose original is gone the report says that nobody can tell. A
+  and each of those whose original is gone is named in the report: it is missing,
+  or nobody can tell. (`fsck.exfat` can leave the replaced version under the name,
+  and the new one as `FILE0000000.CHK`.) A
   partial file goes only if its source has all that is in it. No source is removed
   (the drive was mounted again, above).
 
@@ -382,6 +402,9 @@ cut is remembered until the user says that the drive was checked
 | Cut off anywhere in the job | No `JobFinished` | The next look at the journals finds it, also if every step was done. | `cut::a_drive_that_was_cut_off_is_asked_about_until_it_was_checked`, `cut::no_kill_makes_duet_forget_that_a_drive_was_cut_off`, `privileged::dm_flakey_a_drive_that_was_cut_off_is_asked_about_until_it_was_checked` |
 | `Cut` is fsync'd, the journal not closed (failpoint `drives.cut.noted`) | As before | Both say the same thing, and it is asked once. | `cut::no_kill_makes_duet_forget_that_a_drive_was_cut_off` |
 | `Cut` cannot be written | The journal stays open: a discard or resume fails and says so, a job reports that its record could not be written | It is still known from there. | `cut::an_answer_or_a_note_that_cannot_be_written_or_read_is_an_error` |
+| All steps are done, and the drive is not written out yet, or that fails or takes too long | No `JobFinished`; then `Cut`, then `JobFinished` | It is asked about once it was unplugged. | `cut::a_drive_that_was_not_written_out_at_the_end_is_asked_about`, `cut::a_job_waits_ten_seconds_for_a_slow_drive` |
+| Pulled out after `JobFinished` | Finished | All of the job is on the drive, and so is what is used: the next job writes over nothing. | `privileged::dm_flakey_a_stick_pulled_out_after_a_move_keeps_its_files_through_the_next`, and the finished moves in `power_cut` |
+| Killed while `cut-drives` is shortened (failpoint `drives.cut.shortened`) | As before | The old file is whole and counts; the new one is replaced the next time. | `cut::a_kill_while_the_notes_are_shortened_loses_none` |
 | Killed while `Cut` or `Checked` is written | | A torn line does not count: the journal is still open, or the question is asked again. | the same |
 | The answer is fsync'd, the resume has not begun | As before | The resume compares: whether the drive was mounted again is told by the journal, not by the answer. | `cut::a_resume_waits_for_the_check_and_then_compares_what_was_finished` |
 

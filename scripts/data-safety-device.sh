@@ -52,9 +52,11 @@
 #       error  every read and write fails with EIO -- a device that has
 #              gone away
 #       error_writes  every write fails with EIO, reads still work
-#   flakey-remount <name> <mountpoint>
+#   flakey-remount <name> <mountpoint> [unchecked]
 #       Unmount, restore normal operation, mount again (replaying the
-#       filesystem journal): the machine coming back up.
+#       filesystem journal): the machine coming back up. ext2 and ext4 are
+#       repaired as at a start of the computer, but not if `unchecked`: a stick
+#       that is plugged in again.
 #   flakey-down <name> <mountpoint>
 #
 #   log-there
@@ -317,6 +319,10 @@ flakey-remount)
         read -r kind options < "$state_dir/$name.mount"
         # As a desktop mounts a stick that is plugged in again: no repair.
         mount -t "$kind" -o "$options" "/dev/mapper/$name" "$mnt"
+        exit 0
+    fi
+    if [ "${3:-}" = unchecked ]; then
+        mount "/dev/mapper/$name" "$mnt"
         exit 0
     fi
     # A filesystem that saw I/O errors is flagged; let e2fsck replay the

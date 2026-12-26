@@ -2908,8 +2908,8 @@ pub async fn execute(
     // Awaited: this is also what makes every fire-and-forget `Completion`
     // before it durable (the writer is FIFO). A failure here is the one
     // place a poisoned journal (a batch that failed to write) surfaces.
-    // What was cut off is noted first: if it cannot be, the journal stays open.
-    let noted = drives::cut::ends(&*ctx.fs, &state_dir, journal_id).await;
+    // The drives are flushed and what was cut off is noted first: if it cannot be, the journal stays open.
+    let noted = drives::cut::ends(&ctx.fs, &state_dir, journal_id, drives::cut::LONGEST).await;
     let finished = JournalRecord::JobFinished {
         outcome: job_outcome,
         finished_at,
@@ -2918,6 +2918,10 @@ pub async fn execute(
         Ok(()) => ctx.journal.append(finished).await,
         Err(e) => Err(e),
     };
+    match &closed {
+        Ok(()) => drives::cut::closed(&state_dir, journal_id),
+        Err(_) => drives::cut::left_open(&state_dir, journal_id),
+    }
     if let Err(e) = closed {
         report.errors.push(StepFailure {
             step_index: plan.steps.len() as u32,

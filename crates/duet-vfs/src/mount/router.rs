@@ -431,6 +431,11 @@ impl FileSystem for Vfs {
         self.on(&lease).sync_fs(p).await
     }
 
+    async fn flush_drive(&self, p: &VPath) -> Result<()> {
+        let (p, lease) = self.lease(p).await?;
+        self.on(&lease).flush_drive(&p).await
+    }
+
     async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;

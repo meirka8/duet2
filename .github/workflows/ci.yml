@@ -125,6 +125,9 @@ jobs:
             sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
             sudo modprobe dm-flakey
           }
+          # Only the power-cut cases need it; they say so if they skip.
+          sudo modprobe dm-log-writes ||
+            echo "::warning::no dm-log-writes in this kernel: the power-cut cases are skipped"
           sudo dmsetup targets
           sudo dmsetup targets | grep -q '^flakey'
       # Real NTFS, FAT, exFAT, XFS, F2FS and btrfs images, among them memory

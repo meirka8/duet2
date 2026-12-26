@@ -14,6 +14,11 @@
 //!   gone: another boot, unmounted, pulled out. A Duet that was only killed has
 //!   not harmed the drive: the kernel goes on writing. A job that did get to its
 //!   end was cut off if the mount is gone by then, or if a write to it failed.
+//! - **At its end the drive is flushed** ([`FileSystem::flush_drive`]), before the
+//!   journal says that it is done: a job makes its files durable, not the lists of
+//!   what is used, which the kernel writes up to half a minute later. A stick
+//!   pulled out in that time is as damaged as in the middle of the job. If that
+//!   fails, or takes longer than [`LONGEST`], it counts as cut off.
 //! - **It is noted** in the file `cut-drives` beside the journals, and there on
 //!   the drive of the state folder, before that journal is closed: by a discard,
 //!   by a resume, or by the end of the job. As long as the journal is open it
@@ -28,20 +33,23 @@
 
 use std::io::{Error, ErrorKind as IoKind};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use duet_platform::mounts::mountinfo;
 use duet_types::{ErrorKind, Result, UnixPathBuf, VPath, VfsError};
+use duet_vfs::local::local_path;
 use duet_vfs::{Drive, DriveId, FileSystem, LocalFs, OnDrive};
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
 
 use super::{Mount, failed, learned, place};
 use crate::anchor::AnchorRole;
 use crate::job::{JobId, JobKind};
-use crate::journal::RecoveryReport;
+use crate::journal::{JournalReader, RecoveryReport};
 use crate::plan::{Plan, is_within};
-use crate::step::Step;
+use crate::step::{RemoveMode, Step};
 
 /// A drive without a certain journal that a job writes to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,18 +79,49 @@ impl WrittenTo {
     /// a mount is given out again: another one can have it by the next start, but
     /// hardly while a job is at work, which stops when its drive goes.
     async fn is_still_mounted(&self, fs: &dyn FileSystem, watched: bool) -> bool {
+        self.place(fs, watched).await.is_some() && (watched || !self.is_back().await)
+    }
+
+    /// Where it is mounted, as it was.
+    async fn place(&self, fs: &dyn FileSystem, watched: bool) -> Option<Place> {
         if self.mount.dev.is_none() || self.mount.boot != super::boot_id() {
+            return None;
+        }
+        let mut at = self.at.clone();
+        loop {
+            match fs.drive_of(&at).await {
+                Ok(Drive::Is(now)) if self.is_same_mount(&now, watched) => {
+                    return Some(Place::Backend(at));
+                }
+                // (The job can have removed it.)
+                Err(e) if e.kind() == ErrorKind::NotFound => match at.parent() {
+                    Some(parent) => at = parent,
+                    None => break,
+                },
+                _ => break,
+            }
+        }
+        for at in places(|dev| Some(dev) == self.mount.dev) {
+            if let Ok(Drive::Is(now)) = LocalFs.drive_of(&at).await
+                && self.is_same_mount(&now, watched)
+            {
+                return Some(Place::Local(at));
+            }
+        }
+        None
+    }
+
+    /// Whether a drive of its name is mounted under another number. An encrypted
+    /// one keeps its mapping and its mount when it is pulled out, and gets new ones
+    /// when it is plugged in again.
+    async fn is_back(&self) -> bool {
+        if self.name.is_none() {
             return false;
         }
-        let is_it = |there: Result<Drive>| match there {
-            Ok(Drive::Is(now)) => self.is_same_mount(&now, watched),
-            _ => false,
-        };
-        if is_it(fs.drive_of(&self.at).await) {
-            return true;
-        }
-        for at in places(self.mount.dev) {
-            if is_it(LocalFs.drive_of(&at).await) {
+        for at in places(|dev| libc::major(dev) != 0 && Some(dev) != self.mount.dev) {
+            if let Ok(Drive::Is(now)) = LocalFs.drive_of(&at).await
+                && name(now.id) == self.name
+            {
                 return true;
             }
         }
@@ -106,12 +145,20 @@ fn name(id: Option<DriveId>) -> Option<(String, u64)> {
     id.map(|id| (id.uuid, id.size))
 }
 
-/// Where the drive `dev` is mounted.
-fn places(dev: Option<u64>) -> Vec<VPath> {
+/// By whom a place on a drive can be reached.
+enum Place {
+    /// The backend that was asked.
+    Backend(VPath),
+    /// [`LocalFs`].
+    Local(VPath),
+}
+
+/// Where the drives are mounted whose number `is_one`.
+fn places(is_one: impl Fn(u64) -> bool) -> Vec<VPath> {
     let table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
     let entries = mountinfo::parse_mountinfo(&table).into_iter();
     entries
-        .filter(|entry| dev == Some(libc::makedev(entry.dev_major, entry.dev_minor)))
+        .filter(|entry| is_one(libc::makedev(entry.dev_major, entry.dev_minor)))
         .filter_map(|entry| UnixPathBuf::new(entry.mount_point.to_str()?).ok())
         .map(VPath::local)
         .collect()
@@ -336,6 +383,14 @@ pub async fn as_begun(fs: &dyn FileSystem, kind: JobKind, mut plan: Plan) -> Pla
 pub(crate) async fn written_by(fs: &dyn FileSystem, kind: JobKind, plan: &Plan) -> Vec<WrittenTo> {
     let roots = plan.roots.iter().filter(|root| changes(kind, root.role));
     let mut folders: Vec<VPath> = roots.map(|root| root.path.clone()).collect();
+    let removed = plan.steps.iter().filter_map(|step| match step {
+        Step::Remove {
+            target,
+            mode: RemoveMode::Recursive,
+            ..
+        } => Some(target),
+        _ => None,
+    });
     let changed = || plan.steps.iter().flat_map(changed_by);
     if folders.is_empty() {
         for entry in changed() {
@@ -344,12 +399,16 @@ pub(crate) async fn written_by(fs: &dyn FileSystem, kind: JobKind, plan: &Plan) 
                 folders.push(folder);
             }
         }
-    } else {
-        // Another drive mounted in the middle of it.
-        let below = places_below(&folders);
-        let reached = |place: &VPath| changed().any(|entry| is_within(&entry, place));
-        folders.extend(below.into_iter().filter(reached));
     }
+    // Another drive mounted in the middle of it. What is removed as a whole has no
+    // step for each entry.
+    let is_reached = |place: &VPath| {
+        changed().any(|entry| is_within(&entry, place))
+            || removed.clone().any(|folder| is_within(place, folder))
+    };
+    let below = places_below(&folders).into_iter();
+    let below = below.filter(|(as_named, _)| is_reached(as_named));
+    folders.extend(below.map(|(_, place)| place));
     let mut found: Vec<WrittenTo> = Vec::new();
     for folder in folders {
         if let Some(drive) = written_to(fs, &folder).await
@@ -363,18 +422,26 @@ pub(crate) async fn written_by(fs: &dyn FileSystem, kind: JobKind, plan: &Plan) 
     found
 }
 
-fn places_below(folders: &[VPath]) -> Vec<VPath> {
-    let table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
-    let entries = mountinfo::parse_mountinfo(&table).into_iter();
-    entries
-        .filter(|entry| entry.dev_major != 0)
-        .filter_map(|entry| UnixPathBuf::new(entry.mount_point.to_str()?).ok())
-        .map(VPath::local)
-        .filter(|place| {
-            let below = |folder| is_within(place, folder) && place != folder;
-            folders.iter().any(below)
-        })
-        .collect()
+/// Where drives are mounted below `folders`: as the steps of the job name it, and
+/// as it is. (A folder can be a symlink, or below one; in it the job follows none.)
+fn places_below(folders: &[VPath]) -> Vec<(VPath, VPath)> {
+    let mounted = places(|dev| libc::major(dev) != 0);
+    let mut found = Vec::new();
+    for folder in folders {
+        let Ok(as_named) = local_path(folder) else {
+            continue;
+        };
+        let real = std::fs::canonicalize(&as_named).unwrap_or_else(|_| as_named.clone());
+        for place in &mounted {
+            let below = local_path(place).ok().and_then(|at| {
+                let below = at.strip_prefix(&real).ok()?;
+                (!below.as_os_str().is_empty()).then(|| as_named.join(below))
+            });
+            let below = below.and_then(|at| UnixPathBuf::new(at.to_str()?).ok());
+            found.extend(below.map(|at| (VPath::local(at), place.clone())));
+        }
+    }
+    found
 }
 
 /// A job begins, whose journal has `written`.
@@ -392,47 +459,173 @@ pub(crate) fn begins(state_dir: &Path, job: JobId, kind: JobKind, written: &[Wri
     open(|open| open.push(job));
 }
 
-/// It got to its end, and its journal is about to say so: what it was cut off
-/// from is noted before.
+/// How long the end of a job waits for a drive to write everything out. Mostly
+/// there is next to nothing left; but it is also what other programs have written.
+pub(crate) const LONGEST: Duration = Duration::from_secs(10);
+
+enum Flushed {
+    Yes,
+    No,
+    /// Not yet. Whether it was in the end.
+    Later(oneshot::Receiver<bool>),
+}
+
+/// Has `drives` write out everything, all at once and at most for `longest`. (Those
+/// that are not mounted any more are left out.) In threads of their own: the runtime
+/// waits for its own ones when Duet is closed, and a drive can hang for minutes.
+async fn flush(fs: &Arc<dyn FileSystem>, drives: &[WrittenTo], longest: Duration) -> Vec<Flushed> {
+    let until = tokio::time::Instant::now() + longest;
+    let mut begun = Vec::new();
+    for drive in drives {
+        let (fs, at) = match drive.place(&**fs, true).await {
+            Some(Place::Backend(at)) => (Arc::clone(fs), at),
+            Some(Place::Local(at)) => (Arc::new(LocalFs) as Arc<dyn FileSystem>, at),
+            None => {
+                begun.push(None);
+                continue;
+            }
+        };
+        let runtime = tokio::runtime::Handle::current();
+        let (done, flushed) = oneshot::channel();
+        let flush = move || {
+            let flushed = runtime.block_on(fs.flush_drive(&at));
+            if let Err(e) = &flushed {
+                tracing::warn!("the drive was not written out at the end of the job: {e}");
+            }
+            let _ = done.send(flushed.is_ok());
+        };
+        // (Without a thread `done` is dropped, which counts as failed.)
+        let thread = std::thread::Builder::new().name("flush-drive".into());
+        if let Err(e) = thread.spawn(flush) {
+            tracing::warn!("no thread to write out the drive: {e}");
+        }
+        begun.push(Some(flushed));
+    }
+    let mut flushed = Vec::new();
+    for flush in begun {
+        flushed.push(match flush {
+            None => Flushed::Yes,
+            Some(mut flush) => match tokio::time::timeout_at(until, &mut flush).await {
+                Ok(Ok(true)) => Flushed::Yes,
+                Ok(_) => Flushed::No,
+                Err(_) => Flushed::Later(flush),
+            },
+        });
+    }
+    flushed
+}
+
+/// It got to its end, and its journal is about to say so: its drives are flushed,
+/// and what it was cut off from is noted before. It stays known until it is said
+/// that the journal is [`closed`], or [`left_open`].
 ///
 /// # Errors
 /// It cannot be noted: then the journal must stay open.
-pub(crate) async fn ends(fs: &dyn FileSystem, state_dir: &Path, job: JobId) -> Result<()> {
+pub(crate) async fn ends(
+    fs: &Arc<dyn FileSystem>,
+    state_dir: &Path,
+    job: JobId,
+    longest: Duration,
+) -> Result<()> {
     let is_it = |open: &Open| open.runs && open.job == job && open.state_dir == state_dir;
-    let Some(mut ended) = open(|open| open.iter().find(|open| is_it(open)).cloned()) else {
+    let Some(ended) = open(|open| open.iter().find(|open| is_it(open)).cloned()) else {
         return Ok(());
     };
-    let mut cut = ended.cut(fs).await;
-    for drive in ended.drives(fs).await {
+    let drives = ended.drives(&**fs).await;
+    let flushed = flush(fs, &drives, longest).await;
+    let mut cut = ended.cut(&**fs).await;
+    let mut late = Vec::new();
+    for (drive, flushed) in drives.into_iter().zip(flushed) {
         // It stays mounted, perhaps, and is asked about once it was not.
-        let broken = |known: &Mount| known.may_be(&drive.mount);
-        if failed(|failed| failed.broken.iter().any(broken)) {
-            let drive = ended.cut_from(drive);
-            if !cut.contains(&drive) {
-                cut.push(drive);
-            }
+        let is_broken = {
+            let is_it = |known: &Mount| known.may_be(&drive.mount);
+            failed(|failed| failed.broken.iter().any(is_it))
+        };
+        let drive = ended.cut_from(drive);
+        if cut.contains(&drive) || !is_broken && matches!(flushed, Flushed::Yes) {
+            continue;
+        }
+        cut.push(drive.clone());
+        if let (false, Flushed::Later(flush)) = (is_broken, flushed) {
+            late.push((drive, flush));
         }
     }
-    let noted = note(state_dir, &cut);
-    open(|open| open.retain(|open| !is_it(open)));
-    if noted.is_err() {
-        ended.runs = false;
-        open(|open| open.push(ended));
+    note(state_dir, &cut)?;
+    take_back(state_dir, late);
+    Ok(())
+}
+
+/// Once such a flush is done after all, nothing is wrong with the drive.
+fn take_back(state_dir: &Path, late: Vec<(CutDrive, oneshot::Receiver<bool>)>) {
+    for (cut, flush) in late {
+        let state_dir = state_dir.to_path_buf();
+        tokio::spawn(async move {
+            if flush.await.is_ok_and(|done| done) {
+                let noted = tokio::task::spawn_blocking(move || drives_checked(&state_dir, &[cut]));
+                if let Ok(Err(e)) = noted.await {
+                    tracing::warn!("a drive will be asked about without need: {e}");
+                }
+            }
+        });
     }
-    noted
+}
+
+/// Files of the interrupted job of `report` were removed: the same as at the end of
+/// a job.
+///
+/// # Errors
+/// As [`ends`].
+pub(crate) async fn after_clearing(
+    state_dir: &Path,
+    report: &RecoveryReport,
+    longest: Duration,
+) -> Result<()> {
+    let job = Open::of(report, state_dir);
+    let Recorded::Yes(drives) = &job.drives else {
+        return Ok(());
+    };
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+    let (mut cut, mut late) = (Vec::new(), Vec::new());
+    for (drive, flushed) in drives.iter().zip(flush(&fs, drives, longest).await) {
+        let drive = job.cut_from(drive.clone());
+        match flushed {
+            Flushed::Yes => continue,
+            Flushed::No => {}
+            Flushed::Later(flush) => late.push((drive.clone(), flush)),
+        }
+        cut.push(drive);
+    }
+    note(state_dir, &cut)?;
+    take_back(state_dir, late);
+    Ok(())
 }
 
 /// The look at the journals in `state_dir` found the interrupted jobs of
-/// `reports`, which nobody works on.
-pub(crate) fn found(state_dir: &Path, reports: &[RecoveryReport]) {
-    // (Also one that had done all but say so.)
-    let left = reports
-        .iter()
-        .filter(|report| report.was_interrupted() || report.needs_attention());
-    let left: Vec<Open> = left.map(|report| Open::of(report, state_dir)).collect();
+/// `reports`, which nobody works on. The journals of `held` somebody writes to: of
+/// those `read` could be read.
+pub(crate) fn found(
+    state_dir: &Path,
+    reports: &[RecoveryReport],
+    held: &[JobId],
+    read: &[RecoveryReport],
+) {
+    // (Not a job that ended, though it may have left something: that has noted what
+    // it was cut off from.)
+    let open_ones = |reports: &[RecoveryReport]| {
+        let left = reports.iter().filter(|report| report.was_interrupted());
+        left.map(|report| Open::of(report, state_dir))
+            .collect::<Vec<Open>>()
+    };
+    let (left, held_by_others) = (open_ones(reports), open_ones(read));
     open(|open| {
-        open.retain(|open| open.runs || open.state_dir != state_dir);
+        open.retain(|open| open.runs || open.state_dir != state_dir || held.contains(&open.job));
         open.extend(left);
+        for job in held_by_others {
+            let is_it = |known: &Open| known.job == job.job && known.state_dir == job.state_dir;
+            if !open.iter().any(is_it) {
+                open.push(job);
+            }
+        }
     });
 }
 
@@ -441,6 +634,9 @@ pub(crate) fn found(state_dir: &Path, reports: &[RecoveryReport]) {
 /// # Errors
 /// As [`ends`].
 pub(crate) fn before_closing(state_dir: &Path, report: &RecoveryReport) -> Result<()> {
+    if !report.was_interrupted() {
+        return Ok(());
+    }
     // (`LocalFs` answers all of that at once: system calls.)
     let cut = Open::of(report, state_dir)
         .cut(&LocalFs)
@@ -449,9 +645,19 @@ pub(crate) fn before_closing(state_dir: &Path, report: &RecoveryReport) -> Resul
     note(state_dir, &cut)
 }
 
-/// It was closed, or never begun.
+/// The journal was closed, or never begun.
 pub(crate) fn closed(state_dir: &Path, job: JobId) {
     open(|open| open.retain(|open| open.job != job || open.state_dir != state_dir));
+}
+
+/// The job ended, and that could not be written to its journal.
+pub(crate) fn left_open(state_dir: &Path, job: JobId) {
+    let is_it = |open: &&mut Open| open.job == job && open.state_dir == state_dir;
+    open(|open| {
+        open.iter_mut()
+            .filter(is_it)
+            .for_each(|open| open.runs = false)
+    });
 }
 
 const NAME: &str = "cut-drives";
@@ -504,8 +710,63 @@ impl Notes {
     }
 }
 
+/// So large the file is shortened before the next note.
+const LONG: u64 = 64 << 10;
+
+/// Only one Duet at a time changes the file: whoever has the state folder locked.
+/// `None` where the filesystem has no locks: then it is only appended to.
+fn alone(state_dir: &Path) -> Option<std::fs::File> {
+    let folder = std::fs::File::open(state_dir).ok()?;
+    rustix::fs::flock(&folder, rustix::fs::FlockOperation::LockExclusive).ok()?;
+    Some(folder)
+}
+
+/// Leaves out the cuts that were answered for. Not those of a job that can still be
+/// gone on with: it has to know that it was cut off, checked or not.
+fn shorten(state_dir: &Path) -> Result<()> {
+    let at = state_dir.join(NAME);
+    let unfinished = JournalReader::look_at_open(state_dir)?;
+    let Notes { cut, checked } = Notes::read(state_dir)?;
+    let is_needed = |cut: &CutDrive| unfinished.contains(&cut.job);
+    let cuts = cut
+        .iter()
+        .filter(|cut| is_needed(cut) || !checked.contains(cut));
+    let answers = checked.iter().filter(|cut| is_needed(cut));
+    let all = (cuts.cloned().map(Note::Cut)).chain(answers.cloned().map(Note::Checked));
+    let mut text: Vec<Vec<u8>> = Vec::new();
+    for note in all {
+        let line = serde_json::to_vec(&note).map_err(|e| error(&at, e.into()))?;
+        if !text.contains(&line) {
+            text.push(line);
+        }
+    }
+    let new = state_dir.join(format!("{NAME}.new"));
+    let write = || {
+        // (Left by a crash.)
+        match std::fs::remove_file(&new) {
+            Err(e) if e.kind() != IoKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut lines = text.join(&b'\n');
+        lines.push(b'\n');
+        learned::append(state_dir, &new, &lines)?;
+        // Crash point: both are there, and the old one counts.
+        duet_vfs::failpoint::hit("drives.cut.shortened", 0);
+        std::fs::rename(&new, &at)?;
+        std::fs::File::open(state_dir)?.sync_all()
+    };
+    write().map_err(|e| error(&at, e))
+}
+
 fn append(state_dir: &Path, notes: &[Note]) -> Result<()> {
     let at = state_dir.join(NAME);
+    let alone = alone(state_dir);
+    if alone.is_some()
+        && std::fs::symlink_metadata(&at).is_ok_and(|there| there.is_file() && there.len() > LONG)
+        && let Err(e) = shorten(state_dir)
+    {
+        tracing::warn!("the notes of drives that were cut off were not shortened: {e}");
+    }
     let mut text = Vec::new();
     for note in notes {
         // A line of its own also after one that a crash cut off.
@@ -539,24 +800,37 @@ pub(crate) struct Unchecked {
 }
 
 impl Unchecked {
-    /// `also`: an interrupted job that the last look may not have found.
+    /// `also`: the job that is to be gone on with or discarded.
     ///
     /// # Errors
-    /// What is noted cannot be read.
+    /// What is noted cannot be read, or the folder with the journals.
     pub(crate) async fn now(
         fs: &dyn FileSystem,
         state_dir: &Path,
         also: Option<&RecoveryReport>,
     ) -> Result<Unchecked> {
-        let Notes { mut cut, checked } = Notes::read(state_dir)?;
+        // Another Duet can have been cut off since the last look. (Before the notes:
+        // it writes them before it closes a journal.)
+        JournalReader::look_at_open(state_dir)?;
         let mut jobs: Vec<Open> = open(|open| open.clone());
         jobs.retain(|open| open.state_dir == state_dir);
-        let also = also.map(|report| Open::of(report, state_dir));
+        let Notes { mut cut, checked } = Notes::read(state_dir)?;
         let mut of_the_job = Vec::new();
-        if let Some(job) = &also {
-            of_the_job.extend(job.cut(fs).await.into_iter().map(|cut| cut.drive));
+        if let Some(report) = also {
+            // What a job that came to its end was cut off from is only noted.
+            let noted = cut.iter().chain(&checked);
+            let noted = noted.filter(|noted| noted.job == report.job_id);
+            for drive in noted.map(|noted| &noted.drive) {
+                if !drive.is_still_mounted(fs, false).await {
+                    of_the_job.push(drive.clone());
+                }
+            }
         }
-        jobs.extend(also);
+        if let Some(report) = also.filter(|report| report.was_interrupted()) {
+            let job = Open::of(report, state_dir);
+            of_the_job.extend(job.cut(fs).await.into_iter().map(|cut| cut.drive));
+            jobs.push(job);
+        }
         for job in jobs {
             cut.extend(job.cut(fs).await);
         }

@@ -144,12 +144,12 @@ Duet removes such a file when the drive still answers; on one that is gone
 it cannot, and the report says a damaged file may be left. Check the drive
 before you delete that file.
 
-A *rename* on a FAT drive, or a move within one, is not flushed at all:
-pulled out within about half a minute, the file can have its old name, or
-both names. Its content is not lost, but `fsck` is needed before one of
-two such names is deleted. The same goes for NTFS with `ntfs-3g`: a drive
-cut off right after 1,000 such moves had every file under its old name, and
-one cut off while the names are being written can lose some of them. (Copies
+A *rename* on a FAT drive, or a move within one, is flushed only at the end of
+the job (since 2026-12-26; not at all before): pulled out in the middle of it,
+the file can have its old name, or both names. Its content is not lost, but
+`fsck` is needed before one of two such names is deleted. The same goes for NTFS
+with `ntfs-3g`: a drive cut off while the names are being written can lose some
+of them. (Copies
 and moves *to* such a drive are flushed: cut off right after "done", all of
 it was there, on Linux 6.6, 6.12 and 6.18.)
 
@@ -168,9 +168,7 @@ journal, which an earlier version of this entry said was not possible.)
 Ejecting the drive first (Duet's drive menu, or the desktop's) avoids the
 others.
 
-**To close this out:** for renames within a drive, flush at the end of the
-job where `FileSystem::entry_is_only_a_name` is false. For FUSE and network
-drives: say in the report when a drive could not be asked.
+**To close this out:** for FUSE and network drives: say in the report when a drive could not be asked.
 
 ## FR-OPS-07: a drive that was cut off has to be checked before it is used again
 
@@ -203,8 +201,14 @@ device).
 | exFAT | `sudo fsck.exfat -y /dev/…` |
 | NTFS | in Windows: `chkdsk X: /f` |
 
+Run the check again until it reports no more errors: once is not always enough (in
+3 of 500 cuts of a FAT32 drive the kernel still found a damaged folder after it,
+and let nobody write to the drive).
+
 Then compare the files the job had copied or replaced with their originals. After
-the check unfinished files can be deleted.
+the check unfinished files can be deleted. One can have a short name by then
+(`DUET-P~1.TXT`), and a finished file can be called `FILE0000000.CHK`, with the
+version it had replaced back under the old name: compare those too.
 
 Duet's texts say so since 2026-12-26; before, the notice after a discard advised
 deleting the unfinished files. Since then a resume or discard also touches nothing
@@ -217,16 +221,25 @@ What stays so:
 
 - The check can repair a drive by shortening a file, also a finished one. After it
   a resumed job compares what it had finished with the originals. Where a move had
-  removed those, nobody can tell whether the files are whole, and the report says
-  how many there are.
+  removed those, nobody can tell whether the files are whole, and the report names
+  each of them.
+- On NTFS with the kernel's `ntfs3` a file that no job had touched could not be
+  read any more after 2 of 500 cuts, before anything else was written. The driver
+  does not always list every file of a damaged folder either, so a discard can miss
+  naming an unfinished one (it looks for those it knows by name). Only Windows can
+  repair such a drive.
 - Only cuts during a job of Duet are known, not those of other programs.
 - Before Linux 6.8 the same mount cannot be recognised, so a Duet that was only
   killed counts as a cut too. So does every interrupted job of an earlier version
   whose folder is not certainly on a drive with a journal.
 - Of two drives with the same volume ID and size (a copy of a drive) one answer
   counts for both.
-- Pulled out within about half a minute after a job was discarded, a drive counts
-  as sound, though the removals may not have reached it.
+- If Duet was killed or crashed during a job and the drive then unmounted
+  properly, Duet asks for a check without need: nothing tells the two apart.
+- At the end of a job Duet waits up to 10 seconds until the drive has everything,
+  also what other programs have written to it, and also when the job is cancelled.
+  After that it is done, and Duet asks for a check if the drive is unplugged before
+  it has finished. (Not for drives that keep a journal.)
 
 **To close this out:** ask before the next job writes to that drive, with "I've
 checked it" as the way on.

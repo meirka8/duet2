@@ -41,7 +41,7 @@ use duet_ops::{
     CancelToken, ConflictPolicy, JobKind, Plan, PlanOptions, ResumeError, Step, drives_checked,
     plan_copy, plan_move, prepare_resume, unchecked_drives,
 };
-use duet_vfs::LocalFs;
+use duet_vfs::{FileSystem, LocalFs};
 use tempfile::TempDir;
 
 use crate::harness::{
@@ -369,7 +369,7 @@ fn a_job(kind: JobKind, world: &World, dst: &Path) -> Plan {
 }
 
 /// The places a cut is made at.
-const PLACES: [(JobKind, &str); 9] = [
+const PLACES: [(JobKind, &str); 10] = [
     // Each file is flushed before its original goes; the others are under way.
     (JobKind::Move, "copy.before_publish@half"),
     (JobKind::Move, "step.after_effect@half"),
@@ -382,7 +382,15 @@ const PLACES: [(JobKind, &str); 9] = [
     (JobKind::Copy, "copy.awaiting_entry_sync@half"),
     (JobKind::Copy, "copy.awaiting_entry_sync@last"),
     (JobKind::Copy, "copy.awaiting_data_sync@half"),
+    // One file at a time, and no flush after that of the last one.
+    (JobKind::Move, LAST_REMOVAL),
 ];
+
+/// The exFAT driver writes out the folders of the whole stick with every flush of
+/// any file. That a file was not flushed itself before its original goes shows
+/// there only if no other is flushed after it. Nor if the original is younger than
+/// two seconds: then the copy is compared with it once more, and flushed again.
+const LAST_REMOVAL: &str = "step.after_effect@last removal";
 
 /// The crash point `place` is in this plan; `None`: when the job is done.
 fn crash_point(place: &str, plan: &Plan) -> Option<String> {
@@ -398,6 +406,7 @@ fn crash_point(place: &str, plan: &Plan) -> Option<String> {
         "half" => copies[copies.len() / 2],
         "last" => copies[copies.len() - 1],
         "first removal" => removals[0],
+        "last removal" => removals[removals.len() - 1],
         _ => removals[removals.len() / 2],
     };
     Some(format!("{name}@{step}"))
@@ -423,8 +432,11 @@ impl Round {
         for at in walked(&stick.mnt) {
             std::fs::File::open(at).unwrap().sync_all().unwrap();
         }
-        stick.mark("start");
         let (kind, place) = PLACES[place];
+        if place == LAST_REMOVAL {
+            std::thread::sleep(std::time::Duration::from_millis(2100));
+        }
+        stick.mark("start");
         let plan = a_job(kind, &world, &dst);
         let at = crash_point(place, &plan);
         let spec = ChildSpec {
@@ -432,7 +444,10 @@ impl Round {
             kind,
             job_id: JOB,
             state_dir: world.state.clone(),
-            concurrency: [8, 3, 8, 1][seed as usize % 4],
+            concurrency: match place {
+                LAST_REMOVAL => 1,
+                _ => [8, 3, 8, 1][seed as usize % 4],
+            },
             backend: Backend::Local,
             linger: false,
         };
@@ -745,16 +760,42 @@ struct Told {
     not_mounted: u32,
     refused: u32,
     lost: Vec<String>,
+    /// Files the job never touched, damaged by the cut alone.
+    only_reported: Vec<String>,
 }
 
 impl Told {
     fn is_lost(&mut self, round: &Round, when: &str) -> bool {
         let lost = round.lost();
-        if !lost.is_empty() {
+        // `ntfs3` damages a file like that in 2 of 500 cuts, before Duet does
+        // anything, and nothing here can repair it. The long run fails for it.
+        let is_untouched = |name: &String| name.starts_with("before ");
+        let is_by_the_driver = round.cut.drive == "ntfs3"
+            && when == AFTER_THE_CUT
+            && number("DUET_POWER_CUTS").is_none();
+        if !lost.is_empty() && is_by_the_driver && lost.iter().all(is_untouched) {
+            round.keep();
+            let what = format!("{lost:?} {when}: {:?}", round.cut);
+            tell_loudly(&what);
+            self.only_reported.push(what);
+        } else if !lost.is_empty() {
             round.keep();
             self.lost.push(format!("{lost:?} {when}: {:?}", round.cut));
         }
         !lost.is_empty()
+    }
+}
+
+const AFTER_THE_CUT: &str = "after the cut";
+
+/// Also where the output of a test that passes is not shown.
+fn tell_loudly(what: &str) {
+    let what = format!("WARNING: the driver lost a file that Duet never touched: {what}");
+    eprintln!("{what}");
+    if let Some(page) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+        let page = std::fs::OpenOptions::new().append(true).open(page);
+        let told = page.and_then(|mut page| writeln!(page, "{what}"));
+        told.unwrap_or_else(|e| eprintln!("(not on the page of the run: {e})"));
     }
 }
 
@@ -776,12 +817,18 @@ fn round(round: &Round, chance: &mut Chance, told: &mut Told) {
                 // Only Windows can tell what is left of it.
                 return;
             }
-        } else if cut.drive == "ntfs3" && told.is_lost(round, "after the cut") {
+        } else if cut.drive == "ntfs3" && told.is_lost(round, AFTER_THE_CUT) {
             return;
         }
         round.unmount();
     }
-    if let Some((corrected, said)) = round.check("cut.img") {
+    if round.finished {
+        // Nobody is told to check anything then, so nobody does.
+        assert!(round.mount(), "{cut:?}: not mounted");
+        if told.is_lost(round, "after a cut at the end") {
+            return;
+        }
+    } else if let Some((corrected, said)) = round.check("cut.img") {
         told.corrected += u32::from(corrected);
         assert!(
             round.mount(),
@@ -924,6 +971,39 @@ fn emptied_by_the_check(drive: &'static str, tools: &[&str]) {
         "the premise: no finished file was broken: {told:?}"
     );
     eprintln!("not tested: this fsck.exfat broke no finished file: {told:?}");
+}
+
+/// What [`FileSystem::flush_drive`] promises, and `syncfs` alone does not everywhere:
+/// also the drive's own cache is empty when it returns.
+#[test]
+#[ignore = "needs root (loop device / dm-log-writes): run by CI's data-safety (privileged) job"]
+fn a_flush_of_the_drive_leaves_nothing_on_its_way() {
+    for (drive, tool) in [
+        ("vfat", "mkfs.vfat"),
+        ("exfat", "mkfs.exfat"),
+        ("ntfs3", "mkfs.ntfs"),
+    ] {
+        if !can_run(&[tool]) {
+            continue;
+        }
+        let stick = Logged::new(drive);
+        stick.mark("start");
+        for i in 0..FILES {
+            write_file(&stick.mnt.join("dst").join(name(i)), &wanted(i));
+        }
+        block_on(LocalFs.flush_drive(&vp(&stick.mnt))).unwrap();
+        stick.mark("cut");
+        stick.down();
+        let is_of_a_file = |write: &&Written| {
+            let mut at = write.content.windows(TOKEN.len());
+            at.any(|at| at == TOKEN.as_bytes())
+        };
+        let written = read_log(&stick.at("log.img"));
+        let of_files: Vec<&Written> = written.iter().filter(is_of_a_file).collect();
+        assert!(of_files.len() > FILES, "{drive}: not in the log");
+        let open = of_files.iter().filter(|write| write.flushed_by > 0);
+        assert_eq!(open.count(), 0, "{drive}: sectors not flushed");
+    }
 }
 
 #[test]
