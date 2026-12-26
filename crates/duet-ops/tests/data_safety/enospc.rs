@@ -281,6 +281,13 @@ pub mod cases {
             "a job waiting for space must not hold space in scratch files: {:?}",
             paused.partials()
         );
+        // The user is told to unmount a damaged one while the job waits.
+        let open = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+        let open: Vec<_> = open
+            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .filter(|at| at.starts_with(small))
+            .collect();
+        assert!(open.is_empty(), "it could not be unmounted: {open:?}");
         let copied = plan
             .steps
             .iter()
