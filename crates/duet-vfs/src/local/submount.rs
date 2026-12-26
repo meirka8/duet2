@@ -10,11 +10,13 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-use duet_types::VPath;
+use duet_types::{ErrorKind, VPath, VfsError};
 use rustix::fs::{self, AtFlags, Mode, OFlags};
+use rustix::io::Errno;
 
 use super::beneath::Loc;
 use super::guard;
+use super::pathutil::{check_local, rustix_err};
 
 /// The id of the mount `fd` was opened on, as in `/proc/self/mountinfo`. The
 /// kernel gives it to no other mount while `fd` is open. `None` if it does not
@@ -51,10 +53,10 @@ struct Mount {
 pub struct Table(Vec<Mount>);
 
 impl Table {
-    /// `None` if it cannot be read. Blocks on `/proc`.
-    pub fn read() -> Option<Table> {
+    /// Blocks on `/proc`.
+    pub fn read() -> std::io::Result<Table> {
         guard::assert_not_ui_thread();
-        Some(Table::parse(&std::fs::read("/proc/self/mountinfo").ok()?))
+        Ok(Table::parse(&std::fs::read("/proc/self/mountinfo")?))
     }
 
     fn parse(text: &[u8]) -> Table {
@@ -74,10 +76,15 @@ impl Table {
     ///
     /// Only what a walk from the folder would come upon, not what another mount
     /// covers: the first mount on any way down is on the folder's own one.
-    pub fn inside(&self, folder: impl AsFd) -> Option<PathBuf> {
-        let on = mount_id(&folder)?;
+    ///
+    /// # Errors
+    /// If the kernel does not say what the folder is on, or where it is.
+    pub fn inside(&self, folder: impl AsFd) -> std::io::Result<Option<PathBuf>> {
+        let Some(on) = mount_id(&folder) else {
+            return Err(std::io::Error::other("a folder without a mount id"));
+        };
         let link = format!("/proc/self/fd/{}", folder.as_fd().as_raw_fd());
-        self.below(on, &std::fs::read_link(link).ok()?)
+        Ok(self.below(on, &std::fs::read_link(link)?))
     }
 
     fn below(&self, on: u64, folder: &Path) -> Option<PathBuf> {
@@ -114,21 +121,49 @@ fn unescape(field: &[u8]) -> Vec<u8> {
 }
 
 /// The first of `folders` with something mounted in it or on it, and where
-/// ([`crate::FileSystem::mount_inside`]). What is no folder, is not there or
-/// cannot be opened has nothing.
+/// ([`crate::FileSystem::mount_inside`]); a file can be mounted on a file, too.
+/// What is not there or is out of the user's reach has nothing.
+///
+/// # Errors
+/// If that cannot be told of one that is there.
 pub fn first_with_mount(
     folders: &[VPath],
     resolve: impl Fn(&VPath) -> duet_types::Result<Loc>,
-) -> Option<(usize, String)> {
-    let table = Table::read()?;
-    // `O_PATH`: also what the user may not read, and mounts nothing.
-    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    folders.iter().enumerate().find_map(|(index, folder)| {
-        let at = resolve(folder).ok()?;
-        let fd = fs::openat(at.dirfd(), at.name(), flags, Mode::empty()).ok()?;
-        let mount = table.inside(&fd)?;
-        Some((index, mount.to_string_lossy().into_owned()))
-    })
+) -> duet_types::Result<Option<(usize, String)>> {
+    let cannot_tell = |e: std::io::Error| {
+        let why = "it can't be told whether a drive is mounted inside what is to go, so it stays";
+        Box::new(VfsError::new(ErrorKind::Fatal, why).with_source(e))
+    };
+    let table = Table::read().map_err(cannot_tell)?;
+    // Only `O_PATH`: also what the user may not read, and an automount there
+    // stays asleep, which with `O_DIRECTORY` it would not.
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    for (index, folder) in folders.iter().enumerate() {
+        if check_local(folder).is_err() {
+            continue;
+        }
+        let at = match resolve(folder) {
+            Ok(at) => at,
+            Err(e) if is_out_of_reach(e.kind()) => continue,
+            Err(e) => return Err(e),
+        };
+        let fd = match fs::openat(at.dirfd(), at.name(), flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::ACCESS | Errno::LOOP) => continue,
+            Err(e) => return Err(rustix_err("openat(O_PATH)", folder, e)),
+        };
+        if let Some(mount) = table.inside(&fd).map_err(cannot_tell)? {
+            return Ok(Some((index, mount.to_string_lossy().into_owned())));
+        }
+    }
+    Ok(None)
+}
+
+fn is_out_of_reach(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::NotFound | ErrorKind::Conflict | ErrorKind::Permission
+    )
 }
 
 #[cfg(test)]

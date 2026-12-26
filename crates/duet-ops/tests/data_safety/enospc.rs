@@ -610,6 +610,13 @@ pub fn run_case(case: &str, small: &Path) {
         "a_drive_mounted_after_the_plan_was_made_is_not_emptied" => {
             crate::mounted_inside::meanwhile(small)
         }
+        "a_drive_mounted_while_a_move_is_planned_is_not_in_the_plan" => {
+            crate::mounted_inside::while_a_move_is_planned(small)
+        }
+        "a_drive_mounted_before_a_folder_goes_to_the_trash_stays_where_it_is" => {
+            crate::mounted_inside::before_the_trash(small)
+        }
+        "without_a_list_of_mounts_nothing_is_removed" => crate::mounted_inside::no_list(small),
         "a_drive_mounted_after_a_move_was_planned_loses_nothing" => {
             crate::mounted_inside::before_a_move(small)
         }

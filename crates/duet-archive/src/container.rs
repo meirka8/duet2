@@ -274,7 +274,7 @@ impl FileSystem for VerifyingFs {
         self.inner.entry_is_only_a_name(dir).await
     }
 
-    async fn mount_inside(&self, folders: &[VPath]) -> Option<(usize, String)> {
+    async fn mount_inside(&self, folders: &[VPath]) -> Result<Option<(usize, String)>> {
         self.inner.mount_inside(folders).await
     }
 

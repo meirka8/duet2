@@ -873,8 +873,8 @@ fd-relative walk; then have the planner walk selected directories with
 
 Until 2026-12-26 a permanent delete of such a folder emptied the drive (defect
 86 in `docs/crash-safety.md`). Now Duet deletes nothing and names the drive,
-also where a folder is mounted in another (a bind mount), for the trash, when
-the trash is emptied, and for F6 to another drive. Unmount it first. What
+also where a folder or file is mounted in another (a bind mount), for the trash,
+when the trash is emptied, and for F6 to another drive. Unmount it first. What
 follows from that:
 
 - **Nothing of the selection is deleted**, also not the items without a drive in
@@ -889,6 +889,10 @@ follows from that:
 - **A drive mounted between the plan of a move and the move, over a folder with
   files of the same names:** those files are moved in place of the ones below.
   They are at the destination, and nothing else on the drive goes.
+- **A folder that is mounted in two places**: a drive inside it is seen only at
+  the place where it was mounted. Deleted by the other one, the folder loses
+  what is beside the drive, and then reports "Device or resource busy". The
+  drive stays whole.
 - **A mount Duet cannot see** (in another mount namespace, as a container has) is
   not found. Nothing on it is deleted either: what goes is what was there below
   it.

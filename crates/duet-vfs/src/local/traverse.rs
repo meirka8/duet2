@@ -268,23 +268,31 @@ pub fn remove_recursive(at: &Loc, p: &VPath) -> Result<()> {
             VfsError::new(ErrorKind::CrossMount, why).with_path(p.clone()),
         ))
     };
+    // (Other things the user chose can be gone by now, and before a resume a
+    // part of this folder.)
+    let cannot_tell = "It can't be told whether a drive is mounted inside this folder, so nothing \
+                       more was deleted from it";
     let Some(mount) = mount_id(&dir_fd) else {
-        return refused(
-            "it can't be told whether a drive is mounted inside this folder; nothing was deleted"
-                .to_string(),
-        );
+        return refused(cannot_tell.to_string());
     };
     if mount_id(&*parent_fd) != Some(mount) {
         return refused(
-            "this folder is a mounted drive. Unmount it first; nothing was deleted".to_string(),
+            "This folder is a mounted drive; nothing on it was deleted. To empty it, open it and \
+             delete what is inside"
+                .to_string(),
         );
     }
-    if let Some(at) = Table::read().and_then(|table| table.inside(&dir_fd)) {
-        return refused(format!(
-            "\u{201c}{}\u{201d} is a mounted drive inside this folder. Unmount it first; nothing \
-             was deleted",
-            at.display()
-        ));
+    match Table::read().and_then(|table| table.inside(&dir_fd)) {
+        Ok(None) => {}
+        Err(_) => return refused(cannot_tell.to_string()),
+        Ok(Some(at)) => {
+            return refused(format!(
+                "\u{201c}{}\u{201d} is a mounted drive inside this folder. Nothing on it was \
+                 deleted, and nothing more from the folder. Unmount it, then delete the folder \
+                 again",
+                at.display()
+            ));
+        }
     }
     match empty_dir_contents(&dir_fd, mount, Path::new("")) {
         Ok(()) => {}

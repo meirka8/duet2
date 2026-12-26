@@ -131,7 +131,7 @@ pub async fn plan_delete(
     options: PlanOptions,
     cancel: &CancelToken,
 ) -> Result<Plan, PlannerError> {
-    refuse_mounted(fs, targets, false).await?;
+    refuse_mounted(fs, targets, false, cancel).await?;
     match mode {
         DeleteMode::Permanent => plan_permanent_delete(fs, targets, options, cancel).await,
         DeleteMode::Trash { data_home } => {

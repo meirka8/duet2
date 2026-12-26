@@ -16,13 +16,15 @@ use duet_ops::{
     TrashEntry, plan_delete, plan_move, plan_trash_purge,
 };
 use duet_types::ErrorKind;
-use duet_vfs::{FileSystem, LocalFs};
+use duet_vfs::{FileSystem, LocalFs, RemoveKind};
 
+use crate::destinations::shown;
 use crate::enospc::in_namespace;
 use crate::harness::{
     Backend, Child, ChildEnd, ChildSpec, JOB, World, block_on, resume, run_job, vp, write_file,
 };
 use crate::model::Tree;
+use crate::while_planned::{plan_into, planned};
 
 fn mount(args: &[&str], at: &Path) {
     let done = Command::new("mount").args(args).arg(at).status().unwrap();
@@ -116,7 +118,11 @@ pub fn every_way_is_refused(folder: &Path, below: &str) {
             panic!("{target:?}: {report:?}");
         };
         assert_eq!(error.kind, ErrorKind::CrossMount, "{error:?}");
-        assert!(error.message.contains("nothing was deleted"), "{error:?}");
+        let said = match target == folder {
+            true => "is a mounted drive inside this folder. Nothing on it was deleted",
+            false => "This folder is a mounted drive; nothing on it was deleted",
+        };
+        assert!(error.message.contains(said), "{error:?}");
         let _ = std::fs::remove_dir_all(&world.state);
         std::fs::create_dir(&world.state).unwrap();
     }
@@ -161,6 +167,18 @@ pub fn a_drive(small: &Path) {
                     at,
                     false,
                 );
+                // The file itself, beside another item: neither goes.
+                let world = World::new();
+                for plan in [
+                    delete(&[&folder.join("first"), &place], DeleteMode::Permanent),
+                    move_to(&place, &world.root),
+                ] {
+                    let Err(PlannerError::Vfs(e)) = plan else {
+                        panic!("{plan:?}");
+                    };
+                    assert_eq!(e.path(), Some(&vp(&place)));
+                    assert!(e.message().contains("is mounted on this one"), "{e}");
+                }
                 assert_eq!(std::fs::read(&place).unwrap(), b"precious");
                 assert!(folder.join("first").exists());
                 continue;
@@ -341,9 +359,10 @@ pub fn meanwhile(small: &Path) {
             panic!("{case}: {report:?}");
         };
         assert_eq!(error.kind, ErrorKind::CrossMount, "{case}: {error:?}");
+        // (Before the resume a part of the folder went.)
         let said = match failpoint {
-            Some(false) => "Nothing on it was deleted",
-            _ => "nothing was deleted",
+            Some(false) => "Nothing on it was deleted, but part of the folder may be gone",
+            _ => "Nothing on it was deleted, and nothing more from the folder",
         };
         assert!(error.message.contains(said), "{case}: {error:?}");
         for precious in ["f", "deep/f"] {
@@ -381,6 +400,126 @@ pub fn before_a_move(small: &Path) {
     let away = Command::new("umount").arg(folder.join("sub")).status();
     assert!(away.unwrap().success());
     assert_eq!(std::fs::read(folder.join("sub/f")).unwrap(), b"mine");
+}
+
+/// A move across drives takes what was listed: also what was mounted while the
+/// folder was being listed must not be in it.
+#[test]
+fn a_drive_mounted_while_a_move_is_planned_is_not_in_the_plan() {
+    in_namespace("a_drive_mounted_while_a_move_is_planned_is_not_in_the_plan");
+}
+
+pub fn while_a_move_is_planned(small: &Path) {
+    let theirs = small.join("theirs");
+    write_file(&theirs.join("precious"), b"precious");
+    let (mut refused, mut planned_well) = (0, 0);
+    for at in 0.. {
+        let folder = small.join(format!("folder{at}"));
+        write_file(&folder.join("sub/f"), b"mine");
+        let to = World::new();
+        let to = &to.root;
+        let act = || bind(&theirs, &folder.join("sub"));
+        let into = (&**to, shown(to));
+        let plan = planned(at, &act, JobKind::Move, &folder, into, to);
+        match plan {
+            None => break,
+            Some(Err(PlannerError::MountedInside { mount, moved, .. })) => {
+                assert!(moved && mount == "sub", "{mount:?}");
+                refused += 1;
+            }
+            Some(Ok(plan)) => {
+                let named = format!("{plan:?}");
+                assert!(!named.contains("precious"), "call {at}: {named}");
+                planned_well += 1;
+            }
+            Some(Err(e)) => panic!("call {at}: {e:?}"),
+        }
+    }
+    assert!(refused > 5 && planned_well > 0, "{refused} {planned_well}");
+}
+
+/// The rename into the trash would take the drive along.
+#[test]
+fn a_drive_mounted_before_a_folder_goes_to_the_trash_stays_where_it_is() {
+    in_namespace("a_drive_mounted_before_a_folder_goes_to_the_trash_stays_where_it_is");
+}
+
+pub fn before_the_trash(small: &Path) {
+    let theirs = small.join("theirs");
+    write_file(&theirs.join("precious"), b"precious");
+    for (case, at) in [("inside", "sub"), ("itself", ""), ("killed", "sub")] {
+        let folder = small.join(case);
+        let beside = small.join(format!("beside {case}"));
+        write_file(&folder.join("sub/f"), b"mine");
+        write_file(&beside.join("f"), b"mine");
+        let world = World::new();
+        let trash = DeleteMode::Trash {
+            data_home: vp(&small.join("data")),
+        };
+        let spec = ChildSpec {
+            plan: delete(&[&folder, &beside], trash).unwrap(),
+            kind: JobKind::Delete { permanent: false },
+            job_id: JOB,
+            state_dir: world.state.clone(),
+            concurrency: 1,
+            backend: Backend::Local,
+            linger: false,
+        };
+        let place = folder.join(at);
+        let report = if case == "killed" {
+            // The sidecar is written, and the rename is all that is left.
+            crate::harness::crash_at(&world, &spec, "step.before_effect@1");
+            bind(&theirs, &place);
+            let left = world.scan(JOB).expect("an unfinished job");
+            resume(&world, Backend::Local, &left).report.unwrap()
+        } else {
+            bind(&theirs, &place);
+            crate::harness::run_to_end(&world, &spec)
+        };
+        let [error] = &report.errors[..] else {
+            panic!("{case}: {report:?}");
+        };
+        assert_eq!(error.kind, ErrorKind::CrossMount, "{case}: {error:?}");
+        assert!(
+            error.message.contains("not moved to the trash"),
+            "{error:?}"
+        );
+        assert!(
+            place.join("precious").exists(),
+            "{case}: still mounted there"
+        );
+        assert!(!beside.exists(), "{case}: the other one goes");
+    }
+}
+
+/// Nothing goes if the kernel cannot be asked what is mounted.
+#[test]
+fn without_a_list_of_mounts_nothing_is_removed() {
+    in_namespace("without_a_list_of_mounts_nothing_is_removed");
+}
+
+pub fn no_list(small: &Path) {
+    let folder = small.join("folder");
+    write_file(&folder.join("f"), b"mine");
+    let world = World::new();
+    let known = shown(&world.root);
+    mount(&["-t", "tmpfs", "tmpfs"], Path::new("/proc"));
+    let to = (&*world.root, known);
+    let moved = plan_into(&LocalFs, JobKind::Move, &folder, to, &world.root);
+    let deleted = delete(&[&folder], DeleteMode::Permanent);
+    let removed = block_on(LocalFs.remove(&vp(&folder), RemoveKind::Recursive));
+    let back = Command::new("umount").arg("/proc").status();
+    assert!(back.unwrap().success());
+    for plan in [moved, deleted] {
+        let Err(PlannerError::Vfs(e)) = plan else {
+            panic!("{plan:?}");
+        };
+        assert!(e.message().contains("it can't be told whether"), "{e}");
+    }
+    let e = removed.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::CrossMount, "{e}");
+    assert!(e.message().contains("nothing more was deleted"), "{e}");
+    assert_eq!(std::fs::read(folder.join("f")).unwrap(), b"mine");
 }
 
 /// `drive` is mounted btrfs, on which every subvolume has a device number of

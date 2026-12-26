@@ -226,12 +226,11 @@ pub async fn plan_move(
 
     // Their sources are removed one by one at the end. (A rename takes what is
     // mounted in a folder along.)
-    let folders: Vec<VPath> = cross_device
+    let removed: Vec<VPath> = cross_device
         .iter()
-        .filter(|entry| entry.meta.kind.is_dir())
         .map(|entry| entry.source.clone())
         .collect();
-    refuse_mounted(fs, &folders, true).await?;
+    refuse_mounted(fs, &removed, true, cancel).await?;
 
     // Phase 2: walk every cross-device entry's subtree (BFS, mirroring
     // `plan_copy`), collecting each file entry's own source/dest/producing-
@@ -398,7 +397,7 @@ pub async fn plan_move(
     }
 
     // Again: what was mounted during the walk was listed.
-    refuse_mounted(fs, &folders, true).await?;
+    refuse_mounted(fs, &removed, true, cancel).await?;
 
     // Phase 2.5 (T-5.1.7): emit every deferred hardlink now, before phase
     // 3 -- phase 3 needs each one's own step index to gate its entry's

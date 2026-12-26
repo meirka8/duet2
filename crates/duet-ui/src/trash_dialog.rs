@@ -143,8 +143,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use duet_ops::{
-    CancelToken, ConflictResolver, JobKind, JobState, PlanOptions, QueueManager, TrashEntry,
-    plan_trash_purge, plan_trash_restore,
+    CancelToken, ConflictResolver, JobKind, JobState, PlanOptions, PlannerError, QueueManager,
+    TrashEntry, plan_trash_purge, plan_trash_restore,
 };
 use duet_vfs::{FileSystem, LocalFs};
 use duet_widgets::theme::TokenPalette;
@@ -631,16 +631,7 @@ async fn run_one_trash_job(
             plan_trash_purge(fs.as_ref(), entries, PlanOptions::default(), &cancel).await
         }
     };
-    let plan = plan.map_err(|err| {
-        format!(
-            "Couldn't {} the item in the trash: {}",
-            match action {
-                TrashAction::Restore => "restore",
-                TrashAction::Purge => "delete",
-            },
-            describe_planner_error(&err)
-        )
-    })?;
+    let plan = plan.map_err(|err| why_it_stays(action, entry, &err))?;
 
     let job_id = queue.enqueue(
         action.job_kind(),
@@ -659,6 +650,31 @@ async fn run_one_trash_job(
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
+}
+
+/// Why there is no job for `entry`. The others of the selection have their own:
+/// some can be deleted by then.
+fn why_it_stays(action: TrashAction, entry: &TrashEntry, err: &PlannerError) -> String {
+    let PlannerError::MountedInside { mount, .. } = err else {
+        let act = match action {
+            TrashAction::Restore => "restore",
+            TrashAction::Purge => "delete",
+        };
+        let why = describe_planner_error(err);
+        return format!("Couldn't {act} the item in the trash: {why}");
+    };
+    let shown = |name: &str| crate::location::escape_for_display(name).into_owned();
+    // (In the trash it can have another name.)
+    let name = entry.original_path.file_name().unwrap_or_default();
+    let name = shown(&name.to_string_lossy());
+    let is = match mount.as_str() {
+        "" => format!("\u{201c}{name}\u{201d} is a mounted drive"),
+        mount => format!(
+            "\u{201c}{}\u{201d} is a mounted drive inside \u{201c}{name}\u{201d}",
+            shown(mount)
+        ),
+    };
+    format!("Kept in the trash: {is}. Unmount it, then delete this item again.")
 }
 
 impl Focusable for TrashDialogState {
@@ -907,6 +923,31 @@ mod tests {
             original_path: PathBuf::from(format!("/home/u/{name}")),
             deleted_at,
         }
+    }
+
+    #[test]
+    fn an_item_kept_for_a_mounted_drive_says_nothing_of_the_others() {
+        let mut kept = entry("photos", SystemTime::UNIX_EPOCH);
+        kept.content_path = PathBuf::from("/trash/files/photos.2");
+        let said = |mount: &str| {
+            let folder = duet_types::UnixPathBuf::new("/trash/files/photos.2").unwrap();
+            let err = PlannerError::MountedInside {
+                folder: Box::new(duet_types::VPath::local(folder)),
+                mount: mount.to_string(),
+                moved: false,
+            };
+            why_it_stays(TrashAction::Purge, &kept, &err)
+        };
+        assert_eq!(
+            said("sub/stick"),
+            "Kept in the trash: \u{201c}sub/stick\u{201d} is a mounted drive inside \
+             \u{201c}photos\u{201d}. Unmount it, then delete this item again."
+        );
+        assert_eq!(
+            said(""),
+            "Kept in the trash: \u{201c}photos\u{201d} is a mounted drive. Unmount it, then \
+             delete this item again."
+        );
     }
 
     // -- plural / trash_dialog_hint -----------------------------------------

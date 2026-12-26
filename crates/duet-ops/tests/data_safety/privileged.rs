@@ -1661,14 +1661,23 @@ fn dm_flakey_btrfs_subvolumes_are_deleted_as_before() {
         eprintln!("skipped: no tool to make this one");
         return;
     };
-    crate::mounted_inside::subvolumes_are_deleted(&fs.mnt, |at| {
+    let subvolume = |at: &Path| {
         let made = Command::new("btrfs")
             .args(["subvolume", "create"])
             .arg(at)
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");
-    });
+    };
+    crate::mounted_inside::subvolumes_are_deleted(&fs.mnt, subvolume);
+    // One that is mounted in the folder is another drive for all that.
+    let (theirs, with) = (fs.mnt.join("theirs"), fs.mnt.join("with"));
+    subvolume(&theirs);
+    write_file(&theirs.join("precious"), b"precious");
+    write_file(&with.join("f"), b"mine");
+    let _bind = BindMount::new(&theirs, &with.join("bound"));
+    crate::mounted_inside::every_way_is_refused(&with, "bound");
+    assert_eq!(std::fs::read(theirs.join("precious")).unwrap(), b"precious");
 }
 
 // ----------------------------------------------------------- bind mount

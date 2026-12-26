@@ -796,7 +796,8 @@ impl From<NoPlan> for NotPrepared {
                         " Press Enter to {act} into the one that is there now, Esc to cancel."
                     )),
                     Gone::OnAnotherDrive(_) => message.push_str(&format!(
-                        " Press Enter to {act} into the folder that is there now, Esc to cancel."
+                        " Check that it is the right drive. Press Enter to {act} into the folder \
+                         that is there now, Esc to cancel."
                     )),
                     // (The same one can also have come back under another number.)
                     Gone::OnOwnDisk => message.push_str(&format!(

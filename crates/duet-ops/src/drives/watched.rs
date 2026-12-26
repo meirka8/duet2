@@ -483,7 +483,7 @@ where
         self.fs.journal_is_certain(p).await
     }
 
-    async fn mount_inside(&self, folders: &[VPath]) -> Option<(usize, String)> {
+    async fn mount_inside(&self, folders: &[VPath]) -> Result<Option<(usize, String)>> {
         self.fs.mount_inside(folders).await
     }
 

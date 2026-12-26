@@ -79,6 +79,10 @@ impl FileSystem for ActsAt<'_> {
         self.call();
         LocalFs.volume_stats(p).await
     }
+    async fn mount_inside(&self, folders: &[VPath]) -> VfsResult<Option<(usize, String)>> {
+        self.call();
+        LocalFs.mount_inside(folders).await
+    }
     async fn open_read(&self, p: &VPath) -> VfsResult<Box<dyn AsyncReadSeek>> {
         LocalFs.open_read(p).await
     }
@@ -122,7 +126,7 @@ impl FileSystem for ActsAt<'_> {
 
 /// Plans `from` into `to`, below `folder`, which is `which` until `act` is done
 /// at call `at`. `None`: it was over before that.
-fn planned(
+pub fn planned(
     at: usize,
     act: &(dyn Fn() + Send + Sync),
     kind: JobKind,

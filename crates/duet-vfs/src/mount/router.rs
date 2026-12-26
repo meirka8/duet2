@@ -420,15 +420,32 @@ impl FileSystem for Vfs {
         }
     }
 
-    async fn mount_inside(&self, folders: &[VPath]) -> Option<(usize, String)> {
+    async fn mount_inside(&self, folders: &[VPath]) -> Result<Option<(usize, String)>> {
+        // Each mount is asked once: every question costs it a look at all mounts.
+        let mut asked: Vec<(MountLease, Vec<usize>, Vec<VPath>)> = Vec::new();
         for (index, folder) in folders.iter().enumerate() {
-            if let Ok((p, lease)) = self.lease(folder).await
-                && let Some((_, at)) = self.on(&lease).mount_inside(&[p]).await
-            {
-                return Some((index, at));
+            let Ok(p) = canonical_path(folder) else {
+                continue;
+            };
+            let on = asked
+                .iter_mut()
+                .find(|(_, _, of)| of[0].mount() == p.mount());
+            if let Some((_, indices, of)) = on {
+                indices.push(index);
+                of.push(p);
+            } else if let Ok((p, lease)) = self.lease(folder).await {
+                asked.push((lease, vec![index], vec![p]));
             }
         }
-        None
+        let mut first: Option<(usize, String)> = None;
+        for (lease, indices, of) in &asked {
+            if let Some((at, mount)) = self.on(lease).mount_inside(of).await?
+                && first.as_ref().is_none_or(|(index, _)| indices[at] < *index)
+            {
+                first = Some((indices[at], mount));
+            }
+        }
+        Ok(first)
     }
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {

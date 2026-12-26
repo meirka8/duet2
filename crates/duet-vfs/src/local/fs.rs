@@ -170,7 +170,7 @@ impl FileSystem for LocalFs {
         UNCONFINED.journal_is_certain(p).await
     }
 
-    async fn mount_inside(&self, folders: &[VPath]) -> Option<(usize, String)> {
+    async fn mount_inside(&self, folders: &[VPath]) -> Result<Option<(usize, String)>> {
         UNCONFINED.mount_inside(folders).await
     }
 
@@ -581,7 +581,7 @@ impl FileSystem for Confined {
         })
     }
 
-    async fn mount_inside(&self, folders: &[VPath]) -> Option<(usize, String)> {
+    async fn mount_inside(&self, folders: &[VPath]) -> Result<Option<(usize, String)>> {
         super::submount::first_with_mount(folders, |p| self.roots.resolve(p))
     }
 

@@ -19423,6 +19423,47 @@ mod tests {
         );
     }
 
+    /// There is no job for such an item, whose report would say why it stays.
+    #[gpui::test]
+    fn an_item_that_no_job_can_delete_is_told_of_and_stays(cx: &mut TestAppContext) {
+        use std::os::unix::ffi::OsStrExt as _;
+        with_configured_workspace(
+            cx,
+            Some(&delete_settings("trash", "always", true)),
+            |workspace, vcx, data_dir| {
+                let dir = tempfile::tempdir().unwrap();
+                seed_trashed_file(&workspace, vcx, dir.path(), "a.txt");
+                let content = data_dir.join(std::ffi::OsStr::from_bytes(b"odd\xff"));
+                std::fs::write(&content, "odd").unwrap();
+                vcx.dispatch_action(OpenTrashDialog);
+                let state = trash_dialog_state(&workspace, vcx);
+                // (A name that is no text stands for a mounted drive.)
+                state.update(vcx, |s, cx| {
+                    let mut entries = s.entries().to_vec();
+                    assert_eq!(entries.len(), 1);
+                    let mut odd = entries[0].clone();
+                    odd.content_path = content.clone();
+                    entries.push(odd);
+                    s.finish_loading(entries, Vec::new(), cx);
+                });
+                workspace.update(vcx, |ws, _| ws.told.clear());
+                vcx.dispatch_action(TrashDialogEmpty);
+                vcx.dispatch_action(TrashDialogEmpty);
+                let mut told = Vec::new();
+                wait_until(vcx, |vcx| {
+                    told.extend(workspace.update(vcx, |ws, _| std::mem::take(&mut ws.told)));
+                    state.read_with(vcx, |s, _| s.entries().len() == 1 && !s.busy())
+                });
+                vcx.run_until_parked();
+                told.extend(workspace.update(vcx, |ws, _| std::mem::take(&mut ws.told)));
+                let why = told.iter().find(|why| why.contains("is not valid UTF-8"));
+                let why = why.unwrap_or_else(|| panic!("{told:?}"));
+                assert!(why.starts_with("Couldn't delete the item"), "{why}");
+                assert!(content.exists());
+            },
+        );
+    }
+
     /// An empty trash still opens the browser (rather than the keypress
     /// silently doing nothing), showing an empty list -- see
     /// `crate::trash_dialog`'s module doc comment for why this dialog

@@ -214,7 +214,7 @@ pub async fn plan_trash_purge(
     for entry in entries {
         contents.push(path_to_vpath(&entry.content_path)?);
     }
-    refuse_mounted(fs, &contents, false).await?;
+    refuse_mounted(fs, &contents, false, cancel).await?;
 
     for entry in entries {
         if cancel.is_cancelled() {

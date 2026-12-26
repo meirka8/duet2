@@ -790,9 +790,12 @@ pub trait FileSystem: Send + Sync {
     ///
     /// `None`: none that is known of (the provided answer). It is no promise,
     /// [`RemoveKind::Recursive`] keeps off other mounts whatever this says.
-    async fn mount_inside(&self, folders: &[VPath]) -> Option<(usize, String)> {
+    ///
+    /// # Errors
+    /// If it cannot be told: then nothing says that the folders can go.
+    async fn mount_inside(&self, folders: &[VPath]) -> Result<Option<(usize, String)>> {
         let _ = folders;
-        None
+        Ok(None)
     }
 
     /// Makes everything written so far to the filesystem containing `p`

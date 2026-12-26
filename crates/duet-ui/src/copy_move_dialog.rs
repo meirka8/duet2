@@ -932,17 +932,26 @@ pub(crate) fn describe_planner_error(err: &PlannerError) -> String {
         } => {
             let shown = |name: &str| crate::location::escape_for_display(name).into_owned();
             let folder = shown(folder.inner().file_name().unwrap_or("/"));
-            let is = match mount.as_str() {
-                "" => format!("\u{201c}{folder}\u{201d} is a mounted drive"),
-                mount => format!(
-                    "\u{201c}{}\u{201d} is a mounted drive inside the folder \
-                     \u{201c}{folder}\u{201d}",
-                    shown(mount)
+            let mount = shown(mount);
+            match (mount.as_str(), moved) {
+                ("", false) => format!(
+                    "\u{201c}{folder}\u{201d} is a mounted drive; nothing was deleted. To empty \
+                     it, open it and delete what is inside."
                 ),
-            };
-            match moved {
-                false => format!("{is}. Unmount it first; nothing was deleted."),
-                true => format!("{is}. Unmount it first, or copy instead; nothing was moved."),
+                ("", true) => format!(
+                    "\u{201c}{folder}\u{201d} is a mounted drive; nothing was moved. Copy it, or \
+                     open it and move what is inside."
+                ),
+                (mount, false) => format!(
+                    "\u{201c}{mount}\u{201d} is a mounted drive inside the folder \
+                     \u{201c}{folder}\u{201d}; nothing was deleted. Unmount it first, or leave \
+                     \u{201c}{folder}\u{201d} out of the selection."
+                ),
+                (mount, true) => format!(
+                    "\u{201c}{mount}\u{201d} is a mounted drive inside the folder \
+                     \u{201c}{folder}\u{201d}; nothing was moved. Unmount it first, or copy \
+                     \u{201c}{folder}\u{201d} instead."
+                ),
             }
         }
         PlannerError::DestinationGone {
@@ -1007,15 +1016,28 @@ mod tests {
                 moved,
             })
         };
+        let inside = "\u{201c}sub/stick\u{201d} is a mounted drive inside the folder \
+                      \u{201c}photos\u{201d}; nothing was";
         assert_eq!(
             said("/u/photos", "sub/stick", false),
-            "\u{201c}sub/stick\u{201d} is a mounted drive inside the folder \u{201c}photos\u{201d}. \
-             Unmount it first; nothing was deleted."
+            format!(
+                "{inside} deleted. Unmount it first, or leave \u{201c}photos\u{201d} out of the \
+                 selection."
+            )
+        );
+        assert_eq!(
+            said("/u/photos", "sub/stick", true),
+            format!("{inside} moved. Unmount it first, or copy \u{201c}photos\u{201d} instead.")
+        );
+        assert_eq!(
+            said("/u/stick", "", false),
+            "\u{201c}stick\u{201d} is a mounted drive; nothing was deleted. To empty it, open it \
+             and delete what is inside."
         );
         assert_eq!(
             said("/u/stick", "", true),
-            "\u{201c}stick\u{201d} is a mounted drive. Unmount it first, or copy instead; nothing \
-             was moved."
+            "\u{201c}stick\u{201d} is a mounted drive; nothing was moved. Copy it, or open it and \
+             move what is inside."
         );
         assert!(!said("/u/a\u{202e}b", "x\ny", false).contains(['\u{202e}', '\n']));
     }
@@ -1087,7 +1109,7 @@ mod tests {
                 OtherDrive::Another,
                 Enter::Only(now),
                 "another drive now: the drive that was there was removed or changed, or mounted \
-                 again. Nothing was moved. Press Enter to move into the folder that is there \
+                 again. Nothing was moved. Check that it is the right drive. Press Enter to move into the folder that is there \
                  now, Esc to cancel.",
             ),
         ] {

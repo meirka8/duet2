@@ -225,20 +225,35 @@ pub(crate) use foreign::{PASSWORD_PROTECTED, refuse_move_out};
 
 /// Refuses to remove `folders` with all in them if anything is mounted there,
 /// see [`PlannerError::MountedInside`]: nobody means to empty a drive by
-/// deleting a folder around it.
+/// deleting a folder around it. Refused too if that cannot be told: a move across
+/// drives has no other check.
 pub(crate) async fn refuse_mounted(
     fs: &dyn FileSystem,
     folders: &[VPath],
     moved: bool,
+    cancel: &CancelToken,
 ) -> Result<(), PlannerError> {
-    match fs.mount_inside(folders).await {
-        Some((index, mount)) => Err(PlannerError::MountedInside {
-            folder: Box::new(folders[index].clone()),
-            mount,
-            moved,
-        }),
-        None => Ok(()),
+    for folders in folders.chunks(256) {
+        if cancel.is_cancelled() {
+            return Err(PlannerError::Cancelled);
+        }
+        let found = fs.mount_inside(folders).await.map_err(PlannerError::Vfs)?;
+        if let Some((index, mount)) = found {
+            let at = &folders[index];
+            if mount.is_empty() && matches!(fs.stat(at, false).await, Ok(meta) if !meta.is_dir()) {
+                let why = "another file is mounted on this one. Unmount it first; nothing was \
+                           changed";
+                let e = VfsError::new(ErrorKind::Conflict, why).with_path(at.clone());
+                return Err(PlannerError::Vfs(Box::new(e)));
+            }
+            return Err(PlannerError::MountedInside {
+                folder: Box::new(folders[index].clone()),
+                mount,
+                moved,
+            });
+        }
     }
+    Ok(())
 }
 
 /// Refuses to plan `source` onto `dest` when both name the same inode --
