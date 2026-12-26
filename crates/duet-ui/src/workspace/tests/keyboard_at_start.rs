@@ -405,13 +405,20 @@ fn a_refusal_fits_and_takes_no_key_at_first(cx: &mut TestAppContext) {
                 wait_until(vcx, |vcx| state.read_with(vcx, |state, _| !state.busy()));
                 all_fits(vcx, true, &format!("{at}"));
                 vcx.update(|_, cx| crate::clipboard::write_text(cx, "before".to_string()));
-                vcx.simulate_keystrokes("enter c d");
-                questions_take_keys(vcx);
-                for key in ["enter", "c", "d"] {
-                    hold_down(vcx, key);
+                // (Enter last: what it starts takes the pause away.)
+                let nothing_began = |vcx: &mut VisualTestContext, key: &str| {
+                    let busy = state.read_with(vcx, |state, _| state.busy());
+                    assert!(!busy && is_refused(vcx), "{at}: {key}");
+                };
+                for key in ["c", "d", "enter"] {
+                    vcx.simulate_keystrokes(key);
+                    nothing_began(vcx, key);
                 }
-                let busy = state.read_with(vcx, |state, _| state.busy());
-                assert!(!busy && is_refused(vcx), "{at}");
+                questions_take_keys(vcx);
+                for key in ["c", "d", "enter"] {
+                    hold_down(vcx, key);
+                    nothing_began(vcx, key);
+                }
                 let copied = |vcx: &mut VisualTestContext| {
                     vcx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap())
                 };

@@ -210,7 +210,8 @@ check needs its device), check it, and mount it again.
 `lsblk -o PATH,SIZE,FSTYPE,LABEL,MOUNTPOINTS` shows its kind and its device; look
 each time, as the name changes when a drive is plugged in again. Find it by the
 label, or by the size if it has none (not a line with others below it: that is a
-whole disk); the partition the computer starts from is often `vfat` too. If in doubt, don't run the check.
+whole disk); the partition the computer starts from is often `vfat`
+too. If in doubt, don't run the check.
 **`fsck.vfat` doesn't notice that a drive is mounted** and then destroys healthy
 files on it. The lines below only say "Still mounted" then, also if something on the
 drive is mounted: a partition of a whole disk, an opened LUKS drive, a RAID. They
@@ -222,16 +223,19 @@ has to be started by hand then. And they refuse a device that has others on it, 
 a whole disk has its partitions: `fsck.vfat` can take a FAT header from before the
 disk was partitioned for the drive, and then destroys the healthy partition.
 
-They can't see four cases, so unmount the drive the plain way: after
+They can't see five cases, so unmount the drive the plain way: after
 `umount -l` with a program still using the drive (close that program first), for an
 image file opened as two loop devices of which the other one is mounted, in a
 container or another mount namespace that still has it (or without `/proc`, from
 which `lsblk` knows what is mounted), and a drive that is mounted
-in the moment between the look and the check.
+in the moment between the look and the check. The fifth is a disk with partitions the
+system doesn't know of (partitioned a moment ago, or an image attached without its
+partitions, `losetup` without `-P`): it looks like a drive without partitions. If you
+have just partitioned the drive, unplug it and plug it back first.
 
 A drive that the system runs from, or that has your own files (`/home`), can't be
-unmounted. For one that failed a write Duet says to restart the computer, and only if
-the failure comes back to run the line from a live system. Most systems check `ext4`
+unmounted. For one that failed a write Duet says to copy what can't be replaced to
+another drive and restart the computer, and only if the failure comes back to run the line from a live system. Most systems check `ext4`
 while they start (not if the sixth field in `/etc/fstab` is 0); btrfs and XFS are not
 checked then.
 

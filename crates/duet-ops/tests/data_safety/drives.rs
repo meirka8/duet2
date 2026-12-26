@@ -1714,7 +1714,7 @@ fn refused(report: &JobReport) -> usize {
         // (It can be the one the system runs from.)
         let check = said
             .find("check it for errors: unmount the drive")
-            .or(said.find("check it for errors: restart the computer"));
+            .or(said.find("check it for errors: first copy what you can't replace"));
         assert!(
             check.is_some() && check < said.find("Then try again"),
             "{said}"

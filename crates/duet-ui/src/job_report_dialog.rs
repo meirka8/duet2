@@ -41,6 +41,7 @@
 //!   reason says to check the drive first: then only `R` does.
 //! - **C** copies the commands with which the reasons say to check a drive, as
 //!   in `crate::recovery_dialog`.
+//! - **PgUp** and **PgDn** scroll, as there.
 //! - **Escape** closes, like every sibling overlay.
 //!
 //! All were confirmed unclaimed against every other
@@ -111,8 +112,8 @@ use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Context, FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement,
-    KeyBinding, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    WeakEntity, Window, actions, div, px,
+    KeyBinding, ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, Window, actions, div, px,
 };
 
 use crate::delete_dialog::ENTER_HELD;
@@ -133,6 +134,8 @@ actions!(
         RerunFailedItems,
         RerunOnEnter,
         CopyCheckCommands,
+        ScrollReportUp,
+        ScrollReportDown,
         CloseJobReport
     ]
 );
@@ -146,6 +149,8 @@ pub(crate) fn bind_job_report_dialog_keys(cx: &mut App) {
         KeyBinding::new("r", RerunFailedItems, Some("JobReport")),
         KeyBinding::new("enter", RerunOnEnter, Some("JobReport")),
         KeyBinding::new("c", CopyCheckCommands, Some("JobReport")),
+        KeyBinding::new("pageup", ScrollReportUp, Some("JobReport")),
+        KeyBinding::new("pagedown", ScrollReportDown, Some("JobReport")),
         KeyBinding::new("escape", CloseJobReport, Some("JobReport")),
     ]);
 }
@@ -174,6 +179,7 @@ pub(crate) struct JobReportDialogState {
     /// [`commands_of`] it, one on each line.
     commands: String,
     copied: bool,
+    scroll: ScrollHandle,
     /// The second Enter of a double one in the operation manager, which opened this,
     /// is no answer to it ([`Self::is_an_answer`]).
     keys_held_until: Instant,
@@ -232,6 +238,7 @@ impl JobReportDialogState {
             to_check: asks_for_a_check(&report),
             commands: commands_of(&report).join("\n"),
             copied: false,
+            scroll: ScrollHandle::new(),
             keys_held_until: cx.background_executor().now() + ENTER_HELD,
             report,
             focus_handle,
@@ -271,6 +278,12 @@ impl JobReportDialogState {
             .collect()
     }
 
+    /// How far down the list is, and how far that can be.
+    #[cfg(test)]
+    pub(crate) fn scrolled(&self) -> [gpui::Pixels; 2] {
+        [-self.scroll.offset().y, self.scroll.max_offset().height]
+    }
+
     #[cfg(test)]
     pub(crate) fn kind(&self) -> JobKind {
         self.kind
@@ -300,6 +313,11 @@ impl JobReportDialogState {
             self.copied = true;
             cx.notify();
         }
+    }
+
+    fn scroll_by_pages(&mut self, by: f32, cx: &mut Context<Self>) {
+        crate::follow_cursor::scroll_by_pages(&self.scroll, by);
+        cx.notify();
     }
 
     /// `R`/Enter: enqueues what is left of this job (`duet_ops::run_again`: its
@@ -501,9 +519,10 @@ impl Render for JobReportDialogState {
         let tokens = TokenPalette::current(cx);
         let title = report_title(self.kind, &self.report);
         let hint = if self.to_check {
-            "After checking the drive, press R to re-run the failed and skipped items. Esc closes."
+            "After checking the drive, press R to re-run the failed and skipped items. \
+             PgUp/PgDn scroll, Esc closes."
         } else {
-            "Enter/R to re-run the failed and skipped items, Esc to close"
+            "Enter/R to re-run the failed and skipped items, PgUp/PgDn to scroll, Esc to close"
         };
         let hint = match (self.commands.is_empty(), self.copied) {
             (true, _) => hint.to_string(),
@@ -534,6 +553,8 @@ impl Render for JobReportDialogState {
             .child(
                 div()
                     .id("job-report-list")
+                    .debug_selector(|| "job-report-list".to_string())
+                    .track_scroll(&self.scroll)
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -556,6 +577,7 @@ impl Render for JobReportDialogState {
                 div()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
+                    .debug_selector(|| "job-report-hint".to_string())
                     .child(hint),
                 &self.planning,
                 "Preparing the new job\u{2026} (Esc cancels)",
@@ -571,6 +593,10 @@ impl Render for JobReportDialogState {
                 }
             }))
             .on_action(cx.listener(|this, _: &CopyCheckCommands, _, cx| this.copy_commands(cx)))
+            .on_action(cx.listener(|this, _: &ScrollReportUp, _, cx| this.scroll_by_pages(-1., cx)))
+            .on_action(
+                cx.listener(|this, _: &ScrollReportDown, _, cx| this.scroll_by_pages(1., cx)),
+            )
             .on_action(cx.listener(|this, _: &CloseJobReport, window, cx| this.cancel(window, cx)))
     }
 }

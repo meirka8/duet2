@@ -216,6 +216,8 @@ impl QueueManager {
         events: mpsc::UnboundedSender<JobEvent>,
         runtime: Handle,
     ) -> Self {
+        // Known by the time a drive fails.
+        crate::drives::look_for_home();
         QueueManager {
             state: Arc::new(Mutex::new(QueueState {
                 next_id: first_id(),

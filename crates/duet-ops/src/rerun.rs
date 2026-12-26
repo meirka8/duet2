@@ -233,14 +233,10 @@ pub async fn run_again(
         return Err(partial(Box::new(e)));
     }
     let mut plan = plan_from_report(original, report);
-    let left = cleared.left.into_iter().map(|path| Step::Skip {
-        reason: "left there by the job that is run again: it can be what another program saved \
-                 in the moment Duet renamed a file, so it was neither removed nor renamed. Look \
-                 at it, then rename or delete it."
-            .to_string(),
-        path,
-    });
-    plan.steps.extend(left);
+    let left = cleared.left.into_iter();
+    let by = "the job that is run again";
+    plan.steps
+        .extend(left.map(|path| crate::recovery::left_there(path, by)));
     again(plan, Some(interrupted))
 }
 

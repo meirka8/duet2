@@ -78,6 +78,14 @@ fn show(handle: &ScrollHandle, row: usize) {
     }
 }
 
+/// PgUp (`by` is -1) and PgDn (1) in a text that is longer than its box.
+pub(crate) fn scroll_by_pages(scroll: &ScrollHandle, by: f32) {
+    let mut offset = scroll.offset();
+    let page = scroll.bounds().size.height * 0.8;
+    offset.y = (offset.y - page * by).clamp(-scroll.max_offset().height, px(0.));
+    scroll.set_offset(offset);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -66,6 +66,9 @@
 #       A disk with one partition, not mounted, on which a header of the same
 #       kind is left from before it was partitioned. Which device it is, is in
 #       /run/duet-data-safety/<name>.
+#   partitioned-raid-up <name> <image> <size-mb>
+#       A disk with two partitions that are one FAT drive (RAID1, mdadm), not
+#       mounted, and a FAT header from before. In the file is the array, too.
 #   partitioned-down <name>
 #
 #   private-up  <directory>
@@ -333,11 +336,27 @@ partitioned-up)
     "mkfs.$kind" $force "${loopdev}p1" >/dev/null 2>&1 || die "mkfs.$kind failed"
     sync "$loopdev" "${loopdev}p1"
     ;;
+partitioned-raid-up)
+    name=$1; image=$2; size_mb=$3
+    check_name "$name"
+    make_image "$image" "$size_mb"
+    mkfs.vfat "$image" >/dev/null || die "mkfs.vfat failed"
+    printf '2048,%dM\n,,\n' "$((size_mb / 2 - 1))" | sfdisk -q --wipe never --label dos "$image"
+    loopdev=$(losetup --find --show --partscan "$image")
+    for n in $(seq 127 -1 100); do [ -e "/sys/block/md$n" ] || break; done
+    mkdir -p "$state_dir"
+    echo "$loopdev /dev/md$n" > "$state_dir/$name"
+    mdadm --create "/dev/md$n" --run --assume-clean --level 1 --metadata 1.0 --bitmap none \
+        -n 2 "${loopdev}p1" "${loopdev}p2" >&2 || die "mdadm failed"
+    mkfs.vfat "/dev/md$n" >/dev/null || die "mkfs.vfat failed"
+    sync "$loopdev" "/dev/md$n"
+    ;;
 partitioned-down)
     name=$1
     check_name "$name"
     if [ -f "$state_dir/$name" ]; then
-        read -r loopdev < "$state_dir/$name"
+        read -r loopdev array < "$state_dir/$name"
+        if [ -n "$array" ]; then mdadm --stop "$array" 2>/dev/null || true; fi
         losetup -d "$loopdev"
         rm -f "$state_dir/$name"
     fi
@@ -371,6 +390,6 @@ bind-down)
     umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
     ;;
 *)
-    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|fat-again|drop-caches|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-btrfs|flakey-up-f2fs|flakey-up-ntfs3|flakey-up-ntfs-3g|flakey-mode|flakey-remount|flakey-mount|flakey-down|bind-up|bind-down|private-up|mount-move|partitioned-up|partitioned-down ..."
+    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|fat-again|drop-caches|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-btrfs|flakey-up-f2fs|flakey-up-ntfs3|flakey-up-ntfs-3g|flakey-mode|flakey-remount|flakey-mount|flakey-down|bind-up|bind-down|private-up|mount-move|partitioned-up|partitioned-raid-up|partitioned-down ..."
     ;;
 esac

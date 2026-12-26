@@ -13448,7 +13448,7 @@ mod tests {
             "{said}"
         );
         // Here it can be the drive the system runs from.
-        if said.contains("restart the computer") {
+        if said.contains("Restart the computer") {
             assert!(!said.contains("unplug"), "{said}");
             return;
         }
@@ -13464,7 +13464,7 @@ mod tests {
     fn asks_for_a_check(message: &str) {
         let asked = "Check its drive for errors before you delete it: ";
         let how = message.split_once(asked).map(|(_, how)| how);
-        let is_said = |how: &str| how.starts_with("unmount") || how.starts_with("restart");
+        let is_said = |how: &str| how.starts_with("unmount") || how.starts_with("first copy");
         assert!(how.is_some_and(is_said), "{message}");
         assert!(!message.contains("repairs itself"), "{message}");
         assert!(!message.contains("in memory"), "{message}");

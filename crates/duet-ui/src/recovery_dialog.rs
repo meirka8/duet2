@@ -469,11 +469,7 @@ impl RecoveryDialogState {
 
     /// PgUp (`by` is -1) and PgDn (1).
     fn scroll_refusal(&mut self, by: f32, cx: &mut Context<Self>) {
-        let scroll = &self.refused_scroll;
-        let mut offset = scroll.offset();
-        let page = scroll.bounds().size.height * 0.8;
-        offset.y = (offset.y - page * by).clamp(-scroll.max_offset().height, px(0.));
-        scroll.set_offset(offset);
+        crate::follow_cursor::scroll_by_pages(&self.refused_scroll, by);
         cx.notify();
     }
 

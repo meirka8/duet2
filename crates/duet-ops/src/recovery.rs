@@ -642,23 +642,28 @@ async fn decide(
     let rebuilt = crate::rerun::rebuild_subset(&plan, redo, &[]);
     let mut plan = crate::rerun::compare_before_removal(rebuilt, &copies);
     plan.looks = looks;
-    plan.steps.extend(cleared.left.into_iter().map(|path| {
-        let drive = crate::DriveCheck::of(&path);
-        let check = drive
-            .asked_for("If its drive was unplugged or lost power, check that for errors first");
-        let reason = format!(
-            "left there by the interrupted job: it can be what another program saved in the \
-             moment Duet renamed a file, so it was neither removed nor renamed. {check} Then look \
-             at the file, and rename or delete it.{}",
-            drive.below()
-        );
-        Step::Skip { reason, path }
-    }));
+    let left = cleared.left.into_iter();
+    plan.steps
+        .extend(left.map(|path| left_there(path, "the interrupted job")));
     Ok(ResumePlan {
         plan,
         redo: redo_list,
         already_applied,
     })
+}
+
+/// Says of `path` that it was neither removed nor renamed ([`Cleared::left`]).
+pub(crate) fn left_there(path: VPath, by: &str) -> Step {
+    let drive = crate::DriveCheck::of(&path);
+    let check =
+        drive.asked_for("If its drive was unplugged or lost power, check that for errors first");
+    let reason = format!(
+        "left there by {by}: it can be what another program saved in the moment Duet renamed a \
+         file, so it was neither removed nor renamed. {check} Then look at the file, and rename \
+         or delete it.{}",
+        drive.below()
+    );
+    Step::Skip { reason, path }
 }
 
 /// `fs` with failed writes and flushes remembered (`crate::drives`): for this

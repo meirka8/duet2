@@ -15,7 +15,7 @@
 //! no half of it is filled in. (The other tools refuse by themselves, in words of
 //! their own; with the same line there is one thing to explain.)
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use duet_platform::mounts::mountinfo::{self, MountEntry};
@@ -39,7 +39,7 @@ pub struct DriveCheck {
     is_the_systems: bool,
 }
 
-/// How long a drive may take to say where a path on it leads
+/// How long each look at a drive that may not answer can take
 /// ([`DriveCheck::of_a_failing`]).
 const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
 
@@ -206,8 +206,9 @@ fn line(tool: Tool, device: &str) -> String {
 impl DriveCheck {
     /// Of the drive `at` is on now. Reads only what the kernel knows of mounts
     /// and devices, and folders on the computer's own drives: the drive is not
-    /// asked, so one that does not answer holds up nothing. Blocking all the same:
-    /// not on the UI thread.
+    /// asked, so one that does not answer holds up nothing; nor does the user's
+    /// folder, which can be on another computer (`place::home`). Blocking all the
+    /// same: not on the UI thread.
     pub fn of(at: &VPath) -> DriveCheck {
         duet_vfs::local::assert_not_ui_thread();
         local_path(at).map_or(DriveCheck::UNKNOWN, |at| DriveCheck::of_path(&at))
@@ -215,22 +216,36 @@ impl DriveCheck {
 
     /// Of the drive `folder` is on, where a write failed: as
     /// [`of_a_failed_one`](Self::of_a_failed_one), and wherever links lead. For that
-    /// the drive is asked, but not waited for long.
+    /// the drive is asked, but not waited for long: [`ANSWERS_WITHIN`] for where the
+    /// links lead and as much for what is there, of which nothing is known then.
     pub async fn of_a_failing(folder: &VPath) -> DriveCheck {
         let Ok(at) = local_path(folder) else {
             return DriveCheck::UNKNOWN;
         };
+        let real = |at: &Path| std::fs::canonicalize(at).ok();
+        let check = DriveCheck::looked_at(at, ANSWERS_WITHIN, real, DriveCheck::of_path);
+        check.await.of_a_failed_one()
+    }
+
+    /// `of` where `real` says that `at` leads; each has to answer `within` that.
+    async fn looked_at(
+        at: PathBuf,
+        within: Duration,
+        real: impl FnOnce(&Path) -> Option<PathBuf> + Send + 'static,
+        of: impl FnOnce(&Path) -> DriveCheck + Send + 'static,
+    ) -> DriveCheck {
         let look = tokio::task::spawn_blocking({
             let at = at.clone();
-            move || std::fs::canonicalize(at)
+            move || real(&at)
         });
-        let leads_to = tokio::time::timeout(ANSWERS_WITHIN, look).await;
-        let at = match leads_to {
-            Ok(Ok(Ok(real))) => real,
-            _ => at,
-        };
-        let of = tokio::task::spawn_blocking(move || DriveCheck::of_path(&at));
-        of.await.unwrap_or(DriveCheck::UNKNOWN).of_a_failed_one()
+        let leads_to = tokio::time::timeout(within, look).await;
+        let at = leads_to.ok().and_then(Result::ok).flatten().unwrap_or(at);
+        let of = tokio::task::spawn_blocking(move || of(&at));
+        let check = tokio::time::timeout(within, of).await;
+        check
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(DriveCheck::UNKNOWN)
     }
 
     /// Of the drive `folder` is on, if the kernel has found errors in its filesystem.
@@ -478,10 +493,13 @@ impl DriveCheck {
         if self.is_checked_at_the_start() {
             // (A drive whose sixth field in fstab is 0 is not checked, and btrfs and
             // XFS are not either: they only repeat what was cut off.)
+            // (It may not start again.)
+            let copy = "First copy what you can't replace to another drive.";
             let restart = match self.kind {
                 Kind::Of(Fs::Btrfs | Fs::Xfs, _) => "Restart the computer.",
                 _ => "Restart the computer, which usually checks this drive while starting.",
             };
+            let restart = format!("{copy} {restart}");
             let there = "If this comes back, start the computer from a live system (on a USB \
                          stick) and don't mount the drive there.";
             let check = match self.kind {
@@ -489,7 +507,7 @@ impl DriveCheck {
                 _ => "Check it with its own fsck.".to_string(),
             };
             let back = "Then start the computer from its own disk again.";
-            return vec![restart.into(), format!("{there} {check}"), back.into()];
+            return vec![restart, format!("{there} {check}"), back.into()];
         }
         let pick = match (self.kind, &self.device) {
             (Kind::Fat | Kind::Exfat, Some(device)) => {
@@ -880,7 +898,7 @@ mod tests {
             let check = failed(at);
             let how = check.how_after_a_failure();
             assert_eq!(
-                how.starts_with("restart the computer"),
+                how.starts_with("first copy what you can't replace to another drive. Restart"),
                 restarts,
                 "{at}: {how}"
             );
@@ -905,7 +923,8 @@ mod tests {
         }
         assert_eq!(
             failed("/etc/a").how_after_a_failure(),
-            "restart the computer, which usually checks this drive while starting. If this comes \
+            "first copy what you can't replace to another drive. Restart the computer, which \
+             usually checks this drive while starting. If this comes \
              back, start the computer from a live system (on a USB stick) and don't mount the \
              drive there. In a terminal, run “lsblk -o PATH,SIZE,FSTYPE,LABEL,MOUNTPOINTS”. Find \
              your drive's line by its label, or by its size if it has none, but not a line with \
@@ -919,6 +938,37 @@ mod tests {
         );
         // One that is not seen now can be any.
         assert_eq!(failed("/srv/a").of_one_not_seen(), DriveCheck::UNKNOWN);
+    }
+
+    /// Neither look at a drive that doesn't answer is waited for.
+    #[tokio::test]
+    async fn a_drive_that_does_not_answer_holds_up_nothing() {
+        let sound = || DriveCheck::for_tests("/dev/sdb1");
+        // Longer than any test, for the look that has to answer.
+        for (within, first, second) in [(3600, false, false), (0, true, false), (0, false, true)] {
+            let (_answers, never) = std::sync::mpsc::channel::<()>();
+            let never = std::sync::Arc::new(std::sync::Mutex::new(never));
+            let stuck = std::sync::Arc::clone(&never);
+            let real = move |at: &Path| {
+                assert_eq!(at, Path::new("/link"));
+                if first {
+                    let _ = stuck.lock().unwrap().recv();
+                }
+                Some(PathBuf::from("/real"))
+            };
+            let of = move |at: &Path| {
+                if second {
+                    let _ = never.lock().unwrap().recv();
+                }
+                assert!(within == 0 || at == Path::new("/real"));
+                sound()
+            };
+            let look = DriveCheck::looked_at("/link".into(), Duration::from_secs(within), real, of);
+            let check = look.await;
+            // (With no time at all the second look may be in time or not.)
+            assert!(second || within == 0 || check == sound());
+            assert!(!second || check == DriveCheck::UNKNOWN);
+        }
     }
 
     /// A link leads to the drive that failed, or to that of the system.
@@ -1232,6 +1282,8 @@ mod tests {
                 ("vfat", Some("echo"), "yes", still),
                 ("vfat", Some("exit 32"), "", ""),
                 ("vfat", Some("echo; exit 1"), "", ""),
+                // Only the first time, of two.
+                ("vfat", Some("[ \"$2\" = PATH ] && exit 1; echo"), "", more),
                 ("vfat", None, "", ""),
                 // The name of another drive.
                 ("xfs", Some("echo"), "", other),

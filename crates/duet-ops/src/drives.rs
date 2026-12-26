@@ -565,6 +565,11 @@ pub(crate) struct ShowsRoom {
     pub(crate) check: DriveCheck,
 }
 
+/// So that it is known, without links, when it is asked for.
+pub(crate) fn look_for_home() {
+    let _ = place::home();
+}
+
 /// Whether `folder` is on a drive of this computer that the system runs from or the
 /// user's own files are on.
 pub(crate) async fn is_on_own_disk(folder: &VPath) -> bool {

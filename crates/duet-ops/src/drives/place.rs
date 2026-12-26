@@ -6,6 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Once, OnceLock};
 
 use duet_platform::mounts::mountinfo::{self, MountEntry};
 use duet_types::{UnixPathBuf, VPath};
@@ -112,10 +113,23 @@ const NOT_SYSTEM: [&str; 2] = ["/var/mnt", "/var/media"];
 /// somebody's stick or cloud folder.
 const HOMES: [&str; 2] = ["/home", "/var/home"];
 
-/// The folder of the user, without links.
-pub(super) fn home() -> Option<PathBuf> {
+/// The folder of the user, without links. It can be on a drive of another computer
+/// that does not answer: so it is looked at once, by a thread of its own, and until
+/// that has answered it is what `HOME` says. Never waits.
+pub(crate) fn home() -> Option<PathBuf> {
+    static REAL: OnceLock<PathBuf> = OnceLock::new();
+    static ASKED: Once = Once::new();
     let home = PathBuf::from(std::env::var_os("HOME")?);
-    Some(std::fs::canonicalize(&home).unwrap_or(home))
+    ASKED.call_once(|| {
+        let at = home.clone();
+        let look = move || {
+            if let Ok(real) = std::fs::canonicalize(at) {
+                let _ = REAL.set(real);
+            }
+        };
+        let _ = std::thread::Builder::new().name("home".into()).spawn(look);
+    });
+    Some(REAL.get().cloned().unwrap_or(home))
 }
 
 /// Whether the system runs from the drive `at` is on, or the user's own files are on
@@ -397,9 +411,6 @@ mod tests {
         ));
         assert!(is_the_systems(Path::new("/"), None));
         assert!(!is_the_systems(Path::new("/proc"), None));
-        // (Its links are followed.)
-        let home = home().expect("HOME is set");
-        assert_eq!(home.canonicalize().ok().as_ref().unwrap_or(&home), &home);
     }
 
     #[test]

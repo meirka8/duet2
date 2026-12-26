@@ -360,7 +360,26 @@ fn c_copies_the_commands_of_a_job_report(cx: &mut TestAppContext) {
             workspace.update_in(vcx, |ws, window, cx| {
                 ws.open_job_report_dialog(job, window, cx)
             });
+            vcx.simulate_resize(gpui::size(px(640.), px(480.)));
             draw(vcx);
+            // All of a long reason can be read with the keyboard.
+            let scrolled = |vcx: &mut VisualTestContext| {
+                draw(vcx);
+                let state = workspace.read_with(vcx, |ws, _| ws.job_report_dialog.clone());
+                state.unwrap().read_with(vcx, |state, _| state.scrolled())
+            };
+            let [_, most] = scrolled(vcx);
+            assert_eq!(most > px(0.), reason != "already there", "{most:?}");
+            vcx.simulate_keystrokes("pagedown");
+            assert_eq!(scrolled(vcx)[0] > px(0.), most > px(0.));
+            for (key, at) in [("pagedown", most), ("pageup", px(0.))] {
+                for _ in 0..20 {
+                    vcx.simulate_keystrokes(key);
+                }
+                assert_eq!(scrolled(vcx)[0], at, "{key}");
+            }
+            let hint = vcx.debug_bounds("job-report-hint").unwrap();
+            assert!(hint.bottom() <= px(480.), "{hint:?}");
             let in_clipboard = |vcx: &mut VisualTestContext| {
                 vcx.update(|_, cx| cx.read_from_clipboard().unwrap().text())
             };

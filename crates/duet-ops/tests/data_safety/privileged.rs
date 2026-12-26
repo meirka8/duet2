@@ -786,6 +786,41 @@ fn dm_the_check_leaves_a_disk_with_partitions_alone() {
     }
 }
 
+/// A drive on two partitions of one disk: it is checked by its own name, and neither
+/// by that of the disk nor of a partition.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_the_check_of_a_raid_on_one_disk_needs_its_own_name() {
+    if !["mdadm", "mkfs.vfat", "fsck.vfat"]
+        .into_iter()
+        .all(installed)
+    {
+        eprintln!("skipped: no mdadm or no tools for vfat are installed");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("image");
+    let name = format!("duet-ds-raid-{}", std::process::id());
+    let _disk = Partitioned(name.clone());
+    device(&["partitioned-raid-up", &name, image.to_str().unwrap(), "128"]);
+    let state = std::fs::read_to_string(Path::new("/run/duet-data-safety").join(&name));
+    let state = state.unwrap();
+    let (whole, array) = state.trim().split_once(' ').unwrap();
+    assert!(whole.starts_with("/dev/loop") && array.starts_with("/dev/md"));
+    let line = &duet_ops::DriveCheck::for_tests("/dev/…").commands()[0];
+    for (device, says) in [
+        (whole, "This is not it: lsblk shows others below it\n"),
+        (&format!("{whole}p1"), "This is not a vfat drive\n"),
+        (&format!("{whole}p2"), "This is not a vfat drive\n"),
+        (array, "fsck.fat "),
+    ] {
+        let line = line.replacen("/dev/…", device, 1);
+        let ran = Command::new("sh").args(["-c", &line]).output().unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(said.starts_with(says), "{device}: {said} {ran:?}");
+    }
+}
+
 /// Writes everything on `drive` out: the kernel keeps what it still has to
 /// write, and every folder above it.
 fn write_out(drive: &Path) {
