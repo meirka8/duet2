@@ -128,6 +128,176 @@ fn after_each_job_the_recovery_dialog_waits_again(cx: &mut TestAppContext) {
     }
 }
 
+/// The user has gone on to another job while one was taken: that one stays
+/// under the cursor.
+#[gpui::test]
+fn the_cursor_stays_on_its_job_when_another_leaves(cx: &mut TestAppContext) {
+    with_unfinished_deletes(cx, |workspace, vcx, _| {
+        let state = recovery_dialog_state(&workspace, vcx);
+        let at = |vcx: &mut VisualTestContext| {
+            state.read_with(vcx, |state, _| state.reports()[state.cursor()].job_id)
+        };
+        questions_take_keys(vcx);
+        // Both before the first is answered.
+        vcx.update(|window, cx| {
+            window.dispatch_action(Box::new(crate::recovery_dialog::RecoveryDialogResume), cx);
+            window.dispatch_action(
+                Box::new(crate::recovery_dialog::RecoveryDialogCursorDown),
+                cx,
+            );
+        });
+        let chosen = at(vcx);
+        wait_until(vcx, |vcx| listed(&workspace, vcx) == 2);
+        assert_eq!(at(vcx), chosen);
+    });
+}
+
+/// A job's question, over whatever is open.
+fn ask_over_it(
+    workspace: &Entity<Workspace>,
+    vcx: &mut VisualTestContext,
+) -> std::sync::mpsc::Receiver<ConflictResolution> {
+    let path = |name: &str| crate::file_table::local_vpath(Path::new(name)).unwrap();
+    let (response_tx, answer) = std::sync::mpsc::channel();
+    let prompt = sample_conflict_prompt(path("/one"), path("/two"), 1, 2);
+    let request = ConflictRequest {
+        prompt,
+        response_tx,
+    };
+    workspace.update(vcx, |ws, cx| ws.open_conflict_dialog_deferred(request, cx));
+    questions_take_keys(vcx);
+    // It has been there for long.
+    vcx.executor().advance_clock(Duration::from_secs(3));
+    answer
+}
+
+/// The second Enter of a double one, or a key too many, answers the question
+/// that lay over the list, not the job in it.
+#[gpui::test]
+fn after_a_question_over_it_the_recovery_dialog_waits_again(cx: &mut TestAppContext) {
+    for (answer, next) in [
+        ("escape", "enter"),
+        ("alt-n", "d"),
+        ("alt-r q enter", "enter"),
+    ] {
+        with_unfinished_deletes(cx, |workspace, vcx, files| {
+            questions_take_keys(vcx);
+            let answered = ask_over_it(&workspace, vcx);
+            vcx.simulate_keystrokes(answer);
+            assert!(answered.try_recv().is_ok(), "{answer}");
+            for _ in 0..2 {
+                vcx.simulate_keystrokes(next);
+                hold_down(vcx, next);
+                fast_keys::give_it_time(vcx, Duration::from_millis(50));
+                assert_eq!((there(files), listed(&workspace, vcx)), (3, 3), "{answer}");
+            }
+            questions_take_keys(vcx);
+            hold_down(vcx, next);
+            fast_keys::give_it_time(vcx, Duration::from_millis(50));
+            assert_eq!((there(files), listed(&workspace, vcx)), (3, 3), "{answer}");
+            vcx.simulate_keystrokes(next);
+            wait_until(vcx, |vcx| listed(&workspace, vcx) == 2);
+        });
+    }
+}
+
+/// The same over the question before a delete, and over the one about
+/// write-protected files; and over a dialog without a pause of its own.
+#[gpui::test]
+fn after_a_question_over_it_no_dialog_takes_the_next_key(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    exactly_what_was_chosen::with_policy(cx, "always", |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a");
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        exactly_what_was_chosen::at(&workspace, vcx, dir.path(), "a");
+        vcx.dispatch_action(DeletePermanentDialog);
+        let delete = open_delete_dialog_state(&workspace, vcx);
+        fast_keys::settle(vcx);
+        let asks = |vcx: &mut VisualTestContext| {
+            delete.read_with(vcx, |d, _| d.write_protected_paths().is_some())
+        };
+        let answered = ask_over_it(&workspace, vcx);
+        vcx.simulate_keystrokes("alt-r q enter enter");
+        assert!(answered.try_recv().is_ok());
+        fast_keys::settle(vcx);
+        assert!(file.exists() && !asks(vcx));
+        questions_take_keys(vcx);
+        vcx.simulate_keystrokes("enter");
+        wait_until(vcx, |vcx| asks(vcx));
+        questions_take_keys(vcx);
+        for keys in ["alt-r q enter enter", "alt-r q enter alt-d"] {
+            let answered = ask_over_it(&workspace, vcx);
+            vcx.simulate_keystrokes(keys);
+            assert!(answered.try_recv().is_ok());
+            fast_keys::settle(vcx);
+            assert!(file.exists() && asks(vcx), "{keys}");
+        }
+        vcx.simulate_keystrokes("escape");
+        fast_keys::settle(vcx);
+
+        vcx.simulate_keystrokes("f7");
+        let state = open_mkdir_dialog_state(&workspace, vcx);
+        vcx.simulate_keystrokes("n e w");
+        fast_keys::settle(vcx);
+        let path = dir.path().join("new").to_string_lossy().into_owned();
+        let typed = |vcx: &mut VisualTestContext| {
+            state.read_with(vcx, |state, cx| state.destination_value(cx).to_string())
+        };
+        assert_eq!(typed(vcx), path);
+        let answered = ask_over_it(&workspace, vcx);
+        vcx.simulate_keystrokes("alt-r q enter e r");
+        assert!(answered.try_recv().is_ok());
+        assert_eq!(typed(vcx), path);
+        questions_take_keys(vcx);
+        vcx.simulate_keystrokes("e r");
+        assert_eq!(typed(vcx), format!("{path}er"));
+    });
+}
+
+/// Alt+D pressed twice, or held down: the question that comes back with
+/// another file in it has not been read.
+#[gpui::test]
+fn delete_too_is_no_answer_to_the_next_question(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    exactly_what_was_chosen::with_policy(cx, "always", |workspace, vcx| {
+        for held in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (free, guarded) =
+                select_a_free_and_a_write_protected_file(&workspace, vcx, dir.path());
+            vcx.dispatch_action(DeletePermanentDialog);
+            let delete = open_delete_dialog_state(&workspace, vcx);
+            fast_keys::settle(vcx);
+            let asks_about = |vcx: &mut VisualTestContext| {
+                delete.read_with(vcx, |d, _| d.write_protected_paths().map_or(0, |p| p.len()))
+            };
+            vcx.simulate_keystrokes("enter");
+            wait_until(vcx, |vcx| asks_about(vcx) == 1);
+            vcx.simulate_keystrokes("alt-d");
+            fast_keys::settle(vcx);
+            assert!(free.exists() && guarded.exists(), "too early");
+            questions_take_keys(vcx);
+            let read_only = std::fs::Permissions::from_mode(0o444);
+            std::fs::set_permissions(&free, read_only).unwrap();
+            vcx.simulate_keystrokes("alt-d");
+            wait_until(vcx, |vcx| asks_about(vcx) == 2);
+            if held {
+                questions_take_keys(vcx);
+                hold_down(vcx, "alt-d");
+            } else {
+                vcx.simulate_keystrokes("alt-d");
+            }
+            fast_keys::settle(vcx);
+            assert!(free.exists() && guarded.exists(), "held: {held}");
+            questions_take_keys(vcx);
+            vcx.simulate_keystrokes("alt-d");
+            wait_until(vcx, |_| !free.exists() && !guarded.exists());
+            wait_until(vcx, |vcx| fast_keys::dialogs(&workspace, vcx).is_empty());
+        }
+    });
+}
+
 fn left_panel_has_the_focus(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> bool {
     workspace.update_in(vcx, |ws, window, cx| {
         let handle = ws.left_panel.read(cx).active_focus_handle(cx);

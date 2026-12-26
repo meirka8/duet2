@@ -96,9 +96,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use duet_ops::{
-    CancelToken, DeleteMode, JobId, JobKind, Plan, PlanOptions, PlannerError, QueueManager, Step,
-    WRITE_PROTECTED_SKIP_REASON, folders_above, plan_delete, skip_write_protected,
-    write_protected_targets,
+    CancelToken, DeleteMode, FOLDER_OF_SKIPPED_REASON, JobId, JobKind, Plan, PlanOptions,
+    PlannerError, QueueManager, Step, WRITE_PROTECTED_SKIP_REASON, folders_above, plan_delete,
+    skip_write_protected, write_protected_targets,
 };
 use duet_search::FileNumbers;
 use duet_types::{EntryKind, FileIdentity, FileKey, VPath};
@@ -411,6 +411,7 @@ impl DeleteDialogState {
                 ..self.known.clone()
             },
             skipped: self.skipped.clone(),
+            kept_folders: self.kept_folders.clone(),
         }
     }
 
@@ -554,6 +555,8 @@ impl DeleteDialogState {
     pub(crate) fn hint(&self) -> &'static str {
         if self.nothing_goes() {
             "Enter or Esc to close"
+        } else if self.enter_ignored && self.write_protected.is_some() {
+            "Too early for this question. Press the key again to answer, Esc to cancel"
         } else if self.enter_ignored {
             "Press Enter again to confirm, Esc to cancel"
         } else {
@@ -719,6 +722,20 @@ impl DeleteDialogState {
         });
     }
 
+    /// Whether a key or a click came too early to be meant for the question,
+    /// or the key is held down: it answers none that it was not pressed for.
+    /// The dialog says so then.
+    fn is_no_answer(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = cx.background_executor().now();
+        let too_soon = self.enter_held_until.is_some_and(|until| now < until);
+        if !too_soon && !duet_widgets::compat::key_is_held(cx) {
+            return false;
+        }
+        self.enter_ignored = true;
+        cx.notify();
+        true
+    }
+
     /// Enter: runs `plan_delete` + `QueueManager::enqueue` off the UI
     /// thread ([`spawn_delete_job`], the same background half
     /// `Workspace::start_delete_job` uses for the no-confirmation policy)
@@ -731,13 +748,7 @@ impl DeleteDialogState {
         if !self.planning.takes_enter(cx) {
             return;
         }
-        let too_soon = self
-            .enter_held_until
-            .is_some_and(|until| cx.background_executor().now() < until);
-        // Held down, it answers no question it was not pressed for.
-        if too_soon || duet_widgets::compat::key_is_held(cx) {
-            self.enter_ignored = true;
-            cx.notify();
+        if self.is_no_answer(cx) {
             return;
         }
         if let Some(prompt) = &self.write_protected {
@@ -877,6 +888,10 @@ impl DeleteDialogState {
             if self.write_protected.is_some() {
                 self.cancel(window, cx);
             }
+            return;
+        }
+        // The question may have come back with more files than it had.
+        if self.write_protected.is_none() || self.is_no_answer(cx) {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
@@ -1051,6 +1066,8 @@ pub(crate) struct DeleteRequest {
     /// Files that the user said stay, no `targets` any more: for the job's
     /// report.
     pub(crate) skipped: Vec<VPath>,
+    /// Folders that stay because one of them is in it; the same.
+    pub(crate) kept_folders: Vec<VPath>,
 }
 
 /// What the user knows about the targets of a delete. What goes is exactly
@@ -1695,11 +1712,14 @@ pub(crate) fn spawn_delete_job(
                         crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref())
                             .await;
                         // "Skipped files are listed in the job's report."
-                        if permanent {
-                            let skipped = request.skipped.iter().cloned();
-                            plan.steps.extend(skipped.map(|path| Step::Skip {
-                                path,
-                                reason: WRITE_PROTECTED_SKIP_REASON.to_string(),
+                        // Also after a change to the trash.
+                        for (stays, reason) in [
+                            (&request.skipped, WRITE_PROTECTED_SKIP_REASON),
+                            (&request.kept_folders, FOLDER_OF_SKIPPED_REASON),
+                        ] {
+                            plan.steps.extend(stays.iter().map(|path| Step::Skip {
+                                path: path.clone(),
+                                reason: reason.to_string(),
                             }));
                         }
                         // Planning a large folder takes a while.
@@ -2017,6 +2037,7 @@ mod tests {
                     ..Known::default()
                 },
                 skipped: Vec::new(),
+                kept_folders: Vec::new(),
             },
             queue.clone(),
             dir.path().join("state"),
@@ -2025,6 +2046,51 @@ mod tests {
         assert_eq!(started.await.unwrap().err().as_deref(), Some(NOT_CHECKED));
         assert!(queue.snapshot().is_empty());
         assert!(file.exists());
+    }
+
+    /// Planned once more, the delete knows nothing of what was skipped: its
+    /// report names that all the same, and the folders that stay with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_plan_reports_what_was_skipped_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| crate::file_table::local_vpath(&dir.path().join(name)).unwrap();
+        std::fs::write(dir.path().join("goes"), "").unwrap();
+        let queue = test_queue();
+        let started = spawn_delete_job(
+            &tokio::runtime::Handle::current(),
+            DeleteRequest {
+                targets: vec![path("goes")],
+                permanent: true,
+                flat: None,
+                known: Known::default(),
+                skipped: vec![path("folder/kept")],
+                kept_folders: vec![path("folder")],
+            },
+            queue.clone(),
+            dir.path().join("state"),
+            Handover::new(),
+        );
+        assert!(matches!(
+            started.await.unwrap(),
+            Ok(DeleteStart::Enqueued(_))
+        ));
+        let job = queue.snapshot().pop().unwrap();
+        let skips: Vec<_> = job
+            .plan
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Skip { path, reason } => Some((path.clone(), reason.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            skips,
+            [
+                (path("folder/kept"), WRITE_PROTECTED_SKIP_REASON),
+                (path("folder"), FOLDER_OF_SKIPPED_REASON),
+            ]
+        );
     }
 
     /// Esc stops the look at the files: it asks nothing about those it has
@@ -2049,6 +2115,7 @@ mod tests {
                 ..Known::default()
             },
             skipped: Vec::new(),
+            kept_folders: Vec::new(),
         };
         let cancel = CancelToken::new();
         let asked = check_targets(&request, &cancel).await.unwrap();

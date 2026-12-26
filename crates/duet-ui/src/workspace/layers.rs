@@ -11,23 +11,24 @@
 //! ([`keys_go_to_the_layer`]). Of the workspace's own bindings two are for
 //! both contexts, Tab and Shift+Tab.
 //!
-//! Two more keys go nowhere: those that go on after a password dialog went by
+//! More keys go nowhere: those that go on after a password dialog went by
 //! itself ([`Workspace::drop_stray_keys`]), and those that a job's question
 //! or the list of interrupted jobs came in between of (`takes_no_key` of
-//! either dialog).
+//! either dialog). And those that come right after a dialog that lay over
+//! another one is gone ([`Workspace::see_what_closed`]).
 //!
 //! Every dialog is named once, in the list below: what asks whether one is
 //! open goes through it, and so does the drawing. A test compares it with
 //! [`Workspace`]'s fields and opens every one.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     Context, FocusHandle, InteractiveElement, IntoElement, KeyContext, ParentElement as _,
     Styled as _, Subscription, Window,
 };
 
-use super::Workspace;
+use super::{ENTER_HELD, Workspace};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -101,6 +102,13 @@ pub(super) const ANY: &str = "Workspace || CoveredWorkspace";
 /// A pause this long, and the user is not typing on any more.
 const TYPED_ON: Duration = Duration::from_millis(700);
 
+/// The keyboard came back to `layer`, as what lay over it is gone.
+pub(super) struct CameBack {
+    layer: Layer,
+    /// Until then no key is for it; `None` until it has been drawn.
+    held_until: Option<Instant>,
+}
+
 /// More fields than any window has.
 const FIELDS: usize = 1000;
 
@@ -136,7 +144,11 @@ pub(super) fn keys_go_to_the_layer(window: &Window, cx: &mut Context<Workspace>)
         let Some(workspace) = workspace.upgrade() else {
             return;
         };
-        if workspace.update(cx, Workspace::is_stray_key) {
+        let is_early = workspace.update(cx, |workspace, cx| {
+            workspace.see_what_closed(cx);
+            workspace.is_stray_key(cx) || workspace.is_for_what_closed(window, cx)
+        });
+        if is_early {
             cx.stop_propagation();
             return;
         }
@@ -226,6 +238,96 @@ impl Workspace {
         stray
     }
 
+    /// Every frame, and before every key: a layer that lay over another one is
+    /// gone, by itself or with a key that may come twice. What comes next was
+    /// not meant for the one below, whose Enter can go on deleting, before the
+    /// user has had [`ENTER_HELD`] to see it again.
+    ///
+    /// The delete dialog, the attributes and the list of interrupted jobs have
+    /// such a pause of their own, for clicks too, which begins again. The other
+    /// dialogs get one here. So does a list, the viewer or the search, but only
+    /// after a job's question, which comes by itself: from a dialog of theirs,
+    /// the password of the file in the viewer, say, the user goes back to them.
+    fn see_what_closed(&mut self, cx: &mut Context<Self>) {
+        // (No allocation while none is open.)
+        let open = Layer::ALL.iter().copied().filter(|l| l.is_open(self));
+        let open: Vec<Layer> = open.collect();
+        let before = std::mem::replace(&mut self.layers_seen, open);
+        let Some(&below) = self.layers_seen.last() else {
+            self.came_back = None;
+            return;
+        };
+        if !before.contains(&below) {
+            return;
+        }
+        let place = |layer: Layer| Layer::ALL.iter().position(|l| *l == layer);
+        let mut closed = before
+            .iter()
+            .filter(|l| !self.layers_seen.contains(l) && place(**l) > place(below));
+        let is_dialog = below.kind() == Kind::Dialog;
+        if !closed.any(|l| is_dialog || *l == Layer::Conflict) {
+            return;
+        }
+        self.hold_answers(below, cx);
+        self.came_back = Some(CameBack {
+            layer: below,
+            held_until: None,
+        });
+        // This frame first.
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |this, cx| {
+                if let Some(back) = &mut this.came_back
+                    && back.layer == below
+                {
+                    back.held_until = Some(cx.background_executor().now() + ENTER_HELD);
+                    this.hold_answers(below, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The pause of the dialogs that have one of their own.
+    fn hold_answers(&self, layer: Layer, cx: &mut Context<Self>) {
+        match layer {
+            Layer::Recovery => {
+                if let Some(list) = &self.recovery_dialog {
+                    list.update(cx, |list, cx| list.came_back(cx));
+                }
+            }
+            Layer::Delete => {
+                if let Some(dialog) = &self.delete_dialog {
+                    dialog.update(cx, |dialog, cx| dialog.hold_enter(cx));
+                }
+            }
+            Layer::Attributes => {
+                if let Some(dialog) = &self.attributes_dialog {
+                    dialog.update(cx, |dialog, cx| dialog.hold_enter(cx));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether this key was meant for what lay over the layer that has the
+    /// keyboard now ([`Self::see_what_closed`]). One that goes on from before
+    /// is, however long it is held.
+    fn is_for_what_closed(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(back) = &self.came_back else {
+            return false;
+        };
+        let now = cx.background_executor().now();
+        let is_over = back.held_until.is_some_and(|until| now >= until);
+        if is_over && !duet_widgets::compat::key_is_held(cx) {
+            self.came_back = None;
+            return false;
+        }
+        // These two say why nothing happens.
+        let layer = back.layer;
+        !matches!(layer, Layer::Delete | Layer::Attributes)
+            && self.layer_in_use(window) == Some(layer)
+    }
+
     /// Whether what was typed last was for `layer`: the keyboard was in no
     /// other one when the window was last drawn.
     pub(super) fn has_drawn_the_keyboard_in(&self, layer: Layer) -> bool {
@@ -297,6 +399,7 @@ impl Workspace {
     /// gives it back when the command line got it, and tells that whether it
     /// takes keys.
     pub(super) fn keep_the_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.see_what_closed(cx);
         // Before the first frame nothing has a key context, and no key came.
         if !std::mem::replace(&mut self.was_drawn, true) {
             let covered = self.is_covered();

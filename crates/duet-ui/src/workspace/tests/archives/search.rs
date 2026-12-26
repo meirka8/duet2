@@ -537,6 +537,8 @@ fn a_question_that_comes_up_meanwhile_keeps_the_keyboard(cx: &mut TestAppContext
         // Once it is answered, F3 does it.
         workspace.update_in(vcx, |ws, window, cx| ws.close_conflict_dialog(window, cx));
         dialog.update_in(vcx, |d, window, cx| window.focus(&d.focus_handle(cx)));
+        // (Not what is typed on right after it.)
+        questions_take_keys(vcx);
         vcx.simulate_keystrokes("f3");
         wait_until(vcx, |vcx| viewed(&workspace, vcx) == ["needle one"]);
         vcx.dispatch_action(crate::viewer::ViewerClose);

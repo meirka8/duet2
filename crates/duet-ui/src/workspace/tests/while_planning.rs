@@ -596,6 +596,8 @@ fn the_keyboard_comes_back_from_what_opened_over_the_dialog(cx: &mut TestAppCont
                     wait_until(vcx, |vcx| planning(&workspace, vcx).is_none());
                 }
                 assert_eq!(chosen(&workspace, vcx).as_ref(), Some(&asked), "{what}");
+                // Not what is typed on right after a question.
+                questions_take_keys(vcx);
                 vcx.simulate_keystrokes("end");
                 vcx.simulate_input("~");
                 let now = chosen(&workspace, vcx).unwrap();

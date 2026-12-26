@@ -70,7 +70,8 @@
 //! in their own key contexts. `D` for discard follows the same pattern.
 //!
 //! None of them acts in the first 300 ms (`takes_no_key`), nor in the first
-//! 300 ms with the next job under the cursor: the dialog comes by itself, while
+//! 300 ms with the next job under the cursor, or after a dialog that lay over
+//! the list is gone ([`RecoveryDialogState::came_back`]): the dialog comes by itself, while
 //! the user may be typing for something else, and Enter can go on deleting.
 //! Enter and `D` held down since before never do.
 //!
@@ -287,6 +288,13 @@ impl RecoveryDialogState {
     /// may repeat.
     pub(crate) fn takes_no_key(&self, cx: &App) -> bool {
         !self.was_seen(cx)
+    }
+
+    /// Something lay over the list and is gone: as if it had just come.
+    pub(crate) fn came_back(&mut self, cx: &mut Context<Self>) {
+        self.was_drawn = false;
+        self.keys_held_until = None;
+        cx.notify();
     }
 
     /// Whether an Enter or `D` is one for the job under the cursor.
@@ -555,9 +563,10 @@ impl RecoveryDialogState {
     /// (see the module doc comment). Looks the report up by `job_id` rather than assuming it
     /// is still at `self.cursor`: the async gap between firing the action
     /// and this landing means the cursor may have moved on to a different
-    /// report in the meantime. Clamps the cursor into the shrunk list, and
-    /// closes the dialog once nothing is left to review.
+    /// report in the meantime, which then stays under it. Otherwise clamps
+    /// the cursor into the shrunk list, and closes the dialog once nothing is left to review.
     fn retire(&mut self, job_id: JobId, window: &mut Window, cx: &mut Context<Self>) {
+        let at_cursor = self.reports.get(self.cursor).map(|r| r.job_id);
         self.reports.retain(|r| r.job_id != job_id);
         if self.reports.is_empty() {
             let workspace = self.workspace.clone();
@@ -566,11 +575,14 @@ impl RecoveryDialogState {
             });
             return;
         }
-        self.cursor = self.cursor.min(self.reports.len() - 1);
-        // Another job is under the cursor.
-        self.was_drawn = false;
-        self.keys_held_until = None;
-        cx.notify();
+        // The user may have gone on to another one meanwhile.
+        let same = self
+            .reports
+            .iter()
+            .position(|r| Some(r.job_id) == at_cursor);
+        self.cursor = same.unwrap_or(self.cursor.min(self.reports.len() - 1));
+        // Another job is under the cursor, or at least the rows have moved.
+        self.came_back(cx);
     }
 }
 

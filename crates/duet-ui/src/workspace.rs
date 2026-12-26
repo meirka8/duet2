@@ -1396,6 +1396,9 @@ pub struct Workspace {
     starting_pastes: Vec<paste::StartingPaste>,
     /// The field that had the focus last in the open dialog.
     layer_focus: Option<(Layer, FocusHandle)>,
+    /// See [`Self::see_what_closed`].
+    layers_seen: Vec<Layer>,
+    came_back: Option<layers::CameBack>,
     was_drawn: bool,
     /// See [`Self::drop_stray_keys`].
     stray_keys_until: Option<Instant>,
@@ -2237,6 +2240,8 @@ impl Workspace {
             starting_deletes: Vec::new(),
             starting_pastes: Vec::new(),
             layer_focus: None,
+            layers_seen: Vec::new(),
+            came_back: None,
             was_drawn: false,
             stray_keys_until: None,
             _keys_go_to_the_layer: layers::keys_go_to_the_layer(window, cx),
@@ -4502,6 +4507,7 @@ impl Workspace {
                     ..Known::default()
                 },
                 skipped: Vec::new(),
+                kept_folders: Vec::new(),
             },
             self.queue.clone(),
             state_dir,
@@ -16398,6 +16404,7 @@ mod tests {
                 vcx.dispatch_action(ConfirmDelete);
                 let _ = wait_for_write_protected_prompt(&workspace, vcx);
 
+                questions_take_keys(vcx);
                 vcx.dispatch_action(crate::delete_dialog::DeleteWriteProtectedToo);
                 wait_until(vcx, |vcx| {
                     !free.exists()
@@ -16460,6 +16467,7 @@ mod tests {
                 let _ = wait_for_write_protected_prompt(&workspace, vcx);
                 assert!(free.exists() && guarded.exists());
 
+                questions_take_keys(vcx);
                 vcx.dispatch_action(crate::delete_dialog::SkipWriteProtected);
                 wait_until(vcx, |vcx| {
                     !free.exists() && workspace.read_with(vcx, |ws, _| ws.delete_dialog.is_none())
@@ -16490,6 +16498,7 @@ mod tests {
                 vcx.dispatch_action(ToggleTrashPermanent);
                 state.read_with(vcx, |s, _| assert!(s.permanent()));
 
+                questions_take_keys(vcx);
                 vcx.dispatch_action(crate::delete_dialog::SkipWriteProtected);
                 wait_until(vcx, |vcx| {
                     !free.exists() && workspace.read_with(vcx, |ws, _| ws.delete_dialog.is_none())

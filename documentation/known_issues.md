@@ -2250,6 +2250,10 @@ What that leaves:
 - **Commands on one file act on the cursor's** whatever is marked or hidden:
   Enter, F3, Shift+F6, the two link dialogs, and inserting a name into the
   command line, as in Total Commander.
+- **A dialog ends the filter, also one that is cancelled.** With
+  `confirm_delete = "never"` and nothing marked, a delete ends it as well: F8
+  pressed again and again goes on with the files that the filter had hidden, as
+  soon as the listing shows them. (F8 held down deletes one file.)
 - **Folders are never hidden by the filter**, so a marked folder that doesn't
   match is still acted on. It is in view.
 - **With `restore_selection_after_operation = false`** a finished job ends the

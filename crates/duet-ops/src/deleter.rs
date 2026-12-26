@@ -159,7 +159,9 @@ async fn plan_trash_delete(
     let mut steps = Vec::new();
     let mut reservations = duet_platform::trash::TrashReservations::new();
 
-    for target in targets {
+    // What is in another target goes there with it, and comes back with it.
+    let all: HashSet<&VPath> = targets.iter().collect();
+    for target in targets.iter().filter(|t| !is_in_one_of(t, &all)) {
         if cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
         }
@@ -274,6 +276,24 @@ fn path_to_vpath(path: &Path, target: &VPath) -> Result<VPath, PlannerError> {
     Ok(VPath::local(inner))
 }
 
+/// Whether one of `folders` is above `path`.
+fn is_in_one_of(path: &VPath, folders: &HashSet<&VPath>) -> bool {
+    std::iter::successors(path.parent(), VPath::parent).any(|above| folders.contains(&above))
+}
+
+/// `targets`, what is in another one of them (in search results, say) before
+/// that: once the folder is gone it would be missing. It keeps its own step, as
+/// it still goes if the folder is to stay ([`skip_write_protected`]).
+fn inner_first(targets: &[VPath]) -> Vec<&VPath> {
+    let all: HashSet<&VPath> = targets.iter().collect();
+    let mut ordered: Vec<&VPath> = targets.iter().collect();
+    if targets.iter().any(|t| is_in_one_of(t, &all)) {
+        let depth = |t: &&VPath| std::iter::successors(t.parent(), VPath::parent).count();
+        ordered.sort_by_cached_key(|t| std::cmp::Reverse(depth(t)));
+    }
+    ordered
+}
+
 async fn plan_permanent_delete(
     fs: &dyn FileSystem,
     targets: &[VPath],
@@ -281,7 +301,7 @@ async fn plan_permanent_delete(
     cancel: &CancelToken,
 ) -> Result<Plan, PlannerError> {
     let mut steps = Vec::new();
-    for target in targets {
+    for target in inner_first(targets) {
         if cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
         }
@@ -714,13 +734,70 @@ mod tests {
         let plan = permanent_plan(&*fs, &targets).await;
         let plan = skip_write_protected(plan, &[vpath_for(&ro)]);
         assert_eq!(plan.steps.len(), 5);
+        // Inner ones first: rw, ro, inner, outer, outer2.
         let kept: Vec<bool> = plan.steps.iter().map(is_write_protected_skip).collect();
-        assert_eq!(kept, [true, true, false, true, false]);
+        assert_eq!(kept, [false, true, true, true, false]);
 
         let report = run(fs, plan, state.path()).await;
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.skipped.len(), 3, "{:?}", report.skipped);
         assert!(ro.exists() && !rw.exists() && !other.exists());
+    }
+
+    /// A folder that is to stay itself does.
+    #[test]
+    fn a_folder_that_is_to_stay_is_not_removed() {
+        let folder = vpath_for(Path::new("/tmp/some-dir"));
+        let plan = Plan::new(
+            vec![Step::Remove {
+                target: folder.clone(),
+                mode: RemoveMode::Recursive,
+                depends_on: None,
+            }],
+            PlanOptions::default(),
+        );
+        let plan = skip_write_protected(plan, std::slice::from_ref(&folder));
+        assert!(
+            matches!(&plan.steps[0], Step::Skip { path, reason }
+                if *path == folder && reason == WRITE_PROTECTED_SKIP_REASON),
+            "{:?}",
+            plan.steps
+        );
+    }
+
+    /// A folder and a file in it, both selected in search results.
+    #[tokio::test]
+    async fn a_file_in_a_folder_that_goes_too_is_not_missed() {
+        for to_trash in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let folder = dir.path().join("folder");
+            std::fs::create_dir_all(folder.join("deep")).unwrap();
+            let file = folder.join("deep/file");
+            std::fs::write(&file, "x").unwrap();
+            let state = TempDir::new().unwrap();
+            let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+            let targets = [&folder, &file].map(|path| vpath_for(path));
+            let data = dir.path().join("data");
+            let mode = match to_trash {
+                true => DeleteMode::Trash {
+                    data_home: vpath_for(&data),
+                },
+                false => DeleteMode::Permanent,
+            };
+            let cancel = CancelToken::new();
+            let plan = plan_delete(&*fs, &targets, mode, PlanOptions::default(), &cancel)
+                .await
+                .unwrap();
+            let report = run(fs, plan, state.path()).await;
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert!(!folder.exists());
+            if to_trash {
+                // One entry, whole.
+                let trashed = data.join("Trash/files");
+                assert_eq!(std::fs::read_dir(&trashed).unwrap().count(), 1);
+                assert!(trashed.join("folder/deep/file").exists());
+            }
+        }
     }
 
     /// "Delete them too": the plan runs unchanged and the write-protected

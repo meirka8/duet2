@@ -266,3 +266,27 @@ fn a_narrow_footer_still_counts_the_hidden_marks(cx: &mut TestAppContext) {
         assert!(!drawn.contains("hidden"), "{drawn}");
     });
 }
+
+/// A dialog ends the filter, and the list behind it is drawn without it.
+#[gpui::test]
+fn the_list_behind_a_dialog_is_not_drawn_filtered(cx: &mut TestAppContext) {
+    with_policy(cx, "always", |workspace, vcx| {
+        vcx.update(|window, _| window.activate_window());
+        let dir = folder();
+        let table = at(&workspace, vcx, dir.path(), "a.txt");
+        vcx.simulate_keystrokes("ctrl-p l o g");
+        settle(vcx);
+        let drawn = || DRAWN_FOOTER.with_borrow(|drawn| drawn[&table.entity_id()].to_string());
+        assert!(drawn().contains("filter: log"), "{}", drawn());
+        // Drawn by nothing but what the dialog's focus causes. (Which nobody is
+        // told of in a window that is not in front.)
+        let handle = vcx.update(|_, cx| cx.focus_handle());
+        vcx.update(|window, _| window.focus(&handle));
+        vcx.run_until_parked();
+        assert_eq!(
+            table.read_with(vcx, |t, cx| t.quick_search_indicator_text(cx)),
+            None
+        );
+        assert!(!drawn().contains("filter"), "{}", drawn());
+    });
+}

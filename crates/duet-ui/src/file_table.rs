@@ -4948,7 +4948,22 @@ impl FileTable {
         let weak_this = cx.entity().downgrade();
         window
             .on_focus_out(&focus_handle, cx, move |_event, _window, cx| {
-                let _ = weak_this.update(cx, |this, cx| this.exit_quick_search(cx));
+                let searched = weak_this.update(cx, |this, cx| {
+                    let search = this.state.read(cx).delegate().quick_search_mode();
+                    this.exit_quick_search(cx);
+                    search.is_some()
+                });
+                // This runs while the frame is being finished, when a `notify`
+                // draws no other one: the list would stay as filtered as it was.
+                if searched.unwrap_or(false) {
+                    let weak_this = weak_this.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak_this.update(cx, |this, cx| {
+                            this.state.update(cx, |_, cx| cx.notify());
+                            cx.notify();
+                        });
+                    });
+                }
             })
             .detach();
 
