@@ -189,6 +189,11 @@ pub struct JobReport {
     /// when something new can have the names it was about.
     #[serde(default)]
     pub left_open: Option<JobId>,
+    /// The user cancelled it. Its journal may not say so, if it could not be
+    /// written, and then it looks as after a crash; but what was not begun is not
+    /// wanted any more ([`crate::run_again`]).
+    #[serde(default)]
+    pub was_cancelled: bool,
 }
 
 /// One item of a finished job that was carried over under another name

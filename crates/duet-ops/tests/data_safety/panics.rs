@@ -5,12 +5,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use duet_ops::{
     Again, ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ExecutionControl,
-    Interrupted, Job, JobEvent, JobId, JobKind, JobOutcome, JobReport, JobState, Journal, NotAgain,
-    NotTaken, Plan, PlanOptions, QueueManager, RemoveMode, Step, execute, run_again,
+    Interrupted, Job, JobEvent, JobId, JobKind, JobOutcome, JobReport, JobState, Journal,
+    JournalRecord, NotAgain, NotTaken, Plan, PlanOptions, QueueManager, RemoveMode, ResumeError,
+    Step, execute, run_again,
 };
 use duet_vfs::LocalFs;
 
@@ -247,10 +249,12 @@ fn data_safety_a_journal_that_panics_ends_the_job() {
     }
 }
 
-struct Panics;
+/// How often it was asked.
+struct Panics(Arc<AtomicUsize>);
 
 impl ConflictResolver for Panics {
     fn resolve(&self, _: &ConflictPrompt) -> ConflictResolution {
+        self.0.fetch_add(1, Ordering::SeqCst);
         panic!("who answers has a mistake in it");
     }
 }
@@ -285,6 +289,10 @@ fn conflicts_in(
             JobKind::Move => {
                 duet_ops::plan_move(&LocalFs, &sources, &vp(dst), options, &cancel).await
             }
+            JobKind::Delete { .. } => {
+                let mode = duet_ops::DeleteMode::Permanent;
+                duet_ops::plan_delete(&LocalFs, &sources, mode, options, &cancel).await
+            }
             _ => duet_ops::plan_copy(&LocalFs, &sources, &vp(dst), options, &cancel).await,
         }
     })
@@ -311,6 +319,7 @@ fn data_safety_a_question_nobody_can_answer_ends_the_job_and_the_next_one_runs()
     for kind in [JobKind::Copy, JobKind::Move] {
         let world = World::new();
         let plan = conflicts(&world.root, kind, COUNT);
+        let asked = Arc::new(AtomicUsize::new(0));
         write_file(&world.root.join("one"), b"one");
         let next = duet_ops::Plan::new(
             vec![Step::CopyFile {
@@ -325,7 +334,7 @@ fn data_safety_a_question_nobody_can_answer_ends_the_job_and_the_next_one_runs()
             let (events, mut told) = tokio::sync::mpsc::unbounded_channel();
             let queue = QueueManager::new(1, events);
             let state = world.state.clone();
-            let resolver: Arc<dyn ConflictResolver> = Arc::new(Panics);
+            let resolver: Arc<dyn ConflictResolver> = Arc::new(Panics(Arc::clone(&asked)));
             let fs = || Arc::new(LocalFs);
             let first = queue.enqueue(kind, plan, 0, fs(), state.clone(), 4, Some(resolver));
             let next = queue.enqueue(JobKind::Copy, next, 0, fs(), state, 4, None);
@@ -348,10 +357,13 @@ fn data_safety_a_question_nobody_can_answer_ends_the_job_and_the_next_one_runs()
         let [(outcome, report), (next, _)] = &ends;
         assert_eq!(*next, JobOutcome::Completed);
         assert_eq!(*outcome, JobOutcome::Failed);
-        let of = |e: &duet_ops::StepFailure| e.path.is_some() && e.message.starts_with(MISTAKE);
+        // Four at once, and nobody after them. (Another copy that waited to be
+        // named meanwhile says only at which the job stopped.)
+        let here = format!("{MISTAKE} here");
+        let of = |e: &duet_ops::StepFailure| e.path.is_some() && e.message.starts_with(&here);
         let named = report.errors.iter().filter(|e| of(e)).count();
-        // (Several can be asked at once.)
         assert!((1..=4).contains(&named), "{report:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), named, "{report:?}");
         nothing_was_touched(&world.root, COUNT);
 
         // It is offered again, and changes nothing that is not asked for.
@@ -378,6 +390,7 @@ fn data_safety_a_panic_that_is_no_steps_ends_the_job_too() {
     let planned = plan.clone();
     let fs = DeviceFs::new(Device::Mounted);
     fs.at_next_probe(|| panic!("the backend has a mistake in it"));
+    // (Whether the user cancelled is asked before Duet does, to stop what runs.)
     let journal = Journal::create(JobId(JOB), &world.state).unwrap();
     let (report, last) = block_on(async {
         let (events, mut told) = tokio::sync::mpsc::unbounded_channel();
@@ -401,6 +414,7 @@ fn data_safety_a_panic_that_is_no_steps_ends_the_job_too() {
     });
     assert_eq!(report.errors.len(), 1, "{report:?}");
     assert!(report.errors[0].message.starts_with(MISTAKE), "{report:?}");
+    assert!(!report.was_cancelled, "{report:?}");
     let failed = matches!(
         last,
         Some(JobEvent::Finished {
@@ -573,6 +587,309 @@ fn data_safety_edits_after_a_re_run_of_an_overwriting_move_stay() {
         let edited = |i| std::fs::read_to_string(dst.join(format!("{i:02}.txt"))).unwrap();
         assert!((0..COUNT).all(|i| edited(i) == "edited"));
     }
+}
+
+/// As if the user had cancelled the job when it had panicked, and only the step that
+/// did were known to it. `is_on_record`: its journal could take that.
+fn then_cancelled(world: &World, mut report: JobReport, is_on_record: bool) -> JobReport {
+    report.was_cancelled = true;
+    report.errors.retain(|e| e.message.starts_with(MISTAKE));
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    if is_on_record {
+        let mut journal = Journal::open(JobId(JOB), &world.state).unwrap();
+        let cancelled = JournalRecord::JobFinished {
+            outcome: JobOutcome::Cancelled,
+            finished_at: report.finished_at.unwrap(),
+        };
+        journal.append(&cancelled).unwrap();
+    }
+    report
+}
+
+fn content(at: PathBuf) -> Option<String> {
+    std::fs::read_to_string(at).ok()
+}
+
+/// Found by the audit: where the journal could not take that the user had cancelled,
+/// "Re-run failed" did all that was not begun. A second one, after a first that
+/// could not begin, knows it too.
+#[test]
+fn data_safety_what_the_user_cancelled_is_not_done_by_a_re_run() {
+    const COUNT: usize = 8;
+    for (kind, is_on_record) in [
+        (JobKind::Delete { permanent: true }, false),
+        (JobKind::Delete { permanent: true }, true),
+        (JobKind::Move, false),
+        (JobKind::Move, true),
+        (JobKind::Copy, false),
+    ] {
+        let world = World::with_second_device();
+        let dst = world.far().join("dst");
+        let plan = conflicts_in(&world.root, &dst, kind, COUNT, PlanOptions::default());
+        let name = |i: usize| format!("{i:02}.txt");
+        for i in 0..COUNT {
+            std::fs::remove_file(dst.join(name(i))).unwrap();
+        }
+        let mut spec = Scenario::planned(kind, plan.clone()).spec(&world, Backend::Local);
+        spec.concurrency = 1;
+        let report = panic_at(&world, &spec, "step.before_effect@3");
+        let report = then_cancelled(&world, report, is_on_record);
+        let now = || {
+            (0..COUNT).map(|i| {
+                (
+                    content(world.root.join("src").join(name(i))),
+                    content(dst.join(name(i))),
+                )
+            })
+        };
+        let before: Vec<_> = now().collect();
+        let what = format!("{kind:?}, {is_on_record}");
+
+        // Its journal can't be made.
+        let no_folder = world.root.join("a file");
+        write_file(&no_folder, b"");
+        let run = |plan: Plan, report: JobReport, state: PathBuf| {
+            let world = &world;
+            block_on(async move {
+                let again = run_again(&LocalFs, &plan, &report, &world.state).await?;
+                let (events, mut told) = tokio::sync::mpsc::unbounded_channel();
+                let queue = QueueManager::new(1, events);
+                let first = again.goes_on_with.expect("it was left open");
+                let fs = Arc::new(LocalFs);
+                let (id, closed) = queue.enqueue_resumed(first, again.plan, 0, fs, state, 4, None);
+                loop {
+                    if let JobEvent::Finished { report, .. } = told.recv().await.unwrap() {
+                        let plan = Plan::clone(&queue.job(id).unwrap().plan);
+                        let _ = closed.await;
+                        return Ok::<_, NotAgain>((plan, report));
+                    }
+                }
+            })
+        };
+        let (plan, report) = run(plan, report, no_folder).unwrap();
+        assert!(report.started_at.is_none(), "{what}: {report:?}");
+        assert!(now().eq(before.iter().cloned()), "{what}");
+
+        let (plan, report) = run(plan, report, world.state.clone()).unwrap();
+        assert!(report.errors.is_empty(), "{what}: {report:?}");
+        for (i, (was, is)) in before.iter().zip(now()).enumerate() {
+            match (i, kind) {
+                (3, JobKind::Delete { .. }) => assert_eq!(is.0, None, "{what}"),
+                (3, _) => assert_eq!(is.1, Some("new 3".to_string()), "{what}"),
+                _ => assert_eq!(*was, is, "{what}: {i}"),
+            }
+        }
+        is_closed(&world, JOB);
+        let again = block_on(run_again(&LocalFs, &plan, &report, &world.state));
+        assert!(matches!(again, Err(NotAgain::Nothing)), "{what}: {again:?}");
+    }
+}
+
+/// Copies are all put on record before the first begins. That is not begun.
+#[test]
+fn data_safety_what_is_only_on_record_of_a_cancelled_job_is_not_copied() {
+    let world = World::new();
+    let dst = world.root.join("dst");
+    let plan = conflicts(&world.root, JobKind::Copy, 4);
+    std::fs::remove_file(dst.join("01.txt")).unwrap();
+    std::fs::remove_file(dst.join("02.txt")).unwrap();
+    let mut records = vec![started(&plan, JobKind::Copy)];
+    records.extend((0..4).map(|i| intent(&plan, i)));
+    let report = left_with(&world, records, 1);
+    for is_on_record in [false, true] {
+        let report = then_cancelled(&world, report.clone(), is_on_record);
+        let again = block_on(run_again(&LocalFs, &plan, &report, &world.state)).unwrap();
+        let copies = again.plan.steps.iter().filter_map(Step::written_path);
+        let copies: Vec<_> = copies.cloned().collect();
+        assert_eq!(copies, [vp(&dst.join("01.txt"))], "{is_on_record}");
+    }
+}
+
+const THEN: duet_types::Timestamp = duet_types::Timestamp { secs: 1, nanos: 0 };
+
+fn started(plan: &Plan, kind: JobKind) -> JournalRecord {
+    JournalRecord::JobStarted {
+        job_id: JobId(JOB),
+        started_at: THEN,
+        plan: plan.clone(),
+        kind,
+    }
+}
+
+fn intent(plan: &Plan, step_index: u32) -> JournalRecord {
+    JournalRecord::Intent {
+        step_index,
+        step: plan.steps[step_index as usize].clone(),
+        partial_name: None,
+    }
+}
+
+/// The report of a job in whose step `panicked` something did, and `records` is what
+/// its journal has.
+fn left_with(world: &World, records: Vec<JournalRecord>, panicked: u32) -> JobReport {
+    let mut journal = Journal::create(JobId(JOB), &world.state).unwrap();
+    for record in &records {
+        journal.append(record).unwrap();
+    }
+    JobReport {
+        started_at: Some(THEN),
+        finished_at: Some(THEN),
+        left_open: Some(JobId(JOB)),
+        errors: vec![duet_ops::StepFailure {
+            step_index: panicked,
+            path: None,
+            kind: duet_types::ErrorKind::Fatal,
+            message: format!("{MISTAKE} here"),
+        }],
+        ..JobReport::default()
+    }
+}
+
+/// Found by the audit: after a cancel the step that panicked was run again without
+/// a look at what it had done, over what has its names by now.
+#[test]
+fn data_safety_a_re_run_of_a_cancelled_job_takes_nothing_new() {
+    for (kind, failpoint, is_on_record) in [
+        (JobKind::Move, "step.after_effect@3", true),
+        (JobKind::Move, "step.after_effect@3", false),
+        (JobKind::Copy, "step.after_effect@3", true),
+        (JobKind::Copy, "copy.awaiting_entry_sync@3", true),
+        (JobKind::Copy, "step.after_effect@3", false),
+    ] {
+        let world = World::new();
+        let dst = world.root.join("dst");
+        let options = PlanOptions {
+            default_conflict: ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let plan = conflicts_in(&world.root, &dst, kind, 8, options);
+        let mut spec = Scenario::planned(kind, plan.clone()).spec(&world, Backend::Local);
+        spec.concurrency = 1;
+        let report = panic_at(&world, &spec, failpoint);
+        let report = then_cancelled(&world, report, is_on_record);
+        let what = format!("{kind:?} {failpoint} {is_on_record}");
+        let [old, new] = ["src", "dst"].map(|folder| world.root.join(folder).join("03.txt"));
+        assert_eq!(content(new.clone()).as_deref(), Some("new 3"), "{what}");
+        write_file(&old, b"another file");
+        if kind == JobKind::Copy {
+            write_file(&new, b"edited");
+        }
+        let now = || [content(old.clone()), content(new.clone())];
+        let before = now();
+        let _ = re_run(&world, kind, &plan, &report);
+        assert_eq!(now(), before, "{what}");
+        is_closed(&world, JOB);
+    }
+}
+
+/// What a rename left that was cut short is named by the re-run of a job that was
+/// cancelled, too, and where nobody can look, nothing is run again.
+#[test]
+fn data_safety_a_re_run_of_a_cancelled_job_names_what_it_could_not_clear_away() {
+    for can_look in [true, false] {
+        let world = World::new();
+        let folder = world.root.join("src");
+        let aside = folder.join(".duet-partial-1f-a.renamed");
+        write_file(&aside, b"saved");
+        write_file(&world.root.join("dst/a"), b"moved");
+        let step = Step::Rename {
+            source: vp(&folder.join("a")),
+            dest: vp(&world.root.join("dst/a")),
+            conflict: None,
+            depends_on: None,
+        };
+        let plan = Plan::new(vec![step], PlanOptions::default());
+        let records = vec![started(&plan, JobKind::Move), intent(&plan, 0)];
+        let report = left_with(&world, records, 0);
+        let report = then_cancelled(&world, report, true);
+        if !can_look {
+            std::fs::remove_dir_all(&folder).unwrap();
+            write_file(&folder, b"");
+        }
+        let again = block_on(run_again(&LocalFs, &plan, &report, &world.state));
+        if can_look {
+            let again = again.unwrap();
+            let named = again
+                .plan
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::Skip { path, .. } if *path == vp(&aside)));
+            assert!(named, "{:?}", again.plan);
+            assert_eq!(content(aside).as_deref(), Some("saved"));
+        } else {
+            let unseen = matches!(again, Err(NotAgain::NotResumed(ResumeError::Unseen { .. })));
+            assert!(unseen, "{again:?}");
+            assert!(world.scan(JOB).unwrap().needs_attention());
+        }
+    }
+}
+
+/// Only what the job had begun with is left alone, not all it was to overwrite.
+#[test]
+fn data_safety_a_re_run_overwrites_what_was_not_begun() {
+    const COUNT: usize = 20;
+    let world = World::new();
+    let dst = world.root.join("dst");
+    let options = PlanOptions {
+        default_conflict: ConflictPolicy::Overwrite,
+        ..PlanOptions::default()
+    };
+    let plan = conflicts_in(&world.root, &dst, JobKind::Copy, COUNT, options);
+    let mut spec = Scenario::planned(JobKind::Copy, plan.clone()).spec(&world, Backend::Local);
+    spec.concurrency = 1;
+    let report = panic_at(&world, &spec, "step.before_effect@0");
+    let not_begun = |e: &&duet_ops::StepFailure| e.message.starts_with("not attempted: ");
+    let not_begun: Vec<u32> = report
+        .errors
+        .iter()
+        .filter(not_begun)
+        .map(|e| e.step_index)
+        // (The rest are their times.)
+        .filter(|&step| (step as usize) < COUNT)
+        .collect();
+    // (All can have begun by then: the next test is certain.)
+    assert!(!not_begun.contains(&0), "{report:?}");
+    let (outcome, second) = re_run(&world, JobKind::Copy, &plan, &report).unwrap();
+    assert_eq!(outcome, JobOutcome::CompletedWithSkips, "{second:?}");
+    assert!(
+        second.skipped.len() <= COUNT - not_begun.len(),
+        "{second:?}"
+    );
+    for i in not_begun {
+        let copied = content(dst.join(format!("{i:02}.txt")));
+        assert_eq!(copied, Some(format!("new {i}")), "{second:?}");
+    }
+    assert_eq!(content(dst.join("00.txt")).as_deref(), Some("old"));
+}
+
+/// As above, from the journal that leaves.
+#[test]
+fn data_safety_a_step_not_attempted_counts_as_never_reached() {
+    let world = World::new();
+    let dst = world.root.join("dst");
+    let options = PlanOptions {
+        default_conflict: ConflictPolicy::Overwrite,
+        ..PlanOptions::default()
+    };
+    let plan = conflicts_in(&world.root, &dst, JobKind::Copy, 4, options);
+    let failed = |step_index, message: &str| JournalRecord::Completion {
+        step_index,
+        outcome: duet_ops::StepOutcome::Failed(duet_ops::StepFailure {
+            step_index,
+            path: None,
+            kind: duet_types::ErrorKind::Fatal,
+            message: message.to_string(),
+        }),
+    };
+    let mut records = vec![started(&plan, JobKind::Copy)];
+    records.extend((0..4).map(|i| intent(&plan, i)));
+    records.push(failed(1, "not attempted: the job had stopped"));
+    records.push(failed(2, "stopped: it had been tried before"));
+    let report = left_with(&world, records, 0);
+    let (_, second) = re_run(&world, JobKind::Copy, &plan, &report).unwrap();
+    assert_eq!(second.skipped.len(), 3, "{second:?}");
+    let now = [0, 1, 2, 3].map(|i| content(dst.join(format!("{i:02}.txt"))).unwrap());
+    assert_eq!(now, ["old", "new 1", "old", "old"]);
 }
 
 /// Its journal can't be made: "Re-run failed" would be the first step alone.

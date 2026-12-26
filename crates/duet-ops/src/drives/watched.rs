@@ -2,7 +2,9 @@
 //! The backend a job works with, whose failed writes and flushes are
 //! remembered (the module above).
 
+use std::any::Any;
 use std::ops::Deref;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -15,6 +17,7 @@ use duet_vfs::{
     PendingBytes, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle, VolumeStats, WriteOpts,
     Writers,
 };
+use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use tokio::io::AsyncWrite;
@@ -287,10 +290,47 @@ where
         }
     }
 
+    /// What `flush` answers, which was asked for the content of `file` at `p`, if
+    /// it is known, and for the drive of `on`. One that panics counts as failed: it
+    /// can have been told of a failed write, and the kernel tells that once.
+    async fn flushed<T>(
+        &self,
+        on: &[&Place],
+        p: &VPath,
+        file: Option<FileIdentity>,
+        flush: impl Future<Output = Result<T>> + Send,
+    ) -> Result<T> {
+        match AssertUnwindSafe(flush).catch_unwind().await {
+            Ok(answer) => answer,
+            Err(panic) => {
+                self.note_file(p, file, &Err(not_answered())).await;
+                for on in on {
+                    let _ = self.note::<()>(Call::Flush, on, Err(not_answered())).await;
+                }
+                resume_unwind(panic)
+            }
+        }
+    }
+
     /// The mount of `on`, unless a failed write there says nothing about the
     /// others: for what is written to later, and cannot ask then.
     async fn in_question(&self, on: Place) -> Option<Mount> {
         (!self.fs.journal_is_certain(&on.at).await).then_some(on.mount)
+    }
+}
+
+fn not_answered() -> Box<VfsError> {
+    Box::new(VfsError::new(ErrorKind::Fatal, "the flush panicked"))
+}
+
+/// Of a call for which a panic counts as a failed flush: the error to note, and
+/// the panic to go on with then.
+fn or_panicked<T>(
+    answer: std::result::Result<Result<T>, Box<dyn Any + Send>>,
+) -> (Result<T>, Option<Box<dyn Any + Send>>) {
+    match answer {
+        Ok(answer) => (answer, None),
+        Err(panic) => (Err(not_answered()), Some(panic)),
     }
 }
 
@@ -440,7 +480,7 @@ where
     async fn sync(&self, p: &VPath) -> Result<()> {
         let on = self.drive_of(here(p)).await;
         let file = file_id(self, p).await;
-        let flushed = self.fs.sync(p).await;
+        let flushed = self.flushed(&[&on], p, file, self.fs.sync(p)).await;
         self.note_file(p, file, &flushed).await;
         self.note(Call::Flush, &on, flushed).await
     }
@@ -448,7 +488,8 @@ where
     async fn sync_published(&self, p: &VPath) -> Result<()> {
         let on = self.drive_of(around(p)).await;
         let file = file_id(self, p).await;
-        let flushed = self.fs.sync_published(p).await;
+        let flushed = self.fs.sync_published(p);
+        let flushed = self.flushed(&[&on], p, file, flushed).await;
         self.note_file(p, file, &flushed).await;
         self.note(Call::Flush, &on, flushed).await
     }
@@ -457,7 +498,8 @@ where
         let on = self.drive_of(around(p)).await;
         let within = self.drive_of(here(p)).await;
         let file = file_id(self, p).await;
-        let confirmed = self.fs.confirm_flushed(p).await;
+        let confirmed = self.fs.confirm_flushed(p);
+        let confirmed = self.flushed(&[&on, &within], p, file, confirmed).await;
         self.note_file(p, file, &confirmed).await;
         if confirmed.is_err() && within.mount != on.mount {
             // `p` may be the top folder of the drive, or a symlink to a folder.
@@ -489,7 +531,7 @@ where
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         let on = self.drive_of(here(p)).await;
-        let flushed = self.fs.sync_fs(p).await;
+        let flushed = self.flushed(&[&on], p, None, self.fs.sync_fs(p)).await;
         self.note(Call::Flush, &on, flushed).await
     }
 
@@ -606,7 +648,8 @@ impl AsyncWrite for WatchedWriter {
 #[async_trait]
 impl AsyncWriteCommit for WatchedWriter {
     async fn commit(self: Box<Self>) -> Result<CommitOutcome> {
-        let committed = self.inner.commit().await;
+        let committed = AssertUnwindSafe(self.inner.commit()).catch_unwind().await;
+        let (committed, panic) = or_panicked(committed);
         let lost = committed.as_ref().err();
         let lost = lost.filter(|e| lost_a_write(Call::Flush, e));
         if self.failed || lost.is_some() {
@@ -615,6 +658,9 @@ impl AsyncWriteCommit for WatchedWriter {
                 _ => Because::Broken,
             };
             self.notes.mount_failed(self.mount, why).await;
+        }
+        if let Some(panic) = panic {
+            resume_unwind(panic);
         }
         committed
     }
@@ -644,7 +690,8 @@ impl SyncHandle for WatchedHandle {
 
     /// (Not called on a thread of the runtime: it blocks for the drive.)
     fn sync_data(&self) -> Result<()> {
-        let flushed = self.inner.sync_data();
+        let flushed = catch_unwind(AssertUnwindSafe(|| self.inner.sync_data()));
+        let (flushed, panic) = or_panicked(flushed);
         if let Err(e) = &flushed
             && lost_a_write(Call::Flush, e)
         {
@@ -655,6 +702,9 @@ impl SyncHandle for WatchedHandle {
                 let noted = self.notes.mount_failed(mount, reason(e));
                 self.runtime.block_on(noted);
             }
+        }
+        if let Some(panic) = panic {
+            resume_unwind(panic);
         }
         flushed
     }

@@ -95,6 +95,7 @@ use std::time::Duration;
 use duet_types::{ErrorKind, Result, Timestamp, VPath, VfsError};
 use serde::{Deserialize, Serialize};
 
+use crate::executor::NOT_ATTEMPTED;
 use crate::job::{JobId, JobKind, JobOutcome, StepFailure};
 use crate::plan::Plan;
 use crate::step::Step;
@@ -258,7 +259,8 @@ pub struct RecoveryReport {
     pub unsuccessful_steps: Vec<u32>,
     /// Steps of `plan` the journal holds no record for at all -- neither
     /// `Intent` nor `Completion`: the part of the job that had not been
-    /// reached when the journal ends. Sorted ascending.
+    /// reached when the journal ends. So are those of which it only says that
+    /// nothing was tried, because the job had stopped. Sorted ascending.
     ///
     /// For a job with no `JobFinished` record this is most of "the exact
     /// remaining work": a process killed at file 300 of 10 000 has a few
@@ -1188,6 +1190,12 @@ impl JournalReader {
                     withdrawn.retain(|step| step != step_index);
                 }
                 JournalRecord::Withdrawing { step_index } => withdrawn.push(*step_index),
+                JournalRecord::Completion {
+                    step_index,
+                    outcome: StepOutcome::Failed(StepFailure { message, .. }),
+                } if message.starts_with(NOT_ATTEMPTED) => {
+                    intents.remove(step_index);
+                }
                 JournalRecord::Completion {
                     step_index,
                     outcome,

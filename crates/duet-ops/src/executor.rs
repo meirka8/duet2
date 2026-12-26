@@ -2807,6 +2807,7 @@ async fn run_job(
             no_destination: false,
             // The record can be there all the same.
             left_open: Some(plan.goes_on_with.unwrap_or(journal_id)),
+            was_cancelled: control.state() == ControlState::Cancelled,
         };
         let _ = events.send(JobEvent::Finished {
             job_id,
@@ -3074,6 +3075,7 @@ async fn run_job(
     };
     let finished_at = Timestamp::from(SystemTime::now());
     report.finished_at = Some(finished_at);
+    report.was_cancelled = cancelled || ctx.control.state() == ControlState::Cancelled;
     ctx.control.published().settle();
     report.renamed = renamed_items(&plan, &ctx.outcomes.lock().unwrap());
     report.landed = ctx.own.landings();
@@ -3226,6 +3228,7 @@ async fn run_batch(
             stage: Arc::clone(&stage),
             publish: Arc::clone(&publish),
             held: Mutex::new(None),
+            publishing: Mutex::new(None),
             participant: participants.next(),
         };
         let step_index = i as u32;
@@ -3276,7 +3279,22 @@ struct CopyLane {
     stage: Arc<Semaphore>,
     publish: Arc<Semaphore>,
     held: Mutex<Option<OwnedSemaphorePermit>>,
+    /// [`PublishSlot`]'s.
+    publishing: Mutex<Option<OwnedSemaphorePermit>>,
     participant: Option<Participant>,
+}
+
+/// The `publish` slot of a lane, given back when this goes. Not by a panic: the
+/// next copy would have it, and ask or replace something, before the job has
+/// stopped. Then it goes with the lane.
+struct PublishSlot<'a>(&'a CopyLane);
+
+impl Drop for PublishSlot<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.0.publishing.lock().unwrap().take();
+        }
+    }
 }
 
 impl CopyLane {
@@ -3294,6 +3312,14 @@ impl CopyLane {
 
     fn release_stage(&self) {
         self.held.lock().unwrap().take();
+    }
+
+    /// Holds a publish slot, waiting for one.
+    async fn hold_publish(&self) -> PublishSlot<'_> {
+        let permit = Arc::clone(&self.publish).acquire_owned().await;
+        let permit = permit.expect("semaphore never closed");
+        *self.publishing.lock().unwrap() = Some(permit);
+        PublishSlot(self)
     }
 }
 
@@ -3406,6 +3432,8 @@ async fn run_step_with_retry(
                 StepOutcome::Skipped {
                     reason: format!("not attempted: {reason}"),
                 }
+            } else if intent_durable && journaled_intent.is_none() {
+                not_done(step_index, step, format!("stopped: {reason}"))
             } else {
                 not_attempted(step_index, step, &reason)
             };
@@ -3773,11 +3801,20 @@ async fn remove_abandoned_partials(ctx: &ExecutorContext, step: &Step, names: &m
 /// The outcome of a step the device guard kept from running: failed, with
 /// the reason the job was stopped.
 fn not_attempted(step_index: u32, step: &Step, reason: &str) -> StepOutcome {
+    not_done(step_index, step, format!("{NOT_ATTEMPTED}{reason}"))
+}
+
+/// What the message of a step begins with for which nothing at all was done: a
+/// resume treats it as one that was never reached
+/// ([`crate::RecoveryReport::not_started_steps`]).
+pub(crate) const NOT_ATTEMPTED: &str = "not attempted: ";
+
+fn not_done(step_index: u32, step: &Step, message: String) -> StepOutcome {
     StepOutcome::Failed(StepFailure {
         step_index,
         path: step_primary_path(step),
         kind: ErrorKind::Fatal,
-        message: format!("not attempted: {reason}"),
+        message,
     })
 }
 
@@ -6377,12 +6414,7 @@ async fn copy_file_step(
                 coming.began(began);
             }
         }
-        publish_slot = Some(
-            Arc::clone(&lane.publish)
-                .acquire_owned()
-                .await
-                .expect("semaphore never closed"),
-        );
+        publish_slot = Some(lane.hold_publish().await);
     }
 
     // The destination folder must still be on its drive now, after the
@@ -11126,6 +11158,31 @@ mod tests {
         );
     }
 
+    /// Found by a review: a fifth copy asked where four may at once. It had the slot
+    /// of one that had just panicked, before the job was stopped.
+    #[tokio::test]
+    async fn a_panic_keeps_the_publish_slot_until_its_lane_is_gone() {
+        let publish = Arc::new(Semaphore::new(1));
+        let lane = CopyLane {
+            stage: Arc::new(Semaphore::new(1)),
+            publish: Arc::clone(&publish),
+            held: Mutex::new(None),
+            publishing: Mutex::new(None),
+            participant: None,
+        };
+        drop(lane.hold_publish().await);
+        assert_eq!(publish.available_permits(), 1);
+        let panics = async {
+            let _slot = lane.hold_publish().await;
+            panic!("a mistake");
+        };
+        let panics = std::panic::AssertUnwindSafe(panics).catch_unwind();
+        assert!(panics.await.is_err());
+        assert_eq!(publish.available_permits(), 0);
+        drop(lane);
+        assert_eq!(publish.available_permits(), 1);
+    }
+
     #[tokio::test]
     async fn rename_step_overwrite_replaces_the_destination() {
         let dir = TempDir::new().unwrap();
@@ -13822,6 +13879,7 @@ mod tests {
                 stage: Arc::new(Semaphore::new(1)),
                 publish: Arc::new(Semaphore::new(1)),
                 held: Mutex::new(None),
+                publishing: Mutex::new(None),
                 participant,
             };
             run_step_with_retry(&ctx, 0, &step, None, Some(&lane)).await
@@ -13954,6 +14012,7 @@ mod tests {
             stage: Arc::new(Semaphore::new(1)),
             publish: Arc::new(Semaphore::new(1)),
             held: Mutex::new(None),
+            publishing: Mutex::new(None),
             participant,
         };
         let run = run_step_with_retry(&ctx, 0, &step, None, Some(&lane)).await;
@@ -13990,6 +14049,7 @@ mod tests {
             stage: Arc::new(Semaphore::new(1)),
             publish: Arc::new(Semaphore::new(1)),
             held: Mutex::new(None),
+            publishing: Mutex::new(None),
             participant,
         };
         (ctx, counters, lane)

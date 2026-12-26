@@ -751,7 +751,9 @@ fn fail_job(
     let mut guard = state.lock().unwrap();
     if let Some(entry) = guard.jobs.get_mut(&id) {
         let now = Timestamp::from(std::time::SystemTime::now());
+        let control = entry.control.as_ref();
         let report = JobReport {
+            was_cancelled: control.is_some_and(|c| c.state() == crate::ControlState::Cancelled),
             started_at,
             left_open,
             finished_at: Some(now),
