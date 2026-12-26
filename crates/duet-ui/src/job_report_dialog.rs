@@ -101,7 +101,7 @@ use std::sync::Arc;
 
 use duet_ops::{
     ConflictResolver, JobId, JobKind, JobReport, NotAgain, NotTaken, Plan, QueueManager, SkipEntry,
-    StepFailure, run_again,
+    StepFailure, can_run_again, run_again,
 };
 use duet_vfs::{FileSystem, LocalFs};
 use duet_widgets::input::Escape;
@@ -269,6 +269,10 @@ impl JobReportDialogState {
         });
     }
 
+    fn can_rerun(&self) -> bool {
+        !self.report.lists_what_is_left() && can_run_again(&self.plan, &self.report)
+    }
+
     /// `R`/Enter: enqueues what is left of this job (`duet_ops::run_again`: its
     /// failed and skipped items, or, if it was left open, what its journal says)
     /// as a fresh job of the same kind, prepared off the UI thread.
@@ -277,11 +281,7 @@ impl JobReportDialogState {
     /// retry job itself (this app's own "dialog closes, operation proceeds
     /// in background" convention); on failure it stays open and says why.
     fn rerun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.pause.takes_a_press(cx)
-            || !self.planning.takes_enter(cx)
-            || !has_anything_to_report(&self.report)
-            || self.report.lists_what_is_left()
-        {
+        if !self.pause.takes_a_press(cx) || !self.planning.takes_enter(cx) || !self.can_rerun() {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
@@ -404,12 +404,13 @@ fn skips_heading(report: &JobReport) -> &'static str {
     }
 }
 
-fn footer(report: &JobReport) -> &'static str {
+fn footer(report: &JobReport, can_rerun: bool) -> &'static str {
     match report.lists_what_is_left() {
         true => {
             "Delete these yourself in the panel. This list is gone when you close Duet. Esc closes."
         }
-        false => "Enter/R to re-run the failed and skipped items, Esc to close",
+        false if can_rerun => "Enter/R to re-run the failed and skipped items, Esc to close",
+        false => "Nothing here can be re-run. This list is gone when you close Duet. Esc closes.",
     }
 }
 
@@ -534,7 +535,7 @@ impl Render for JobReportDialogState {
                 div()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
-                    .child(footer(&self.report)),
+                    .child(footer(&self.report, self.can_rerun())),
                 &self.planning,
                 "Preparing the new job\u{2026} (Esc cancels)",
                 tokens,
@@ -700,7 +701,7 @@ mod tests {
             "Emptying the trash stopped: 3 items left"
         );
         assert_eq!(skips_heading(&report), "Left");
-        assert!(!footer(&report).contains("re-run"));
+        assert!(!footer(&report, true).contains("re-run"));
 
         let other = JobReport {
             skipped: vec![skip("/a", "already there")],
@@ -711,7 +712,8 @@ mod tests {
             "Delete (permanent) \u{2014} 1 skipped"
         );
         assert_eq!(skips_heading(&other), "Skipped");
-        assert!(footer(&other).contains("re-run"));
+        assert!(footer(&other, true).contains("Enter/R to re-run"));
+        assert!(footer(&other, false).contains("Nothing here can be re-run"));
     }
 
     /// Unreachable through the UI (the operation manager refuses to open a

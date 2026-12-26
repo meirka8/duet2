@@ -146,8 +146,9 @@ use std::time::{Duration, Instant};
 
 use duet_ops::{
     CancelToken, ConflictResolver, JobKind, JobState, PlanOptions, PlannerError, QueueManager,
-    TrashEntry, plan_trash_purge, plan_trash_restore,
+    SkipEntry, TrashEntry, plan_trash_purge, plan_trash_restore,
 };
+use duet_types::{UnixPathBuf, VPath};
 use duet_vfs::{FileSystem, LocalFs};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
@@ -591,8 +592,8 @@ impl TrashDialogState {
             .detach();
     }
 
-    /// Removes every entry whose own job succeeded (`report.errors.
-    /// is_empty()`, folded into `bool` by [`run_one_trash_job`]) from
+    /// Removes every entry whose own job succeeded (no error, and its content was not
+    /// skipped: folded into `bool` by [`run_one_trash_job`]) from
     /// [`Self::entries`] -- in descending index order, since `indices` were
     /// captured before this dialog's own `entries` could have shrunk from
     /// anywhere else (`busy` blocks any other action from starting a
@@ -662,11 +663,18 @@ async fn run_one_trash_job(
         JOB_CONCURRENCY,
         Some(resolver),
     );
+    let info = entry
+        .info_path
+        .to_str()
+        .and_then(|at| UnixPathBuf::new(at).ok());
+    let info = info.map(VPath::local);
     loop {
         if let Some(job) = queue.job(job_id)
             && let JobState::Terminal { report, .. } = job.state
         {
-            return Ok(report.errors.is_empty());
+            // (A note that stays is another item's by now.)
+            let is_note = |skip: &SkipEntry| info.as_ref() == Some(&skip.path);
+            return Ok(report.errors.is_empty() && report.skipped.iter().all(is_note));
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }

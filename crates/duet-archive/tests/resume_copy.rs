@@ -468,7 +468,8 @@ fn data_safety_a_killed_copy_is_finished_by_a_resume() {
 fn data_safety_a_killed_resume_is_finished_by_another() {
     for (first, second) in [
         ("copy.mid_write", "copy.before_publish"),
-        ("copy.awaiting_entry_sync", "copy.mid_write"),
+        // (All files may be staged by then: the second is one that every resume meets.)
+        ("copy.awaiting_entry_sync", "step.before_effect"),
         ("copy.data_synced", "vfs.set_meta.phase_done"),
         ("copy.before_publish#5", "step.after_effect#9"),
     ] {

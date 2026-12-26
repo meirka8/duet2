@@ -1341,23 +1341,7 @@ fn unescape_octal(s: &str) -> Option<String> {
 /// phase 2" section) -- both branches are real, load-bearing code paths.
 fn list_trash_root(root: &Path, topdir: Option<&Path>) -> Result<Vec<TrashEntry>, TrashError> {
     let info_dir = root.join("info");
-    let files_dir = root.join("files");
-    // A drive's trash is opened without following a symlink; the home trash
-    // is the user's own, wherever they put it.
-    let info_fd = match topdir {
-        Some(_) => open_folder(CWD, root)
-            .map_err(|e| io_err_at(root, e))
-            .and_then(|fd| {
-                check_inside(&fd, root, rustix::process::getuid().as_raw())?;
-                Ok(open_folder(&fd, "info"))
-            })?,
-        None => fs::openat(
-            CWD,
-            &info_dir,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        ),
-    };
+    let info_fd = open_info(root, topdir)?;
     let info_fd = match info_fd {
         Ok(fd) => fd,
         Err(Errno::NOENT) => return Ok(Vec::new()),
@@ -1375,36 +1359,69 @@ fn list_trash_root(root: &Path, topdir: Option<&Path>) -> Result<Vec<TrashEntry>
         let Ok(file_name) = dir_entry.file_name().to_str() else {
             continue;
         };
-        let info_path = info_dir.join(file_name);
-        if info_path.extension().and_then(|e| e.to_str()) != Some("trashinfo") {
-            continue;
-        }
-        let Some(name) = info_path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        // `...trashinfo` would make the trash folder itself its content, and
-        // deleting that entry would delete the trash.
-        if matches!(name, "." | "..") {
-            continue;
-        }
-        let Some(parsed) = parse_trash_info_file(&info_fd, file_name) else {
-            continue;
-        };
-        let original_path = match topdir {
-            None => PathBuf::from(&parsed.decoded_path),
-            Some(topdir) => match below_topdir(topdir, &parsed.decoded_path) {
-                Some(path) => path,
-                None => continue,
-            },
-        };
-        entries.push(TrashEntry {
-            content_path: files_dir.join(name),
-            info_path,
-            original_path,
-            deleted_at: parsed.deleted_at,
-        });
+        entries.extend(entry_of(&info_fd, root, topdir, file_name));
     }
     Ok(entries)
+}
+
+/// The folder `info` of the trash `root`.
+fn open_info(root: &Path, topdir: Option<&Path>) -> Result<Result<OwnedFd, Errno>, TrashError> {
+    // A drive's trash is opened without following a symlink; the home trash
+    // is the user's own, wherever they put it.
+    Ok(match topdir {
+        Some(_) => open_folder(CWD, root)
+            .map_err(|e| io_err_at(root, e))
+            .and_then(|fd| {
+                check_inside(&fd, root, rustix::process::getuid().as_raw())?;
+                Ok(open_folder(&fd, "info"))
+            })?,
+        None => fs::openat(
+            CWD,
+            root.join("info"),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ),
+    })
+}
+
+/// The entry `file_name` of the folder `info`; `None` if that is none.
+fn entry_of(
+    info_fd: &OwnedFd,
+    root: &Path,
+    topdir: Option<&Path>,
+    file_name: &str,
+) -> Option<TrashEntry> {
+    let info_path = root.join("info").join(file_name);
+    if info_path.extension()?.to_str()? != "trashinfo" {
+        return None;
+    }
+    let name = info_path.file_stem()?.to_str()?;
+    // `...trashinfo` would make the trash folder itself its content, and
+    // deleting that entry would delete the trash.
+    if matches!(name, "." | "..") {
+        return None;
+    }
+    let parsed = parse_trash_info_file(info_fd, file_name)?;
+    let original_path = match topdir {
+        None => PathBuf::from(&parsed.decoded_path),
+        Some(topdir) => below_topdir(topdir, &parsed.decoded_path)?,
+    };
+    Some(TrashEntry {
+        content_path: root.join("files").join(name),
+        info_path,
+        original_path,
+        deleted_at: parsed.deleted_at,
+    })
+}
+
+/// What the trash says now of the item that `entry` was: another one can have its name
+/// since it was listed. `None` if that can't be read any more. Blocking.
+pub fn entry_now(entry: &TrashEntry) -> Option<TrashEntry> {
+    let root = entry.info_path.parent()?.parent()?;
+    let topdir = drive_of_trashed(&entry.info_path);
+    let info_fd = open_info(root, topdir).ok()?.ok()?;
+    let name = entry.info_path.file_name()?.to_str()?;
+    entry_of(&info_fd, root, topdir, name)
 }
 
 /// Where on its drive an entry of the drive's trash came from; `None` for a

@@ -2900,7 +2900,7 @@ async fn run_job(
             .max()
             .unwrap_or(0),
         staged_modes: Arc::new(plan.private_until_the_end()),
-        sources: Arc::new(sources::Sources::of(kind, began_on)),
+        sources: Arc::new(sources::Sources::of(kind, &plan, began_on)),
         doubt: Arc::default(),
         no_more: Arc::default(),
     };

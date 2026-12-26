@@ -160,6 +160,11 @@ fn steps_that_failed(original: &Plan, report: &JobReport) -> BTreeSet<u32> {
     redo
 }
 
+/// Whether [`run_again`] may find something to do. Cheap: the report alone says it.
+pub fn can_run_again(original: &Plan, report: &JobReport) -> bool {
+    report.left_open.is_some() || !steps_that_failed(original, report).is_empty()
+}
+
 /// What [`run_again`] is to do.
 #[derive(Debug)]
 pub struct Again {

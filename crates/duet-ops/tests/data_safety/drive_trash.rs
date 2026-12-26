@@ -64,7 +64,9 @@ pub fn own_trash(drive: &Path) {
     assert!(!path.exists());
     let mounts = MountScan::Explicit(vec![drive.to_path_buf()]);
     let listed = list_trash_entries_with_mounts(&world.state, &mounts).unwrap();
-    assert!(listed.iter().any(|e| e.original_path == path), "{listed:?}");
+    // (As it is listed, with its own time.)
+    let entry = listed.into_iter().find(|e| e.original_path == path);
+    let entry = entry.expect("it is listed");
     let cancel = CancelToken::new();
     let options = PlanOptions::default();
     let plan = block_on(plan_trash_restore(
@@ -394,7 +396,7 @@ fn trash_and_restore(dir: &Path) {
     };
     assert_eq!(paths(&listed), paths(&entries));
 
-    let plan = block_on(plan_trash_restore(&*fs, &entries, options, &cancel)).unwrap();
+    let plan = block_on(plan_trash_restore(&*fs, &listed, options, &cancel)).unwrap();
     clean(&run(Backend::Local, JobKind::RestoreFromTrash, plan));
     assert_eq!(std::fs::read(dir.join("file")).unwrap(), b"file");
     assert_eq!(std::fs::read(dir.join("folder/x")).unwrap(), b"x");

@@ -55,6 +55,7 @@
 //!   the time the job is planned.
 //! - [`panics`] -- a mistake in the code of a step: its job ends, and is
 //!   offered again as after a crash.
+//! - [`chosen_items`] -- a job takes away what the user chose, not what has got its name.
 //! - [`left_deletes`] -- an interrupted delete deletes nothing more, and one that
 //!   waited takes only what it was planned for.
 //! - [`two_jobs`] -- two jobs of one Duet writing to a drive that goes.
@@ -65,6 +66,7 @@
 //! its environment is missing: a case that cannot run fails, saying why.
 
 mod checklist;
+mod chosen_items;
 mod conflicts;
 mod destinations;
 mod drive_trash;

@@ -46,14 +46,14 @@ pub fn as_an_older_duet_wrote_it(plan: Plan) -> Plan {
 }
 
 /// `plan`, made so many seconds earlier.
-fn waited(plan: &Plan, seconds: i64) -> Plan {
+pub fn waited(plan: &Plan, seconds: i64) -> Plan {
     with_chosen(plan, |chosen| {
         let at = &mut chosen["at"]["secs"];
         *at = (at.as_i64().unwrap() - seconds).into();
     })
 }
 
-fn delete(targets: &[PathBuf]) -> Plan {
+pub fn delete(targets: &[PathBuf]) -> Plan {
     let targets: Vec<_> = targets.iter().map(|at| vp(at)).collect();
     let (options, cancel) = (PlanOptions::default(), CancelToken::new());
     let mode = DeleteMode::Permanent;
@@ -85,11 +85,11 @@ fn entry(trash: &Path, name: &str, is_folder: bool) -> TrashEntry {
     }
 }
 
-fn run(world: &World, kind: JobKind, plan: &Plan) -> JobReport {
+pub fn run(world: &World, kind: JobKind, plan: &Plan) -> JobReport {
     run_on(Arc::new(LocalFs), world, kind, plan)
 }
 
-fn run_on(fs: Arc<dyn FileSystem>, world: &World, kind: JobKind, plan: &Plan) -> JobReport {
+pub fn run_on(fs: Arc<dyn FileSystem>, world: &World, kind: JobKind, plan: &Plan) -> JobReport {
     static JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
     let job = JOBS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     run_job(fs, &world.state, job, kind, plan.clone(), 1)
@@ -97,15 +97,15 @@ fn run_on(fs: Arc<dyn FileSystem>, world: &World, kind: JobKind, plan: &Plan) ->
 
 /// Its skipped items, each with the beginning of the reason.
 #[track_caller]
-fn skipped(report: &JobReport) -> Vec<(PathBuf, &str)> {
+pub fn skipped(report: &JobReport) -> Vec<(PathBuf, &str)> {
     assert!(report.errors.is_empty(), "{report:?}");
     let skipped = report.skipped.iter();
     let named = skipped.map(|skip| (real(&skip.path), skip.reason.split('.').next().unwrap()));
     named.collect()
 }
 
-const ANOTHER: &str = "Another one is there now than the one you chose, so it was left alone";
-const CHANGED: &str = "It was changed since you chose it, so it was left alone";
+pub const ANOTHER: &str = "Another one is there now than the one you chose, so it was left alone";
+pub const CHANGED: &str = "It was changed since you chose it, so it was left alone";
 
 /// Something else is saved under each name that is free or taken.
 fn everything_anew(folders: &[PathBuf]) {
@@ -650,7 +650,9 @@ fn a_delete_below_a_linked_folder_knows_its_files() {
     write_file(&folder.join("replaced"), b"old");
     let ino = |name: &str| folder.join(name).metadata().unwrap().ino();
     assert_ne!(ino("replaced"), ino("old one"));
-    let report = run(&world, PERMANENT, &plan);
+    let mut fs = MeanwhileFs::new(Numbers::Kept);
+    fs.no_births = true;
+    let report = run_on(Arc::new(fs), &world, PERMANENT, &plan);
     assert_eq!(skipped(&report), [(link.join("replaced"), ANOTHER)]);
     assert!(!folder.join("kept").exists() && folder.join("old one").exists());
 }

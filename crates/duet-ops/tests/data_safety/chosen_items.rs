@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: MIT
+//! What the user chose is what a job takes away (`docs/crash-safety.md`, "Another file
+//! at the path when the job gets there"): out of the trash, on drives that keep no times
+//! of birth, and in jobs that take long.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use duet_ops::{
+    CancelToken, ConflictPolicy, JobKind, Plan, PlanOptions, StepFailure, TrashEntry, plan_delete,
+    plan_from_report, plan_move, plan_trash_purge, plan_trash_restore,
+};
+use duet_platform::trash::entry_now;
+use duet_vfs::LocalFs;
+
+use crate::harness::{Backend, Child, ChildEnd, World, block_on, vp, write_file};
+use crate::left_deletes::{ANOTHER, CHANGED, delete, run, run_on, skipped, waited};
+use crate::model::{Tree, real};
+use crate::scenarios::Scenario;
+use crate::source_changed::{MeanwhileFs, Numbers};
+
+const PERMANENT: JobKind = JobKind::Delete { permanent: true };
+
+fn a_moment() {
+    std::thread::sleep(Duration::from_millis(20));
+}
+
+/// `name`, trashed from `home` at 10:00 and `second`, as the list of the trash has it.
+fn trashed(trash: &Path, home: &Path, name: &str, second: u32, text: &[u8]) -> TrashEntry {
+    let shown = TrashEntry {
+        content_path: trash.join("files").join(name),
+        info_path: trash.join("info").join(format!("{name}.trashinfo")),
+        original_path: home.join(name),
+        deleted_at: std::time::SystemTime::now(),
+    };
+    write_file(&shown.content_path, text);
+    let from = shown.original_path.display();
+    let date = format!("2026-12-26T10:00:{second:02}");
+    let note = format!("[Trash Info]\nPath={from}\nDeletionDate={date}\n");
+    write_file(&shown.info_path, note.as_bytes());
+    entry_now(&shown).unwrap()
+}
+
+fn restore(entry: &TrashEntry, default_conflict: ConflictPolicy) -> Plan {
+    let options = PlanOptions {
+        default_conflict,
+        ..PlanOptions::default()
+    };
+    let entries = std::slice::from_ref(entry);
+    block_on(plan_trash_restore(
+        &LocalFs,
+        entries,
+        options,
+        &CancelToken::new(),
+    ))
+    .unwrap()
+}
+
+fn purge(entry: &TrashEntry) -> Plan {
+    let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+    let entries = std::slice::from_ref(entry);
+    block_on(plan_trash_purge(&LocalFs, entries, options, &cancel)).unwrap()
+}
+
+/// Found by the audit: a restore waits, another program restores the item and trashes
+/// another one of that name. That one was "restored" over the user's file.
+#[test]
+fn data_safety_a_waiting_restore_brings_back_no_other_item() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum New {
+        ContentAndNote,
+        /// (By a program that writes the same note: only the content is another.)
+        Content,
+        /// Only just being trashed: its note comes first.
+        Note,
+    }
+    for new in [New::ContentAndNote, New::Content, New::Note] {
+        for conflict in [ConflictPolicy::Skip, ConflictPolicy::Overwrite] {
+            for seconds in [0, 60] {
+                let what = format!("{new:?}, {conflict:?}, {seconds} s");
+                let world = World::new();
+                let home = world.root.join("home");
+                std::fs::create_dir(&home).unwrap();
+                let trash = world.root.join("Trash");
+                let entry = trashed(&trash, &home, "x", 0, b"old");
+                let plan = waited(&restore(&entry, conflict), seconds);
+                a_moment();
+                if new != New::Note {
+                    std::fs::rename(&entry.content_path, home.join("x")).unwrap();
+                    write_file(&entry.content_path, b"another");
+                }
+                if new != New::Content {
+                    let other = world.root.join("elsewhere");
+                    let text = std::fs::read(&entry.content_path).unwrap();
+                    std::fs::remove_file(&entry.info_path).unwrap();
+                    let kept = entry.content_path.with_extension("kept");
+                    std::fs::rename(&entry.content_path, &kept).unwrap();
+                    trashed(&trash, &other, "x", 1, &text);
+                    std::fs::rename(&kept, &entry.content_path).unwrap();
+                }
+                let before = Tree::capture(std::slice::from_ref(&world.root));
+                let report = run(&world, JobKind::RestoreFromTrash, &plan);
+                assert_eq!(
+                    skipped(&report),
+                    [(entry.content_path.clone(), ANOTHER)],
+                    "{what}"
+                );
+                let why = &report.skipped[0].reason;
+                assert!(why.contains("restore it again"), "{what}: {why}");
+                let after = Tree::capture(std::slice::from_ref(&world.root));
+                assert_eq!(after, before, "{what}");
+                assert!(plan_from_report(&plan, &report).steps.is_empty(), "{what}");
+            }
+        }
+    }
+}
+
+/// What was written to it in the trash comes along, as with a move.
+#[test]
+fn a_waiting_restore_brings_back_what_was_chosen() {
+    for note_is_gone in [false, true] {
+        let world = World::new();
+        let home = world.root.join("home");
+        let entry = trashed(&world.root.join("Trash"), &home, "x", 0, b"old");
+        let plan = waited(&restore(&entry, ConflictPolicy::Skip), 60);
+        a_moment();
+        write_file(&entry.content_path, b"written to");
+        if note_is_gone {
+            std::fs::remove_file(&entry.info_path).unwrap();
+        }
+        let report = run(&world, JobKind::RestoreFromTrash, &plan);
+        // (That there was no note to remove is said.)
+        let notes = report.errors.iter().filter_map(|e| e.path.as_ref());
+        assert!(notes.eq(note_is_gone.then_some(&vp(&entry.info_path))));
+        assert_eq!(report.skipped, []);
+        assert_eq!(std::fs::read(home.join("x")).unwrap(), b"written to");
+        assert!(!entry.content_path.exists() && !entry.info_path.exists());
+    }
+}
+
+/// Found by the audit: the list of the trash stood open, and an entry's name was
+/// another item's by the time the user pressed the key, or its turn came.
+#[test]
+fn data_safety_an_entry_that_was_replaced_since_it_was_listed_stays() {
+    for (from, second) in [("elsewhere", 0), ("home", 1), ("home", 0)] {
+        let is_same = (from, second) == ("home", 0);
+        for purges in [false, true] {
+            let what = format!("{from}, {second}, purges {purges}");
+            let world = World::new();
+            let trash = world.root.join("Trash");
+            let shown = trashed(&trash, &world.root.join("home"), "x", 0, b"old");
+            std::fs::remove_file(&shown.content_path).unwrap();
+            trashed(&trash, &world.root.join(from), "x", second, b"another");
+            let before = Tree::capture(std::slice::from_ref(&trash));
+            let (kind, plan) = match purges {
+                true => (JobKind::PurgeTrash, purge(&shown)),
+                false => {
+                    let plan = restore(&shown, ConflictPolicy::Overwrite);
+                    (JobKind::RestoreFromTrash, plan)
+                }
+            };
+            let report = run(&world, kind, &plan);
+            if is_same {
+                // (Nothing tells those two apart.)
+                assert_eq!(skipped(&report), [], "{what}");
+                assert!(!shown.content_path.exists(), "{what}");
+                continue;
+            }
+            let expected = [(shown.content_path.clone(), ANOTHER)];
+            assert_eq!(skipped(&report), expected, "{what}");
+            let after = Tree::capture(std::slice::from_ref(&trash));
+            assert_eq!(after, before, "{what}");
+        }
+    }
+}
+
+/// On a drive that keeps no times of birth (NTFS through ntfs-3g, ext2) nor numbers
+/// that say anything.
+fn birthless() -> MeanwhileFs {
+    let mut fs = MeanwhileFs::new(Numbers::Changing);
+    fs.no_births = true;
+    fs
+}
+
+/// Found by the audit: there a file or folder that took the place of the chosen one was
+/// deleted. All that is known has to be as it was, at once and in a re-run as well.
+#[test]
+fn data_safety_without_births_what_is_not_as_it_was_stays() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum When {
+        AtOnce,
+        Waited,
+        ReRun,
+    }
+    for when in [When::AtOnce, When::Waited, When::ReRun] {
+        for is_move in [false, true] {
+            let what = format!("{when:?}, move {is_move}");
+            let world = World::new();
+            let at = |name: &str| world.root.join("src").join(name);
+            let files = ["kept", "same size", "same time", "written to"].map(at);
+            let folders = ["folder kept", "folder replaced"].map(at);
+            files.iter().for_each(|at| write_file(at, b"old"));
+            folders
+                .iter()
+                .for_each(|at| write_file(&at.join("in"), b"old"));
+            let all: Vec<PathBuf> = files.iter().chain(&folders).cloned().collect();
+            let targets: Vec<_> = all.iter().map(|at| vp(at)).collect();
+            let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+            let to = world.root.join("dst");
+            std::fs::create_dir(&to).unwrap();
+            let to = vp(&to);
+            let fs = Arc::new(birthless());
+            let (kind, plan) = match is_move {
+                true => {
+                    let plan = plan_move(&*fs, &targets, &to, options, &cancel);
+                    (JobKind::Move, block_on(plan).unwrap())
+                }
+                false => {
+                    let mode = duet_ops::DeleteMode::Permanent;
+                    let plan = plan_delete(&*fs, &targets, mode, options, &cancel);
+                    (PERMANENT, block_on(plan).unwrap())
+                }
+            };
+            let plan = match when {
+                When::AtOnce => plan,
+                When::Waited => waited(&plan, 60),
+                When::ReRun => {
+                    let failed = |step_index| StepFailure {
+                        step_index,
+                        path: None,
+                        kind: duet_types::ErrorKind::Permission,
+                        message: "no".to_string(),
+                    };
+                    let report = duet_ops::JobReport {
+                        errors: (0..plan.steps.len() as u32).map(failed).collect(),
+                        ..duet_ops::JobReport::default()
+                    };
+                    plan_from_report(&plan, &report)
+                }
+            };
+            a_moment();
+            let time = files[2].metadata().unwrap().modified().unwrap();
+            for file in &files[1..3] {
+                std::fs::remove_file(file).unwrap();
+                write_file(file, b"new");
+            }
+            let file = std::fs::File::options().write(true).open(&files[2]);
+            file.unwrap().set_modified(time).unwrap();
+            write_file(&files[3], b"longer than before");
+            std::fs::remove_dir_all(&folders[1]).unwrap();
+            write_file(&folders[1].join("in"), b"new");
+
+            let report = run_on(fs, &world, kind, &plan);
+            let mut named = skipped(&report);
+            named.sort();
+            let mut expected: Vec<_> = [&files[1], &files[2], &files[3], &folders[1]]
+                .map(|at| (at.clone(), CHANGED))
+                .into();
+            expected.sort();
+            assert_eq!(named, expected, "{what}");
+            for at in &all {
+                let stays = expected.iter().any(|(named, _)| named == at);
+                assert_eq!(at.exists(), stays, "{what}: {at:?}");
+            }
+        }
+    }
+}
+
+/// One that has a time of birth where there was none is another one, and the reverse.
+#[test]
+fn data_safety_a_birth_on_one_side_only_is_another_item() {
+    for births_before in [false, true] {
+        let world = World::new();
+        let targets = ["file", "folder"].map(|name| world.root.join(name));
+        write_file(&targets[0], b"old");
+        write_file(&targets[1].join("in"), b"old");
+        let with = |has_births: bool| match has_births {
+            true => MeanwhileFs::new(Numbers::Changing),
+            false => birthless(),
+        };
+        let paths = targets.clone().map(|at| vp(&at));
+        let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+        let mode = duet_ops::DeleteMode::Permanent;
+        let fs = with(births_before);
+        let plan = block_on(plan_delete(&fs, &paths, mode, options, &cancel)).unwrap();
+        let report = run_on(Arc::new(with(!births_before)), &world, PERMANENT, &plan);
+        assert_eq!(skipped(&report), targets.map(|at| (at, ANOTHER)));
+    }
+}
+
+/// What the job does itself is no reason to leave the rest: taking a file out of a
+/// chosen folder, or one name of a file.
+#[test]
+fn without_births_a_delete_is_not_stopped_by_itself() {
+    let world = World::new();
+    let folder = world.root.join("folder");
+    let inside = folder.join("in it");
+    let names = ["a", "b"].map(|name| world.root.join(name));
+    write_file(&inside, b"old");
+    write_file(&folder.join("more"), b"old");
+    write_file(&names[0], b"old");
+    std::fs::hard_link(&names[0], &names[1]).unwrap();
+    let targets = [&folder, &inside, &names[0], &names[1]].map(|at| vp(at));
+    let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+    let mode = duet_ops::DeleteMode::Permanent;
+    let mut fs = MeanwhileFs::new(Numbers::Kept);
+    fs.no_births = true;
+    let plan = block_on(plan_delete(&fs, &targets, mode, options, &cancel)).unwrap();
+    a_moment();
+    let report = run_on(Arc::new(fs), &world, PERMANENT, &plan);
+    assert_eq!(skipped(&report), []);
+    assert!(!folder.exists() && names.iter().all(|at| !at.exists()));
+}
+
+/// It is the wait for its turn that counts, not how long the job itself takes.
+#[test]
+fn a_log_goes_with_a_job_that_takes_long() {
+    let world = World::new();
+    let files = ["first", "log"].map(|name| world.root.join(name));
+    files.iter().for_each(|at| write_file(at, b"old"));
+    let plan = waited(&delete(&files), 8);
+    let mut spec = Scenario::planned(PERMANENT, plan).spec(&world, Backend::Local);
+    spec.concurrency = 1;
+    let hold = world.state.join("hold");
+    std::fs::create_dir(&hold).unwrap();
+    let child = Child::spawn_holding(&world, &spec, Some("step.before_effect@1"), Some(&hold));
+    let began = std::time::Instant::now();
+    while !hold.join("reached").exists() {
+        assert!(began.elapsed() < Duration::from_secs(60), "never got there");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(2_500));
+    write_file(&files[1], b"it grows");
+    std::fs::write(hold.join("release"), b"").unwrap();
+    let ChildEnd::Finished(report) = child.wait() else {
+        panic!("it was not to die");
+    };
+    assert_eq!(skipped(&report), []);
+    assert!(files.iter().all(|at| !at.exists()));
+    crate::harness::assert_nothing_left_to_recover(&world);
+}
+
+/// Two jobs with one name of a file each: the first gives the other name another change
+/// time, and the second can't know who did that.
+#[test]
+fn a_waiting_job_leaves_the_other_name_of_a_file_another_job_deleted() {
+    let world = World::new();
+    let names = ["a", "b"].map(|name| world.root.join(name));
+    write_file(&names[0], b"old");
+    std::fs::hard_link(&names[0], &names[1]).unwrap();
+    let plans = [&names[0], &names[1]].map(|at| waited(&delete(std::slice::from_ref(at)), 60));
+    a_moment();
+    assert_eq!(skipped(&run(&world, PERMANENT, &plans[0])), []);
+    let report = run(&world, PERMANENT, &plans[1]);
+    assert_eq!(skipped(&report), [(names[1].clone(), CHANGED)]);
+    assert_eq!(real(&report.skipped[0].path), names[1]);
+    // Without a wait it goes.
+    let plan = delete(std::slice::from_ref(&names[1]));
+    assert_eq!(skipped(&run(&world, PERMANENT, &plan)), []);
+    assert!(names.iter().all(|at| !at.exists()));
+}

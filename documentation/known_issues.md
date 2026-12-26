@@ -1656,15 +1656,29 @@ compares that.)
   note which drive it was on.
 - **What is added to a folder while its deletion waits goes too.** Before each item
   goes, Duet looks whether it is still the one that was chosen, and leaves a file
-  that was written to while the job waited for more than 10 s. Of a folder it knows only
-  the folder itself. The same goes for what is put in after a delete failed and before
-  “Re-run failed”. On FAT, FUSE drives and servers a file counts as the same if kind,
-  time of birth, size and time of the last write are (without a wait only the first
-  two).
-- **A hard link can be left behind by a delete that waited.** If a folder in the
-  selection holds another name of a selected file, removing the folder changes that
-  file's change time, and the file is said to have been changed. Nothing is lost;
-  delete it again.
+  that was changed since if the job waited for more than 10 s before it began. Of a
+  folder it knows only the folder itself. The same goes for what is put in after a delete
+  failed and before “Re-run failed”. On FAT, FUSE drives and servers a file counts as the
+  same if kind, time of birth, size and time of the last write are (without a wait only
+  the first two).
+- **More than writing counts as a change.** After such a wait a file also stays if its
+  permissions or attributes were changed, or if a hard link to it was made or removed:
+  only that shows a write whose time was set back. So a hard link can be left behind: if
+  a folder in the selection holds another name of a selected file, or another job in the
+  queue deletes that. Nothing is lost; delete it again.
+- **Drives without times of birth: what changes stays.** ext2, NTFS through ntfs-3g, and
+  FAT files from a camera without a clock. There nothing else tells a file from another
+  one in its place, so it has to be exactly as it was, also at once and in “Re-run
+  failed”, and also to be moved: a log that is being written stays, and so does a folder
+  in which something was made or removed since. Select it again.
+- **A write between two names of one file can be missed.** If a job deletes several names
+  of a file, and another program writes to that file in between, keeping its size and
+  setting its time back (`touch -r`, `rsync --inplace -t`), the other names go too.
+- **The list of the trash and its entries.** Before an entry is deleted or restored, Duet
+  compares its path and time of deletion with the list. If another program replaces only
+  the content, under the same note, that is noticed only from then on.
+- **Renaming in place does not compare.** A rename in the panel takes the file that has
+  the name when it runs.
 - **A file saved while it waits to be moved or deleted can stay.** Many editors write
   a new file and rename it over the old one. That is another file to Duet: it is
   skipped, with the reason, and has to be selected again.

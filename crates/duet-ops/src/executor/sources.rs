@@ -52,7 +52,7 @@ use super::{
     verify_step,
 };
 use crate::anchor::AnchorRole;
-use crate::chosen::{Compare, NOTE_OF_ANOTHER, differs};
+use crate::chosen::{Again, Compare, Differs, NOTE_OF_ANOTHER, differs};
 use crate::drives::{self, Mount};
 use crate::durability::settle;
 use crate::job::{JobKind, StepFailure};
@@ -169,16 +169,40 @@ pub(super) struct Sources {
     /// Files of which the job has removed a hard link, which gives the others
     /// a new change time.
     unlinked: Mutex<HashSet<(u64, u64)>>,
+    /// Folders the job has taken something out of, which gives them another write time.
+    taken_from: Mutex<HashSet<VPath>>,
+    /// [`crate::chosen::Chosen::has_waited`], when the job began.
+    has_waited: bool,
+    /// [`crate::chosen::numbers_are_kept`], by device.
+    numbers_kept: Mutex<HashMap<u64, bool>>,
     asked: Asked,
 }
 
 impl Sources {
-    pub(super) fn of(kind: JobKind, began_on: Option<Vec<Mount>>) -> Sources {
+    pub(super) fn of(
+        kind: JobKind,
+        plan: &crate::plan::Plan,
+        began_on: Option<Vec<Mount>>,
+    ) -> Sources {
         Sources {
             is_move: kind == JobKind::Move,
+            has_waited: plan.chosen.has_waited(),
             began_on,
             ..Sources::default()
         }
+    }
+
+    /// Asked once for each drive: a server is asked every time.
+    async fn numbers_are_kept(&self, fs: &dyn FileSystem, path: &VPath, meta: &Metadata) -> bool {
+        let known = |dev| self.numbers_kept.lock().unwrap().get(&dev).copied();
+        if let Some(kept) = meta.dev.and_then(known) {
+            return kept;
+        }
+        let kept = crate::chosen::numbers_are_kept(fs, path).await;
+        if let Some(dev) = meta.dev {
+            self.numbers_kept.lock().unwrap().insert(dev, kept);
+        }
+        kept
     }
 
     fn look(&self, step: u32) -> Option<Look> {
@@ -635,8 +659,8 @@ fn why_kept(source: &VPath, copy: &VPath, why: &Compared) -> String {
 /// the user chose any more ([`crate::chosen`]).
 ///
 /// A delete also leaves a file that was written to since, if the job had to wait. A
-/// move takes that along; only where nothing else tells one file from another does
-/// it count there too.
+/// move, or a restore from the trash, takes that along; only where nothing else tells
+/// one file from another does it count there too.
 pub(super) async fn not_the_chosen(
     ctx: &ExecutorContext,
     step_index: u32,
@@ -653,6 +677,16 @@ pub(super) async fn not_the_chosen(
         }
     }
     let chosen = &ctx.plan.chosen;
+    let restores = ctx.kind == JobKind::RestoreFromTrash && about.is_none();
+    let again = match ctx.kind {
+        JobKind::Move => Again::Move,
+        JobKind::RestoreFromTrash => Again::Restore,
+        _ => Again::Delete,
+    };
+    // Its note says that another item has the name now.
+    if restores && is_of_another_note(ctx, step_index).await? {
+        return Ok(Some(skipped(Differs::Another.reason(again))));
+    }
     let Some(item) = chosen.get(step_index) else {
         return Ok(None);
     };
@@ -662,28 +696,53 @@ pub(super) async fn not_the_chosen(
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let deletes = !ctx.sources.is_move;
+    let kept = ctx.sources.numbers_are_kept(&*ctx.fs, path, &meta).await;
+    let takes_along = ctx.sources.is_move || restores;
     let number = meta.dev.zip(meta.ino);
-    let compare = if !chosen.has_waited()
-        || !deletes && crate::chosen::numbers_are_kept(&*ctx.fs, path).await
-    {
-        Compare::Itself
-    } else if number.is_some_and(|n| ctx.sources.unlinked.lock().unwrap().contains(&n)) {
-        Compare::ContentUnlinked
-    } else {
-        Compare::Content
+    let compare = Compare {
+        content: ctx.sources.has_waited && !(takes_along && kept),
+        by_the_job: match meta.is_dir() {
+            true => ctx.sources.taken_from.lock().unwrap().contains(path),
+            false => number.is_some_and(|n| ctx.sources.unlinked.lock().unwrap().contains(&n)),
+        },
+        kept,
     };
-    if let Some(differs) = differs(&*ctx.fs, item, path, &meta, compare).await {
+    if let Some(differs) = differs(item, path, &meta, compare).await {
         let reason = match about {
             Some(_) => NOTE_OF_ANOTHER.to_string(),
-            None => differs.reason(deletes),
+            None => differs.reason(again),
         };
         return Ok(Some(skipped(reason)));
     }
-    if let Some(number) = number.filter(|_| deletes && meta.nlink > Some(1)) {
+    if let Some(number) = number.filter(|_| meta.nlink > Some(1)) {
         ctx.sources.unlinked.lock().unwrap().insert(number);
     }
+    if let Some(folder) = path.parent() {
+        ctx.sources.taken_from.lock().unwrap().insert(folder);
+    }
     Ok(None)
+}
+
+/// Whether the `.trashinfo` of what `step_index` restores is not the one that was there
+/// when the job was planned. One that is missing says nothing.
+async fn is_of_another_note(ctx: &ExecutorContext, step_index: u32) -> Result<bool> {
+    let note = step_index + 1;
+    let Some(Step::Remove {
+        target,
+        depends_on: Some(content),
+        ..
+    }) = ctx.plan.steps.get(note as usize)
+    else {
+        return Ok(false);
+    };
+    let Some(item) = ctx.plan.chosen.get(note).filter(|_| *content == step_index) else {
+        return Ok(false);
+    };
+    match crate::chosen::is_untouched(&*ctx.fs, item, target).await {
+        Ok(is_untouched) => Ok(!is_untouched),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn skipped(reason: String) -> StepAttempt {

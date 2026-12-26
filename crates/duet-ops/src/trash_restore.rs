@@ -95,7 +95,7 @@ use duet_platform::trash::TrashEntry;
 use duet_types::{ErrorKind, UnixPathBuf, VPath};
 use duet_vfs::FileSystem;
 
-use crate::chosen::Chosen;
+use crate::chosen::{Again, Chosen, Differs};
 use crate::plan::{Plan, PlanOptions};
 use crate::planner::{CancelToken, PlannerError, refuse_mounted};
 use crate::step::{RemoveMode, Step};
@@ -136,6 +136,10 @@ pub async fn plan_trash_restore(
         let content = path_to_vpath(&entry.content_path)?;
         let info = path_to_vpath(&entry.info_path)?;
         let original = path_to_vpath(&entry.original_path)?;
+        if is_another_now(entry).await {
+            steps.push(left_there(content, Again::Restore));
+            continue;
+        }
         roots.extend(entry_roots(&content, &info));
 
         // AC: "restore into a deleted parent recreates it." Purely
@@ -171,6 +175,9 @@ pub async fn plan_trash_restore(
         }
 
         let rename_index = steps.len() as u32;
+        if let Ok(meta) = fs.stat(&content, false).await {
+            chosen.add(steps.len(), &meta);
+        }
         steps.push(Step::Rename {
             source: content,
             dest: original,
@@ -238,6 +245,10 @@ pub async fn plan_trash_purge(
 
         let content = path_to_vpath(&entry.content_path)?;
         let info = path_to_vpath(&entry.info_path)?;
+        if is_another_now(entry).await {
+            steps.push(left_there(content, Again::Delete));
+            continue;
+        }
         roots.extend(entry_roots(&content, &info));
         // Without its `.trashinfo` nobody could restore what stays.
         let mut content_goes = None;
@@ -279,6 +290,22 @@ pub async fn plan_trash_purge(
         .with_chosen(chosen)
         .with_recorded_roots(fs)
         .await)
+}
+
+/// Whether the trash has another item under the name of `entry` since that was listed:
+/// the user may have looked at the list for long, or the entries before it took long.
+/// Not if its note can't be read any more, which says nothing.
+async fn is_another_now(entry: &TrashEntry) -> bool {
+    let asked = entry.clone();
+    let now = tokio::task::spawn_blocking(move || duet_platform::trash::entry_now(&asked));
+    now.await.ok().flatten().is_some_and(|now| now != *entry)
+}
+
+fn left_there(content: VPath, again: Again) -> Step {
+    Step::Skip {
+        path: content,
+        reason: Differs::Another.reason(again),
+    }
 }
 
 /// The top folder of the drive whose own trash holds `trashed`, or `None`
@@ -428,12 +455,14 @@ mod tests {
             ),
         )
         .unwrap();
-        TrashEntry {
+        let entry = TrashEntry {
             content_path,
             info_path,
             original_path: original.to_path_buf(),
             deleted_at: SystemTime::UNIX_EPOCH,
-        }
+        };
+        // As it is listed.
+        duet_platform::trash::entry_now(&entry).expect("a readable note")
     }
 
     // -- plan_trash_restore ---------------------------------------------
@@ -820,6 +849,7 @@ mod tests {
             original_path: PathBuf::from("/wherever/adir"),
             deleted_at: SystemTime::UNIX_EPOCH,
         };
+        let entry = duet_platform::trash::entry_now(&entry).unwrap();
 
         let fs = local_fs();
         let cancel = CancelToken::new();

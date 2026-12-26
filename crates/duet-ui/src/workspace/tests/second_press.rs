@@ -78,6 +78,31 @@ fn one_enter_restores_one_entry(cx: &mut TestAppContext) {
     });
 }
 
+/// The list stood open while another program put something else under the name of an
+/// entry: that is neither deleted nor restored, and the row stays.
+#[gpui::test]
+fn an_entry_that_is_another_item_by_now_stays_in_the_list(cx: &mut TestAppContext) {
+    for key in ["d", "enter"] {
+        trash_with_three(cx, |vcx, state| {
+            let entry = state.read_with(vcx, |s, _| s.entries()[s.cursor()].clone());
+            let note = "[Trash Info]\nPath=/elsewhere/x\nDeletionDate=2026-01-02T03:04:05\n";
+            std::fs::write(&entry.info_path, note).unwrap();
+            std::fs::write(&entry.content_path, "another").unwrap();
+            questions_take_keys(vcx);
+            vcx.simulate_keystrokes(key);
+            if key == "d" {
+                questions_take_keys(vcx);
+                vcx.simulate_keystrokes(key);
+            }
+            wait_until(vcx, |vcx| !state.read_with(vcx, |s, _| s.busy()));
+            assert_eq!(left_in_it(vcx, &state), 3, "{key}");
+            assert_eq!(std::fs::read(&entry.content_path).unwrap(), b"another");
+            assert_eq!(std::fs::read_to_string(&entry.info_path).unwrap(), note);
+            assert!(!entry.original_path.exists(), "{key}");
+        });
+    }
+}
+
 /// The Enter that opens the report of a failed permanent delete does not run
 /// it again.
 #[gpui::test]

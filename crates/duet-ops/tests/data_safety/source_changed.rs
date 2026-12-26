@@ -49,6 +49,8 @@ pub struct MeanwhileFs {
     numbers: Numbers,
     /// It keeps no times.
     timeless: bool,
+    /// It keeps no times of birth.
+    pub no_births: bool,
     /// It cannot tell whether a file is open for writing.
     no_holds: bool,
     looks: AtomicU64,
@@ -103,6 +105,7 @@ impl MeanwhileFs {
         MeanwhileFs {
             numbers,
             timeless: false,
+            no_births: false,
             no_holds: false,
             looks: AtomicU64::new(1 << 40),
             meanwhile: Mutex::default(),
@@ -143,6 +146,9 @@ impl MeanwhileFs {
     fn renumber(&self, meta: &mut Metadata) {
         if self.timeless {
             (meta.modified, meta.changed) = (None, None);
+        }
+        if self.no_births {
+            meta.created = None;
         }
         match self.numbers {
             Numbers::Kept => {}

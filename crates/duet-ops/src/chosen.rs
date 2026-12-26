@@ -26,6 +26,7 @@ const ANOTHER: &str = "Another one is there now than the one you chose, so it wa
 const CHANGED: &str = "It was changed since you chose it, so it was left alone.";
 const DELETE_AGAIN: &str = "Select it and delete it again if you don't need it.";
 const MOVE_AGAIN: &str = "Select it and move it again if you still want to.";
+const RESTORE_AGAIN: &str = "Select it in the trash and restore it again if you still want to.";
 
 /// Why a `.trashinfo` stays. Without it nobody could restore what it is about.
 pub(crate) const NOTE_OF_ANOTHER: &str =
@@ -84,14 +85,23 @@ pub(crate) struct Chosen {
 
 /// How far an item is to be the recorded one.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum Compare {
-    /// It is the same file or folder. What is in it goes along.
-    Itself,
-    /// And, if it is a file, nobody wrote to it.
-    Content,
-    /// As [`Compare::Content`], but its own change time counts for nothing: the job
-    /// gave it that, by removing another name of the same file.
-    ContentUnlinked,
+pub(crate) struct Compare {
+    /// Not only the same file: nobody wrote to it. (Of a folder, what is in it goes
+    /// along.)
+    pub(crate) content: bool,
+    /// What the job did itself gave a file its change time (it removed another name of
+    /// it), or a folder its write time (it took something out of that).
+    pub(crate) by_the_job: bool,
+    /// [`numbers_are_kept`].
+    pub(crate) kept: bool,
+}
+
+/// What the user does to have it after all.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Again {
+    Delete,
+    Move,
+    Restore,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -102,12 +112,16 @@ pub(crate) enum Differs {
 
 impl Differs {
     /// For the job's report.
-    pub(crate) fn reason(self, deletes: bool) -> String {
+    pub(crate) fn reason(self, again: Again) -> String {
         let why = match self {
             Differs::Another => ANOTHER,
             Differs::Changed => CHANGED,
         };
-        let then = if deletes { DELETE_AGAIN } else { MOVE_AGAIN };
+        let then = match again {
+            Again::Delete => DELETE_AGAIN,
+            Again::Move => MOVE_AGAIN,
+            Again::Restore => RESTORE_AGAIN,
+        };
         format!("{why} {then}")
     }
 }
@@ -152,7 +166,8 @@ impl Chosen {
     }
 
     /// Whether it is so long ago that a file can have been changed by more than
-    /// what was going on anyway. Also if the clock was set back.
+    /// what was going on anyway. Also if the clock was set back. Asked once, when the
+    /// job begins: what takes long after that is the job itself.
     pub(crate) fn has_waited(&self) -> bool {
         let nanos = |t: Timestamp| i128::from(t.secs) * 1_000_000_000 + i128::from(t.nanos);
         self.at.is_some_and(|at| {
@@ -173,9 +188,12 @@ pub(crate) async fn numbers_are_kept(fs: &dyn FileSystem, path: &VPath) -> bool 
 }
 
 /// Whether what is at `path` by now, `meta`, is another than `item` (`None`: it is
-/// that one). Without a way to tell, it is the same.
+/// that one).
+///
+/// The time of birth tells. Where a drive keeps none (ext2, NTFS through ntfs-3g, a FAT
+/// file from a camera without a clock), all else has to be as it was, at once and in a
+/// re-run too: size, last write, last change, and of a folder the last write.
 pub(crate) async fn differs(
-    fs: &dyn FileSystem,
     item: &Item,
     path: &VPath,
     meta: &Metadata,
@@ -183,32 +201,46 @@ pub(crate) async fn differs(
 ) -> Option<Differs> {
     let now = Item::of(meta);
     let differ = |a: Option<Timestamp>, b: Option<Timestamp>| a.zip(b).is_some_and(|(a, b)| a != b);
-    let kept = numbers_are_kept(fs, path).await;
+    let kept = compare.kept;
     if now.kind != item.kind || kept && item.number.is_some() && now.number != item.number {
         return Some(Differs::Another);
     }
-    if differ(item.born, now.born) {
-        let says_little = match path.parent() {
-            Some(folder) if !kept => births_change(&folder).await,
-            _ => false,
-        };
-        if !says_little {
-            return Some(Differs::Another);
+    let is_certain = match (item.born, now.born) {
+        (Some(then), Some(now)) if then == now => true,
+        (None, None) => false,
+        // Also if only one has one.
+        _ => {
+            let says_little = match path.parent() {
+                Some(folder) if !kept => births_change(&folder).await,
+                _ => false,
+            };
+            if !says_little {
+                return Some(Differs::Another);
+            }
+            false
         }
+    };
+    let was_written = differ(item.modified, now.modified);
+    if now.kind.is_dir() {
+        let was_changed = !is_certain && !compare.by_the_job && was_written;
+        return was_changed.then_some(Differs::Changed);
     }
-    if compare == Compare::Itself || now.kind.is_dir() {
+    if is_certain && !compare.content {
         return None;
     }
-    let was_changed = kept && compare == Compare::Content && differ(item.changed, now.changed);
-    let was_written = item.size != now.size || differ(item.modified, now.modified);
-    (was_changed || was_written).then_some(Differs::Changed)
+    let is_told = kept || !is_certain;
+    let was_changed = is_told && !compare.by_the_job && differ(item.changed, now.changed);
+    (was_changed || was_written || item.size != now.size).then_some(Differs::Changed)
 }
 
 /// Whether nothing at all says that what is at `path` is not `item` any more, nor
 /// that anybody touched it.
 pub(crate) async fn is_untouched(fs: &dyn FileSystem, item: &Item, path: &VPath) -> Result<bool> {
     let meta = fs.stat(path, false).await?;
-    Ok(differs(fs, item, path, &meta, Compare::Content)
-        .await
-        .is_none())
+    let compare = Compare {
+        content: true,
+        by_the_job: false,
+        kept: numbers_are_kept(fs, path).await,
+    };
+    Ok(differs(item, path, &meta, compare).await.is_none())
 }

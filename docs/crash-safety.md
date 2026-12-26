@@ -176,24 +176,30 @@ from being closed. A move is not meant: its sources are compared with their copi
 | The job that only names is itself interrupted, or run again | Offered again with the same list; “Re-run failed” has nothing to do. | `left_deletes::data_safety_what_an_interrupted_delete_left_is_never_run_again` |
 
 **Another file at the path when the job gets there.** A job can wait in the queue or
-for a drive. The plan of a delete (for good, from the trash, or into it) and of a
-move within one filesystem records how each item looked (`Plan::chosen`, in
+for a drive. The plan of a delete (for good, from the trash, or into it), of a restore
+from the trash and of a move within one filesystem records how each item looked (`Plan::chosen`, in
 `JobStarted` only; missing in older journals, and an older Duet does not read it).
 Just before the item goes, the executor compares (`chosen.rs`):
 
 | Compared | When |
 |---|---|
-| Kind and time of birth; the inode number where numbers are kept (ext4, btrfs, XFS, F2FS, tmpfs). The time of birth doesn't count on overlayfs. | Always |
-| Of a file: size, time of the last write, and where numbers are kept the change time | In a delete, if more than 10 s have passed since the plan was made: a log that grows is to go all the same. In a move only where numbers aren't kept: elsewhere what was written goes along. |
-| Neither the device's number nor, in a job that goes on after another, anything but the first row | A drive mounted again has another number (`Plan::roots` stands for the drive); a `chmod` that lets the item go is no reason to leave it. |
+| Kind and time of birth; the inode number where numbers are kept (ext4, btrfs, XFS, F2FS, tmpfs). The time of birth doesn't count on overlayfs. One that is known on one side only is another item. | Always |
+| Of a file: size, time of the last write, and where numbers are kept the change time | In a delete, if more than 10 s lay between the plan and the start of the job (asked once): a log that grows is to go all the same, also from a job that takes long. In a move or a restore only where numbers aren't kept: elsewhere what was written goes along. |
+| Of a file all three of these, and of a folder the time of the last write | Always, where neither side has a time of birth (ext2, `ntfs-3g`, FAT without a clock) and on overlayfs if the times differ; also at once, and in a job that goes on after another. |
+| Of what is restored also its `.trashinfo`, before the content moves | Always, if it is there. |
+| Neither the device's number nor, in a job that goes on after another, where the time of birth is known, anything but the first row | A drive mounted again has another number (`Plan::roots` stands for the drive); a `chmod` that lets the item go is no reason to leave it. |
 
 An item that differs is a `Completion { Skipped }`; “Re-run failed” leaves it out,
 since the user has to choose it again. A change time that comes from the job's own
-removal of another hard link does not count. The `.trashinfo` waits for its
+removal of another hard link does not count, nor does the write time of a folder it took
+something out of. The list of the trash can be older than the plan: both planners read
+the `.trashinfo` again, and an entry that says another path or time than the one in the
+list is a `Step::Skip` (`duet_platform::trash::entry_now`). The `.trashinfo` waits for its
 content (`depends_on`), so what stays in the trash can be restored. No crash point
 moves: nothing is written between the comparison and the removal. Between the two
 there are microseconds in which another program can still replace the item. Of a
-folder only itself is compared, not what is in it. Tests: `left_deletes::*`.
+folder only itself is compared, not what is in it. Tests: `left_deletes::*`,
+`chosen_items::*`.
 
 **The note of another item.** The `.trashinfo` a restore or an emptying of the trash
 removes last can be another's by then: once the job has removed it, its name is free,
@@ -818,6 +824,9 @@ was first run, and each is now pinned by the test named:
 | 93 | The steps of a delete, and of a move within one drive, had only paths, also in the first run: a job that waited in the queue or for a drive took another file that had the name by then. | **Data loss when a file was saved again, or replaced, while its deletion waited.** Now each item is compared with the one chosen just before it goes ("Remove"). | `left_deletes::*` |
 | 94 | A restore from the trash, killed after it had removed the `.trashinfo` and before that was on record, removed the one of the next item trashed under that name. | That item stayed in the trash, but could not be listed or restored any more. | `left_deletes::data_safety_a_restore_takes_no_other_items_note` |
 | 95 | An interrupted delete from before `Plan::roots`, of an item in the top folder of a drive: with the drive away, the item counted as deleted. | It was not named; nothing was lost. | `left_deletes::an_interrupted_delete_says_what_it_cannot_tell` |
+| 96 | A restore from the trash compared only the `.trashinfo`, not the item, and that only afterwards. | **Data loss with “overwrite”:** the entry was restored by another program and its name used for another item while the job waited: that one replaced the user's file at home. | `chosen_items::data_safety_a_waiting_restore_brings_back_no_other_item` |
+| 97 | The trash dialog planned each entry when its turn came, from a list that could be minutes old. | What had got the entry's name since was deleted for good, or restored to the wrong place. | `chosen_items::data_safety_an_entry_that_was_replaced_since_it_was_listed_stays` |
+| 98 | Where a drive keeps no times of birth, a file or folder in the place of the chosen one passed for it: always for folders, for files within 10 s and in a re-run. | **Data loss when it was replaced meanwhile.** Now all that is known has to be as it was. | `chosen_items::data_safety_without_births_what_is_not_as_it_was_stays`, `chosen_items::data_safety_a_birth_on_one_side_only_is_another_item` |
 
 ### What recovery does with a row's journal state
 
