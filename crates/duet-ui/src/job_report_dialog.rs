@@ -97,7 +97,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use duet_ops::{
-    ConflictResolver, JobKind, JobReport, Plan, QueueManager, SkipEntry, StepFailure,
+    ConflictResolver, JobId, JobKind, JobReport, Plan, QueueManager, SkipEntry, StepFailure,
     plan_from_report,
 };
 use duet_widgets::input::Escape;
@@ -138,6 +138,8 @@ pub(crate) fn bind_job_report_dialog_keys(cx: &mut App) {
 /// constructor call site, and it has already established that the job is
 /// terminal and that its report has something worth showing.
 pub(crate) struct JobReportDialogState {
+    /// The finished job.
+    job: JobId,
     /// The finished job's own kind, so the re-run enqueues the same kind
     /// of job the user originally asked for (a retried copy is still a
     /// copy) and the title can name it.
@@ -178,6 +180,7 @@ impl Plans for JobReportDialogState {
 impl JobReportDialogState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        job: JobId,
         kind: JobKind,
         plan: Arc<Plan>,
         report: JobReport,
@@ -195,6 +198,7 @@ impl JobReportDialogState {
         // rather than deferred to the next render.
         window.focus(&focus_handle);
         Self {
+            job,
             kind,
             plan,
             report,
@@ -284,7 +288,7 @@ impl JobReportDialogState {
             tokio_handle: self.tokio_handle.clone(),
             queue: self.queue.clone(),
             workspace: self.workspace.clone(),
-            handover: Handover::new(),
+            handover: Handover::new().rerun_of(self.job),
         };
         let started = |workspace: &mut Workspace, _, cx: &mut Context<Workspace>| {
             workspace.close_job_report_dialog_deferred(cx)
@@ -347,9 +351,15 @@ fn error_path(failure: &StepFailure) -> String {
 /// (its `thiserror` `Display`, e.g. "permission denied") plus the
 /// executor's own message. Both, not one or the other: the kind is what
 /// makes fifty rows scannable as *one* problem, the message is what makes
-/// any single row actionable.
+/// any single row actionable. What the system said is put in plain words,
+/// which say both.
 fn error_detail(failure: &StepFailure) -> String {
-    format!("{} \u{2014} {}", failure.kind, failure.message)
+    let why = crate::plain_errors::why_it_failed(failure);
+    let says_it_all = failure.kind == duet_types::ErrorKind::CrossMount;
+    if says_it_all || why != failure.message {
+        return why;
+    }
+    format!("{} \u{2014} {why}", failure.kind)
 }
 
 /// A skip row's first line -- a `SkipEntry`'s path is non-optional, unlike
@@ -598,6 +608,21 @@ mod tests {
             error_detail(&f),
             "permission denied \u{2014} EACCES on unlinkat"
         );
+    }
+
+    #[test]
+    fn a_folder_kept_for_a_mounted_drive_says_so_once() {
+        let mut f = failure(Some("/a b"), ErrorKind::CrossMount, "");
+        let why =
+            "\u{201c}x\u{201d} is a mounted drive inside this folder. Nothing on it was deleted";
+        let e = duet_types::VfsError::new(ErrorKind::CrossMount, why);
+        f.message = e.with_path(f.path.clone().unwrap()).to_string();
+        assert!(f.message.contains("file:///"), "{}", f.message);
+        assert_eq!(error_detail(&f), why);
+        // The notice that the job failed says the same.
+        assert_eq!(crate::plain_errors::why_it_failed(&f), why);
+        f.message = why.to_string();
+        assert_eq!(error_detail(&f), why);
     }
 
     #[test]

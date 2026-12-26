@@ -22,14 +22,25 @@
 //! notes, and no FR trace anywhere).
 
 use duet_config::HotlistEntry;
+use duet_widgets::cut;
 use duet_widgets::list::{IndexPath, ListDelegate, ListState, Selectable};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{App, Context, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce};
-use gpui::{SharedString, Styled as _, Task, WeakEntity, Window, div, px};
+use gpui::{Pixels, SharedString, Styled as _, Task, WeakEntity, Window, div, px};
 
 use crate::location::escape_for_display;
 use crate::workspace::Workspace;
+
+/// The width of the overlay's card.
+pub(crate) const CARD_WIDTH: Pixels = px(480.);
+
+/// What a row has for its text: the card without its border and the row's
+/// padding (`px_2`).
+const ROW_ROOM: Pixels = px(480. - 2. - 16.);
+
+/// The text size of the path below a label.
+const PATH_SIZE: Pixels = px(11.);
 
 /// One rendered row: the entry's label (or, absent one, its path),
 /// highlighted when it's the row the keyboard currently has selected.
@@ -69,7 +80,7 @@ impl Selectable for HotlistRow {
 }
 
 impl RenderOnce for HotlistRow {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
         let color = &tokens.color;
         let (bg, fg, small_fg) = if self.selected {
@@ -86,6 +97,12 @@ impl RenderOnce for HotlistRow {
         // (the only kind T-4.3.5 itself ever creates) would otherwise
         // show the exact same string twice.
         let show_path_line = self.display_name != self.path;
+        let style = window.text_style();
+        let (font, size) = (style.font(), style.font_size.to_pixels(window.rem_size()));
+        let cut_path = |size| {
+            let cut = cut::fit_path(&self.path, 0, ROW_ROOM, &font, size, window);
+            cut.unwrap_or_else(|| self.path.clone())
+        };
         div()
             .id(("hotlist-row", self.ix))
             .w_full()
@@ -96,13 +113,21 @@ impl RenderOnce for HotlistRow {
             .gap_0p5()
             .bg(bg)
             .text_color(fg)
-            .child(div().child(self.display_name))
+            .child(if show_path_line {
+                let label = div().flex_1().min_w_0().child(self.display_name.clone());
+                div()
+                    .flex()
+                    .child(duet_widgets::compat::cut_with_ellipsis(label))
+            } else {
+                div().whitespace_nowrap().child(cut_path(size))
+            })
             .when(show_path_line, |row| {
                 row.child(
                     div()
-                        .text_size(px(11.))
+                        .whitespace_nowrap()
+                        .text_size(PATH_SIZE)
                         .text_color(small_fg)
-                        .child(self.path),
+                        .child(cut_path(PATH_SIZE)),
                 )
             })
     }
@@ -189,6 +214,10 @@ impl ListDelegate for HotlistDelegate {
         window: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) {
+        // Enter held down since what opened this list is not meant for it.
+        if duet_widgets::compat::key_is_held(cx) {
+            return;
+        }
         let Some(entry) = self.selected.and_then(|ix| self.entries.get(ix)) else {
             return;
         };
