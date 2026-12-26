@@ -359,7 +359,7 @@ fn skip_path(entry: &SkipEntry) -> String {
 }
 
 impl Render for JobReportDialogState {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
         let title = report_title(self.kind, &self.report);
 
@@ -406,7 +406,7 @@ impl Render for JobReportDialogState {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .max_h(px(320.))
+                    .max_h(crate::workspace::list_height(window, 320., 110.))
                     // The AC's whole point: fifty failures are fifty rows
                     // in one scrollable list, never fifty dialogs. The
                     // bound plus scrolling is what keeps the card a fixed

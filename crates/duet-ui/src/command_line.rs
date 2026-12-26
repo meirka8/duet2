@@ -2322,10 +2322,8 @@ impl Render for CommandLineState {
                 .text_color(tokens.color.header_fg)
                 .text_size(px(11.))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
+                    cut_with_ellipsis(div().flex_1().min_w_0())
+                        .debug_selector(|| "cmdline-output-title".into())
                         .child(SharedString::from(format!(
                             "$ {}   ({})",
                             run.line,

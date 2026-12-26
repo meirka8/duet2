@@ -63,10 +63,15 @@ impl Selectable for OpenWithRow {
 impl RenderOnce for OpenWithRow {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = TokenPalette::current(cx);
-        let (bg, fg) = if self.selected {
-            (tokens.color.cursor_bg, tokens.color.cursor_fg)
+        let color = &tokens.color;
+        let (bg, fg, small_fg) = if self.selected {
+            (color.cursor_bg, color.cursor_fg, color.cursor_fg)
         } else {
-            (tokens.color.panel_bg_active, tokens.color.panel_fg_active)
+            (
+                color.panel_bg_active,
+                color.panel_fg_active,
+                color.statusbar_fg,
+            )
         };
         let show_detail = !self.detail.is_empty();
         div()
@@ -86,7 +91,7 @@ impl RenderOnce for OpenWithRow {
                 row.child(
                     div()
                         .text_size(px(11.))
-                        .text_color(tokens.color.statusbar_fg)
+                        .text_color(small_fg)
                         .child(self.detail),
                 )
             })
