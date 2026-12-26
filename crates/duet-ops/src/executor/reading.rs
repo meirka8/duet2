@@ -5,7 +5,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use duet_types::{ErrorKind, VPath, VfsError};
+use duet_types::{ErrorKind, VfsError};
 use duet_vfs::mount::ArchiveChanged;
 
 use super::{ExecutorContext, StepOutcome, step_primary_path};
@@ -38,21 +38,13 @@ pub(super) async fn unless_interrupted<T>(
 
 /// Whether `step` reads a file out of an archive.
 pub(super) fn is_out_of_an_archive(ctx: &ExecutorContext, step: &Step) -> bool {
-    source(step).is_some_and(|source| ctx.fs.read_locality(source).is_some())
-}
-
-fn source(step: &Step) -> Option<&VPath> {
-    match step {
-        Step::CopyFile { source, .. }
-        | Step::Reflink { source, .. }
-        | Step::Verify { source, .. } => Some(source),
-        _ => None,
-    }
+    step.reads()
+        .is_some_and(|source| ctx.fs.read_locality(source).is_some())
 }
 
 /// Why `step` is not to be run any more, if it would read a file.
 pub(super) fn is_over(ctx: &ExecutorContext, step: &Step) -> Option<String> {
-    source(step)?;
+    step.reads()?;
     ctx.no_more.get().cloned()
 }
 

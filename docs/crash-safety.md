@@ -381,9 +381,12 @@ and a filesystem without locks (`documentation/known_issues.md`).
 ## A source in an archive (not a step kind)
 
 A copy out of an archive is an ordinary `CopyFile` by the buffered path: every row
-of its table holds. (The kills of the table use that path on local files; one that
-kills a job that reads an archive, and goes on with it, is still to be written with
-the resume.) What is different is the source:
+of its table holds. The kills of the table use that path on local files;
+`duet-archive`'s `resume_copy` kills jobs that read a `tar.gz`, a solid `7z` and a
+`tar` inside a `zip` at 13 points of a copy, and resumes and discards them
+(`resume_copy::data_safety_a_killed_copy_is_finished_by_a_resume`,
+`resume_copy::data_safety_a_discard_leaves_whole_files_only`). What is different is
+the source:
 
 - **A member is published only after the reader said "end".** Until then nothing
   vouches for the bytes: only at the end are a checksum compared and the archive
@@ -399,6 +402,20 @@ the resume.) What is different is the source:
   after four tries without enough memory.
 - **A read that does not come is given up** on a cancel or pause within 20 ms, and
   what was staged for it removed (`run_copy::a_member_that_does_not_come_is_given_up`).
+- **A resume reads the archive the job was planned for, or nothing.** The plan has
+  its size, times and number (`Plan::containers`). A resume that has something left to
+  read compares them before it touches anything, on the version it holds open
+  (`Interrupted::pin`), and is refused if the archive is another one or gone
+  (`ResumeError::Archive`): the journal and the partial files stay, and the job can
+  be discarded, which needs no archive. Where only the change time or the device's
+  number is another one, or the drive lends its files their numbers, each file still
+  to be read must have the size and time that were planned
+  (`resume_copy::data_safety_a_resume_reads_no_other_archive`,
+  `resume_copy::data_safety_an_archive_changed_during_the_resume_is_noticed`,
+  `pinned::a_new_number_is_no_new_archive_where_numbers_are_lent`).
+- **A password is never in the journal.** A resume that does not know it leaves those
+  files out and counts them, as a new copy does
+  (`resume_copy::a_resume_without_the_password_leaves_its_files_out`).
 
 ## Table coverage summary
 
@@ -647,8 +664,8 @@ was first run, and each is now pinned by the test named:
 | 79 | A copy somebody made of a journal (`1 (copy).journal`) was read as a job of its own. | Job 1 was offered twice, and could be resumed or discarded again after it was closed. | `journal::tests::a_copy_of_a_journal_is_no_journal` |
 | 80 | A plain copy replaced up to a whole window of files (4096) before the flush of their names answered; so did the links of a copy, a move's symbolic links, and folders in the place of files. | **Data loss** on the drives of 78: one failed flush of the folder cost every older file of that window. (The sources stayed.) | `drives::after_a_failed_flush_nothing_more_is_replaced`, `drives::new_files_between_those_that_replace_one_change_nothing`, `drives::a_failed_flush_costs_one_file_that_a_folder_replaced`, `drives::a_cancel_or_pause_does_not_wait_for_everything_that_is_staged`, `drives::a_job_killed_while_a_group_is_flushed_is_gone_on_with`, `groups::tests` |
 | 81 | Two flushes of one drive at the same time (the window of a job's groups beside its own, those of two jobs, or two files of a move) hid a failed write from each other: the kernel tells only one of them. | **Data loss when the originals are deleted by hand**: on `ntfs3`, up to 28 new files of a copy whose drive failed were reported as done and were empty or missing after it was mounted again (9 of 72 rounds in one run, 20 of 72 in another). Now one window flushes such a drive at a time in the whole process (`drives::flush_turn`), and nothing on it is called durable if a write to it was noted as failed since its copy began (`drives::failed_since`), whatever its own flush said. Drives with a journal that is certain are as before. No new journal record: such a copy fails like one whose own flush did. | `durability::tests::windows_on_one_drive_do_not_hide_a_failed_write_from_each_other`, `drives::a_failed_write_another_job_was_told_of_counts_for_a_copy_under_way`; `ntfs3` and exFAT on a device that fails in a virtual machine, by hand |
-| 82 | A copy out of an archive into the folder the archive is in could replace the archive by one of its own members, or one of the archives around it. (Found while the planner for it was written; nothing calls that yet.) | **Data loss** with "overwrite": everything that was not copied yet would be gone. The plan is refused (`PlannerError::OverItsArchive`), also where the destination is another hard link of the archive, written in other case, or below a symlink. Known by its number, or by name and folder where the drive has no numbers. What is moved there after planning is the executor's to refuse (T-6.1.10, step 4). | `duet-archive` `plan_copy::data_safety_an_archive_is_never_replaced_by_its_own_member`, `plan_copy::data_safety_an_archive_around_it_is_not_replaced_either`, `plan_copy::data_safety_on_a_drive_that_ignores_case_the_archive_is_known_all_the_same` |
-| 83 | A symlink out of an archive was made although it led out of the copy: the planner followed the links on its way as the archive has them, but another entry had that name in other case, or the destination had a folder there. (Found by the audit of the planner; nothing calls that yet.) | A hostile archive could have a program write to, or read, a file beside the copy through a link that looks like part of it. No link is followed any more: one is made only if its text alone keeps it within what is copied. | `duet-archive` `plan_copy::data_safety_what_a_link_goes_through_is_not_relied_on`, `plan_copy::data_safety_no_link_that_is_made_leads_out` |
+| 82 | A copy out of an archive into the folder the archive is in could replace the archive by one of its own members, or one of the archives around it. (Found while the planner for it was written; nothing calls that yet.) | **Data loss** with "overwrite": everything that was not copied yet would be gone. The plan is refused (`PlannerError::OverItsArchive`), also where the destination is another hard link of the archive, written in other case, or below a symlink. Known by its number, or by name and folder where the drive has no numbers. What is moved there after planning the executor refuses to replace (`executor/its_archive.rs`), asked under the replace's turn, by the number the plan has of it; where that cannot be told nothing is replaced. | `duet-archive` `run_copy::data_safety_the_archive_itself_is_never_replaced`, `plan_copy::data_safety_an_archive_is_never_replaced_by_its_own_member`, `plan_copy::data_safety_an_archive_around_it_is_not_replaced_either`, `plan_copy::data_safety_on_a_drive_that_ignores_case_the_archive_is_known_all_the_same` |
+| 83 | A symlink out of an archive was made although it led out of the copy: the planner followed the links on its way as the archive has them, but another entry had that name in other case, or the destination had a folder there. (Found by the audit of the planner; nothing calls that yet.) | A hostile archive could have a program write to, or read, a file beside the copy through a link that looks like part of it. No link is followed any more: one is made only if its text alone keeps it within what is copied. (A link the *user* has at the destination is not looked at: one of the archive's can lead to its name, and so on to wherever that leads. Nothing is written through either.) | `duet-archive` `plan_copy::data_safety_what_a_link_goes_through_is_not_relied_on`, `plan_copy::data_safety_no_link_that_is_made_leads_out`, `plan_copy::data_safety_a_folder_of_the_archive_does_not_go_through_a_link` |
 
 ### What recovery does with a row's journal state
 

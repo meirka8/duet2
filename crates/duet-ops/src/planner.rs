@@ -206,7 +206,7 @@ pub enum PlannerError {
     },
 }
 
-pub(crate) use foreign::{PASSWORD_PROTECTED, refuse_move_out};
+pub(crate) use foreign::{PASSWORD_PROTECTED, Passwords, left_out, refuse_move_out};
 
 /// Refuses to plan `source` onto `dest` when both name the same inode --
 /// see [`PlannerError::SameFile`]. Only a top-level source is checked:

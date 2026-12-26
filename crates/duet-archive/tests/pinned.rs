@@ -470,6 +470,8 @@ async fn the_stamp_says_whether_the_plan_holds() {
         let was = stamp().await;
         let m = std::fs::metadata(&job.file).unwrap();
         assert_eq!(was.path, local(&job.file));
+        let now = duet_vfs::mount::container_stamp(&LocalFs, &was.path).await;
+        assert_eq!(now.unwrap(), was, "one way to look at it");
         assert_eq!((was.dev, was.ino), (Some(m.dev()), Some(m.ino())));
         assert_eq!(was.size, m.len());
         assert_eq!(
@@ -775,6 +777,9 @@ impl FileSystem for Drive {
     async fn stat_fresh(&self, p: &VPath) -> Result<Metadata> {
         *self.0.remembered.lock().unwrap() = None;
         self.stat(p, true).await
+    }
+    async fn numbers_are_lent(&self, _: &VPath) -> bool {
+        self.0.fat.load(Ordering::SeqCst)
     }
     async fn volume_stats(&self, p: &VPath) -> Result<VolumeStats> {
         LocalFs.volume_stats(p).await
@@ -1262,6 +1267,40 @@ async fn a_rewrite_on_fat_is_never_the_same() {
     rewrite(&job.file, &bytes);
     let now = job.pin().await.pins()[0].container().unwrap();
     assert_eq!(was.compare(&now), ContainerMatch::Perhaps);
+}
+
+/// Unplugged and plugged in again, a FAT drive gives its files other numbers: the
+/// job goes on out of the same archive all the same. Another drive never does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_number_is_no_new_archive_where_numbers_are_lent() {
+    let job = Job::new(&KINDS[1], Place::OnDisk, &[("a", X)]);
+    let drive = Drive::default();
+    drive.0.fat.store(true, Ordering::SeqCst);
+    job.on(&drive);
+    let was = job.pin().await.pins()[0].container().unwrap();
+    let vfs = duet_vfs::mount::Vfs::new(job.w.table.clone());
+    let copy = |size| {
+        let step = duet_ops::Step::CopyFile {
+            source: job.at("a"),
+            dest: local(&job.w.dir.path().join("copy")),
+            size,
+            conflict: None,
+        };
+        duet_ops::Plan::new(vec![step], Default::default()).with_containers([was.clone()])
+    };
+    let mut plan = copy(X.len() as u64);
+    drive.0.renumbered.store(5, Ordering::SeqCst);
+    let again = duet_ops::pin_archives(&vfs, &mut plan, MountOptions::default()).await;
+    assert!(again.is_ok(), "{again:?}");
+    assert_ne!(plan.containers, [was.clone()]);
+    // Each file is looked at then, as nothing else tells.
+    let other = duet_ops::pin_archives(&vfs, &mut copy(1), MountOptions::default()).await;
+    let is_another = |r| matches!(r, Err(duet_ops::ResumeError::Archive { gone: false, .. }));
+    assert!(is_another(other));
+    drive.0.fat.store(false, Ordering::SeqCst);
+    let mut plan = copy(X.len() as u64);
+    let other = duet_ops::pin_archives(&vfs, &mut plan, MountOptions::default()).await;
+    assert!(is_another(other));
 }
 
 fn incompressible(len: usize, seed: u64) -> Vec<u8> {

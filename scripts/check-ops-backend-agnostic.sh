@@ -37,9 +37,6 @@ crates/duet-ops/src/drives/place.rs | - | 1 | imported for mount_of
 crates/duet-ops/src/drives/place.rs | mount_of | 1 | asks for the device of /proc/self/fd/N
 crates/duet-ops/src/drives/watched.rs | scheme | 1 | a wrapper: handed on
 crates/duet-ops/src/drives/watched.rs | caps | 1 | a wrapper: handed on
-crates/duet-ops/src/durability.rs | whole_flush | 1 | a key: device numbers of two backends do not compare (the router is always vfs: T-6.1.10, step 4)
-crates/duet-ops/src/durability.rs | whole_flush_budget | 1 | a key: device numbers of two backends do not compare (the router is always vfs: T-6.1.10, step 4)
-crates/duet-ops/src/durability.rs | flush_drive | 1 | a key: device numbers of two backends do not compare (the router is always vfs: T-6.1.10, step 4)
 crates/duet-ops/src/recovery.rs | out_of_reach | 2 | until recovery uses the router (T-6.1.10): the local backend alone left nothing in another mount
 '
 
