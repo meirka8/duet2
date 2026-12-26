@@ -100,7 +100,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
 
 use duet_ops::{
     ConflictResolver, DriveCheck, JobId, JobKind, JobReport, NotAgain, NotTaken, Plan,
@@ -116,12 +115,12 @@ use gpui::{
     Styled as _, WeakEntity, Window, actions, div, px,
 };
 
-use crate::delete_dialog::ENTER_HELD;
 use crate::dialog_job::{
     Handover, JobStart, NotPrepared, Planning, Plans, Prepared, hint_or_preparing, planning_cover,
     start_job,
 };
 use crate::operation_manager::describe_kind;
+use crate::pause::Pause;
 use crate::workspace::Workspace;
 
 // This dialog's own two actions. See the module doc comment for why both
@@ -180,10 +179,10 @@ pub(crate) struct JobReportDialogState {
     commands: String,
     copied: bool,
     scroll: ScrollHandle,
-    /// The second Enter of a double one in the operation manager, which opened this,
-    /// is no answer to it ([`Self::is_an_answer`]).
-    keys_held_until: Instant,
     focus_handle: FocusHandle,
+    /// The Enter that opened this can come twice, and the list of jobs may
+    /// have had another one: neither runs the job again, nor is a `C` for it.
+    pause: Pause,
     /// Whether the job is being prepared.
     planning: Planning,
     workspace: WeakEntity<Workspace>,
@@ -239,9 +238,9 @@ impl JobReportDialogState {
             commands: commands_of(&report).join("\n"),
             copied: false,
             scroll: ScrollHandle::new(),
-            keys_held_until: cx.background_executor().now() + ENTER_HELD,
             report,
             focus_handle,
+            pause: Pause::begun(),
             planning: Planning::default(),
             workspace,
             tokio_handle,
@@ -299,11 +298,9 @@ impl JobReportDialogState {
         });
     }
 
-    /// Whether a key is one for this report: pressed after the user has had
-    /// [`ENTER_HELD`] to see it, and not one that is held down.
+    /// Whether a key is one for this report ([`Pause`]).
     fn is_an_answer(&self, cx: &App) -> bool {
-        let was_seen = cx.background_executor().now() >= self.keys_held_until;
-        was_seen && !duet_widgets::compat::key_is_held(cx)
+        self.pause.takes_a_press(cx)
     }
 
     /// `C`.
@@ -333,7 +330,7 @@ impl JobReportDialogState {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
-            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR);
             cx.notify();
             return;
         };
@@ -516,6 +513,8 @@ fn skip_path(entry: &SkipEntry) -> String {
 
 impl Render for JobReportDialogState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Pause::drawn(self, |this| &mut this.pause, cx);
+        crate::dialog_job::drawn(self, cx);
         let tokens = TokenPalette::current(cx);
         let title = report_title(self.kind, &self.report);
         let hint = if self.to_check {

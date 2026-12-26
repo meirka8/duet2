@@ -150,7 +150,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 
 use duet_ops::{
     AnchorRole, ConflictResolver, Discarded, DriveCheck, Interrupted, JobId, JobKind, NotTaken,
@@ -167,9 +166,9 @@ use gpui::{
 };
 
 use crate::copy_move_dialog::JOB_CONCURRENCY;
-use crate::delete_dialog::ENTER_HELD;
 use crate::follow_cursor::{FollowCursor, least_height};
 use crate::operation_manager::describe_kind;
+use crate::pause::Pause;
 use crate::workspace::{NoticeLevel, Workspace};
 
 // This dialog's own actions. `CloseRecoveryDialog` mirrors every sibling
@@ -333,9 +332,8 @@ pub(crate) struct RecoveryDialogState {
     /// that module).
     state_dir: PathBuf,
     conflict_resolver: Arc<dyn ConflictResolver>,
-    was_drawn: bool,
-    /// See [`Self::takes_no_key`]; `None` until the list is on the screen.
-    keys_held_until: Option<Instant>,
+    /// See [`Self::takes_no_key`].
+    pause: Pause,
 }
 
 impl RecoveryDialogState {
@@ -371,16 +369,14 @@ impl RecoveryDialogState {
             queue,
             state_dir,
             conflict_resolver,
-            was_drawn: false,
-            keys_held_until: None,
+            pause: Pause::begun(),
         }
     }
 
-    /// Whether the user has had [`ENTER_HELD`] to see the job under the cursor,
+    /// Whether the user has had [`crate::pause::ENTER_HELD`] to see the job under the cursor,
     /// as in `ConflictDialogState`.
     fn was_seen(&self, cx: &App) -> bool {
-        let now = cx.background_executor().now();
-        self.keys_held_until.is_some_and(|until| now >= until)
+        self.pause.is_over(cx)
     }
 
     /// No key and no click is for this dialog before it was seen, nor once
@@ -393,14 +389,13 @@ impl RecoveryDialogState {
 
     /// Something lay over the list and is gone: as if it had just come.
     pub(crate) fn came_back(&mut self, cx: &mut Context<Self>) {
-        self.was_drawn = false;
-        self.keys_held_until = None;
+        self.pause = Pause::begun();
         cx.notify();
     }
 
     /// Whether an Enter, `D` or `C` is one for the job under the cursor.
     fn is_an_answer(&self, cx: &App) -> bool {
-        self.was_seen(cx) && !duet_widgets::compat::key_is_held(cx)
+        self.pause.takes_a_press(cx)
     }
 
     /// Test-only accessors -- same reasoning as every sibling dialog's own
@@ -807,15 +802,7 @@ fn path_str(p: &VPath) -> &str {
 
 impl Render for RecoveryDialogState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !std::mem::replace(&mut self.was_drawn, true) {
-            // This frame first.
-            cx.spawn(async move |this, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.keys_held_until = Some(cx.background_executor().now() + ENTER_HELD);
-                });
-            })
-            .detach();
-        }
+        Pause::drawn(self, |this| &mut this.pause, cx);
         // The row that is looked into, the cursor's, is higher.
         let count = self.reports.len();
         let shape = match self.inspecting {

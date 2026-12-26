@@ -2372,6 +2372,23 @@ does not do:
   settings; changing it takes effect at the next start. With it off the
   footer says "auto-refresh off".
 
+## Keys that come too early do nothing
+
+A key held down, or pressed twice in a row, is for what was on the screen when
+it was pressed. So for 0.3 s after something new is shown some keys do nothing:
+
+- **Trash:** Enter, D and E, after it opens and after each of them. "Press D
+  again" and "Press E again" want a second press after that time.
+- **A job's report:** Enter and R, after it opens.
+- **After a job's question is answered:** all keys in the panels, and Enter in
+  the command line.
+- **After another dialog or list closed with Enter,** and in a dialog opened
+  from the command palette: Enter.
+
+Keys held down stop at a change of window, too: an arrow key must be pressed
+again. Except in the delete and the attributes dialog nothing says that a key
+was not taken.
+
 ## T-3.2.5: when the file under the cursor is deleted by another program
 
 The cursor moves to the neighbour, as after a delete in Duet. F8 and Shift+F8

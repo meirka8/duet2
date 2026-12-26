@@ -62,7 +62,7 @@ fn with_unfinished_deletes(
     );
 }
 
-fn hold_down(vcx: &mut VisualTestContext, key: &str) {
+pub(super) fn hold_down(vcx: &mut VisualTestContext, key: &str) {
     vcx.simulate_event(gpui::KeyDownEvent {
         keystroke: gpui::Keystroke::parse(key).unwrap(),
         is_held: true,
@@ -107,6 +107,7 @@ fn no_early_or_held_key_is_an_answer_to_the_recovery_dialog(cx: &mut TestAppCont
 /// Nor is the next Enter for the job that comes under the cursor then.
 #[gpui::test]
 fn after_each_job_the_recovery_dialog_waits_again(cx: &mut TestAppContext) {
+    count_no_draws();
     for key in ["enter", "d"] {
         with_unfinished_deletes(cx, |workspace, vcx, files| {
             for left in [2, 1] {
@@ -153,7 +154,7 @@ fn the_cursor_stays_on_its_job_when_another_leaves(cx: &mut TestAppContext) {
 }
 
 /// A job's question, over whatever is open.
-fn ask_over_it(
+pub(super) fn ask_over_it(
     workspace: &Entity<Workspace>,
     vcx: &mut VisualTestContext,
 ) -> std::sync::mpsc::Receiver<ConflictResolution> {
