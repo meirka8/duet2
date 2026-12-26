@@ -148,7 +148,8 @@ const NOT_AFTER_A_CUT: [&str; 5] = [
     "not deleted (delete it again to be asked",
 ];
 
-/// Whether `text` advises to delete a file, and names no check before that.
+/// Whether `text` advises to delete a file, and names no check before that. (Also
+/// `{check}` is one: what `DriveCheck::asked_for` says.)
 fn deletes_unchecked(text: &str) -> bool {
     let text = text.to_lowercase().replace("don't delete", "keep");
     let advice = [
@@ -191,6 +192,7 @@ fn no_text_of_a_job_says_to_delete_leftovers_without_a_check() {
     }
     for good in [
         "Check the drive before you delete it.",
+        "It was kept. {check} Then delete it.",
         "Don't delete it yet.",
     ] {
         assert!(!deletes_unchecked(good), "{good}");

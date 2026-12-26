@@ -197,10 +197,13 @@ checked first.
 the originals, unmount the drive everywhere it is mounted (don't eject it: the
 check needs its device), check it, and mount it again. `lsblk -f` shows its kind and
 its device; look each time, as the name changes when a drive is plugged in again.
+**`fsck.vfat` doesn't notice that a drive is mounted** and then destroys healthy
+files on it; the line below does nothing while it is (`fsck.exfat` and `e2fsck`
+refuse by themselves).
 
 | Drive | Check |
 |---|---|
-| FAT, FAT32 | `sudo fsck.vfat -a -w /dev/…` |
+| FAT, FAT32 | `findmnt /dev/… \|\| sudo fsck.vfat -a -w /dev/…` (the same name twice) |
 | exFAT | `sudo fsck.exfat -y /dev/…` |
 | `ext2`, `ext4` made without a journal | `sudo e2fsck -f /dev/…` |
 | NTFS | in Windows: `chkdsk X: /f` |
@@ -218,6 +221,10 @@ unfinished files by itself, without a check (it keeps the sources of a move). A
 network drive has to be checked on the computer it is connected to. The command in
 a text names the device only if there is no doubt which one it is, and never when a
 resume is refused, or for unfinished files whose folder a discard could not find.
+Only with a name does the line for FAT look first whether the drive is mounted. A
+path that leads through a symlink, or is not there any more, gets the general
+advice, also if it is on one of the computer's own disks: Duet doesn't follow it to
+find the drive.
 
 **To close this out:** remember the cut, also after a discard, and ask before the
 next job writes to that drive; touch nothing there in a resume or discard before

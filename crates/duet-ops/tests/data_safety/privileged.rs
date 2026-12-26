@@ -625,6 +625,40 @@ fn fat_trash_works_more_than_once() {
     }
 }
 
+/// The line a text gives for a FAT drive, typed while the drive is still mounted:
+/// `fsck.vfat` doesn't notice that and destroys healthy files, so the line must not
+/// get to it. (That it does check a drive that is not mounted:
+/// `duet_ops::drives::check`.)
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn fat_the_check_does_nothing_while_the_drive_is_mounted() {
+    if !installed("mkfs.vfat") {
+        eprintln!("skipped: mkfs.vfat is not installed");
+        return;
+    }
+    let fs = LoopFs::fat("vfat");
+    let good = fs.mnt.join("good");
+    let content = pattern(1, 3 << 20);
+    std::fs::write(&good, &content).unwrap();
+    // The path through a link is not said to be fine because the link is.
+    let link = fs.mnt.with_file_name("link");
+    std::os::unix::fs::symlink(&fs.mnt, &link).unwrap();
+    let by_link = duet_ops::DriveCheck::of(&vp(&link.join("good")));
+    assert!(!by_link.commands().is_empty(), "{by_link:?}");
+
+    let commands = duet_ops::DriveCheck::of(&vp(&good)).commands();
+    let [line] = &commands[..] else {
+        panic!("{commands:?}");
+    };
+    assert!(line.starts_with("findmnt /dev/loop"), "{line}");
+    let ran = Command::new("sh").args(["-c", line]).output().unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout);
+    assert!(ran.status.success(), "{ran:?}");
+    assert!(said.contains(fs.mnt.to_str().unwrap()), "{said}");
+    assert!(!said.contains("fsck"), "{said}");
+    assert!(std::fs::read(&good).unwrap() == content);
+}
+
 /// Writes everything on `drive` out: the kernel keeps what it still has to
 /// write, and every folder above it.
 fn write_out(drive: &Path) {

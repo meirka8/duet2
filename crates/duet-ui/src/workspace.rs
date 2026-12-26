@@ -3962,8 +3962,14 @@ impl Workspace {
         self.push_notice_with_commands(level, message, Vec::new(), cx);
     }
 
-    /// The same with `commands` below it that can be copied
-    /// ([`toast::with_commands`]).
+    /// Whether the recovery dialog that is open is this one.
+    pub(crate) fn shows_recovery_dialog(&self, id: gpui::EntityId) -> bool {
+        let open = self.recovery_dialog.as_ref();
+        open.is_some_and(|open| open.entity_id() == id)
+    }
+
+    /// The same with `commands` below it that can be copied; only its x takes it
+    /// down ([`toast::with_commands`]).
     pub(crate) fn push_notice_with_commands(
         &mut self,
         level: NoticeLevel,
@@ -6646,12 +6652,14 @@ impl Render for Workspace {
         // original shape): a background job-completion callback can push
         // more than one of these before the next render ever runs.
         for notice in self.pending_notice.drain(..) {
+            if !notice.commands.is_empty() {
+                let is_error = notice.level == NoticeLevel::Error;
+                let copy = |text, cx: &mut App| crate::clipboard::write_text(cx, text);
+                let toast = toast::with_commands(is_error, notice.message, &notice.commands, copy);
+                window.push_notification_to_keep(toast, cx);
+                continue;
+            }
             let toast = match notice.level {
-                level if !notice.commands.is_empty() => {
-                    let is_error = level == NoticeLevel::Error;
-                    let copy = |text, cx: &mut App| crate::clipboard::write_text(cx, text);
-                    toast::with_commands(is_error, notice.message, &notice.commands, copy)
-                }
                 NoticeLevel::Success => toast::success(notice.message),
                 NoticeLevel::Warning => toast::warning(notice.message),
                 NoticeLevel::WarningThatStays => toast::warning_that_stays(notice.message),
@@ -6874,7 +6882,7 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &file_table::QuickSearchCancel, window, cx| {
                     if !this.give_up_pastes(window, cx) {
-                        window.clear_notifications(cx);
+                        window.dismiss_notifications(cx);
                     }
                 }),
             )
@@ -18342,7 +18350,9 @@ mod tests {
                 vcx.simulate_keystrokes("c");
                 let copied = vcx.update(|_, cx| cx.read_from_clipboard()).unwrap();
                 let copied = copied.text().unwrap();
-                assert!(copied.starts_with("lsblk -f\nsudo fsck.vfat -a -w /dev/…\n"));
+                // Pasted, the last one waits for Enter.
+                let checks = "sudo fsck.vfat -a -w /dev/…\nsudo fsck.exfat -y /dev/…";
+                assert_eq!(copied, checks);
                 state.read_with(vcx, |state, _| assert_eq!(state.scrolled(), px(0.)));
                 vcx.simulate_keystrokes("pagedown");
                 state.read_with(vcx, |state, _| assert!(state.scrolled() < px(0.)));
@@ -18426,6 +18436,103 @@ mod tests {
                     );
                     assert_eq!(original.last_outcome, Some(JobOutcome::Cancelled));
                 }
+            },
+        );
+    }
+
+    /// A copy cut off, whose drive is away at the discard: what is said about
+    /// it, with the check, is still there after Esc in the panel.
+    #[gpui::test]
+    fn esc_after_a_discard_leaves_what_it_said_about_the_leftovers(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let away = crate::file_table::local_vpath(&dir.path().join("dst")).unwrap();
+        let dest = away.join("a.txt").unwrap();
+        with_configured_workspace_and_recovery_seed(
+            cx,
+            move |state_dir| {
+                let mut plan = duet_ops::Plan::new(
+                    vec![duet_ops::Step::CopyFile {
+                        source: dest.clone(),
+                        dest: dest.clone(),
+                        size: 4,
+                        conflict: None,
+                    }],
+                    duet_ops::PlanOptions::default(),
+                );
+                plan.roots = vec![duet_ops::JobRoot {
+                    path: away.clone(),
+                    identity: None,
+                    born: None,
+                    mount: None,
+                    role: duet_ops::AnchorRole::Destination,
+                }];
+                let partial = Some(".duet-partial-1-a");
+                write_dangling_journal(state_dir, JobId(304), JobKind::Copy, &plan, 0, partial);
+            },
+            move |workspace, vcx, _data_dir| {
+                let _ = recovery_dialog_state(&workspace, vcx);
+                vcx.dispatch_action(RecoveryDialogDiscard);
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| {
+                        ws.recovery_dialog.is_none() && !ws.told.is_empty()
+                    })
+                });
+                draw(vcx);
+                let told = workspace.read_with(vcx, |ws, _| ws.told.concat());
+                assert!(told.contains("Check the drive first"), "{told}");
+                focus_left_panel(&workspace, vcx);
+                vcx.simulate_keystrokes("escape escape");
+                draw(vcx);
+                let left = vcx.update(|window, cx| window.notifications(cx).len());
+                assert_eq!(left, 1);
+                assert!(vcx.debug_bounds("notice-commands").is_some());
+            },
+        );
+    }
+
+    /// Enter, and Esc before the answer: a refusal is not lost with the dialog, or
+    /// the user takes the job for resumed.
+    #[gpui::test]
+    fn a_refusal_after_the_recovery_dialog_was_closed_is_a_notice(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let away = dir.path().join("away");
+        with_configured_workspace_and_recovery_seed(
+            cx,
+            move |state_dir| {
+                let mut plan = duet_ops::Plan::new(
+                    vec![duet_ops::Step::CreateDir {
+                        dest: crate::file_table::local_vpath(&away.join("new")).unwrap(),
+                        mode: None,
+                    }],
+                    duet_ops::PlanOptions::default(),
+                );
+                plan.roots = vec![duet_ops::JobRoot {
+                    path: crate::file_table::local_vpath(&away).unwrap(),
+                    identity: None,
+                    born: None,
+                    mount: None,
+                    role: duet_ops::AnchorRole::Destination,
+                }];
+                write_dangling_journal(state_dir, JobId(205), JobKind::CreateDir, &plan, 0, None);
+            },
+            move |workspace, vcx, _data_dir| {
+                let _ = recovery_dialog_state(&workspace, vcx);
+                // Both before the answer can come in.
+                vcx.update(|window, cx| {
+                    window.dispatch_action(Box::new(RecoveryDialogResume), cx);
+                    window.dispatch_action(Box::new(CloseRecoveryDialog), cx);
+                });
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| {
+                        assert!(ws.recovery_dialog.is_none());
+                        !ws.told.is_empty()
+                    })
+                });
+                draw(vcx);
+                let told = workspace.read_with(vcx, |ws, _| ws.told.concat());
+                assert!(told.contains("Nothing was changed"), "{told}");
+                assert!(told.contains("offered again the next time"), "{told}");
+                assert!(vcx.debug_bounds("notice-commands").is_some());
             },
         );
     }

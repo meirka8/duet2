@@ -380,7 +380,7 @@ impl Render for JobReportDialogState {
         let tokens = TokenPalette::current(cx);
         let title = report_title(self.kind, &self.report);
         let hint = if self.to_check {
-            "When the drive is checked: R to re-run the failed and skipped items. Esc to close"
+            "After checking the drive, press R to re-run the failed and skipped items. Esc closes."
         } else {
             "Enter/R to re-run the failed and skipped items, Esc to close"
         };

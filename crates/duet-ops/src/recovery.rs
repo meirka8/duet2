@@ -639,14 +639,14 @@ async fn decide(
     let mut plan = crate::rerun::compare_before_removal(rebuilt, &copies);
     plan.looks = looks;
     plan.steps.extend(cleared.left.into_iter().map(|path| {
-        let check = crate::DriveCheck::of(&path);
+        let drive = crate::DriveCheck::of(&path);
+        let check = drive
+            .asked_for("If its drive was unplugged or lost power, check that for errors first");
         let reason = format!(
             "left there by the interrupted job: it can be what another program saved in the \
-                 moment Duet renamed a file, so it was neither removed nor renamed. If its \
-                 drive was unplugged or lost power, check that for errors first: {}. Then look at \
-                 the file, and rename or delete it.{}",
-            check.how(),
-            check.below()
+             moment Duet renamed a file, so it was neither removed nor renamed. {check} Then look \
+             at the file, and rename or delete it.{}",
+            drive.below()
         );
         Step::Skip { reason, path }
     }));
@@ -847,14 +847,15 @@ impl Kept {
             (Why::Changed, true) => format!("changed since it was {moved}; the source was kept"),
             (Why::Changed, false) => format!("changed since it was {moved}; left as it is"),
             (Why::InTheWay, true) => {
-                let check = crate::DriveCheck::of(&self.at);
+                let drive = crate::DriveCheck::of(&self.at);
+                let check = drive.asked_for(
+                    "If the drive was unplugged or lost power, check it for errors first",
+                );
                 format!(
                     "something else is there now, perhaps a damaged copy left by the interrupted job; \
-                 it was not overwritten, and the source was kept. If the drive was unplugged or \
-                 lost power, check it for errors first: {}. Then compare the two files, and \
-                 delete the one you don't want.{}",
-                    check.how(),
-                    check.below()
+                 it was not overwritten, and the source was kept. {check} Then compare the two \
+                 files, and delete the one you don't want.{}",
+                    drive.below()
                 )
             }
             (Why::InTheWay, false) => {

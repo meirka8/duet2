@@ -549,7 +549,7 @@ pub(crate) async fn why_kept(
             ));
         }
         if failed.is_some() {
-            let check = DriveCheck::of(at);
+            let check = DriveCheck::of(at).of_a_failed_one();
             return Some(format!(
                 "a write to the drive {at} is on failed, and Duet can't tell whether more is \
                  missing there. Before you copy or delete anything there, check it for errors: {}. \
@@ -561,7 +561,7 @@ pub(crate) async fn why_kept(
         if let Some(began_on) = began_on
             && !began_on.iter().any(|then| then.is_surely(&now))
         {
-            let check = DriveCheck::of(at);
+            let check = DriveCheck::of(at).of_a_failed_one();
             return Some(format!(
                 "the drive {at} is on was mounted again since the operation began, or that cannot \
                  be told. It keeps no journal, so a copy finished before can be damaged without a \

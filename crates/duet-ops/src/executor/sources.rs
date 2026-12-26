@@ -618,13 +618,14 @@ fn why_kept(source: &VPath, copy: &VPath, why: &Compared) -> String {
     match why {
         Compared::Open => is_open(source),
         Compared::NoCopy => {
-            let check = crate::DriveCheck::of(copy);
+            let drive = crate::DriveCheck::of(copy);
+            let check = drive.asked_for(
+                "If the drive of the copy was unplugged or lost power, check it for errors first",
+            );
             format!(
-                "{copy} is not there any more, so {source} was not removed. If the drive of the \
-                 copy was unplugged or lost power, check it for errors first: {}. Then move it \
+                "{copy} is not there any more, so {source} was not removed. {check} Then move it \
                  again{}",
-                check.how(),
-                check.below()
+                drive.below()
             )
         }
         _ => format!(

@@ -212,6 +212,24 @@ pub(crate) struct Refusal {
     after: String,
 }
 
+impl Refusal {
+    /// For when the dialog that would show it was closed.
+    fn without_the_dialog(&self) -> Notice {
+        let mut text = self.before.clone();
+        if !self.after.is_empty() {
+            text = format!("{text}\n\n{}", self.after);
+        }
+        if !self.commands.is_empty() {
+            text.push_str("\n\nThe job is offered again the next time Duet starts.");
+        }
+        Notice {
+            level: NoticeLevel::Error,
+            text,
+            commands: self.commands.clone(),
+        }
+    }
+}
+
 impl From<String> for Refusal {
     fn from(before: String) -> Refusal {
         Refusal {
@@ -222,7 +240,7 @@ impl From<String> for Refusal {
 }
 
 /// What the user is told about a job that has left the list.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Notice {
     level: NoticeLevel,
     text: String,
@@ -567,17 +585,22 @@ impl RecoveryDialogState {
                     let dropped = "The recovery task was dropped before completing.";
                     Err(dropped.to_string().into())
                 });
-                // Also if the dialog was closed meanwhile.
-                if let Ok(Some(notice)) = &outcome {
+                // Also if the dialog was closed meanwhile: a refusal, which it would
+                // show, too.
+                let _ = workspace.update(cx, |workspace, cx| {
+                    let is_open = workspace.shows_recovery_dialog(weak.entity_id());
+                    let notice = match &outcome {
+                        Ok(Some(notice)) => notice.clone(),
+                        Err(refusal) if !is_open => refusal.without_the_dialog(),
+                        _ => return,
+                    };
                     let Notice {
                         level,
                         text,
                         commands,
                     } = notice;
-                    let _ = workspace.update(cx, |workspace, cx| {
-                        workspace.push_notice_with_commands(*level, text, commands.clone(), cx);
-                    });
-                }
+                    workspace.push_notice_with_commands(level, text, commands, cx);
+                });
                 let _ = weak.update_in(cx, |this, window, cx| {
                     this.busy = false;
                     match outcome {
@@ -953,35 +976,31 @@ fn left_behind(discarded: &Discarded, check: impl Fn(&VPath) -> DriveCheck) -> O
         }
     };
     let check_left = check_of(&Vec::from_iter(&discarded.left));
-    let how = check_left.how();
     let left = named(&discarded.left).map(|files| {
         if discarded.left.len() == 1 {
+            let check = check_left
+                .asked_for("If its drive was unplugged or lost power, check that for errors first");
             format!(
                 "The interrupted job left {files}. It can be what another program saved while a \
-                 file was being renamed, so it wasn't removed. If its drive was unplugged or \
-                 lost power, check that for errors first: {how}. Then look at the file, and \
+                 file was being renamed, so it wasn't removed. {check} Then look at the file, and \
                  rename or delete it."
             )
         } else {
+            let check = check_left.asked_for(
+                "If their drive was unplugged or lost power, check that for errors first",
+            );
             format!(
                 "The interrupted job left {files}. They can be what another program saved while \
-                 files were being renamed, so they weren't removed. If their drive was unplugged \
-                 or lost power, check that for errors first: {how}. Then look at the files, and \
-                 rename or delete them."
+                 files were being renamed, so they weren't removed. {check} Then look at the \
+                 files, and rename or delete them."
             )
         }
     });
     let partials = named(&discarded.partials).map(|files| {
         if discarded.partials.len() == 1 {
-            format!(
-                "An unfinished file may be left: {files}. Don't delete it yet, or other files may \
-                 be damaged."
-            )
+            format!("An unfinished file may be left: {files}.")
         } else {
-            format!(
-                "Unfinished files may be left: {files}. Don't delete them yet, or other files may \
-                 be damaged."
-            )
+            format!("Unfinished files may be left: {files}.")
         }
     });
     let unseen = (!discarded.unseen.is_empty()).then(|| {
@@ -989,7 +1008,7 @@ fn left_behind(discarded: &Discarded, check: impl Fn(&VPath) -> DriveCheck) -> O
         let folders = folders.join(", ");
         format!(
             "Duet couldn't look into {folders}. Files whose names start with “.duet-partial-” \
-             may be left there. Don't delete them yet, or other files may be damaged."
+             may be left there."
         )
     });
     let not_cleared = !(discarded.partials.is_empty() && discarded.unseen.is_empty());
@@ -999,10 +1018,12 @@ fn left_behind(discarded: &Discarded, check: impl Fn(&VPath) -> DriveCheck) -> O
         .collect();
     let check_unclear = check_of(&unclear).of_one_not_seen();
     let before = not_cleared.then(|| {
+        let one = discarded.partials.len() == 1 && discarded.unseen.is_empty();
+        let it = if one { "it" } else { "them" };
         format!(
-            "First check the drive for errors, also before you copy to it: {}. Keep your originals \
-             until you have compared the copies with them, also after the check: it can empty one \
-             of two damaged files.",
+            "Don't delete {it} or copy to that drive yet, or other files may be damaged. Check the \
+             drive first: {}. Keep your originals until you have compared the copies, even after \
+             the check: the check itself can empty a finished copy.",
             check_unclear.how()
         )
     });
@@ -1107,25 +1128,24 @@ fn how_to_finish(report: &RecoveryReport) -> &'static str {
     match (report.kind, overwrote(&report.plan)) {
         (JobKind::Copy, true) => {
             "Then press D, and F5 again with “Overwrite”. Keep your originals until you have \
-             compared the copies with them, also after the check: it can empty one of two damaged \
-             files."
+             compared the copies, even after the check: the check itself can empty a finished copy."
         }
         (JobKind::Copy, false) => {
             "Then press D, and F5 again. “Overwrite” also replaces files that were already there \
              before: skip those, and overwrite only what this job left unfinished. Keep your \
-             originals until you have compared the copies with them, also after the check: it can \
-             empty one of two damaged files."
+             originals until you have compared the copies, even after the check: the check itself \
+             can empty a finished copy."
         }
         (JobKind::Move, true) => {
             "Then press D, select what is still in the source folder, and press F6 with \
-             “Overwrite”. Look at the files that were already moved, also after the check: it can \
-             empty one of two damaged files."
+             “Overwrite”. Look at the files that were already moved, even after the check: the \
+             check itself can empty a finished copy."
         }
         (JobKind::Move, false) => {
             "Then press D, select what is still in the source folder, and press F6. “Overwrite” \
              also replaces files that were already there before: skip those, and overwrite only \
-             what this job left unfinished. Look at the files that were already moved, also after \
-             the check: it can empty one of two damaged files."
+             what this job left unfinished. Look at the files that were already moved, even after \
+             the check: the check itself can empty a finished copy."
         }
         _ => "Then press D, look at the folder, and start the operation again.",
     }
@@ -1163,9 +1183,11 @@ fn not_resumed(
                     "Can't resume: Duet can't recognise the FAT or exFAT drive of {} ({at}) \
                      again. Nothing was changed.\n\nCheck the drive before you copy to it or \
                      delete from it. After a power cut or unplugging, two files can share the \
-                     same space, and deleting one damages the other.\n\n1. Unmount the drive \
-                     everywhere (don't eject it).\n2. In a terminal, find its name and its kind \
-                     with the first line, then run the check for that kind:",
+                     same space, and deleting one damages the other.\n\n1. Plug the drive in if \
+                     it isn't. Unmount it everywhere (don't eject it; fsck.vfat doesn't notice a \
+                     mounted drive).\n2. In a terminal, run “lsblk -f” to find its name (like \
+                     sdb1) and kind. Run the check below for that kind, with that name in place \
+                     of “…”.",
                     folder_in(*role).to_lowercase(),
                 ),
                 commands: DriveCheck::FAT_OR_EXFAT.commands(),
@@ -1301,12 +1323,13 @@ mod tests {
             "Can't resume: Duet can't recognise the FAT or exFAT drive of the destination folder \
              (/mnt/stick/dst) again. Nothing was changed.\n\nCheck the drive before you copy to it \
              or delete from it. After a power cut or unplugging, two files can share the same \
-             space, and deleting one damages the other.\n\n1. Unmount the drive everywhere (don't \
-             eject it).\n2. In a terminal, find its name and its kind with the first line, then \
-             run the check for that kind:\nlsblk -f\nsudo fsck.vfat -a -w /dev/…\nsudo fsck.exfat \
+             space, and deleting one damages the other.\n\n1. Plug the drive in if it isn't. \
+             Unmount it everywhere (don't eject it; fsck.vfat doesn't notice a mounted drive).\n2. \
+             In a terminal, run “lsblk -f” to find its name (like sdb1) and kind. Run the check \
+             below for that kind, with that name in place of “…”.\nsudo fsck.vfat -a -w /dev/…\nsudo fsck.exfat \
              -y /dev/…\n3. Mount it again.\n\nThen press D, and F5 again with “Overwrite”. Keep \
-             your originals until you have compared the copies with them, also after the check: it \
-             can empty one of two damaged files."
+             your originals until you have compared the copies, even after the check: the check \
+             itself can empty a finished copy."
         );
         let moved = told(AnchorRole::Source, JobKind::Move);
         assert!(moved.contains("drive of the folder the files come from (/mnt/stick/dst) again"));
@@ -1374,12 +1397,13 @@ mod tests {
         assert_eq!(
             one.text,
             "Job discarded. An unfinished file may be left: /mnt/stick/.duet-partial-1-a. Don't \
-             delete it yet, or other files may be damaged. First check the drive for errors, also \
-             before you copy to it: unmount the drive everywhere (don't eject it), find its name \
-             and its kind with “lsblk -f”, run the check below for that kind (for NTFS “chkdsk X: \
-             /f” in Windows, for others their own fsck), and mount it again. Keep your originals \
-             until you have compared the copies with them, also after the check: it can empty one \
-             of two damaged files."
+             delete it or copy to that drive yet, or other files may be damaged. Check the drive \
+             first: unmount the drive everywhere (don't eject it; fsck.vfat doesn't notice a \
+             mounted drive), find its name (like sdb1) and its kind with “lsblk -f”, run the check \
+             below for that kind (for NTFS “chkdsk X: /f” in Windows, for others their own fsck), \
+             with that name in place of “…”, and mount it again. Keep your originals until you \
+             have compared the copies, even after the check: the check itself can empty a finished \
+             copy."
         );
         assert_eq!(one.commands, DriveCheck::UNKNOWN.commands());
         discarded.unseen = vec![vpath("/mnt/stick"), vpath("/mnt/other")];
@@ -1393,7 +1417,7 @@ mod tests {
             "{text}"
         );
         assert_eq!(text.matches("discarded").count(), 1, "{text}");
-        assert_eq!(text.matches("First check").count(), 1, "{text}");
+        assert_eq!(text.matches("Check the drive first").count(), 1, "{text}");
         assert!(
             text.contains("Duet couldn't look into /mnt/stick, /mnt/other."),
             "{text}"
@@ -1402,7 +1426,7 @@ mod tests {
         let Notice { level, text, .. } = left_behind(&discarded, away).unwrap();
         assert_eq!(level, NoticeLevel::Error);
         assert!(text.starts_with("Job discarded. Duet couldn't"), "{text}");
-        assert!(text.contains("Don't delete them yet"), "{text}");
+        assert!(text.contains("Don't delete them or copy to that"), "{text}");
         discarded.unseen.clear();
         discarded.left = vec![vpath("/a/x"), vpath("/a/y")];
         let Notice { level, text, .. } = left_behind(&discarded, away).unwrap();
@@ -1430,7 +1454,7 @@ mod tests {
             DriveCheck::for_tests("/dev/sdz9")
         };
         let named = mounted(&vpath("/x")).commands();
-        assert!(named[1].ends_with(" /dev/sdz9"), "{named:?}");
+        assert!(named[0].ends_with(" /dev/sdz9"), "{named:?}");
         let error = || {
             let error = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, "why");
             Box::new(error.with_path(vpath("/mnt/stick/a")))
@@ -1454,8 +1478,7 @@ mod tests {
             let refusal = not_resumed(&report(JobKind::Copy, vec![], vec![]), &refused, mounted);
             let text = whole(&refusal);
             assert!(!text.contains("sdz9"), "{text}");
-            assert_eq!(refusal.commands[0], "lsblk -f");
-            assert!(refusal.commands[1].ends_with(" /dev/…"), "{text}");
+            assert!(refusal.commands[0].ends_with(" /dev/…"), "{text}");
             assert!(text.contains("ount it again"), "{text}");
         }
         assert_eq!(table.get(), 3, "one of each of the last two, and the first");
@@ -1479,7 +1502,7 @@ mod tests {
             ..Discarded::default()
         };
         let notice = left_behind(&discarded, check).unwrap();
-        assert!(notice.commands[1].ends_with("/dev/sdy1"), "{notice:?}");
+        assert!(notice.commands[0].ends_with("/dev/sdy1"), "{notice:?}");
         discarded.left.push(vpath("/b/x"));
         let notice = left_behind(&discarded, check).unwrap();
         assert_eq!(notice.commands, DriveCheck::UNKNOWN.commands());
@@ -1488,7 +1511,7 @@ mod tests {
     /// The check can empty the finished file and leave the unfinished one.
     #[test]
     fn the_originals_are_kept_beyond_the_check() {
-        let needed = "until you have compared the copies with them, also after the check";
+        let needed = "until you have compared the copies, even after the check";
         let discarded = Discarded {
             unseen: vec![vpath("/mnt/stick")],
             ..Discarded::default()

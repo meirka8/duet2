@@ -143,10 +143,116 @@ fn a_long_notice_stays_inside_a_small_window(cx: &mut TestAppContext) {
         });
         draw(vcx);
         draw(vcx);
+        assert!(vcx.debug_bounds("notice-copied").is_none());
         let at = vcx.debug_bounds("notice-commands").unwrap().center();
         vcx.simulate_click(at, gpui::Modifiers::default());
         let copied = vcx.update(|_, cx| cx.read_from_clipboard()).unwrap();
         assert_eq!(copied.text().unwrap(), commands.join("\n"));
+        draw(vcx);
+        assert!(vcx.debug_bounds("notice-copied").is_some());
         assert_eq!(vcx.update(|window, cx| window.notifications(cx).len()), 1);
+    });
+}
+
+fn push_check(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext, text: String) {
+    let commands = vec!["check /dev/a".to_string(), "check /dev/b".to_string()];
+    workspace.update(vcx, |ws, cx| {
+        ws.push_notice_with_commands(NoticeLevel::Error, text, commands, cx);
+    });
+}
+
+fn draw_until_settled(vcx: &mut VisualTestContext) {
+    for _ in 0..4 {
+        draw(vcx);
+    }
+}
+
+/// Its commands are needed somewhere else first: Esc, for whatever else it is
+/// pressed, leaves it. Its x takes it down.
+#[gpui::test]
+fn esc_leaves_a_notice_with_commands(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        focus_left_panel_at(&workspace, vcx, dir.path());
+        push_check(&workspace, vcx, "Check the drive.".to_string());
+        workspace.update(vcx, |ws, cx| {
+            ws.push_pending_notice(NoticeLevel::Error, "Another.", cx);
+        });
+        draw_until_settled(vcx);
+        let count =
+            |vcx: &mut VisualTestContext| vcx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(count(vcx), 2);
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(count(vcx), 1);
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(count(vcx), 1);
+        draw_until_settled(vcx);
+        assert!(vcx.debug_bounds("notice-commands").is_some());
+        // (What the click on the x does.)
+        vcx.update(|window, cx| {
+            let notes = window.notifications(cx);
+            notes[0].update(cx, |_, cx| cx.emit(gpui::DismissEvent));
+        });
+        assert_eq!(count(vcx), 0);
+    });
+}
+
+/// The commands are in sight whatever the length of the text, and a line says
+/// that there is more of that.
+#[gpui::test]
+fn the_commands_of_a_long_notice_stay_in_sight(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        vcx.simulate_resize(gpui::size(px(640.), px(420.)));
+        push_check(&workspace, vcx, "Check it.".to_string());
+        draw_until_settled(vcx);
+        assert!(vcx.debug_bounds("notice-scrolls").is_none());
+        vcx.update(|window, cx| window.clear_notifications(cx));
+        draw(vcx);
+        push_check(&workspace, vcx, "Check the drive first. ".repeat(60));
+        draw_until_settled(vcx);
+        let bounds = |vcx: &mut VisualTestContext, name| vcx.debug_bounds(name).unwrap();
+        let notice = bounds(vcx, "notice");
+        let text = bounds(vcx, "notice-text");
+        let commands = bounds(vcx, "notice-commands");
+        let cue = bounds(vcx, "notice-scrolls");
+        assert!(notice.top() >= px(0.), "{notice:?}");
+        assert!(
+            commands.bottom() <= notice.bottom(),
+            "{commands:?} {notice:?}"
+        );
+        assert!(text.size.height >= px(40.), "{text:?}");
+        assert!(text.bottom() <= cue.top(), "{text:?} {cue:?}");
+        assert!(cue.bottom() <= commands.top(), "{cue:?} {commands:?}");
+    });
+}
+
+/// A long one beside two short ones gets the room those do not need.
+#[gpui::test]
+fn short_notices_leave_their_room_to_a_long_one(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        vcx.simulate_resize(gpui::size(px(640.), px(420.)));
+        push_check(&workspace, vcx, "Check the drive first. ".repeat(60));
+        draw_until_settled(vcx);
+        let alone = vcx.debug_bounds("notice").unwrap().size.height;
+        for _ in 0..2 {
+            workspace.update(vcx, |ws, cx| {
+                ws.push_pending_notice(NoticeLevel::Error, "Short.", cx);
+            });
+        }
+        draw_until_settled(vcx);
+        // (The last one drawn, a short one.)
+        let short = vcx.debug_bounds("notice").unwrap();
+        // The only one with commands.
+        let commands = vcx.debug_bounds("notice-commands").unwrap();
+        let long = alone - (short.size.height + px(8.)) * 2.;
+        assert!(long > alone / 3., "{long:?} of {alone:?}");
+        // Right above the short ones: the long one ends there, and has begun
+        // inside the window with all the height that was left.
+        let cue = vcx.debug_bounds("notice-scrolls").unwrap();
+        assert!(
+            commands.bottom() < short.top() - short.size.height,
+            "{commands:?}"
+        );
+        assert!(cue.top() > px(60.), "{cue:?}");
     });
 }
