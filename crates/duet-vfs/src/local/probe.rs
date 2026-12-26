@@ -346,6 +346,12 @@ fn accelerated_copy_with(
     let unlink_dst = || {
         let _ = fs::unlinkat(dst.dirfd(), dst.name(), fs::AtFlags::empty());
     };
+    // The end of every rung: a drive may only now say that it did not keep what
+    // it took (`local::close`), and later there is nobody left to be told.
+    let finish = |dst_fd: OwnedFd, copied: crate::CopyOutcome| {
+        super::close::close_staged(dst_fd, to).inspect_err(|_| unlink_dst())?;
+        Ok(copied)
+    };
 
     if fs::statat(dst.dirfd(), dst.name(), fs::AtFlags::SYMLINK_NOFOLLOW).is_ok() {
         return Err(Box::new(
@@ -410,10 +416,11 @@ fn accelerated_copy_with(
         // "interrupting a copy," it's "discarding a completed one" -- a
         // different, and here unwanted, operation.
         let _ = on_progress(size);
-        return Ok(crate::CopyOutcome::Copied {
+        let copied = crate::CopyOutcome::Copied {
             bytes: size,
             reflinked: true,
-        });
+        };
+        return finish(dst_fd, copied);
     }
 
     // Rung 2: `copy_file_range`, once per *data extent* of the source, with
@@ -493,7 +500,13 @@ fn accelerated_copy_with(
         }
     }
     if buffered_fallback {
-        return sparse_buffered_copy(&src_fd, &dst_fd, size, from, to, dst, on_progress, seek);
+        let copied =
+            sparse_buffered_copy(&src_fd, &dst_fd, size, from, to, dst, on_progress, seek)?;
+        return match copied {
+            crate::CopyOutcome::Copied { .. } => finish(dst_fd, copied),
+            // Its file is gone already.
+            _ => Ok(copied),
+        };
     }
 
     // Extend the destination over a trailing hole (or the whole length of
@@ -506,10 +519,11 @@ fn accelerated_copy_with(
         unlink_dst();
         return Err(rustix_err(op, path, e));
     }
-    Ok(crate::CopyOutcome::Copied {
+    let copied = crate::CopyOutcome::Copied {
         bytes: total,
         reflinked: false,
-    })
+    };
+    finish(dst_fd, copied)
 }
 
 /// The length a copy's destination ends at: the source's length when the
