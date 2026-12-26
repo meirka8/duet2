@@ -877,6 +877,41 @@ fn check_partial(
                     ))
                 };
             }
+            // The link under its scratch name, or what it was swapped with.
+            Step::Link { dest, .. }
+            | Step::Symlink {
+                link_path: dest, ..
+            } => {
+                let dest = real(dest);
+                if dest.parent() != Some(parent) || !partials.iter().any(|p| name == p) {
+                    continue;
+                }
+                let is_the_link = match step {
+                    Step::Link { source, .. } => {
+                        use std::os::unix::fs::MetadataExt;
+                        let ino = |p: &Path| p.symlink_metadata().map(|m| m.ino()).ok();
+                        ino(path) == ino(&real(source))
+                    }
+                    Step::Symlink { target, .. } => {
+                        std::fs::read_link(path).is_ok_and(|now| now == Path::new(target))
+                    }
+                    _ => false,
+                };
+                let replaced = match (before.get(&dest), std::fs::read(path)) {
+                    (Some(Node::File { hash, .. }), Ok(now)) => {
+                        *hash == *blake3::hash(&now).as_bytes()
+                    }
+                    _ => false,
+                };
+                return if is_the_link || replaced {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{}: neither the link nor what it replaces",
+                        path.display()
+                    ))
+                };
+            }
             // The old name, set aside: a second link to the moved file.
             Step::Rename { source, dest, .. } => {
                 let source = real(source);

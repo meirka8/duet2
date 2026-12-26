@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use duet_widgets::compat::cut_with_ellipsis;
 use duet_widgets::layout::h_flex;
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
@@ -486,7 +487,7 @@ impl TreeView {
                         slot.child(img(ImageSource::Render(image)).size_full())
                     }),
             )
-            .child(div().flex_1().min_w_0().truncate().child(name));
+            .child(cut_with_ellipsis(div().flex_1().min_w_0()).child(name));
         if is_cursor && self.panel_active {
             row = row.bg(cursor_bg).text_color(cursor_fg);
         } else if is_cursor {

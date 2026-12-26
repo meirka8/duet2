@@ -285,8 +285,8 @@ impl Workspace {
     }
 
     /// The move of the cut `files` is queued, or refused as others have their
-    /// place: they are not cut any more, and off the clipboard, unless the user has put something else there since
-    /// the marks were `marks`.
+    /// place: they are not cut any more, and off the clipboard, unless the
+    /// user has put something else there since the marks were `marks`.
     fn cut_is_over(
         &mut self,
         files: FileClipboard,

@@ -119,6 +119,8 @@ pub(super) struct DeleteOf {
     pub(super) permanent: bool,
     pub(super) permanent_forced: bool,
     pub(super) flat: Option<crate::flat_source::FlatSource>,
+    /// See [`crate::own_removals::started_from`].
+    pub(super) panel: Option<gpui::EntityId>,
     /// `confirm_delete = "never"`: a folder with something in it is nothing
     /// to ask about, whatever else is.
     pub(super) full_unsaid: bool,

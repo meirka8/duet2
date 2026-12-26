@@ -60,8 +60,9 @@ use duet_widgets::input::{IndentInline, InputState, OutdentInline, Position};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AsyncApp, Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, div, px,
+    App, AsyncApp, Context, EntityId, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    WeakEntity, Window, div, px,
 };
 use tokio::sync::oneshot;
 
@@ -69,6 +70,7 @@ use crate::as_shown::{AsShown, Replaced};
 use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
 use crate::delete_dialog::ENTER_HELD;
 use crate::flat_source::{FlatSource, check_flat};
+use crate::own_removals;
 use crate::workspace::{NoticeLevel, Workspace};
 
 /// There is nowhere to keep an operation's journal, without which none runs.
@@ -113,6 +115,8 @@ pub(crate) struct Handover {
     state: Arc<AtomicU8>,
     /// For the planners that look at one on their way.
     token: CancelToken,
+    /// The panel whose files the job takes away.
+    panel: Option<EntityId>,
     #[cfg(test)]
     gate: Option<Arc<planning_gate::Gate>>,
 }
@@ -126,8 +130,23 @@ impl Handover {
         Self {
             state: Arc::new(AtomicU8::new(PLANNING)),
             token: CancelToken::new(),
+            panel: None,
             #[cfg(test)]
             gate: planning_gate::current(),
+        }
+    }
+
+    /// The job is about the files of this panel ([`own_removals::started_from`]).
+    pub(crate) fn of_panel(mut self, panel: Option<EntityId>) -> Self {
+        self.panel = panel;
+        self
+    }
+
+    /// Puts the job into the queue with `enqueue`.
+    pub(crate) fn queue(&self, enqueue: impl FnOnce() -> JobId) -> JobId {
+        match self.panel {
+            Some(panel) => own_removals::started_from(panel, enqueue),
+            None => enqueue(),
         }
     }
 
@@ -324,6 +343,18 @@ impl Planning {
         });
     }
 
+    /// The same, where there is nothing to prepare yet: `why` is a whole
+    /// sentence, and says what to do.
+    pub(crate) fn refuse(&mut self, why: impl Into<String>, cx: &App) {
+        self.fail(NotPrepared(why.into()), cx);
+    }
+
+    /// The user is typing: what the dialog said was about the text before.
+    /// Whether it said anything.
+    pub(crate) fn forget_failure(&mut self) -> bool {
+        self.failed.take().is_some()
+    }
+
     /// Why the last job could not be prepared.
     pub(crate) fn failure(&self) -> Option<&str> {
         self.failed.as_ref().map(|failed| failed.message.as_str())
@@ -425,6 +456,7 @@ pub(crate) fn begin_planning<D: Plans>(
         });
     });
     let quit = handover.given_up_at_quit(cx);
+    dialog.planning().failed = None;
     dialog.planning().running = Some(Running {
         said: false,
         _timer: timer,
@@ -563,7 +595,7 @@ pub(crate) fn prepare_and_queue<E: Send + 'static>(
             // The work may have been in one system call since before it was
             // given up.
             Ok(_) if !handover.hand_over() => return,
-            Ok(job) => Ok(job.enqueue(&queue)),
+            Ok(job) => Ok(handover.queue(|| job.enqueue(&queue))),
             Err(message) => Err(message),
         };
         let _ = tx.send(outcome);

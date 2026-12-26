@@ -185,6 +185,9 @@ impl LineWrapper {
         // e.g. `a-b`, `var_name`, `I'm`, '@mention`, `#hashtag`, `100%`, `3.1415`,
         // `2^3`, `a~b`, `a=1`, `Self::new`, etc.
         matches!(c, '-' | '_' | '.' | '\'' | '$' | '%' | '@' | '#' | '^' | '~' | ',' | '=' | ':') ||
+        // DUET PATCH (closing punctuation): these belong to the word before
+        // them, e.g. `isn’t`, `“name”`, `(once)`, `more…`, `done!`.
+        matches!(c, '’' | '”' | '»' | ')' | ']' | '…' | '!' | ';') ||
         // `⋯` character is special used in Zed, to keep this at the end of the line.
         matches!(c, '⋯')
     }

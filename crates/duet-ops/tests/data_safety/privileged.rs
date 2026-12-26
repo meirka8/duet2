@@ -1092,6 +1092,17 @@ fn fat_a_job_planned_on_one_stick_touches_nothing_on_another() {
                     matches!(resumed, Err(duet_ops::ResumeError::NeverAgain { .. })),
                     "older, {kind:?}: {resumed:?}"
                 );
+                // On another drive, which this one only covers: it can come back.
+                let mut covered = older.clone();
+                for root in &mut covered.plan.roots {
+                    root.identity = root.identity.map(|(dev, ino)| (dev ^ 0x3c3c, ino));
+                }
+                let journals = crate::harness::no_journals();
+                let resumed = block_on(prepare_resume(&LocalFs, &covered, journals));
+                assert!(
+                    matches!(resumed, Err(duet_ops::ResumeError::Away { .. })),
+                    "covered, {kind:?}: {resumed:?}"
+                );
                 // The oldest recorded no number either: then it is not that
                 // which is refused, but a file in the folder's place, say.
                 if *kind == JobKind::Copy {

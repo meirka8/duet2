@@ -300,7 +300,7 @@ pub(crate) struct CopyMoveDialogState {
     /// `duet_config::paths::duet_state_dir()`'s result, captured once at
     /// open time -- `None` under the same rare XDG-resolution failure
     /// `Workspace`'s other config paths already tolerate. `confirm`
-    /// refuses to enqueue (with a toast, dialog left open) rather than
+    /// refuses to enqueue (and the dialog says why) rather than
     /// guessing a fallback location for a job's crash-safety journal.
     state_dir: Option<PathBuf>,
     /// T-5.2.3: the live, interactive `ConflictResolver` `Workspace`
@@ -315,6 +315,8 @@ pub(crate) struct CopyMoveDialogState {
     flat: Option<FlatSource>,
     /// What the files were when the key was pressed.
     shown: Option<AsShown>,
+    /// See [`crate::own_removals::started_from`].
+    panel: Option<gpui::EntityId>,
     /// See [`crate::file_table::FileTargets::why`].
     why: Vec<String>,
     /// What the field started with.
@@ -385,6 +387,7 @@ impl CopyMoveDialogState {
             conflict_resolver,
             flat: None,
             shown: None,
+            panel: None,
             why: Vec::new(),
             dest_side: None,
             other_destination: false,
@@ -406,6 +409,11 @@ impl CopyMoveDialogState {
     /// dialog says when the listing is not complete yet.
     pub(crate) fn set_flat_source(&mut self, flat: Option<FlatSource>) {
         self.flat = flat;
+    }
+
+    /// The panel the files are in.
+    pub(crate) fn set_panel(&mut self, panel: gpui::EntityId) {
+        self.panel = Some(panel);
     }
 
     /// What the panel showed of the files.
@@ -508,8 +516,10 @@ impl CopyMoveDialogState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let InputEvent::PressEnter { .. } = event {
-            self.confirm(window, cx);
+        match event {
+            InputEvent::PressEnter { .. } => self.confirm(window, cx),
+            InputEvent::Change if self.planning.forget_failure() => cx.notify(),
+            _ => {}
         }
     }
 
@@ -597,25 +607,16 @@ impl CopyMoveDialogState {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let dest_text = what_was_typed(&self.destination.value(cx), &self.initial, home.as_deref());
         let Ok(dest_vpath) = local_vpath(Path::new(dest_text.as_str())) else {
-            let workspace = self.workspace.clone();
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.push_pending_notice(
-                    crate::workspace::NoticeLevel::Error,
-                    format!("\u{201c}{dest_text}\u{201d} isn't a valid destination path."),
-                    cx,
-                );
-            });
+            self.planning.refuse(
+                format!("\u{201c}{dest_text}\u{201d} isn't a valid destination path."),
+                cx,
+            );
+            cx.notify();
             return;
         };
         let Some(state_dir) = self.state_dir.clone() else {
-            let workspace = self.workspace.clone();
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.push_pending_notice(
-                    crate::workspace::NoticeLevel::Error,
-                    crate::dialog_job::NO_STATE_DIR.to_string(),
-                    cx,
-                );
-            });
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            cx.notify();
             return;
         };
 
@@ -635,7 +636,7 @@ impl CopyMoveDialogState {
         self.take_the_other_destination(cx);
         let starts_in = self.starts_in.clone();
 
-        let handover = Handover::new();
+        let handover = Handover::new().of_panel(self.panel);
         let cancel = handover.token().clone();
         let work = async move {
             check_flat(flat.clone(), &sources).await?;
