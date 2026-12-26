@@ -256,6 +256,9 @@ impl FileSystem for LiveFs {
     fn caps(&self) -> Caps {
         self.inner.caps()
     }
+    fn caps_for(&self, p: &VPath) -> Caps {
+        self.inner.caps_for(p)
+    }
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, Result<Vec<DirEntry>>> {
         self.inner.read_dir(p, opts)
     }

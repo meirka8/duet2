@@ -396,6 +396,15 @@ mod tests {
         fn caps(&self) -> Caps {
             self.inner.caps()
         }
+        fn caps_for(&self, p: &VPath) -> Caps {
+            self.inner.caps_for(p)
+        }
+        fn content_traits(&self, p: &VPath) -> duet_vfs::ContentTraits {
+            self.inner.content_traits(p)
+        }
+        fn read_locality(&self, p: &VPath) -> Option<u64> {
+            self.inner.read_locality(p)
+        }
         fn confined(&self, roots: &[ConfineRoot]) -> Option<Arc<dyn FileSystem>> {
             let inner = self.inner.confined(roots)?;
             Some(Arc::new(Meddled {
