@@ -102,17 +102,22 @@ impl From<NoPlan> for NotPasted {
     fn from(why: NoPlan) -> Self {
         match why {
             NoPlan::Because(why) => why.into(),
-            NoPlan::DestinationGone { why, kind, gone } => {
+            NoPlan::DestinationGone {
+                why, kind, gone, ..
+            } => {
                 let replaced = !matches!(gone, Gone::Nothing);
                 let done = match kind {
                     JobKind::Move => "moved",
                     _ => "copied",
                 };
                 let mut message = format!("{why}. Nothing was {done}.");
-                if replaced {
-                    message
-                        .push_str(" The panel is being read again: look at it, then paste again.");
-                }
+                message.push_str(match gone {
+                    Gone::Nothing => "",
+                    Gone::OnAnotherDrive => {
+                        " Connect the drive again, or look at the panel, before you paste again."
+                    }
+                    _ => " The panel is being read again: look at it, then paste again.",
+                });
                 Self {
                     message,
                     whole: true,

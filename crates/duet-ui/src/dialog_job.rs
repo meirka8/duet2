@@ -434,9 +434,19 @@ impl Planning {
 pub(crate) trait Plans: Sized + 'static {
     fn planning(&mut self) -> &mut Planning;
 
-    /// The user is told that the folder the job was to go to was replaced, by
-    /// `now` if that is known: Enter is about that one from here on.
-    fn destination_was_replaced(&mut self, _now: Option<ShownFolder>, _cx: &mut Context<Self>) {}
+    /// The user is told that the folder the job was to go to is not there, or
+    /// was replaced.
+    fn destination_was_replaced(&mut self, _now: DestinationNow, _cx: &mut Context<Self>) {}
+}
+
+/// What Enter is about once the user was told that the folder is another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DestinationNow {
+    /// Also about this one, if it is known which.
+    Told(Option<ShownFolder>),
+    /// Only about the folder that was at the path: what is there is on another
+    /// drive, where nobody would look for the files, or nothing is.
+    Awaited(Box<(VPath, ShownFolder)>),
 }
 
 /// Marks `dialog`'s job as being prepared; `handover` is what the worker asks
@@ -540,10 +550,10 @@ pub(crate) fn start_job<D: Plans, E: Into<NotPrepared> + Send + 'static>(
             match outcome {
                 Ok(_) => planning.end(),
                 Err(why) => {
-                    let other_destination = why.other_destination;
+                    let destination = why.destination.clone();
                     planning.fail(why, cx);
                     planning.pass_the_keyboard_on(window);
-                    if let Some(now) = other_destination {
+                    if let Some(now) = destination {
                         this.destination_was_replaced(now, cx);
                     }
                 }
@@ -613,6 +623,8 @@ pub(crate) enum NoPlan {
         why: String,
         kind: JobKind,
         gone: Gone,
+        /// The folder, and which one it was.
+        was: Option<(VPath, ShownFolder)>,
     },
 }
 
@@ -624,6 +636,8 @@ pub(crate) enum Gone {
     Replaced(Option<ShownFolder>),
     /// Another folder than when Duet began, of one that no panel shows.
     ReplacedMeanwhile,
+    /// A folder on another drive, whoever chose it.
+    OnAnotherDrive,
 }
 
 impl NoPlan {
@@ -631,13 +645,21 @@ impl NoPlan {
     pub(crate) fn of(kind: JobKind, err: &PlannerError) -> Self {
         let why = describe_planner_error(err);
         match err {
-            PlannerError::DestinationGone { replaced, now, .. } => Self::DestinationGone {
+            PlannerError::DestinationGone {
+                folder,
+                replaced,
+                was,
+                now,
+                other_drive,
+            } => Self::DestinationGone {
                 why,
                 kind,
-                gone: match replaced {
-                    true => Gone::Replaced(now.as_deref().copied()),
-                    false => Gone::Nothing,
+                gone: match (replaced, other_drive) {
+                    (false, _) => Gone::Nothing,
+                    (true, Some(_)) => Gone::OnAnotherDrive,
+                    (true, None) => Gone::Replaced(now.as_deref().copied()),
                 },
+                was: was.as_deref().map(|was| ((**folder).clone(), *was)),
             },
             _ => Self::Because(why),
         }
@@ -650,6 +672,7 @@ impl NoPlan {
             PlannerError::DestinationGone {
                 folder,
                 replaced: true,
+                other_drive: None,
                 ..
             } if shown != Some(&**folder) => {
                 let folder = crate::location::escape_for_display(folder.inner().as_str());
@@ -660,6 +683,7 @@ impl NoPlan {
                     ),
                     kind,
                     gone: Gone::ReplacedMeanwhile,
+                    was: None,
                 }
             }
             _ => Self::of(kind, err),
@@ -676,15 +700,15 @@ impl From<String> for NoPlan {
 /// Why there is no job, as the user is told.
 pub(crate) struct NotPrepared {
     pub(crate) message: String,
-    /// The folder it was to go to was replaced, by this one if that is known.
-    pub(crate) other_destination: Option<Option<ShownFolder>>,
+    /// The folder it was to go to is not there or was replaced.
+    pub(crate) destination: Option<DestinationNow>,
 }
 
 impl NotPrepared {
     fn new(message: String) -> Self {
         Self {
             message,
-            other_destination: None,
+            destination: None,
         }
     }
 }
@@ -699,7 +723,12 @@ impl From<NoPlan> for NotPrepared {
     fn from(why: NoPlan) -> Self {
         match why {
             NoPlan::Because(why) => why.into(),
-            NoPlan::DestinationGone { why, kind, gone } => {
+            NoPlan::DestinationGone {
+                why,
+                kind,
+                gone,
+                was,
+            } => {
                 let (done, act) = match kind {
                     JobKind::Move => ("moved", "move"),
                     _ => ("copied", "copy"),
@@ -710,15 +739,23 @@ impl From<NoPlan> for NotPrepared {
                     Gone::Replaced(_) => message.push_str(&format!(
                         " Press Enter to {act} into the one the panel shows now, Esc to cancel."
                     )),
-                    Gone::ReplacedMeanwhile => {
-                        message.push_str(" Press Enter to try again, Esc to cancel.");
-                    }
+                    Gone::ReplacedMeanwhile => message.push_str(&format!(
+                        " Press Enter to {act} into the one that is there now, Esc to cancel."
+                    )),
+                    // (The same one can also have come back under another number.)
+                    Gone::OnAnotherDrive => message.push_str(&format!(
+                        " Connect the drive again and press Enter. To {act} into what is there \
+                         now, press Esc and start again."
+                    )),
                 }
                 Self {
                     message,
-                    other_destination: match gone {
-                        Gone::Replaced(now) => Some(now),
-                        _ => None,
+                    destination: match gone {
+                        Gone::Replaced(now) => Some(DestinationNow::Told(now)),
+                        Gone::ReplacedMeanwhile => None,
+                        Gone::Nothing | Gone::OnAnotherDrive => {
+                            was.map(|it| DestinationNow::Awaited(Box::new(it)))
+                        }
                     },
                 }
             }

@@ -69,8 +69,8 @@ pub(crate) struct SpacePause {
     filesystems: Vec<String>,
     /// Those of them that show enough free space all the same, and how much.
     showing_room: Vec<(String, u64)>,
-    /// Those of them that are damaged, and whether the system runs from it.
-    damaged: Vec<(String, bool)>,
+    /// Those of them that are damaged.
+    damaged: Vec<(String, Mend)>,
     /// The toast does not say what it should (or is not shown yet).
     outdated: bool,
     /// The toast was put up and not taken down since.
@@ -115,7 +115,7 @@ impl SpacePause {
             return;
         };
         if mend.is_damaged && !self.is_damaged(&name) {
-            self.damaged.push((name.clone(), mend.is_system));
+            self.damaged.push((name.clone(), mend));
             self.outdated = true;
         }
         if let Some(bytes) = shows_free
@@ -134,10 +134,15 @@ impl SpacePause {
         self.damaged.iter().any(|(damaged, _)| damaged == name)
     }
 
+    /// After a restart there is no queue to resume, but the jobs are offered.
+    fn needs_restart(&self) -> bool {
+        self.damaged.iter().any(|(_, mend)| mend.is_system)
+    }
+
     /// What the user does before Shift+R, and after.
     fn what_first(&self) -> (&'static str, &'static str) {
         let sound = self.filesystems.iter().any(|name| !self.is_damaged(name));
-        let unmounted = self.damaged.iter().any(|(_, is_system)| !is_system);
+        let unmounted = self.damaged.iter().any(|(_, mend)| !mend.is_system);
         match (sound || self.filesystems.is_empty(), unmounted) {
             (true, _) => ("free some space, then ", ""),
             // (Freeing space would not help.)
@@ -148,14 +153,15 @@ impl SpacePause {
 
     /// What to add to the names: for each drive that is damaged or has room.
     fn room_text(&self) -> String {
-        let damaged = self.damaged.iter().map(|(name, is_system)| {
+        let damaged = self.damaged.iter().map(|(name, mend)| {
             let which = match &self.filesystems[..] {
                 [_] => "The drive",
                 _ => name,
             };
-            let check = match is_system {
-                true => "Check it with fsck when the system starts.",
-                false => "Unmount it and check it with fsck.",
+            let check = match (mend.is_system, mend.is_mounted_twice) {
+                (true, _) => RESTART,
+                (false, true) => "Unmount it everywhere it is mounted and check it with fsck.",
+                (false, false) => "Unmount it and check it with fsck.",
             };
             format!(" {which} is damaged and may only seem full. {check}")
         });
@@ -186,6 +192,9 @@ impl SpacePause {
             "No space left on the destination disk. All operations are paused: free some \
              space, then press Shift+R in the operation manager (Ctrl+O) to resume them."
                 .to_string()
+        } else if self.needs_restart() {
+            let (full, room) = (self.filesystems.join(", "), self.room_text());
+            format!("No space left on {full}.{room} All operations are paused.")
         } else {
             let (first, then) = self.what_first();
             format!(
@@ -207,6 +216,9 @@ impl SpacePause {
             "Paused: no space left on the destination disk. Free some space, then press \
              Shift+R to resume the queue."
                 .to_string()
+        } else if self.needs_restart() {
+            let (full, room) = (self.filesystems.join(", "), self.room_text());
+            format!("Paused: no space left on {full}.{room}")
         } else {
             let (first, then) = match self.what_first() {
                 ("", then) => ("Press", then),
@@ -256,6 +268,10 @@ impl SpacePause {
     }
 }
 
+/// (A drive whose sixth field in fstab is 0 is not checked.)
+const RESTART: &str = "Restart the computer, which usually checks it while starting. Duet offers \
+                       the unfinished jobs again when you open it.";
+
 /// What the notice says of a drive that is full.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FullDrive {
@@ -272,7 +288,7 @@ pub(crate) fn full_drive(path: &VPath) -> FullDrive {
     {
         return FullDrive {
             name: mount.display().to_string(),
-            mend: Mend::of_mount(&mount),
+            mend: Mend::of_folder(&mount),
         };
     }
     FullDrive {
@@ -329,7 +345,7 @@ mod tests {
             name: "/mnt/a".to_string(),
             mend: Mend {
                 is_damaged: true,
-                is_system: false,
+                ..Mend::default()
             },
         };
         pause.resolved(generation, Some(damaged), Some(40 << 20));
@@ -367,17 +383,19 @@ mod tests {
             mend: Mend {
                 is_damaged: true,
                 is_system: true,
+                is_mounted_twice: true,
             },
         };
         pause.resolved(generation, Some(system), None);
         assert_eq!(
             pause.banner_text().unwrap(),
-            "Paused: no space left on /. The drive is damaged and may only seem full. Check it \
-             with fsck when the system starts. Press Shift+R to resume the queue."
+            "Paused: no space left on /. The drive is damaged and may only seem full. Restart \
+             the computer, which usually checks it while starting. Duet offers the unfinished \
+             jobs again when you open it."
         );
         let text = pause.notice_text();
         assert!(
-            !text.contains("nmount") && !text.contains("afterwards"),
+            !text.contains("nmount") && !text.contains("Shift+R"),
             "{text}"
         );
     }

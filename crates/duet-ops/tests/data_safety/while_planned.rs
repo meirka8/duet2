@@ -182,7 +182,27 @@ fn at_every_call(
             };
             let context = format!("{kind:?} into {}, call {at}", to.display());
             match plan {
-                Err(PlannerError::DestinationGone { .. }) => refused += 1,
+                Err(PlannerError::DestinationGone {
+                    folder: gone,
+                    replaced,
+                    was,
+                    now,
+                    other_drive,
+                }) => {
+                    refused += 1;
+                    let known = |which: ShownFolder| {
+                        let born = duet_vfs::known_birth(which.created);
+                        (which.dev, which.ino, born)
+                    };
+                    let is = replaced.then(|| known(shown(&crate::model::real(&gone))));
+                    assert_eq!(now.map(|now| known(*now)), is, "{context}: {gone:?}");
+                    let was = known(*was.expect("it was there"));
+                    if *gone == vp(there) {
+                        assert_eq!(was, known(meant), "{context}");
+                    }
+                    let moved = is.is_some_and(|is| is.0 != was.0);
+                    assert_eq!(other_drive.is_some(), moved, "{context}");
+                }
                 // The drive was away in the middle of a look.
                 Err(PlannerError::Vfs(_)) => refused += 1,
                 Err(e) => panic!("{context}: {e:?}"),

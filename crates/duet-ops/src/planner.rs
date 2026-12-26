@@ -114,7 +114,7 @@ use futures_util::StreamExt;
 
 use crate::anchor::AnchorBuilder;
 use crate::conflict::ConflictPolicy;
-use crate::destination::{Destination, ShownFolder, Target};
+use crate::destination::{Destination, OtherDrive, ShownFolder, Target};
 use crate::job::JobKind;
 use crate::plan::{Plan, PlanOptions, SameNameRename};
 use crate::step::{Step, VerifyAlgorithm};
@@ -191,12 +191,14 @@ pub enum PlannerError {
     /// The destination, or the folder it was to be made in, was there when the
     /// user chose it and is not now ([`crate::Target::starting_from`]).
     /// `replaced`: there is another one at its path, as when its drive was taken
-    /// out and that is the empty folder it was mounted on. `now`: which one, if
-    /// that is known.
+    /// out and that is the empty folder it was mounted on. `was` and `now`: which
+    /// one, if that is known. `other_drive`: what is there is not on the same one.
     DestinationGone {
         folder: Box<VPath>,
         replaced: bool,
+        was: Option<Box<ShownFolder>>,
         now: Option<Box<ShownFolder>>,
+        other_drive: Option<OtherDrive>,
     },
 }
 
@@ -1007,7 +1009,7 @@ pub async fn plan_copy(
         .with_renamed(renamed)
         .with_recorded_roots(fs)
         .await;
-    destination.confirm(plan)
+    destination.confirm(plan).await
 }
 
 #[cfg(test)]

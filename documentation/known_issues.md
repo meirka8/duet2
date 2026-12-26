@@ -963,6 +963,11 @@ and what is left:
     before: `/run/media/me/stick/new`, typed when the stick is out, is made on
     the system's drive if that can be written to. There is no warning, although
     a panel, the hotlist or the drive list may know that a drive was there.
+  - If a drive was taken out and its folder is on another one now, Enter in the
+    dialog does nothing until the drive is back; Esc and a new F5 or F6 is about
+    what the panel shows then. The top folder of another FAT stick, mounted at the
+    same place and given the first one's device number, is not told apart from
+    it: it has the same number, and no time of birth.
   - If a network or cloud folder was mounted again since the panel listed it, it
     counts as another one. The dialog says so and has the panel read it again;
     the next Enter goes there. After a paste, paste again.

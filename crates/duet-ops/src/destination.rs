@@ -14,6 +14,7 @@ use duet_vfs::FileSystem;
 use duet_vfs::local::local_path;
 
 use crate::anchor::AnchorRole;
+use crate::drives::Mend;
 use crate::plan::{JobRoot, NO_MOUNT_IDS, Plan, birth_of, is_within};
 use crate::planner::{CancelToken, PlannerError, is_another, numbers, same_inode};
 use crate::step::Step;
@@ -28,6 +29,8 @@ pub struct Target<'a> {
     can_be_a_name: bool,
     /// Has to be there, and to be this one, as far as that is known.
     shown: Option<(&'a VPath, Option<ShownFolder>)>,
+    /// Or this one.
+    or: Option<ShownFolder>,
 }
 
 /// Both are known, and not the same.
@@ -77,12 +80,35 @@ impl ShownFolder {
     }
 }
 
+/// The drive the folder a job was to go to is on by now, if it is another one: a
+/// stick was taken out, and that is the empty folder it was mounted on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtherDrive {
+    /// One the system runs from, or the user's own files are on.
+    System,
+    Another,
+}
+
+impl OtherDrive {
+    /// Of `folder`, which is `now`; not `meant`.
+    async fn of(folder: &VPath, now: Option<u64>, meant: &[Option<u64>]) -> Option<OtherDrive> {
+        if !meant.iter().any(Option::is_some) || !meant.iter().all(|dev| differ(*dev, now)) {
+            return None;
+        }
+        Some(match Mend::of(folder).await.is_system {
+            true => OtherDrive::System,
+            false => OtherDrive::Another,
+        })
+    }
+}
+
 impl<'a> From<&'a VPath> for Target<'a> {
     fn from(folder: &'a VPath) -> Self {
         Target {
             path: folder,
             can_be_a_name: false,
             shown: Some((folder, None)),
+            or: None,
         }
     }
 }
@@ -98,6 +124,7 @@ impl<'a> Target<'a> {
             path,
             can_be_a_name: !matches!(last, None | Some("" | "." | "..")),
             shown: None,
+            or: None,
         }
     }
 
@@ -112,6 +139,13 @@ impl<'a> Target<'a> {
             can_be_a_name: self.can_be_a_name && self.path != folder,
             ..self
         }
+    }
+
+    /// The folder that has to be there can also be this one: the user was told
+    /// of it.
+    #[must_use]
+    pub fn or_else(self, told: Option<ShownFolder>) -> Self {
+        Target { or: told, ..self }
     }
 
     /// The folder and, if the source gets a new one, the name.
@@ -250,6 +284,8 @@ pub(crate) struct Destination {
     around: Vec<(VPath, Metadata)>,
     /// What `there` was when it was looked at, for [`Self::confirm`].
     seen: Seen,
+    /// The same, for whoever is told that it is not that any more.
+    was: Option<ShownFolder>,
     has_numbers: bool,
     /// Two numbers are two folders there ([`FileSystem::exchange_replace_supported`]).
     /// FAT gives a folder another one each time it is loaded.
@@ -281,7 +317,9 @@ impl Destination {
                 return Err(PlannerError::DestinationGone {
                     folder: Box::new(folder.clone()),
                     replaced: false,
+                    was: which.map(Box::new),
                     now: None,
+                    other_drive: None,
                 });
             }
             if let Some(which) = which {
@@ -290,11 +328,19 @@ impl Destination {
                 } else {
                     fs.stat(folder, true).await.map_err(PlannerError::Vfs)?
                 };
-                if !which.is(fs, folder, &now).await {
+                let is_told = match target.or {
+                    Some(told) => told.is(fs, folder, &now).await,
+                    None => false,
+                };
+                if !is_told && !which.is(fs, folder, &now).await {
+                    let mut meant = vec![Some(which.dev)];
+                    meant.extend(target.or.map(|told| Some(told.dev)));
                     return Err(PlannerError::DestinationGone {
                         folder: Box::new(folder.clone()),
                         replaced: true,
+                        was: Some(Box::new(which)),
                         now: ShownFolder::of(&now).map(Box::new),
+                        other_drive: OtherDrive::of(folder, now.dev, &meant).await,
                     });
                 }
             }
@@ -317,6 +363,7 @@ impl Destination {
         };
         let mut found = Destination {
             seen,
+            was: ShownFolder::of(&meta),
             has_numbers: meta.dev.is_some() && meta.ino.is_some(),
             dir,
             name,
@@ -371,32 +418,30 @@ impl Destination {
     ///
     /// # Errors
     /// If it is not.
-    pub(crate) fn confirm(&self, plan: Plan) -> Result<Plan, PlannerError> {
+    pub(crate) async fn confirm(&self, plan: Plan) -> Result<Plan, PlannerError> {
         let mut roots = plan.roots.iter();
         let root = roots.find(|r| r.role == AnchorRole::Destination && r.path == self.there);
-        // (`now`: another one is there.)
-        let gone = |now: Option<&JobRoot>| {
-            let which = now.and_then(|root| {
-                let (dev, ino) = root.identity?;
-                let created = root.born;
-                Some(Box::new(ShownFolder { dev, ino, created }))
-            });
-            PlannerError::DestinationGone {
-                folder: Box::new(self.there.clone()),
-                replaced: now.is_some(),
-                now: which,
-            }
+        let Some(root) = root else {
+            return Ok(plan);
         };
-        if let Some(root) = root {
-            // (Or the backend has no numbers.)
-            if root.identity.is_none() && self.has_numbers {
-                return Err(gone(None));
-            }
-            if self.seen.is_not(root) {
-                return Err(gone(Some(root)));
-            }
+        // (Or the backend has no numbers.)
+        let is_away = root.identity.is_none() && self.has_numbers;
+        if !is_away && !self.seen.is_not(root) {
+            return Ok(plan);
         }
-        Ok(plan)
+        let now = root.identity.map(|(dev, ino)| ShownFolder {
+            dev,
+            ino,
+            created: root.born,
+        });
+        let dev = now.map(|now| now.dev);
+        Err(PlannerError::DestinationGone {
+            folder: Box::new(self.there.clone()),
+            replaced: !is_away,
+            was: self.was.map(Box::new),
+            now: now.map(Box::new),
+            other_drive: OtherDrive::of(&self.there, dev, &[self.seen.dev]).await,
+        })
     }
 
     /// What makes it, for the start of a plan ([`crate::Plan::makes_first`]).

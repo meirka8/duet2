@@ -175,6 +175,8 @@ pub struct DriveFs {
     replaced: Mutex<Option<(std::path::PathBuf, Happens)>>,
     /// What happens when the first file is copied.
     copying: Mutex<Option<Happens>>,
+    /// What happens when a flush window asks whether it needs the drive's turn.
+    before_turn: Mutex<Option<Happens>>,
     /// The copy that gets this name panics then.
     panics_at: Option<&'static str>,
 }
@@ -202,6 +204,7 @@ impl DriveFs {
             failed_at: Mutex::default(),
             meanwhile: Mutex::default(),
             copying: Mutex::default(),
+            before_turn: Mutex::default(),
             replaced: Mutex::default(),
             panics_at: None,
         }
@@ -472,6 +475,11 @@ impl FileSystem for DriveFs {
         self.drive.only_names || !on_drive(p)
     }
     async fn journal_is_certain(&self, p: &VPath) -> bool {
+        if std::thread::current().name() == Some("duet-sync-window")
+            && let Some(happens) = self.before_turn.lock().unwrap().take()
+        {
+            happens();
+        }
         self.drive.journal || !on_drive(p)
     }
     async fn device_of(&self, p: &VPath) -> VfsResult<DeviceIdentity> {
@@ -2274,13 +2282,16 @@ fn a_job_that_waits_for_another_ones_flush_can_be_cancelled() {
         let first = threads.spawn(|| run_job(Arc::new(fs), state, JOB, JobKind::Copy, plan, 1));
         is_hanging.recv().unwrap();
         let (ended, end) = std::sync::mpsc::channel();
+        let (asks, is_next) = tokio::sync::oneshot::channel();
+        let second = DriveFs::new(Drive::sound(mounted));
+        *second.before_turn.lock().unwrap() = Some(Box::new(move || asks.send(()).unwrap()));
         threads.spawn(move || {
             let journal = Journal::create(JobId(771), &other_state).unwrap();
             let (events, _told) = tokio::sync::mpsc::unbounded_channel();
             let control = ExecutionControl::new();
             let report = block_on(async {
                 let job = duet_ops::execute(
-                    Arc::new(DriveFs::new(Drive::sound(mounted))),
+                    Arc::new(second),
                     JobId(771),
                     JobKind::Copy,
                     other,
@@ -2291,8 +2302,8 @@ fn a_job_that_waits_for_another_ones_flush_can_be_cancelled() {
                     None,
                 );
                 let cancels = async {
-                    // (By then it waits for the turn.)
-                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                    // (All it does after that is wait.)
+                    is_next.await.unwrap();
                     control.cancel();
                 };
                 tokio::join!(job, cancels).0

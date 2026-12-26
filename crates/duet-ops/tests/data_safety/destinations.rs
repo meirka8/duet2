@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 
 use duet_ops::{
     CancelToken, ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver,
-    ExecutionControl, JobId, JobKind, JobReport, Journal, Plan, PlanOptions, PlannerError,
-    RecoveryReport, ShownFolder, Step, Target, execute, plan_copy, plan_from_report, plan_move,
-    prepare_resume,
+    ExecutionControl, JobId, JobKind, JobReport, Journal, OtherDrive, Plan, PlanOptions,
+    PlannerError, RecoveryReport, ShownFolder, Step, Target, execute, plan_copy, plan_from_report,
+    plan_move, prepare_resume,
 };
 use duet_vfs::{FileSystem, LocalFs};
 
@@ -818,7 +818,9 @@ fn refused_as_gone(from: &[PathBuf], folder: &Path, which: Option<ShownFolder>, 
                 let Err(PlannerError::DestinationGone {
                     folder,
                     replaced: r,
+                    was,
                     now,
+                    other_drive,
                 }) = planned
                 else {
                     panic!("{kind:?} {from:?}: {planned:?}");
@@ -827,6 +829,12 @@ fn refused_as_gone(from: &[PathBuf], folder: &Path, which: Option<ShownFolder>, 
                 let there = replaced
                     .then(|| Box::new(crate::destinations::shown(&crate::model::real(&shown))));
                 assert_eq!(now, there);
+                assert_eq!(was, which.map(Box::new));
+                // (None of these is the drive of the system.)
+                let moved = there
+                    .zip(which)
+                    .is_some_and(|(now, was)| now.dev != was.dev);
+                assert_eq!(other_drive, moved.then_some(OtherDrive::Another));
             }
         }
     }

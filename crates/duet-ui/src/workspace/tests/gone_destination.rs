@@ -188,6 +188,129 @@ fn enter_tries_again_once_the_folder_is_back(cx: &mut TestAppContext) {
     });
 }
 
+/// A folder on another device than the temporary files.
+fn elsewhere(than: &Path) -> tempfile::TempDir {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut made = tempfile::Builder::new();
+    let made = made.prefix("duet-elsewhere-");
+    let dev = |at: &Path| at.metadata().unwrap().dev();
+    let places = ["/dev/shm", "/var/tmp", "/tmp"].map(Path::new);
+    let other = places.into_iter().find(|at| dev(at) != dev(than));
+    made.tempdir_in(other.expect("two filesystems")).unwrap()
+}
+
+fn press_enter_again(vcx: &mut VisualTestContext) {
+    vcx.executor()
+        .advance_clock(crate::delete_dialog::ENTER_HELD);
+    vcx.dispatch_action(duet_widgets::input::Enter { secondary: false });
+}
+
+/// The drive was taken out, and what is at its path is on another one: Enter goes
+/// nowhere however often it is pressed, also for a folder that was typed, until
+/// the drive is back.
+#[gpui::test]
+fn enter_waits_for_the_drive_that_was_taken_out(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        for (key, typed) in [("f5", false), ("f6", false), ("f5", true), ("f6", true)] {
+            let (_dir, photos) = panels(&workspace, vcx);
+            let other = elsewhere(&photos);
+            let at = if typed {
+                let at = photos.with_file_name("typed");
+                std::fs::create_dir(&at).unwrap();
+                at
+            } else {
+                photos
+            };
+            vcx.simulate_keystrokes(key);
+            if typed {
+                use std::os::unix::fs::MetadataExt as _;
+                let dialog = workspace.read_with(vcx, |ws, _| ws.copy_move_dialog.clone());
+                let meta = at.metadata().unwrap();
+                let was = ShownFolder {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    created: meta.created().ok().map(Into::into),
+                };
+                let folder = crate::file_table::local_vpath(&at).unwrap();
+                dialog.unwrap().update_in(vcx, |dialog, window, cx| {
+                    use crate::dialog_job::{DestinationNow, Plans as _};
+                    dialog.set_destination(at.to_str().unwrap(), window, cx);
+                    // (What an Enter while it was taken out has left.)
+                    let awaited = DestinationNow::Awaited(Box::new((folder, was)));
+                    dialog.destination_was_replaced(awaited, cx);
+                });
+            }
+            let away = at.with_file_name("away");
+            std::fs::rename(&at, &away).unwrap();
+            std::os::unix::fs::symlink(other.path(), &at).unwrap();
+            for _ in 0..3 {
+                let said = refused(&workspace, vcx);
+                assert!(
+                    said.contains("the drive that was there was removed"),
+                    "{said}"
+                );
+                assert!(said.contains("Connect the drive again"), "{said}");
+                assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
+                vcx.executor()
+                    .advance_clock(crate::delete_dialog::ENTER_HELD);
+            }
+            std::fs::remove_file(&at).unwrap();
+            std::fs::rename(&away, &at).unwrap();
+            press_enter_again(vcx);
+            wait_until(vcx, |_| at.join("a").exists());
+            wait_until(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, _| ws.copy_move_dialog.is_none())
+            });
+        }
+    });
+}
+
+/// The user was told of the folder in its place, and then the first one is back:
+/// that is the one the panel showed.
+#[gpui::test]
+fn the_folder_that_was_shown_can_come_back(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, photos) = panels(&workspace, vcx);
+        vcx.simulate_keystrokes("f6");
+        let away = photos.with_file_name("away");
+        std::fs::rename(&photos, &away).unwrap();
+        std::fs::create_dir(&photos).unwrap();
+        assert!(refused(&workspace, vcx).contains("is not the one that was shown"));
+        std::fs::remove_dir(&photos).unwrap();
+        std::fs::rename(&away, &photos).unwrap();
+        press_enter_again(vcx);
+        wait_until(vcx, |_| photos.join("a").exists());
+    });
+}
+
+/// Enter still held down after the refusal answers nothing, and a link put in the
+/// folder's place is another folder too.
+#[gpui::test]
+fn a_held_enter_does_not_go_into_the_folder_it_was_refused_for(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, photos) = panels(&workspace, vcx);
+        let linked = photos.with_file_name("linked");
+        std::fs::create_dir(&linked).unwrap();
+        vcx.simulate_keystrokes("f6");
+        replace(&photos);
+        assert!(refused(&workspace, vcx).contains("is not the one that was shown"));
+        vcx.executor()
+            .advance_clock(crate::delete_dialog::ENTER_HELD * 4);
+        vcx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            is_held: true,
+        });
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(200));
+        vcx.run_until_parked();
+        assert_eq!(std::fs::read_dir(&photos).unwrap().count(), 0);
+        std::fs::remove_dir(&photos).unwrap();
+        std::os::unix::fs::symlink(&linked, &photos).unwrap();
+        assert!(refused(&workspace, vcx).contains("is not the one that was shown"));
+        assert_eq!(std::fs::read_dir(&linked).unwrap().count(), 0);
+    });
+}
+
 /// What was cut stays so, and can be pasted once the folder is back.
 #[gpui::test]
 fn a_paste_makes_no_folder(cx: &mut TestAppContext) {
