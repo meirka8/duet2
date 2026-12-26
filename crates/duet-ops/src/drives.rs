@@ -647,15 +647,16 @@ pub(crate) async fn why_kept(
             return Some(format!(
                 "a write to the drive {at} is on failed, and Duet can't tell whether more is \
                  missing there. Before you copy or delete anything there, check it for errors: {}. \
-                 Unplug a USB drive before you mount it again. Then move again{}",
-                check.how(),
+                 Then move again{}",
+                check.how_after_a_failure(),
                 check.below()
             ));
         }
         if let Some(began_on) = began_on
             && !began_on.iter().any(|then| then.is_surely(&now))
         {
-            let check = DriveCheck::of(at).of_a_failed_one();
+            // (What is there now can be another one.)
+            let check = DriveCheck::of(at).of_a_failed_one().of_one_not_seen();
             return Some(format!(
                 "the drive {at} is on was mounted again since the operation began, or that cannot \
                  be told. It keeps no journal, so a copy finished before can be damaged without a \

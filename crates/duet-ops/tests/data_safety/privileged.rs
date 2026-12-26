@@ -625,62 +625,90 @@ fn fat_trash_works_more_than_once() {
     }
 }
 
-/// The line a text gives for a FAT drive, in the shells that are here, typed while
-/// the drive is still mounted: `fsck.vfat` doesn't notice that and destroys healthy
-/// files, so the line must not get to it. Then with its name not filled in, and
-/// once the drive is unmounted.
+/// The line a text gives for a FAT or exFAT drive, in the shells that are here,
+/// typed while the drive is mounted: `fsck.vfat` doesn't notice that and destroys
+/// healthy files, so the line must not get to it. Then for the device below it, with
+/// its name not filled in, once the drive is unmounted, and with the drive mounted
+/// while `sudo` waits for the password.
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
-fn fat_the_check_does_nothing_while_the_drive_is_mounted() {
-    if !installed("mkfs.vfat") {
-        eprintln!("skipped: mkfs.vfat is not installed");
-        return;
-    }
-    let fs = LoopFs::fat("vfat");
-    let good = fs.mnt.join("good");
-    let content = pattern(1, 3 << 20);
-    std::fs::write(&good, &content).unwrap();
-    // The path through a link is not said to be fine because the link is.
-    let link = fs.mnt.with_file_name("link");
-    std::os::unix::fs::symlink(&fs.mnt, &link).unwrap();
-    let by_link = duet_ops::DriveCheck::of(&vp(&link.join("good")));
-    assert!(!by_link.commands().is_empty(), "{by_link:?}");
+fn dm_fat_the_check_does_nothing_while_the_drive_is_mounted() {
+    for (kind, tool, made) in [
+        ("vfat", "fsck.fat", FlakeyFs::vfat as fn(u32) -> FlakeyFs),
+        ("exfat", "exfatprogs", FlakeyFs::exfat),
+    ] {
+        if !installed(&format!("mkfs.{kind}")) {
+            eprintln!("skipped: mkfs.{kind} is not installed");
+            continue;
+        }
+        let fs = made(64);
+        let good = fs.mnt.join("good");
+        let content = pattern(1, 3 << 20);
+        std::fs::write(&good, &content).unwrap();
+        // The path through a link is not said to be fine because the link is.
+        let link = fs.mnt.with_file_name("link");
+        std::os::unix::fs::symlink(&fs.mnt, &link).unwrap();
+        let by_link = duet_ops::DriveCheck::of(&vp(&link.join("good")));
+        assert!(!by_link.commands().is_empty(), "{by_link:?}");
 
-    let commands = duet_ops::DriveCheck::of(&vp(&good)).commands();
-    let [named] = &commands[..] else {
-        panic!("{commands:?}");
-    };
-    assert!(named.starts_with("d=/dev/loop"), "{named}");
-    let name = named[2..].split(' ').next().unwrap();
-    // The one of a text that names no device, with the name filled in once.
-    let unfilled = by_link.commands().swap_remove(0);
-    let filled = unfilled.replacen("/dev/…", name, 1);
-    assert_eq!(&filled, named);
-    let shells = || {
+        let commands = duet_ops::DriveCheck::of(&vp(&good)).commands();
+        let [named] = &commands[..] else {
+            panic!("{commands:?}");
+        };
+        let name = format!("/dev/mapper/{}", fs.name);
+        // The one of a text that names no device, with the name filled in once.
+        let nth = usize::from(kind == "exfat");
+        let unfilled = by_link.commands().swap_remove(nth);
+        assert_eq!(&unfilled.replacen("/dev/…", &name, 1), named);
+        // What it is on, as a whole disk is what its partition is on.
+        let state = Path::new("/run/duet-data-safety").join(&fs.name);
+        let state = std::fs::read_to_string(state).unwrap();
+        let below = state.split(' ').next().unwrap();
+        assert!(below.starts_with("/dev/loop"), "{state}");
+        let whole = unfilled.replacen("/dev/…", below, 1);
+
+        // A `sudo` that takes so long that the desktop mounts the drive.
+        let bin = fs.mnt.with_file_name("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let sudo = std::env::split_paths(&path).map(|dir| dir.join("sudo"));
+        let sudo = sudo.into_iter().find(|sudo| sudo.exists()).unwrap();
+        let sudo = sudo.display();
+        let mnt = fs.mnt.display();
+        let slow = format!(
+            "#!/bin/sh\n{sudo} -n '{SCRIPT}' flakey-mount {} '{mnt}'\nexec {sudo} \"$@\"\n",
+            fs.name
+        );
+        std::fs::write(bin.join("sudo"), slow).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(bin.join("sudo"), mode).unwrap();
+        let slow = format!("{}:{path}", bin.display());
+
+        let run = |shell: &str, path: &str, line: &str| {
+            let mut ran = Command::new(shell);
+            let ran = ran.args(["-c", line]).env("PATH", path).output().unwrap();
+            let out = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            (out(&ran.stdout), out(&ran.stderr))
+        };
         let all = ["sh", "bash", "zsh", "fish"].into_iter();
-        all.filter(|shell| Path::new("/usr/bin").join(shell).exists())
-    };
-    let run = |shell: &str, line: &str| {
-        let ran = Command::new(shell).args(["-c", line]).output().unwrap();
-        let out = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-        (out(&ran.stdout), out(&ran.stderr))
-    };
-    for shell in shells() {
-        let (said, _) = run(shell, named);
-        let mounted = format!("{}\nStill mounted: unmount it first\n", fs.mnt.display());
-        assert_eq!(said, mounted, "{shell}");
-        let (said, why) = run(shell, &unfilled);
-        assert!(!said.contains("Still mounted"), "{shell}: {said}");
-        assert!(why.contains("No such file"), "{shell}: {said}{why}");
-    }
-    assert!(std::fs::read(&good).unwrap() == content);
-    // (With its device gone too, the image has to do.)
-    device(&["loop-down", fs.mnt.to_str().unwrap()]);
-    let image = fs.mnt.with_file_name("fs.img");
-    let line = unfilled.replacen("/dev/…", image.to_str().unwrap(), 1);
-    for shell in shells() {
-        let (said, why) = run(shell, &line);
-        assert!(said.contains("fsck.fat"), "{shell}: {said}{why}");
+        let shells = all.filter(|shell| Path::new("/usr/bin").join(shell).exists());
+        let still = "Still mounted: unmount it first\n";
+        let unmount = || device(&["bind-down", fs.mnt.to_str().unwrap()]);
+        for shell in shells {
+            for line in [named, &whole] {
+                assert_eq!(run(shell, &path, line).0, still, "{kind} {shell}: {line}");
+            }
+            let (said, why) = run(shell, &path, &unfilled);
+            assert_eq!(said, "", "{kind} {shell}");
+            assert!(why.contains("lsblk: /dev/…: "), "{kind} {shell}: {why}");
+            assert!(std::fs::read(&good).unwrap() == content);
+            unmount();
+            let (said, why) = run(shell, &path, named);
+            assert!(said.contains(tool), "{kind} {shell}: {said}{why}");
+            assert_eq!(run(shell, &slow, named).0, still, "{kind} {shell}");
+            // (Which has mounted it.)
+            assert!(std::fs::read(&good).unwrap() == content, "{kind} {shell}");
+        }
     }
 }
 

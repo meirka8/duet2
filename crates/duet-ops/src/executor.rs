@@ -1029,8 +1029,8 @@ fn why_not_given_up(dest: &VPath) -> String {
     format!(
         "not replaced, and what was there is still there: a write to this drive failed before, so \
          the new one could be lost. Before you copy or delete anything there, check it for errors: \
-         {}. Unplug a USB drive before you mount it again. Then try again.{}",
-        check.how(),
+         {}. Then try again.{}",
+        check.how_after_a_failure(),
         check.below()
     )
 }
@@ -3457,9 +3457,8 @@ async fn run_step_with_retry(
                         let message = format!(
                             "{e}. But the drive shows {free} free, and a write to it failed \
                              before: it can no longer tell what is free. Before you copy or \
-                             delete anything there, check it for errors: {}. Unplug a USB drive \
-                             before you mount it again. Then try again.{}",
-                            check.how(),
+                             delete anything there, check it for errors: {}. Then try again.{}",
+                            check.how_after_a_failure(),
                             check.below()
                         );
                         StepOutcome::Failed(StepFailure {
@@ -13284,7 +13283,10 @@ mod tests {
             check.is_some() && check < said.find("Then try again.\n"),
             "{said}"
         );
-        assert!(said.contains("sudo fsck.vfat -a -w"), "{said}");
+        assert!(!drives::DriveCheck::commands_in(&said).is_empty(), "{said}");
+        // Pulled out first, and mounted only then.
+        assert!(said.contains("Then unplug a USB drive, plug it back and mount it. Then try"));
+        assert_eq!(said.matches("USB").count(), 1, "{said}");
     }
 
     /// The drive just failed a removal: that is not said to repair itself, though

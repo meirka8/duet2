@@ -265,6 +265,7 @@ pub fn with_commands(
         true => NotificationType::Error,
         false => NotificationType::Warning,
     };
+    let several = commands.len() > 1;
     let (message, commands) = (message.into(), SharedString::from(commands.join("\n")));
     let (copy, was_copied) = (Rc::new(copy), Rc::new(Cell::new(false)));
     let drawn = Drawn::default();
@@ -276,10 +277,14 @@ pub fn with_commands(
             false => "notice-copy",
             true => "notice-copied",
         };
-        let hint = match was_copied.get() {
-            false => "Click to copy. The \u{d7} closes this, Shift+Esc all notices.",
-            true => "Copied. The \u{d7} closes this, Shift+Esc all notices.",
+        let copy_hint = match (was_copied.get(), several) {
+            (false, false) => "Click to copy.",
+            (false, true) => "Click to copy all lines.",
+            (true, _) => "Copied.",
         };
+        let hint = format!(
+            "{copy_hint} The \u{d7} closes this; in a panel, Shift+Esc closes all notices."
+        );
         let lines = div()
             .id("notice-commands")
             .debug_selector(|| "notice-commands".to_string())

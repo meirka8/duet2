@@ -195,21 +195,31 @@ checked first.
 
 **What to do,** before anything is copied to such a drive or deleted from it: keep
 the originals, unmount the drive everywhere it is mounted (don't eject it: the
-check needs its device), check it, and mount it again. `lsblk -f` shows its kind and
-its device; look each time, as the name changes when a drive is plugged in again.
-Find it by the label: the partition the computer starts from is often `vfat` too.
+check needs its device), check it, and mount it again.
+`lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS` shows its kind and its device; look
+each time, as the name changes when a drive is plugged in again. Find it by the
+label, or by the size if it has none: the partition the computer starts from is
+often `vfat` too. If in doubt, don't run the check.
 **`fsck.vfat` doesn't notice that a drive is mounted** and then destroys healthy
-files on it; the line below only says "Still mounted" then (`fsck.exfat` and
-`e2fsck` refuse by themselves). It can't see three cases, so unmount the drive the
-plain way: after `umount -l` with a program still using the drive (close that
-program first), in a container or another mount namespace that still has it, and
-mounted under a second device file made by hand.
+files on it. The lines below only say "Still mounted" then, also if something on the
+drive is mounted: a partition of a whole disk, an opened LUKS drive, a RAID. They
+look after the password was typed. If `lsblk` fails or is not installed, they check
+nothing. They can't see three cases, so unmount the drive the plain way: after
+`umount -l` with a program still using the drive (close that program first), in a
+container or another mount namespace that still has it (or without `/proc`, from
+which `lsblk` knows what is mounted), and a drive that is mounted
+in the moment between the look and the check.
+
+Run the line again until it reports no more errors: one run of `fsck.vfat -a` left a
+damaged folder after 3 of 500 power cuts, and the kernel then makes the drive
+read-only.
 
 | Drive | Check |
 |---|---|
-| FAT, FAT32 | `d=/dev/… sh -c 'findmnt -no TARGET "$d"; case $? in 0) echo Still mounted: unmount it first;; 1) sudo fsck.vfat -a -w "$d";; esac'` |
-| exFAT | `sudo fsck.exfat -y /dev/…` |
-| `ext2`, `ext4` made without a journal | `sudo e2fsck -f /dev/…` |
+| FAT, FAT32 | `sudo sh -c 'm=$(lsblk -no MOUNTPOINT "$1") && case $m in *[![:space:]]*) echo Still mounted: unmount it first;; *) fsck.vfat -a -w "$1";; esac' sh /dev/…` |
+| exFAT | `sudo sh -c 'm=$(lsblk -no MOUNTPOINT "$1") && case $m in *[![:space:]]*) echo Still mounted: unmount it first;; *) fsck.exfat -y "$1";; esac' sh /dev/…` |
+| `ext2`, `ext4` made without a journal | `sudo sh -c 'm=$(lsblk -no MOUNTPOINT "$1") && case $m in *[![:space:]]*) echo Still mounted: unmount it first;; *) e2fsck -f "$1";; esac' sh /dev/…` |
+| btrfs, XFS, F2FS that failed a write | the same with `btrfs check` (it only reports), `xfs_repair` (never with `-L`) or `fsck.f2fs -f` |
 | NTFS | in Windows: `chkdsk X: /f` |
 
 **The check itself can empty a finished file:** of two names for the same data

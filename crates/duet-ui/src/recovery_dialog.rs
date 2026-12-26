@@ -1042,11 +1042,8 @@ fn left_behind(discarded: &Discarded, check: impl Fn(&VPath) -> DriveCheck) -> O
         )
     });
     let not_cleared = !(discarded.partials.is_empty() && discarded.unseen.is_empty());
-    // Their folder was not there, or could not be recognised.
-    let unclear: Vec<_> = (discarded.partials.iter())
-        .chain(&discarded.unseen)
-        .collect();
-    let check_unclear = check_of(&unclear).of_one_not_seen();
+    // What is in its place says nothing of the drive, not even its kind.
+    let check_unclear = DriveCheck::UNKNOWN;
     let before = not_cleared.then(|| {
         let one = discarded.partials.len() == 1 && discarded.unseen.is_empty();
         let it = if one { "it" } else { "them" };
@@ -1361,15 +1358,17 @@ mod tests {
              (/mnt/stick/dst) again. Nothing was changed.\n\nCheck the drive before you copy to it \
              or delete from it. After a power cut or unplugging, two files can share the same \
              space, and deleting one damages the other.\n\n1. Plug the drive in if it isn't. \
-             Unmount the drive everywhere (don't eject it).\n2. In a terminal, run “lsblk -f”. \
-             Find your drive's line by its label. It shows vfat or exfat and a name like sdb1, \
-             and its MOUNTPOINTS column must be empty. Run the line below for vfat or exfat, with \
-             that name in place of “…”. If it says “Still mounted”, unmount the drive and run the \
-             line again. The terminal asks for your password and shows nothing as you type. Paste \
-             with Ctrl+Shift+V.\nd=/dev/… sh -c 'findmnt -no TARGET \"$d\"; case $? in 0) echo \
-             Still mounted: unmount it first;; 1) sudo fsck.vfat -a -w \"$d\";; esac'\nsudo \
-             fsck.exfat \
-             -y /dev/…\n3. Mount it again.\n\nThen press D, and F5 again with “Overwrite”. Keep \
+             Unmount the drive everywhere (don't eject it).\n2. In a terminal, run “lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS”. Find your drive's line by its label, or by \
+             its size if it has none. It shows vfat or exfat and a name like \
+             sdb1, and its MOUNTPOINTS column must be empty. If you \
+             aren't sure which line it is, don't run the check. Run \
+             the first line below for vfat, the second for exfat, with that name in place of “…”. If it says “Still mounted”, unmount the drive and run the \
+             line again. If it reports errors, run it again until it reports no more. The terminal asks for your password and shows nothing as you type. Paste \
+             with Ctrl+Shift+V.\nsudo sh -c 'm=$(lsblk -no MOUNTPOINT \"$1\") && case $m in \
+             *[![:space:]]*) echo Still mounted: unmount it first;; *) fsck.vfat -a -w \
+             \"$1\";; esac' sh /dev/…\nsudo sh -c 'm=$(lsblk -no MOUNTPOINT \"$1\") && case \
+             $m in *[![:space:]]*) echo Still mounted: unmount it first;; *) fsck.exfat -y \
+             \"$1\";; esac' sh /dev/…\n3. Mount it again.\n\nThen press D, and F5 again with “Overwrite”. Keep \
              your originals until you have compared the copies, even after the check: the check \
              itself can empty a finished copy."
         );
@@ -1440,11 +1439,12 @@ mod tests {
             one.text,
             "Job discarded. An unfinished file may be left: /mnt/stick/.duet-partial-1-a. Don't \
              delete it or copy to that drive yet. Check it first:\n1. Plug the drive in if it \
-             isn't. Unmount the drive everywhere (don't eject it).\n2. In a terminal, run “lsblk \
-             -f”. Find your drive's line by its label. It shows vfat or exfat and a name like \
-             sdb1, and its MOUNTPOINTS column must be empty. Run the line below for vfat or \
-             exfat, with that name in place of “…”. If it says “Still mounted”, unmount the drive \
-             and run the line again.\n3. Mount it again.\nKeep your originals: the check can \
+             isn't. Unmount the drive everywhere (don't eject it).\n2. In a terminal, run “lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS”. Find your drive's line by its label, or by \
+             its size if it has none. It shows vfat or exfat and a name like \
+             sdb1, and its MOUNTPOINTS column must be empty. If you \
+             aren't sure which line it is, don't run the check. Run \
+             the first line below for vfat, the second for exfat, with that name in place of “…”. If it says “Still mounted”, unmount the drive \
+             and run the line again. If it reports errors, run it again until it reports no more.\n3. Mount it again.\nKeep your originals: the check can \
              empty a finished copy.\nNTFS: run “chkdsk X: /f” in Windows instead. Other kinds: \
              their own fsck."
         );
@@ -1497,7 +1497,7 @@ mod tests {
             DriveCheck::for_tests("/dev/sdz9")
         };
         let named = mounted(&vpath("/x")).commands();
-        assert!(named[0].starts_with("d=/dev/sdz9 "), "{named:?}");
+        assert!(named[0].ends_with(" sh /dev/sdz9"), "{named:?}");
         let error = || {
             let error = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, "why");
             Box::new(error.with_path(vpath("/mnt/stick/a")))
@@ -1521,7 +1521,7 @@ mod tests {
             let refusal = not_resumed(&report(JobKind::Copy, vec![], vec![]), &refused, mounted);
             let text = whole(&refusal);
             assert!(!text.contains("sdz9"), "{text}");
-            assert!(refusal.commands[0].starts_with("d=/dev/… "), "{text}");
+            assert!(refusal.commands[0].ends_with(" sh /dev/…"), "{text}");
             assert!(text.contains("ount it again"), "{text}");
         }
         assert_eq!(table.get(), 3, "one of each of the last two, and the first");
@@ -1531,6 +1531,20 @@ mod tests {
         };
         let notice = left_behind(&discarded, mounted).unwrap();
         assert!(!notice.commands.concat().contains("sdz9"), "{notice:?}");
+    }
+
+    /// The drive a file may be left on is away: another one in its place (NTFS, say,
+    /// with no command at all) is not asked what it is.
+    #[test]
+    fn a_drive_in_the_place_of_the_jobs_own_does_not_say_how_to_check_that() {
+        let discarded = Discarded {
+            partials: vec![vpath("/mnt/stick/.duet-partial-1-a")],
+            unseen: vec![vpath("/mnt/stick/b")],
+            ..Discarded::default()
+        };
+        let notice = left_behind(&discarded, |_| panic!("asked")).unwrap();
+        assert_eq!(notice.commands, DriveCheck::UNKNOWN.commands());
+        assert!(notice.commands[0].contains("fsck.vfat"), "{notice:?}");
     }
 
     /// What was left there is there: its drive is the one of the path.
@@ -1545,7 +1559,7 @@ mod tests {
             ..Discarded::default()
         };
         let notice = left_behind(&discarded, check).unwrap();
-        assert!(notice.commands[0].starts_with("d=/dev/sdy1 "), "{notice:?}");
+        assert!(notice.commands[0].ends_with(" sh /dev/sdy1"), "{notice:?}");
         discarded.left.push(vpath("/b/x"));
         let notice = left_behind(&discarded, check).unwrap();
         assert_eq!(notice.commands, DriveCheck::UNKNOWN.commands());

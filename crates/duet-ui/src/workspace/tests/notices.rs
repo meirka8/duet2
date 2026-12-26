@@ -319,6 +319,54 @@ fn short_notices_leave_their_room_to_a_long_one(cx: &mut TestAppContext) {
             commands.bottom() < short.top() - short.size.height,
             "{commands:?}"
         );
-        assert!(cue.top() > px(60.), "{cue:?}");
+        // (The hint under the commands takes two lines here.)
+        assert!(cue.top() > px(40.), "{cue:?}");
+    });
+}
+
+/// The commands in the reasons of a job's report are copied with C, each once, and
+/// the dialog stays; without any C does nothing.
+#[gpui::test]
+fn c_copies_the_commands_of_a_job_report(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let check = duet_ops::DriveCheck::UNKNOWN;
+        let asks = format!("check it for errors: {}.{}", check.how(), check.below());
+        for (reason, copied) in [
+            (asks, check.commands().join("\n")),
+            ("already there".to_string(), "before".to_string()),
+        ] {
+            let error = |at: &str| duet_ops::StepFailure {
+                step_index: 0,
+                path: Some(crate::file_table::local_vpath(Path::new(at)).unwrap()),
+                kind: duet_types::ErrorKind::Fatal,
+                message: reason.clone(),
+            };
+            let report = duet_ops::JobReport {
+                errors: vec![error("/nowhere/a"), error("/nowhere/b")],
+                ..duet_ops::JobReport::default()
+            };
+            let plan = duet_ops::Plan::new(vec![], duet_ops::PlanOptions::default());
+            let job = duet_ops::Job {
+                id: JobId(1),
+                kind: JobKind::Copy,
+                plan: Arc::new(plan),
+                state: JobState::Terminal {
+                    outcome: JobOutcome::CompletedWithSkips,
+                    report,
+                },
+                priority: 0,
+            };
+            vcx.update(|_, cx| crate::clipboard::write_text(cx, "before".to_string()));
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.open_job_report_dialog(job, window, cx)
+            });
+            draw(vcx);
+            vcx.simulate_keystrokes("c");
+            let text = vcx.update(|_, cx| cx.read_from_clipboard().unwrap().text());
+            assert_eq!(text.as_deref(), Some(&*copied));
+            assert!(workspace.read_with(vcx, |ws, _| ws.job_report_dialog.is_some()));
+            vcx.simulate_keystrokes("escape");
+            draw(vcx);
+        }
     });
 }

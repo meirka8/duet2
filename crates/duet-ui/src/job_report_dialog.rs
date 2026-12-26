@@ -39,9 +39,11 @@
 //!   path. **Enter** does the same, matching every other
 //!   dialog in this crate where Enter means "do the thing" -- unless a
 //!   reason says to check the drive first: then only `R` does.
+//! - **C** copies the commands with which the reasons say to check a drive, as
+//!   in `crate::recovery_dialog`.
 //! - **Escape** closes, like every sibling overlay.
 //!
-//! Both chords were confirmed unclaimed against every other
+//! All were confirmed unclaimed against every other
 //! `KeyBinding::new` call site in this crate.
 //!
 //! # A snapshot, not a live handle
@@ -94,11 +96,12 @@
 //! makes that unrepresentable; Escape here restores focus to the panel
 //! Ctrl+O was pressed in, and Ctrl+O reopens the list.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use duet_ops::{
-    ConflictResolver, JobKind, JobReport, Plan, QueueManager, SkipEntry, StepFailure,
+    ConflictResolver, DriveCheck, JobKind, JobReport, Plan, QueueManager, SkipEntry, StepFailure,
     plan_from_report,
 };
 use duet_widgets::input::Escape;
@@ -122,7 +125,12 @@ use crate::workspace::Workspace;
 // manager's own bare `R` (resume).
 actions!(
     duet_job_report_dialog,
-    [RerunFailedItems, RerunOnEnter, CloseJobReport]
+    [
+        RerunFailedItems,
+        RerunOnEnter,
+        CopyCheckCommands,
+        CloseJobReport
+    ]
 );
 
 /// Registers this dialog's own keybindings, scoped to `"JobReport"` (set
@@ -133,6 +141,7 @@ pub(crate) fn bind_job_report_dialog_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("r", RerunFailedItems, Some("JobReport")),
         KeyBinding::new("enter", RerunOnEnter, Some("JobReport")),
+        KeyBinding::new("c", CopyCheckCommands, Some("JobReport")),
         KeyBinding::new("escape", CloseJobReport, Some("JobReport")),
     ]);
 }
@@ -152,8 +161,13 @@ pub(crate) struct JobReportDialogState {
     /// queue's `Job`, never copied.
     plan: Arc<Plan>,
     report: JobReport,
+    /// [`rows`] of it.
+    rows: [Vec<Row>; 2],
     /// [`asks_for_a_check`] of it.
     to_check: bool,
+    /// [`commands_of`] it, one on each line.
+    commands: String,
+    copied: bool,
     focus_handle: FocusHandle,
     /// Whether the job is being prepared.
     planning: Planning,
@@ -203,7 +217,10 @@ impl JobReportDialogState {
         Self {
             kind,
             plan,
+            rows: rows(&report),
             to_check: asks_for_a_check(&report),
+            commands: commands_of(&report).join("\n"),
+            copied: false,
             report,
             focus_handle,
             planning: Planning::default(),
@@ -226,19 +243,19 @@ impl JobReportDialogState {
 
     #[cfg(test)]
     pub(crate) fn error_lines(&self) -> Vec<String> {
-        self.report
-            .errors
+        let [errors, _] = &self.rows;
+        errors
             .iter()
-            .map(|failure| format!("{} {}", error_path(failure), error_detail(failure)))
+            .map(|(at, why)| format!("{at} {why}"))
             .collect()
     }
 
     #[cfg(test)]
     pub(crate) fn skip_lines(&self) -> Vec<String> {
-        self.report
-            .skipped
+        let [_, skipped] = &self.rows;
+        skipped
             .iter()
-            .map(|entry| format!("{} {}", skip_path(entry), entry.reason))
+            .map(|(at, why)| format!("{at} {why}"))
             .collect()
     }
 
@@ -255,6 +272,15 @@ impl JobReportDialogState {
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_job_report_dialog(window, cx);
         });
+    }
+
+    /// `C`.
+    fn copy_commands(&mut self, cx: &mut Context<Self>) {
+        if !self.commands.is_empty() {
+            crate::clipboard::write_text(cx, self.commands.clone());
+            self.copied = true;
+            cx.notify();
+        }
     }
 
     /// `R`/Enter: rebuilds the failed-and-skipped subset of this job's plan
@@ -331,14 +357,54 @@ fn report_title(kind: JobKind, report: &JobReport) -> String {
     format!("{} \u{2014} {counts}", describe_kind(kind))
 }
 
+fn reasons(report: &JobReport) -> impl Iterator<Item = &str> {
+    let errors = report.errors.iter().map(|failure| &*failure.message);
+    errors.chain(report.skipped.iter().map(|entry| &*entry.reason))
+}
+
 /// Whether a reason in `report` asks for a check of the drive before anything
 /// is written there or deleted.
 fn asks_for_a_check(report: &JobReport) -> bool {
-    let errors = report.errors.iter().map(|failure| &failure.message);
-    let skipped = report.skipped.iter().map(|entry| &entry.reason);
-    errors
-        .chain(skipped)
-        .any(|text| duet_ops::DriveCheck::is_asked_for_in(text))
+    reasons(report).any(DriveCheck::is_asked_for_in)
+}
+
+/// The commands for that, each once.
+fn commands_of(report: &JobReport) -> Vec<&str> {
+    let mut all = Vec::new();
+    for command in reasons(report).flat_map(DriveCheck::commands_in) {
+        if !all.contains(&command) {
+            all.push(command);
+        }
+    }
+    all
+}
+
+/// The two lines of a [`report_row`].
+type Row = (String, String);
+
+/// The rows of the errors and of what was skipped. How to check a drive is long,
+/// and a drive that fails can refuse thousands of files for the same reason: the
+/// first of them says it, the others name that one.
+fn rows(report: &JobReport) -> [Vec<Row>; 2] {
+    let mut said: HashMap<String, String> = HashMap::new();
+    let mut row = |at: String, why: String| {
+        // (Up to and with the "for errors" it is asked for with.)
+        let Some(asked) = DriveCheck::asked_for_until(&why) else {
+            return (at, why);
+        };
+        if let Some(first) = said.get(&why) {
+            let why = format!("{}, as it says for {first}.", &why[..asked]);
+            return (at, why);
+        }
+        said.insert(why.clone(), at.clone());
+        (at, why)
+    };
+    let errors = report.errors.iter();
+    let errors =
+        Vec::from_iter(errors.map(|failure| row(error_path(failure), error_detail(failure))));
+    let skipped = report.skipped.iter();
+    let skipped = Vec::from_iter(skipped.map(|entry| row(skip_path(entry), entry.reason.clone())));
+    [errors, skipped]
 }
 
 fn plural(count: usize) -> &'static str {
@@ -384,33 +450,21 @@ impl Render for JobReportDialogState {
         } else {
             "Enter/R to re-run the failed and skipped items, Esc to close"
         };
+        let hint = match (self.commands.is_empty(), self.copied) {
+            (true, _) => hint.to_string(),
+            (false, false) => format!("C copies the commands. {hint}"),
+            (false, true) => format!("Commands copied. {hint}"),
+        };
 
-        let error_rows: Vec<_> = self
-            .report
-            .errors
-            .iter()
-            .map(|failure| {
-                report_row(
-                    error_path(failure),
-                    error_detail(failure),
-                    tokens.color.error,
-                    tokens.color.statusbar_fg,
-                )
-            })
-            .collect();
-        let skip_rows: Vec<_> = self
-            .report
-            .skipped
-            .iter()
-            .map(|entry| {
-                report_row(
-                    skip_path(entry),
-                    entry.reason.clone(),
-                    tokens.color.warning,
-                    tokens.color.statusbar_fg,
-                )
-            })
-            .collect();
+        let shown = |rows: &[Row], color| -> Vec<_> {
+            let one = |(at, why): &Row| {
+                report_row(at.clone(), why.clone(), color, tokens.color.statusbar_fg)
+            };
+            rows.iter().map(one).collect()
+        };
+        let [errors, skipped] = &self.rows;
+        let error_rows = shown(errors, tokens.color.error);
+        let skip_rows = shown(skipped, tokens.color.warning);
 
         div()
             .id("job-report-dialog")
@@ -461,6 +515,7 @@ impl Render for JobReportDialogState {
                     this.rerun(window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &CopyCheckCommands, _, cx| this.copy_commands(cx)))
             .on_action(cx.listener(|this, _: &CloseJobReport, window, cx| this.cancel(window, cx)))
     }
 }
@@ -618,6 +673,51 @@ mod tests {
         assert!(!asks_for_a_check(&report));
         report.skipped.push(skip("/d", says));
         assert!(asks_for_a_check(&report));
+    }
+
+    /// The steps and the commands once, and that they come first with every file.
+    /// Another drive, or another reason, says its own.
+    #[test]
+    fn the_steps_of_a_check_are_said_once_for_the_same_reason() {
+        let says = |device: &str| {
+            let check = DriveCheck::for_tests(device);
+            let how = check.how();
+            format!(
+                "not replaced. Before that, check it for errors: {how}. Then try again.{}",
+                check.below()
+            )
+        };
+        let of = |at, device| failure(Some(at), ErrorKind::Fatal, &says(device));
+        let report = JobReport {
+            errors: vec![
+                of("/a", "/dev/sdb1"),
+                failure(Some("/x"), ErrorKind::Permission, "denied"),
+                of("/b", "/dev/sdb1"),
+                of("/c", "/dev/sdc1"),
+                failure(Some("/y"), ErrorKind::Permission, "denied"),
+            ],
+            skipped: vec![skip("/d", &says("/dev/sdb1"))],
+            ..Default::default()
+        };
+        let [errors, skipped] = rows(&report);
+        let why = |n: usize| &*errors[n].1;
+        assert_eq!(
+            errors.iter().map(|row| &*row.0).collect::<String>(),
+            "/a/x/b/c/y"
+        );
+        assert_eq!(why(0), error_detail(&report.errors[0]));
+        assert_eq!(
+            why(2),
+            "fatal error \u{2014} not replaced. Before that, check it for errors, as it says for /a."
+        );
+        assert_eq!(why(3), error_detail(&report.errors[3]));
+        assert!(why(1).ends_with("denied") && why(1) == why(4));
+        // (Without the kind of an error before it that is another text.)
+        assert_eq!(skipped[0].1, says("/dev/sdb1"));
+        let commands = ["/dev/sdb1", "/dev/sdc1"];
+        let commands = commands.map(|device| DriveCheck::for_tests(device).commands().concat());
+        assert_eq!(commands_of(&report), commands);
+        assert!(commands_of(&JobReport::default()).is_empty());
     }
 
     // -- row text ----------------------------------------------------------------
