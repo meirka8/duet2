@@ -681,6 +681,7 @@ fn spawn_job(
             resolver,
         ));
 
+        let mut has_finished = false;
         while let Some(event) = rx.recv().await {
             let is_space_pause = matches!(event, JobEvent::QueuePausedForSpace { .. });
             let is_finished = matches!(event, JobEvent::Finished { .. });
@@ -695,23 +696,30 @@ fn spawn_job(
                 pause_queue_for_space(&state, id);
             }
             if is_finished {
+                has_finished = true;
                 break; // Finished is always execute()'s last event
             }
         }
-        let _ = exec_handle.await;
+        let ended = exec_handle.await;
 
-        {
+        if has_finished {
             let mut guard = state.lock().unwrap();
             guard.running = guard.running.saturating_sub(1);
-            guard.space_paused_jobs.remove(&id);
+        } else {
+            // It panicked, and could not even say so: the job ends here.
+            let why = ended.map_or_else(|e| e.to_string(), |_| "it never said so".to_string());
+            let message = format!("the job stopped because of a mistake in Duet: {why}");
+            fail_unstarted_job(&state, &events, id, message);
         }
+        state.lock().unwrap().space_paused_jobs.remove(&id);
         // A slot may now be free (or a slot held by `id`, if it was
         // itself space-paused) -- give the scheduler another chance.
         try_start_next(&state, max_concurrent, &events, &runtime);
     });
 }
 
-/// Ends a job whose journal could not be opened. Mirrors `execute()`'s
+/// Ends a job that will not say itself that it has ended: its journal could not
+/// be opened, or it is gone. Mirrors `execute()`'s
 /// own precedent for a failed `JobStarted` append: nothing durable was
 /// promised yet, so the job fails outright rather than run steps a crash
 /// could never recover context for. Frees the job's slot.

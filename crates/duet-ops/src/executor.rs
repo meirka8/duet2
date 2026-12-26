@@ -314,6 +314,7 @@ use std::time::{Duration, SystemTime};
 
 use duet_types::{EntryKind, ErrorKind, MetaPatch, Metadata, Result, Timestamp, VPath, VfsError};
 use duet_vfs::{FileSystem, Mode, RemoveKind, RenameFlags, WriteOpts};
+use futures_util::FutureExt as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
@@ -335,6 +336,8 @@ use crate::plan::{Durability, Plan, is_within};
 use crate::step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 
 pub(crate) mod one_folder;
+mod panicked;
+pub(crate) use panicked::what as what_panicked;
 pub(crate) mod sources;
 
 /// A cheaply cloneable, three-state cooperative control flag for a single
@@ -649,6 +652,8 @@ struct OwnOutputs {
     /// and the running steps that have a place there ([`enter_group`]).
     groups: Arc<Groups>,
     in_group: Mutex<HashMap<u32, Member>>,
+    /// A step panicked ([`panicked`]): the journal is left as after a crash.
+    broken: AtomicBool,
     /// Steps that left what was there because a write failed before
     /// ([`not_given_up`]).
     left_alone: Mutex<HashSet<u32>>,
@@ -1136,7 +1141,8 @@ impl<'a> EntryTurn<'a> {
 impl Drop for EntryTurn<'_> {
     fn drop(&mut self) {
         self.held.take();
-        let mut turns = self.turns.lock().unwrap();
+        // (Also while a step panics: a second panic would end the process.)
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         // The map's and this one's: nobody else holds it or waits for it
         // (a waiter clones it from the map, under this same lock).
         if Arc::strong_count(&self.turn) == 2 {
@@ -2702,11 +2708,49 @@ pub async fn execute(
     control: ExecutionControl,
     resolver: Option<Arc<dyn ConflictResolver>>,
 ) -> JobReport {
-    let started_at = Timestamp::from(SystemTime::now());
     // (Not always the job's: `Journal::create`.)
     let journal_id = journal.job_id();
     let journal = JournalHandle::spawn(journal);
+    let mut report = JobReport::default();
+    let job = run_job(
+        fs,
+        job_id,
+        journal_id,
+        kind,
+        plan,
+        journal.clone(),
+        concurrency,
+        events.clone(),
+        control.clone(),
+        resolver,
+        &mut report,
+    );
+    // (A step's own panic does not come here: `run_step`.)
+    if let Err(panic) = std::panic::AssertUnwindSafe(job).catch_unwind().await {
+        let what = panicked::what(&*panic);
+        drop(panic);
+        panicked::end_job(job_id, what, &journal, &events, &control, &mut report).await;
+    }
+    report
+}
 
+/// [`execute`] without its last resort. `report` is filled as it goes, so that a
+/// panic does not cost what is in it; it has a start once the job is on record.
+#[allow(clippy::too_many_arguments)]
+async fn run_job(
+    fs: Arc<dyn FileSystem>,
+    job_id: JobId,
+    journal_id: JobId,
+    kind: JobKind,
+    plan: Plan,
+    journal: JournalHandle,
+    concurrency: usize,
+    events: mpsc::UnboundedSender<JobEvent>,
+    control: ExecutionControl,
+    resolver: Option<Arc<dyn ConflictResolver>>,
+    report: &mut JobReport,
+) {
+    let started_at = Timestamp::from(SystemTime::now());
     // For the journal, so that whoever goes on with the job knows.
     let mut plan = plan;
     let began_on = plan.drives.began_on.clone();
@@ -2730,7 +2774,7 @@ pub async fn execute(
         // right now could never recover context for.
         journal.let_go().await;
         let finished_at = Timestamp::from(SystemTime::now());
-        let report = JobReport {
+        *report = JobReport {
             files_completed: 0,
             bytes_completed: 0,
             skipped: Vec::new(),
@@ -2751,8 +2795,9 @@ pub async fn execute(
             outcome: JobOutcome::Failed,
             report: report.clone(),
         });
-        return report;
+        return;
     }
+    report.started_at = Some(started_at);
     // From here on a crash finds the job: whoever hands over to it counts on
     // that (`QueueManager::enqueue_resumed`).
     let _ = events.send(JobEvent::Started { job_id });
@@ -2828,8 +2873,7 @@ pub async fn execute(
     };
 
     let totals = regime_totals(&plan.steps);
-    // Held in an abort-on-drop guard: if a worker panics (its `expect`
-    // below re-raises the panic here) or this future is dropped, the
+    // Held in an abort-on-drop guard: if this panics or is dropped, the
     // sampler must not live on, sending samples for a job that is gone.
     let sampler = SamplerGuard(Some(spawn_progress_sampler(
         job_id,
@@ -2838,17 +2882,6 @@ pub async fn execute(
         totals,
     )));
 
-    let mut report = JobReport {
-        files_completed: 0,
-        bytes_completed: 0,
-        skipped: Vec::new(),
-        errors: Vec::new(),
-        started_at: Some(started_at),
-        finished_at: None,
-        renamed: Vec::new(),
-        landed: Vec::new(),
-        no_destination: false,
-    };
     let mut cancelled = false;
 
     // Nothing is moved or copied onto itself through a second mount.
@@ -2895,7 +2928,7 @@ pub async fn execute(
                         failure: failure.clone(),
                     });
                 }
-                apply_outcome(&mut report, step_index, step, outcome);
+                apply_outcome(report, step_index, step, outcome);
             }
             break;
         }
@@ -2906,8 +2939,7 @@ pub async fn execute(
             index += 1;
         }
         if index > batch_start {
-            let outcome =
-                run_batch(&ctx, &plan, batch_start, index, concurrency, &mut report).await;
+            let outcome = run_batch(&ctx, &plan, batch_start, index, concurrency, report).await;
             if outcome == ControlState::Cancelled {
                 cancelled = true;
                 break;
@@ -2943,7 +2975,7 @@ pub async fn execute(
                 for (i, step) in plan.steps[index..window_end].iter().enumerate() {
                     let step_index = (index + i) as u32;
                     apply_outcome(
-                        &mut report,
+                        report,
                         step_index,
                         step,
                         StepOutcome::Failed(StepFailure {
@@ -2960,8 +2992,8 @@ pub async fn execute(
             for (i, partial_name) in partials.into_iter().enumerate() {
                 let step_index = (index + i) as u32;
                 let step = &plan.steps[index + i];
-                match run_step_with_retry(&ctx, step_index, step, Some(partial_name), None).await {
-                    StepRun::Done(outcome) => apply_outcome(&mut report, step_index, step, outcome),
+                match run_step(&ctx, step_index, step, Some(partial_name), None).await {
+                    StepRun::Done(outcome) => apply_outcome(report, step_index, step, outcome),
                     StepRun::FollowsSkip => {}
                     StepRun::Cancelled => {
                         cancelled = true;
@@ -2976,9 +3008,9 @@ pub async fn execute(
         // A single barrier step of a kind that must keep the strict
         // one-awaited-fsync-per-record protocol (see `redo_safe`).
         let step_index = index as u32;
-        match run_step_with_retry(&ctx, step_index, &plan.steps[index], None, None).await {
+        match run_step(&ctx, step_index, &plan.steps[index], None, None).await {
             StepRun::Done(outcome) => {
-                apply_outcome(&mut report, step_index, &plan.steps[index], outcome)
+                apply_outcome(report, step_index, &plan.steps[index], outcome)
             }
             StepRun::FollowsSkip => {}
             StepRun::Cancelled => {
@@ -3032,13 +3064,18 @@ pub async fn execute(
     // Awaited: this is also what makes every fire-and-forget `Completion`
     // before it durable (the writer is FIFO). A failure here is the one
     // place a poisoned journal (a batch that failed to write) surfaces.
-    if let Err(e) = ctx
-        .journal
-        .append(JournalRecord::JobFinished {
-            outcome: job_outcome,
-            finished_at,
-        })
-        .await
+    // Not written after a panic: what the step left is for a resume to look at,
+    // as after a crash. (A job the user cancelled is over all the same; the
+    // step's own `Intent` is still offered.)
+    let is_over = cancelled || !ctx.own.broken.load(Ordering::Relaxed);
+    if is_over
+        && let Err(e) = ctx
+            .journal
+            .append(JournalRecord::JobFinished {
+                outcome: job_outcome,
+                finished_at,
+            })
+            .await
     {
         report.errors.push(StepFailure {
             step_index: plan.steps.len() as u32,
@@ -3053,8 +3090,6 @@ pub async fn execute(
         outcome: job_outcome,
         report: report.clone(),
     });
-
-    report
 }
 
 /// `true` for the step kinds [`execute`]'s batching treats as eligible for
@@ -3175,15 +3210,20 @@ async fn run_batch(
         };
         let step_index = i as u32;
         handles.push(tokio::spawn(async move {
-            let outcome =
-                run_step_with_retry(&ctx, step_index, &step, Some(partial_name), Some(&lane)).await;
+            let outcome = run_step(&ctx, step_index, &step, Some(partial_name), Some(&lane)).await;
             (step_index, step, outcome)
         }));
     }
 
     let mut cancelled = false;
-    for handle in handles {
-        let (step_index, step, outcome) = handle.await.expect("worker task panicked");
+    for (i, handle) in (start..).zip(handles) {
+        // (Its panics are caught: only one while it was being dropped, or the end
+        // of the runtime, comes here. The others are waited for all the same.)
+        let (step_index, step, outcome) = handle.await.unwrap_or_else(|e| {
+            let step = plan.steps[i].clone();
+            let failed = panicked::stop_job(ctx, i as u32, &step, &e.to_string());
+            (i as u32, step, StepRun::Done(failed))
+        });
         match outcome {
             StepRun::Done(outcome) => apply_outcome(report, step_index, &step, outcome),
             StepRun::FollowsSkip => {}
@@ -3253,6 +3293,33 @@ enum StepRun {
     /// again by following the dependency (`plan_from_report`).
     FollowsSkip,
     Cancelled,
+}
+
+/// [`run_step_with_retry`], where a panic, of the step or of the window that was to
+/// flush its copy, is the step's failure and stops the job ([`panicked`]).
+async fn run_step(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    step: &Step,
+    journaled_intent: Option<Option<String>>,
+    lane: Option<&CopyLane>,
+) -> StepRun {
+    let run = run_step_with_retry(ctx, step_index, step, journaled_intent, lane);
+    match std::panic::AssertUnwindSafe(run).catch_unwind().await {
+        Ok(run) => {
+            if matches!(run, StepRun::Done(StepOutcome::Failed(_)))
+                && let Some(window) = &ctx.sync_window
+                && let Some(what) = window.panicked()
+            {
+                panicked::stop_after(ctx, step, what);
+            }
+            run
+        }
+        Err(panic) => {
+            let what = panicked::what(&*panic);
+            StepRun::Done(panicked::stop_job(ctx, step_index, step, &what))
+        }
+    }
 }
 
 /// Runs `step` (journaling `Intent` before, `Completion` after), retrying
@@ -3548,7 +3615,13 @@ async fn run_step_with_retry(
             step_index,
             outcome: outcome.clone(),
         };
-        if redo_safe(step) {
+        // The window panicked, perhaps with the copy at its final name already:
+        // that is for a resume to find out, so the step stays open ([`panicked`]).
+        let window = ctx.sync_window.as_ref();
+        let is_open = matches!(outcome, StepOutcome::Failed(_))
+            && window.is_some_and(|window| window.panicked().is_some());
+        if is_open {
+        } else if redo_safe(step) {
             // Durable by the next awaited append at the latest; a crash
             // before that costs a redundant redo, nothing more -- see
             // `redo_safe`.
@@ -5804,8 +5877,8 @@ async fn verify_step(
                 None,
             ));
             let (source_result, dest_result) = tokio::join!(source_task, dest_task);
-            let source_attempt = source_result.expect("hash task panicked")?;
-            let dest_attempt = dest_result.expect("hash task panicked")?;
+            let source_attempt = panicked::result_of(source_result)?;
+            let dest_attempt = panicked::result_of(dest_result)?;
             match (source_attempt, dest_attempt) {
                 (HashAttempt::Interrupted, _) | (_, HashAttempt::Interrupted) => {
                     Ok(StepAttempt::Interrupted)

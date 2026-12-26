@@ -3509,6 +3509,16 @@ exists, with the cursor on `..`. If that folder has an entry with the deleted
 folder's name (for example a file replaced it), the cursor goes onto that
 entry, so a file key pressed at that moment acts on it.
 
+## A job stopped by a mistake in Duet is offered again even if it was run again
+
+If the code of a step panics, the job ends with an error that names the file, and
+the next start offers to go on with it (`docs/crash-safety.md`, "A step that
+panics"). "Re-run failed" works at once, but doesn't close the first job's record,
+so the job is offered at the next start all the same. Going on with it then changes
+no file that is there already; a move reports the sources that are gone. Discard it
+instead. To fix it, a re-run would have to take the first job over, as a resume does
+(`QueueManager::enqueue_resumed`).
+
 ## Names with a line break in them
 
 In a field for a name or a path (F5, F6, Shift+F6, F7, the link, search and
