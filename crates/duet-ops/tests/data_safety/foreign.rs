@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use duet_ops::{
     CancelToken, ConflictPolicy, JobId, JobKind, Journal, JournalRecord, Plan, PlanOptions,
-    PlannerError, RemoveMode, Step, StepFailure, StepOutcome, VerifyAlgorithm, plan_copy,
-    plan_move, prepare_resume,
+    PlannerError, RemoveMode, ResumeError, Step, StepFailure, StepOutcome, VerifyAlgorithm,
+    plan_copy, plan_move, prepare_resume,
 };
 use duet_types::{ErrorKind, MetaPatch, MountId, Scheme, Timestamp, UnixPathBuf, VPath};
 use duet_vfs::LocalFs;
@@ -260,16 +260,34 @@ fn an_interrupted_step_inside_an_archive_can_be_discarded_and_touches_nothing() 
 }
 
 /// A resume fails the step (the local backend cannot do it) and says so;
-/// that, too, is the end of the journal.
+/// that, too, is the end of the journal. One that would read out of an archive, of
+/// which there is none here, is refused before that: the job can be discarded.
 #[test]
 fn an_interrupted_step_inside_an_archive_can_be_resumed_and_touches_nothing() {
     let count = Decoys::new().steps(ConflictPolicy::Overwrite).len();
+    let mut refusals = 0;
     for n in 0..count {
         let d = Decoys::new();
         let step = d.steps(ConflictPolicy::Overwrite).swap_remove(n);
         let before = d.snapshot();
         d.interrupted(&step);
         let report = d.world.scan(JOB).expect("the job was interrupted");
+        if let Step::CopyFile { source, .. }
+        | Step::Reflink { source, .. }
+        | Step::Verify { source, .. } = &step
+            && source.is_nested()
+        {
+            let refused = block_on(prepare_resume(&LocalFs, &report, &d.world.state));
+            let gone = matches!(refused, Err(ResumeError::Archive { gone: true, .. }));
+            assert!(gone, "{step:?}");
+            assert_eq!(d.snapshot(), before, "{step:?}");
+            let report = d.world.scan(JOB).expect("it is still an interrupted one");
+            discard(&d.world, Backend::Local, &report);
+            assert_nothing_left_to_recover(&d.world);
+            assert_eq!(d.snapshot(), before, "{step:?}");
+            refusals += 1;
+            continue;
+        }
         let resumed = resume(&d.world, Backend::Local, &report);
         assert_eq!(resumed.decision.already_applied, [0u32; 0], "{step:?}");
         let run = resumed.report.expect("the step was tried again");
@@ -277,6 +295,7 @@ fn an_interrupted_step_inside_an_archive_can_be_resumed_and_touches_nothing() {
         assert_nothing_left_to_recover(&d.world);
         assert_eq!(d.snapshot(), before, "{step:?}");
     }
+    assert!(refusals > 0 && refusals < count, "{refusals} of {count}");
 }
 
 /// What the discard skips is only what the local backend cannot have

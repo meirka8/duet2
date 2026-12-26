@@ -399,7 +399,7 @@ fn data_safety_a_killed_copy_is_finished_by_a_resume() {
         whole.check_whole(&finished, kind);
         // (Unpacking a block takes long in a test build.)
         let few = |p: &&str| kind == "tar.gz" || p.contains("mid_write") || p.contains('#');
-        for point in POINTS.into_iter().filter(|p| few(&p)) {
+        for point in POINTS.into_iter().filter(few) {
             let what = format!("{kind}, {point}");
             std::fs::remove_dir_all(&whole.out).unwrap();
             std::fs::remove_dir_all(&whole.state).unwrap();
@@ -460,7 +460,8 @@ fn data_safety_a_resume_reads_no_other_archive() {
         file.set_times(FileTimes::new().set_modified(time)).unwrap();
         assert_eq!(file.metadata().unwrap().size(), was.size());
     };
-    let changes: [(&str, bool, &dyn Fn(&Disk)); 4] = [
+    type Change<'a> = (&'a str, bool, &'a dyn Fn(&Disk));
+    let changes: [Change<'_>; 4] = [
         ("replaced", false, &|d| {
             let new = d.dir.join("new");
             std::fs::write(&new, other()).unwrap();

@@ -1292,7 +1292,7 @@ async fn a_new_number_is_no_new_archive_where_numbers_are_lent() {
     drive.0.renumbered.store(5, Ordering::SeqCst);
     let again = duet_ops::pin_archives(&vfs, &mut plan, MountOptions::default()).await;
     assert!(again.is_ok(), "{again:?}");
-    assert_ne!(plan.containers, [was.clone()]);
+    assert_ne!(plan.containers.as_slice(), std::slice::from_ref(&was));
     // Each file is looked at then, as nothing else tells.
     let other = duet_ops::pin_archives(&vfs, &mut copy(1), MountOptions::default()).await;
     let is_another = |r| matches!(r, Err(duet_ops::ResumeError::Archive { gone: false, .. }));

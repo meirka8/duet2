@@ -58,7 +58,9 @@ async fn pin(
     options: MountOptions,
 ) -> Checked<(Vfs, Vec<ContainerStamp>)> {
     let read = Read::of(plan, open);
-    // Before anything is unpacked, or a password asked for.
+    // Only to spare the work: nothing is unpacked, and no password asked for, for an
+    // archive that is another one. Without this `unchanged`, below, refuses it all the
+    // same, on the version that is held open; so no test fails if this is left out.
     for archive in read.keys() {
         look(vfs, plan, archive).await?;
     }
