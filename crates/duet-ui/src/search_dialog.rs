@@ -924,6 +924,9 @@ impl SearchDialogState {
                 if !current {
                     break;
                 }
+                // As in the workspace's loop over the queue's events: the
+                // search reports its progress for as long as it runs.
+                crate::workspace::yield_once().await;
             }
         })
         .detach();
@@ -1339,23 +1342,33 @@ impl SearchDialogState {
     }
 
     fn move_cursor(&mut self, delta: i64, cx: &mut Context<Self>) {
-        let (count, cursor, scroll) = if self.lists_skipped {
-            let count = self.skipped.len();
-            (count, &mut self.skipped_cursor, &self.skipped_scroll)
+        let (count, cursor) = if self.lists_skipped {
+            (self.skipped.len(), &mut self.skipped_cursor)
         } else {
-            (self.results.len(), &mut self.cursor, &self.scroll)
+            (self.results.len(), &mut self.cursor)
         };
         if count == 0 {
             return;
         }
         let last = count as i64 - 1;
         *cursor = (*cursor as i64 + delta).clamp(0, last) as usize;
-        scroll.scroll_to_item(*cursor, ScrollStrategy::Center);
+        self.scroll_to_cursor();
         // It was about the entry the cursor was on.
         self.form_error = None;
         // After a click on a row the form is still there.
         self.may_fold = true;
         cx.notify();
+    }
+
+    /// Brings the row with the cursor into sight in the next frame, if it is
+    /// not.
+    fn scroll_to_cursor(&self) {
+        let (cursor, scroll) = if self.lists_skipped {
+            (self.skipped_cursor, &self.skipped_scroll)
+        } else {
+            (self.cursor, &self.scroll)
+        };
+        scroll.scroll_to_item(cursor, ScrollStrategy::Center);
     }
 
     /// What PageUp/PageDown move by: one row short of what the result
@@ -1478,7 +1491,12 @@ impl SearchDialogState {
             !self.results.is_empty()
         };
         let folds = self.may_fold && has_rows;
+        let was_folded = self.folded;
         self.folded = folds && size.height < self.whole_from;
+        if was_folded && !self.folded {
+            // The list gets lower in this frame, from below.
+            self.scroll_to_cursor();
+        }
         if folds && !self.folded {
             // Whether it had the room is known once it is drawn. Not to be
             // left to the next event: that may be the first click of a double
@@ -1494,6 +1512,17 @@ impl SearchDialogState {
     #[cfg(test)]
     pub(crate) fn is_folded(&self) -> bool {
         self.folded
+    }
+
+    /// Whether the last frame showed the whole row of the cursor, and that
+    /// row's number.
+    #[cfg(test)]
+    pub(crate) fn cursor_in_sight(&self) -> (bool, usize) {
+        let list = self.scroll.0.borrow().base_handle.clone();
+        let top = px(ROW_HEIGHT) * self.cursor as f32 + list.offset().y;
+        let bottom = top + px(ROW_HEIGHT);
+        let is_seen = top > px(-1.) && bottom < list.bounds().size.height + px(1.);
+        (is_seen, self.cursor)
     }
 
     pub(crate) fn status_text(&self) -> String {

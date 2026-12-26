@@ -117,6 +117,8 @@ pub(crate) struct Handover {
     token: CancelToken,
     /// The panel whose files the job takes away.
     panel: Option<EntityId>,
+    /// The job it does again what is left of.
+    rerun_of: Option<JobId>,
     #[cfg(test)]
     gate: Option<Arc<planning_gate::Gate>>,
 }
@@ -131,6 +133,7 @@ impl Handover {
             state: Arc::new(AtomicU8::new(PLANNING)),
             token: CancelToken::new(),
             panel: None,
+            rerun_of: None,
             #[cfg(test)]
             gate: planning_gate::current(),
         }
@@ -142,10 +145,23 @@ impl Handover {
         self
     }
 
-    /// Puts the job into the queue with `enqueue`.
-    pub(crate) fn queue(&self, enqueue: impl FnOnce() -> JobId) -> JobId {
-        match self.panel {
-            Some(panel) => own_removals::started_from(panel, enqueue),
+    /// The job is about the files of the panel `job` was started from.
+    pub(crate) fn rerun_of(mut self, job: JobId) -> Self {
+        self.rerun_of = Some(job);
+        self
+    }
+
+    /// Puts the job into `queue` with `enqueue`.
+    pub(crate) fn queue(
+        &self,
+        queue: &Arc<QueueManager>,
+        enqueue: impl FnOnce() -> JobId,
+    ) -> JobId {
+        let panel = self
+            .panel
+            .or_else(|| self.rerun_of.and_then(own_removals::panel_of));
+        match panel {
+            Some(panel) => own_removals::started_from(panel, queue, enqueue),
             None => enqueue(),
         }
     }
@@ -618,7 +634,7 @@ pub(crate) fn prepare_and_queue<E: Send + 'static>(
             // The work may have been in one system call since before it was
             // given up.
             Ok(_) if !handover.hand_over() => return,
-            Ok(job) => Ok(handover.queue(|| job.enqueue(&queue))),
+            Ok(job) => Ok(handover.queue(&queue, || job.enqueue(&queue))),
             Err(message) => Err(message),
         };
         let _ = tx.send(outcome);
