@@ -162,6 +162,7 @@ use gpui::{
 
 use crate::copy_move_dialog::JOB_CONCURRENCY;
 use crate::delete_dialog::ENTER_HELD;
+use crate::follow_cursor::{FollowCursor, least_height};
 use crate::operation_manager::describe_kind;
 use crate::workspace::{NoticeLevel, Workspace};
 
@@ -216,6 +217,7 @@ pub(crate) struct RecoveryDialogState {
     /// The selected row, as an index into `reports` -- see the module doc
     /// comment's "mirrors `crate::operation_manager`" section.
     cursor: usize,
+    follow_cursor: FollowCursor,
     /// Whether the cursor row's detail is expanded -- see the module doc
     /// comment's "Inspect is an inline toggle" section.
     inspecting: bool,
@@ -262,6 +264,7 @@ impl RecoveryDialogState {
         Self {
             reports,
             cursor: 0,
+            follow_cursor: FollowCursor::default(),
             inspecting: false,
             busy: false,
             focus_handle,
@@ -679,6 +682,16 @@ impl Render for RecoveryDialogState {
             })
             .detach();
         }
+        // The row that is looked into, the cursor's, is higher.
+        let count = self.reports.len();
+        let shape = match self.inspecting {
+            true => (self.cursor + 1) * (count + 1) + count,
+            false => count,
+        };
+        let scroll = self
+            .follow_cursor
+            .follow(self.cursor, shape, window, cx)
+            .clone();
         let tokens = TokenPalette::current(cx);
         let title = format!(
             "{} interrupted operation{} \u{2014} review",
@@ -716,15 +729,19 @@ impl Render for RecoveryDialogState {
             .flex_col()
             .gap_2()
             .p_3()
+            .max_h(crate::workspace::dialog_height(window))
             .child(div().font_weight(FontWeight::BOLD).child(title))
             .child(
                 div()
                     .id("recovery-dialog-list")
+                    .debug_selector(|| "recovery-dialog-list".into())
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .max_h(crate::workspace::list_height(window, 320., 110.))
+                    .min_h(least_height(self.reports.len()))
+                    .max_h(px(320.))
                     .overflow_y_scroll()
+                    .track_scroll(&scroll)
                     .children(rows),
             )
             .child(
@@ -784,7 +801,8 @@ fn render_report_row(
         .px_2()
         .py_1()
         .when(selected, |this| {
-            this.bg(tokens.color.selection_bg)
+            this.debug_selector(|| "recovery-dialog-cursor".into())
+                .bg(tokens.color.selection_bg)
                 .text_color(tokens.color.selection_fg)
         })
         .child(
