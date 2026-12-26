@@ -1087,7 +1087,7 @@ fn a_job_says_that_fewer_people_can_read_a_copy() {
             copy,
             cancelled,
             report(0, 471),
-            "Cancelled. Permissions not set on 471 items. Ctrl+O, then Enter, shows which.",
+            "Cancelled. Only you may be able to read 471 items. Ctrl+O, then Enter, shows which.",
         ),
         (
             copy,
@@ -1108,7 +1108,7 @@ fn a_job_says_that_fewer_people_can_read_a_copy() {
     };
     let (level, text) = said(copy, done, &remarked).unwrap();
     assert_eq!(level, NoticeLevel::Warning);
-    assert!(text.contains("Others may be unable to read"), "{text}");
+    assert!(text.contains("Others may need access"), "{text}");
 }
 
 /// The cursor's file goes and comes back in a second batch, as when a

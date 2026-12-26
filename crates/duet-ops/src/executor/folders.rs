@@ -7,19 +7,26 @@
 //! the `Intent` for a `CreateDir`, and what it finds is on disk no later than that
 //! ([`JournalRecord::WasThere`]). Where it is not known, the folder counts as the user's
 //! and is named in the report.
+//!
+//! The user can have put a folder of their own in the place of one the job made, while
+//! nothing ran: a resume or re-run compares what is there with what the job noted when it
+//! made it ([`is_replaced`]).
 
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use duet_types::{EntryKind, ErrorKind, Metadata, VPath, VfsError};
+use duet_vfs::EntryIdentity;
 use futures_util::StreamExt as _;
 
-use super::{ExecutorContext, did_nothing, inode_of};
+use super::{ControlState, ExecutorContext, did_nothing, inode_of};
 use crate::StepOutcome;
 use crate::job::{JobKind, SkipEntry};
 use crate::journal::JournalRecord;
-use crate::plan::{Folders, Whose};
+use crate::plan::{Folders, MadeFolder, Whose};
 use crate::planner::ACL_ACCESS_XATTR;
-use crate::step::Step;
+use crate::step::{Step, StepKind};
 
 /// The access list a folder gives to what is made in it.
 const ACL_FOR_NEW_XATTR: &str = "system.posix_acl_default";
@@ -31,9 +38,54 @@ const AT_ONCE: usize = 8;
 /// one tree, which have it from the first.
 const ASKED_FOR_A_LIST: usize = 100;
 
+/// How long a drive may take to say which folders have a list for new files: that is
+/// only for a remark.
+const ASKED_FOR: Duration = Duration::from_secs(2);
+
+/// How often a call that does not return is asked about.
+const LOOK_EVERY: Duration = Duration::from_millis(50);
+
+/// What `work` comes to, which runs on a thread of its own, as a drive that hangs blocks
+/// it. Not waited for once the job is cancelled, nor for longer than `limit`: `None`.
+async fn unless_cancelled<T: Send + 'static>(
+    ctx: &ExecutorContext,
+    limit: Option<Duration>,
+    work: impl Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    let runtime = tokio::runtime::Handle::current();
+    let work = tokio::task::spawn_blocking(move || runtime.block_on(work));
+    let began = tokio::time::Instant::now();
+    let end = async {
+        while ctx.control.state() != ControlState::Cancelled
+            && limit.is_none_or(|limit| began.elapsed() < limit)
+        {
+            tokio::time::sleep(LOOK_EVERY).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        done = work => Some(super::panicked::result_of(done)),
+        () = end => None,
+    }
+}
+
 /// Finds out which of the folders that `steps`, from number `first` on, are to make are
-/// there. For the journal, ahead of the steps' `Intent`s.
-pub(super) async fn look(ctx: &ExecutorContext, first: u32, steps: &[Step]) -> Vec<JournalRecord> {
+/// there. For the journal, ahead of the steps' `Intent`s. `None`: the job was cancelled
+/// before that was known, and nothing may be begun.
+pub(super) async fn look(
+    ctx: &ExecutorContext,
+    first: usize,
+    steps: &[Step],
+) -> Option<Vec<JournalRecord>> {
+    if !steps.iter().any(|step| step.kind() == StepKind::CreateDir) {
+        return Some(Vec::new());
+    }
+    let (all, last) = (ctx.clone(), first + steps.len());
+    let work = async move { look_at(&all, first as u32, &all.plan.steps[first..last]).await };
+    unless_cancelled(ctx, None, work).await
+}
+
+async fn look_at(ctx: &ExecutorContext, first: u32, steps: &[Step]) -> Vec<JournalRecord> {
     let look = async |(step_index, step): (u32, &Step)| {
         let Step::CreateDir { dest, .. } = step else {
             return None;
@@ -45,9 +97,19 @@ pub(super) async fn look(ctx: &ExecutorContext, first: u32, steps: &[Step]) -> V
         };
         let found = match there {
             Ok(meta) if meta.kind == EntryKind::Directory => match whose(ctx, dest) {
-                Some(Whose::Own) => return None,
+                Some(Whose::Own(made)) => {
+                    let now = EntryIdentity {
+                        ino: meta.ino,
+                        made: meta.created.map(|created| (meta.kind, created)),
+                        ..EntryIdentity::default()
+                    };
+                    if is_it(ctx, dest, made, &now).await {
+                        return None;
+                    }
+                    Whose::Unsure
+                }
                 known => {
-                    has_a_list(ctx, dest, &meta);
+                    has_a_list(&ctx.own.lists_for_new, dest, &meta);
                     known.unwrap_or(Whose::Users)
                 }
             },
@@ -73,9 +135,58 @@ fn whose(ctx: &ExecutorContext, folder: &VPath) -> Option<Whose> {
     ctx.own.folders.lock().unwrap().get(folder).copied()
 }
 
-pub(super) fn made(ctx: &ExecutorContext, folder: &VPath) {
+/// `CreateDir` number `step_index` made `folder`, which is `entry` if that is known.
+pub(super) fn made(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    folder: &VPath,
+    entry: Option<&EntryIdentity>,
+) {
+    let entry = entry.filter(|entry| entry.is_dir != Some(false));
+    let made = entry.and_then(MadeFolder::of);
     let mut all = ctx.own.folders.lock().unwrap();
-    all.insert(folder.clone(), Whose::Own);
+    all.insert(folder.clone(), Whose::Own(made));
+    if let Some(folder) = made {
+        ctx.journal
+            .append_nowait(JournalRecord::Made { step_index, folder });
+    }
+}
+
+/// Whether `now`, at `folder`, is the one the job `made`. (FAT gives its entries another
+/// number whenever it likes, and has no rights to give.)
+async fn is_it(
+    ctx: &ExecutorContext,
+    folder: &VPath,
+    made: Option<MadeFolder>,
+    now: &EntryIdentity,
+) -> bool {
+    let is_same = match (made, MadeFolder::of(now)) {
+        (Some(made), Some(now)) => made.is(&now),
+        _ => true,
+    };
+    is_same || ctx.fs.numbers_are_lent(folder).await
+}
+
+/// Whether `target`, which `SetMeta` number `step_index` is for, is a folder in the place
+/// of one that an earlier run of the job made. It is left alone then. (Of this run's own
+/// nobody asks: some network drives number their entries anew after a while.)
+pub(super) async fn is_replaced(ctx: &ExecutorContext, step_index: u32, target: &VPath) -> bool {
+    let step = ctx.plan.steps.get(step_index as usize);
+    let Some(Whose::Own(made @ Some(_))) = whose(ctx, target) else {
+        return false;
+    };
+    if step.and_then(Step::depends_on).is_some() {
+        return false;
+    }
+    // (What cannot be asked cannot be changed either, and that is said.)
+    let Ok(now) = ctx.fs.entry_identity(target).await else {
+        return false;
+    };
+    let is_replaced = !is_it(ctx, target, made, &now).await;
+    if is_replaced {
+        unsure(ctx, target);
+    }
+    is_replaced
 }
 
 /// `folder` was there when `CreateDir` number `step_index` was to make it. If [`look`]
@@ -85,11 +196,11 @@ pub(super) async fn is_there(ctx: &ExecutorContext, step_index: u32, folder: &VP
     if whose(ctx, folder).is_some() {
         return;
     }
-    let inode = ctx.fs.entry_identity(folder).await;
-    let inode = inode.ok().and_then(|entry| inode_of(&entry));
+    let entry = ctx.fs.entry_identity(folder).await.ok();
+    let inode = entry.as_ref().and_then(inode_of);
     let is_own = inode.is_some_and(|inode| ctx.own.inodes.lock().unwrap().contains_key(&inode));
     if is_own {
-        return made(ctx, folder);
+        return made(ctx, step_index, folder, entry.as_ref());
     }
     unsure(ctx, folder);
     let record = JournalRecord::WasThere {
@@ -149,8 +260,7 @@ pub(super) fn remarks(ctx: &ExecutorContext) -> Vec<SkipEntry> {
                 step_index: index as u32,
                 path: target.clone(),
                 reason: "Duet couldn't tell whether this folder was there before, so it left \
-                         its permissions as they are. If only you can open it, others may need \
-                         access."
+                         its permissions as they are. Check them: perhaps only you can open it."
                     .to_string(),
             });
         }
@@ -173,32 +283,42 @@ pub(super) async fn ask_for_lists(ctx: &ExecutorContext) {
             _ => None,
         })
         .collect();
-    let mut asked: HashSet<VPath> = HashSet::new();
+    let mut asked: Vec<VPath> = Vec::new();
+    let mut seen: HashSet<VPath> = HashSet::new();
     for step in &ctx.plan.steps {
         let Some(folder) = list_of_its_own(step).and_then(VPath::parent) else {
             continue;
         };
-        if to_make.contains(&folder) || asked.contains(&folder) {
+        if to_make.contains(&folder) || !seen.insert(folder.clone()) {
             continue;
         }
+        if !matches!(whose(ctx, &folder), Some(Whose::Own(_))) {
+            asked.push(folder);
+        }
         if asked.len() == ASKED_FOR_A_LIST {
-            return;
+            break;
         }
-        if whose(ctx, &folder) != Some(Whose::Own)
-            && let Ok(there) = ctx.fs.stat(&folder, true).await
-        {
-            has_a_list(ctx, &folder, &there);
-        }
-        asked.insert(folder);
     }
+    if asked.is_empty() {
+        return;
+    }
+    // (Not the whole job, which the call may outlive.)
+    let (fs, lists) = (Arc::clone(&ctx.fs), Arc::clone(&ctx.own.lists_for_new));
+    let work = async move {
+        for folder in asked {
+            if let Ok(there) = fs.stat(&folder, true).await {
+                has_a_list(&lists, &folder, &there);
+            }
+        }
+    };
+    unless_cancelled(ctx, Some(ASKED_FOR), work).await;
 }
 
 /// Notes `folder`, which is the user's, if it has an access list for what is new in it.
-fn has_a_list(ctx: &ExecutorContext, folder: &VPath, there: &Metadata) {
+fn has_a_list(all: &Mutex<HashSet<VPath>>, folder: &VPath, there: &Metadata) {
     let lists = there.xattrs.as_ref();
     if lists.is_some_and(|lists| lists.contains_key(ACL_FOR_NEW_XATTR)) {
-        let mut all = ctx.own.lists_for_new.lock().unwrap();
-        all.insert(folder.clone());
+        all.lock().unwrap().insert(folder.clone());
     }
 }
 
@@ -230,15 +350,15 @@ fn own_list(ctx: &ExecutorContext) -> Option<SkipEntry> {
             continue;
         }
         let what = match ctx.kind {
-            JobKind::Move => "What you move here doesn't get it, so colleagues may be unable",
-            _ => "Copies don't get it, so colleagues may be unable",
+            JobKind::Move => "What you move here doesn't",
+            _ => "Copies don't",
         };
         return Some(SkipEntry {
             step_index: index,
             path: folder,
             reason: format!(
-                "This folder normally gives new files its own access. {what} to read what is new \
-                 here. Give them access yourself."
+                "Files created in this folder normally get access for others too. {what}, so \
+                 colleagues may be unable to read what is new here. Give them access yourself."
             ),
         });
     }

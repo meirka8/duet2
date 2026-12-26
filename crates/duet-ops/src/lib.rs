@@ -170,7 +170,8 @@ pub use journal::{
 };
 pub use mover::plan_move;
 pub use plan::{
-    Durability, Folders, JobRoot, Landing, Plan, PlanOptions, PlanTotals, SameNameRename,
+    Durability, Folders, JobRoot, Landing, MadeFolder, Plan, PlanOptions, PlanTotals,
+    SameNameRename,
 };
 pub use planner::{CancelToken, PlannerError, plan_copy};
 pub use published::Published;

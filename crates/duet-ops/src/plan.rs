@@ -241,8 +241,9 @@ pub struct Plan {
 pub struct Folders<T = VPath> {
     /// There before.
     pub users: Vec<T>,
-    /// Certainly made by the job.
-    pub own: Vec<T>,
+    /// Certainly made by the job, and which entry that was. One with another number or
+    /// time of birth is not it any more, but the user's.
+    pub own: Vec<(T, Option<MadeFolder>)>,
     /// Treated as the user's, and named in the report.
     pub unsure: Vec<T>,
 }
@@ -254,11 +255,33 @@ impl<T> Default for Folders<T> {
     }
 }
 
+/// A folder that the job made, to know it again. Without the number of its drive, which
+/// is another one after the next start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MadeFolder {
+    ino: u64,
+    /// Where the drive says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    born: Option<Timestamp>,
+}
+
+impl MadeFolder {
+    pub(crate) fn of(entry: &EntryIdentity) -> Option<Self> {
+        let born = entry.born();
+        entry.ino.map(|ino| MadeFolder { ino, born })
+    }
+
+    pub(crate) fn is(&self, now: &Self) -> bool {
+        let born = self.born.zip(now.born);
+        self.ino == now.ino && born.is_none_or(|(then, now)| then == now)
+    }
+}
+
 /// See [`Folders`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Whose {
     Users,
-    Own,
+    Own(Option<MadeFolder>),
     Unsure,
 }
 
@@ -268,17 +291,16 @@ impl<T> Folders<T> {
     }
 
     pub(crate) fn push(&mut self, folder: T, whose: Whose) {
-        let list = match whose {
-            Whose::Users => &mut self.users,
-            Whose::Own => &mut self.own,
-            Whose::Unsure => &mut self.unsure,
-        };
-        list.push(folder);
+        match whose {
+            Whose::Users => self.users.push(folder),
+            Whose::Own(made) => self.own.push((folder, made)),
+            Whose::Unsure => self.unsure.push(folder),
+        }
     }
 
     fn all(&self) -> impl Iterator<Item = (&T, Whose)> {
         let users = self.users.iter().map(|at| (at, Whose::Users));
-        let own = self.own.iter().map(|at| (at, Whose::Own));
+        let own = self.own.iter().map(|(at, made)| (at, Whose::Own(*made)));
         let unsure = self.unsure.iter().map(|at| (at, Whose::Unsure));
         users.chain(own).chain(unsure)
     }

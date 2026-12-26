@@ -847,6 +847,12 @@ pub(crate) fn left_closed(report: &duet_ops::JobReport) -> usize {
     errors.filter(|e| duet_ops::is_left_closed(e)).count()
 }
 
+/// What is said of a cancelled job that left `closed` finished copies so.
+pub(crate) fn cancelled_with(closed: usize) -> String {
+    let items = if closed == 1 { "item" } else { "items" };
+    format!("Cancelled. Only you may be able to read {closed} {items}.")
+}
+
 /// The row's second line: live progress for `Running`/`Paused`, a short
 /// status line for `Queued`/`Planning`, or the terminal summary for a
 /// finished job -- the "3 errors"/"N skipped" counts T-5.2.4's own
@@ -878,10 +884,7 @@ fn progress_line(job: &Job, progress: Option<ProgressSnapshot>) -> String {
                 ),
                 JobOutcome::Cancelled => match left_closed(report) {
                     0 => "Cancelled.".to_string(),
-                    n => format!(
-                        "Cancelled. Permissions not set on {n} item{}: Enter for the report.",
-                        if n == 1 { "" } else { "s" }
-                    ),
+                    n => format!("{} Enter for the report.", cancelled_with(n)),
                 },
                 JobOutcome::Failed => {
                     format!("Failed \u{2014} {} error(s).", report.errors.len())
@@ -2542,7 +2545,7 @@ mod tests {
             (vec![failure("other".into())], "Cancelled."),
             (
                 vec![closed(), closed()],
-                "Cancelled. Permissions not set on 2 items: Enter for the report.",
+                "Cancelled. Only you may be able to read 2 items. Enter for the report.",
             ),
         ] {
             let report = duet_ops::JobReport {

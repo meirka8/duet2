@@ -647,7 +647,7 @@ struct OwnOutputs {
     /// Whose the job's folders are, those that are there ([`folders`]).
     folders: Mutex<HashMap<VPath, crate::plan::Whose>>,
     /// Folders of the user's with an access list for what is new in them ([`folders`]).
-    lists_for_new: Mutex<HashSet<VPath>>,
+    lists_for_new: Arc<Mutex<HashSet<VPath>>>,
     /// Copies that somebody who may read the source cannot read, for the job's
     /// report ([`finished::closed_to_somebody`]).
     closed: Mutex<Vec<crate::job::SkipEntry>>,
@@ -988,10 +988,11 @@ where
         }
         Identity::After { at, kind } => {
             create.await?;
+            let entry = ctx.fs.entry_identity(at).await;
             if kind == EntryKind::Directory {
-                folders::made(ctx, at);
+                folders::made(ctx, step_index, at, entry.as_ref().ok());
             }
-            if let Ok(entry) = ctx.fs.entry_identity(at).await {
+            if let Ok(entry) = entry {
                 // Someone may have put a file of theirs there already.
                 if entry.made.is_some_and(|(made, _)| made == kind) {
                     ctx.control.published().note(step_index, &entry);
@@ -3039,7 +3040,10 @@ async fn run_job(
                 .count();
         if window_end > index {
             let window = &plan.steps[index..window_end];
-            let mut intents = folders::look(&ctx, index as u32, window).await;
+            let Some(mut intents) = folders::look(&ctx, index, window).await else {
+                cancelled = true;
+                break;
+            };
             let mut partials = Vec::with_capacity(window_end - index);
             for (i, step) in plan.steps[index..window_end].iter().enumerate() {
                 let partial_name = copy_partial_name(step);
@@ -5867,6 +5871,9 @@ async fn set_meta_step(
     target: &VPath,
     patch: &MetaPatch,
 ) -> Result<StepAttempt> {
+    if folders::is_replaced(ctx, step_index, target).await {
+        return Ok(StepAttempt::Done(StepOutcome::Succeeded));
+    }
     ctx.fs.set_meta(target, patch).await?;
     if let Some(note) = finished::closed_to_somebody(ctx, step_index, target, patch).await {
         ctx.own.closed.lock().unwrap().push(note);
@@ -7195,6 +7202,11 @@ fn journal_failpoints(records: &[JournalRecord], moment: JournalMoment) {
             JournalRecord::WasThere { step_index, .. } => (
                 "journal.was_there.before_write",
                 "journal.was_there.after_fsync",
+                u64::from(*step_index),
+            ),
+            JournalRecord::Made { step_index, .. } => (
+                "journal.made.before_write",
+                "journal.made.after_fsync",
                 u64::from(*step_index),
             ),
             JournalRecord::DriveFailed { .. } => (

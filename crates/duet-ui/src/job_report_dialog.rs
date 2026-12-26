@@ -437,7 +437,7 @@ impl Render for JobReportDialogState {
                 report_row(
                     skip_path(entry),
                     entry.reason.clone(),
-                    tokens.color.warning,
+                    tokens.color.warning_fg,
                     tokens.color.statusbar_fg,
                 )
             })
@@ -447,7 +447,7 @@ impl Render for JobReportDialogState {
                 heading,
                 intro,
                 entries,
-                tokens.color.warning,
+                tokens.color.warning_fg,
                 tokens.color.statusbar_fg,
             )
         };

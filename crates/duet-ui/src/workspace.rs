@@ -9154,19 +9154,18 @@ fn summarize_job_finished(
     let (level, said) = match outcome {
         JobOutcome::Completed if fewer.is_some() => (NoticeLevel::Warning, "Finished.".to_string()),
         JobOutcome::Completed if !report.remarks.is_empty() => {
-            let said = "Finished. Others may be unable to read what is new there. Ctrl+O, then \
-                        Enter, shows why.";
+            let said = "Finished. Others may need access to what is new there. Ctrl+O, then Enter, \
+                        shows why.";
             return Some((NoticeLevel::Warning, said.to_string()));
         }
         JobOutcome::Completed => return None,
         JobOutcome::Cancelled => match crate::operation_manager::left_closed(report) {
             0 if fewer.is_none() => return None,
             0 => (NoticeLevel::Warning, "Cancelled.".to_string()),
-            n => {
-                let items = if n == 1 { "item" } else { "items" };
-                let said = format!("Cancelled. Permissions not set on {n} {items}.");
-                (NoticeLevel::Warning, said)
-            }
+            n => (
+                NoticeLevel::Warning,
+                crate::operation_manager::cancelled_with(n),
+            ),
         },
         JobOutcome::CompletedWithSkips => (
             NoticeLevel::Warning,

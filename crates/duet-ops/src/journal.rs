@@ -97,7 +97,7 @@ use duet_vfs::local::flush_written;
 use serde::{Deserialize, Serialize};
 
 use crate::job::{JobId, JobKind, JobOutcome, StepFailure};
-use crate::plan::{Folders, Plan, Whose};
+use crate::plan::{Folders, MadeFolder, Plan, Whose};
 use crate::step::Step;
 use lock::Lock;
 
@@ -185,6 +185,9 @@ pub enum JournalRecord {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_unsure: bool,
     },
+    /// The folder that `step_index` made, just before that step's `Completion`: another
+    /// one at its path by the time of a resume is the user's.
+    Made { step_index: u32, folder: MadeFolder },
     /// A write to a drive that is not certain to have a journal failed, or a
     /// flush of it: no copy there is evidence enough to remove its source, in
     /// this job or another, until the drive is mounted again (`crate::drives`).
@@ -211,6 +214,7 @@ fn kinds(records: &[JournalRecord]) -> String {
             JournalRecord::Landed { .. } => "Landed",
             JournalRecord::Withdrawing { .. } => "Withdrawing",
             JournalRecord::WasThere { .. } => "WasThere",
+            JournalRecord::Made { .. } => "Made",
             JournalRecord::DriveFailed { .. } => "DriveFailed",
             JournalRecord::JobFinished { .. } => "JobFinished",
         })
@@ -1196,6 +1200,7 @@ impl JournalReader {
         let mut withdrawn: Vec<u32> = Vec::new();
         let mut drives_failed = Vec::new();
         let mut were_there = std::collections::HashMap::new();
+        let mut made = std::collections::HashMap::new();
         // Folders, for one: a later `Failed` can say that one is not certainly on disk.
         let mut once_succeeded = std::collections::HashSet::new();
 
@@ -1234,6 +1239,9 @@ impl JournalReader {
                     is_unsure,
                 } => {
                     were_there.insert(*step_index, *is_unsure);
+                }
+                JournalRecord::Made { step_index, folder } => {
+                    made.insert(*step_index, *folder);
                 }
                 JournalRecord::DriveFailed { mount } => drives_failed.push(mount.clone()),
                 JournalRecord::JobFinished { outcome, .. } => {
@@ -1289,9 +1297,12 @@ impl JournalReader {
             let whose = match were_there.get(&index) {
                 Some(false) => Whose::Users,
                 Some(true) => Whose::Unsure,
-                None if folders.get(dest) == Some(&Whose::Own) => Whose::Own,
-                None if plan.looks_first && is_made => Whose::Own,
-                None => Whose::Unsure,
+                None => match (made.get(&index), folders.get(dest)) {
+                    (Some(folder), _) => Whose::Own(Some(*folder)),
+                    (None, Some(known @ Whose::Own(_))) => *known,
+                    _ if plan.looks_first && is_made => Whose::Own(None),
+                    _ => Whose::Unsure,
+                },
             };
             folders.insert(dest.clone(), whose);
         }

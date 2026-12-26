@@ -89,10 +89,12 @@ can copy the rest into it.
 **A folder that is there already** keeps its own mode, access list and time when another
 of the same name is copied or moved over it; only what is in it is added. Where Duet
 can't tell whether a folder was there, it leaves its permissions as they are, and the
-job's report names it: after an error in the middle of making it, or when a job is
-resumed that an older Duet began. (One exception: if Duet is killed, and you make a
-folder that the job was just about to make, before you resume the job, then the job takes
-that folder for its own and gives it the permissions of the original.)
+job's report names it: after an error in the middle of making it, when a job is resumed
+that an older Duet began, or when the folder is not the one the job had made. (That can be
+wrong on a network drive that was mounted again, over sshfs for one: check the folders the
+report names.) One exception: if Duet is killed, and you make a folder that the job was
+just about to make, or replace one that it had just made, before you resume the job, then
+the job takes that folder for its own and gives it the permissions of the original.
 
 **The group or access list of a copy cannot always be kept:** only a member of a group,
 or root, can give it a file, and many network drives take neither. The copy then allows

@@ -418,11 +418,26 @@ the folder is left as it is, and named in the report. So are all folders in the 
 of an older Duet, whose plan has no `looks_first`. Not covered: a folder that somebody
 makes at a name the job had looked at and not got to, between the kill and the resume,
 counts as the job's own (at most a window of 64 `Intent`s, and only after a kill).
+
+The user can also put a folder of their own in the place of one the job made. So the job
+notes the number and time of birth of each it makes (`Made`, in the journal just before
+the `Completion`, and in the report), and a resume or re-run leaves one alone, and names
+it, that is not the same. (Not on FAT and exFAT, which number their entries anew and have
+no rights to give. On a network drive that does that, sshfs for one, the job's own folders
+can be left closed and named after it was mounted again.) `Made` is not waited for: a kill
+can lose those of the last window, and a folder without one that has an `Intent` counts as
+the job's own.
 (`private_files::data_safety_a_folder_that_was_there_keeps_its_mode_and_list`,
 `private_files::data_safety_a_resume_opens_no_private_folder_of_the_users`,
 `private_files::data_safety_a_re_run_opens_no_private_folder_of_the_users`,
 `private_files::data_safety_a_resume_knows_the_folders_the_job_made`,
-`private_files::data_safety_folders_in_an_older_journal_are_left_and_named`)
+`private_files::data_safety_folders_in_an_older_journal_are_left_and_named`,
+`private_files::data_safety_a_folder_in_the_place_of_the_jobs_is_the_users`,
+`private_files::data_safety_a_re_run_leaves_a_folder_in_the_place_of_the_jobs`)
+
+A drive that does not answer when it is asked what is there does not hold a cancelled job
+(`private_files::data_safety_a_drive_that_does_not_answer_does_not_hold_a_cancelled_job`).
+A `mkdir` or a copy under way still does.
 
 For the end of a cancelled job:
 (`private_files::data_safety_a_cancelled_job_leaves_no_finished_copy_closed`,

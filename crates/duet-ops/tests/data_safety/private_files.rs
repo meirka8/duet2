@@ -988,7 +988,7 @@ fn data_safety_folders_in_an_older_journal_are_left_and_named() {
     let journal = std::fs::read_to_string(&path).unwrap();
     let older: String = journal
         .lines()
-        .filter(|line| !line.contains("WasThere"))
+        .filter(|line| !line.contains("WasThere") && !line.contains("\"Made\""))
         .map(|line| line.replace(r#","looks_first":true"#, "") + "\n")
         .collect();
     assert!(!older.contains("looks_first") && older.len() < journal.len());
@@ -1118,5 +1118,169 @@ fn data_safety_a_folder_with_a_list_for_new_files_is_remarked_once() {
         let other = world.far().join("other");
         std::fs::create_dir(&other).unwrap();
         assert!(run(JOB + 2, &other, "b").is_empty(), "{kind:?}");
+    }
+}
+
+/// Two folders, `d` and `d/sub`, that the job made and did not get to give their modes,
+/// `d/sub` replaced by one of the user's that nobody else may look into.
+fn replaced(to: &Path) {
+    let sub = to.join("d/sub");
+    // (Kept, so that its number is not given again.)
+    std::fs::rename(&sub, to.join("old")).unwrap();
+    std::fs::create_dir(&sub).unwrap();
+    write_file(&sub.join("mine"), b"private");
+    set_mode(&sub, 0o700);
+}
+
+fn is_left_and_named(to: &Path, report: &JobReport, what: &str) {
+    let sub = to.join("d/sub");
+    assert_eq!(mode_of(&sub), 0o700, "{what}");
+    assert_eq!(mode_of(&to.join("d")), 0o755, "{what}: the job's own");
+    let named: Vec<_> = report.remarks.iter().map(|r| &r.path).collect();
+    assert_eq!(named, [&vp(&sub)], "{what}");
+}
+
+fn open_tree(world: &World) -> (PathBuf, PathBuf) {
+    let (d, to) = (world.root.join("d"), world.root.join("to"));
+    write_file(&d.join("sub/in"), b"some");
+    std::fs::create_dir(&to).unwrap();
+    for folder in [d.join("sub"), d.clone()] {
+        set_mode(&folder, 0o755);
+    }
+    (d, to)
+}
+
+/// Decided after the audit: a folder that the user put in the place of one the job had
+/// made is theirs.
+#[test]
+fn data_safety_a_folder_in_the_place_of_the_jobs_is_the_users() {
+    for kind in [JobKind::Copy, JobKind::Move] {
+        // Its `SetMeta` is due, or its `CreateDir` found done and its files copied.
+        for is_copied in [false, true] {
+            let what = format!("{kind:?} {is_copied}");
+            let world = World::with_second_device();
+            let (d, _) = open_tree(&world);
+            let to = world.far().join("to");
+            std::fs::create_dir(&to).unwrap();
+            let plan = planned(kind, &[&d], &to, PlanOptions::default());
+            let at = match is_copied {
+                false => at_step("step.before_effect", &plan, StepKind::CopyFile),
+                true => at_step("step.before_effect", &plan, StepKind::SetMeta),
+            };
+            let scenario = Scenario::planned(kind, plan);
+            crash_at(&world, &scenario.spec(&world, Backend::Local), &at);
+            replaced(&to);
+            let resumed = resume(&world, Backend::Local, &world.scan(JOB).unwrap());
+            is_left_and_named(&to, &resumed.report.unwrap(), &what);
+            assert_eq!(std::fs::read(to.join("d/sub/mine")).unwrap(), b"private");
+        }
+    }
+}
+
+/// The same between a job that ended and its re-run.
+#[test]
+fn data_safety_a_re_run_leaves_a_folder_in_the_place_of_the_jobs() {
+    let world = World::new();
+    let (d, to) = open_tree(&world);
+    let plan = planned(JobKind::Copy, &[&d], &to, PlanOptions::default());
+    let mut fs = DeviceFs::new(Device::Mounted);
+    fs.at_call = Some(Arc::new(|op: &str, _: &Path| {
+        (op == "set_meta").then(|| rustix::io::Errno::IO.raw_os_error())
+    }));
+    let report = run_job(
+        Arc::new(fs),
+        &world.state,
+        JOB,
+        JobKind::Copy,
+        plan.clone(),
+        2,
+    );
+    assert!(!report.errors.is_empty());
+    replaced(&to);
+    let again = duet_ops::plan_from_report(&plan, &report);
+    let fs = Backend::Local.fs();
+    let report = run_job(fs, &world.state, JOB + 1, JobKind::Copy, again, 2);
+    is_left_and_named(&to, &report, "");
+}
+
+/// The user's folder has the mode of the copy, and is for another group.
+#[test]
+fn data_safety_a_folder_for_another_group_stays_for_that() {
+    use std::os::unix::fs::MetadataExt;
+    let world = World::new();
+    let (d, to) = open_tree(&world);
+    std::fs::create_dir(to.join("d")).unwrap();
+    let ours = std::fs::metadata(&d).unwrap().gid();
+    let groups = rustix::process::getgroups().unwrap();
+    let mut others = groups.iter().map(|g| g.as_raw()).filter(|&g| g != ours);
+    let Some(other) =
+        others.find(|&g| std::os::unix::fs::chown(to.join("d"), None, Some(g)).is_ok())
+    else {
+        eprintln!("skipping: this user is in one group only");
+        return;
+    };
+    set_mode(&to.join("d"), 0o755);
+    let plan = planned(JobKind::Copy, &[&d], &to, PlanOptions::default());
+    let scenario = Scenario::planned(JobKind::Copy, plan);
+    crash_at(
+        &world,
+        &scenario.spec(&world, Backend::Local),
+        "step.after_effect@0",
+    );
+    resume(&world, Backend::Local, &world.scan(JOB).unwrap());
+    let now = std::fs::metadata(to.join("d")).unwrap();
+    assert_eq!((now.gid(), now.mode() & 0o7777), (other, 0o755));
+    assert_eq!(std::fs::metadata(to.join("d/sub")).unwrap().gid(), ours);
+}
+
+/// Found by the audit: a drive that does not say what the destination is like held a
+/// cancelled job. One that is not cancelled goes on without that.
+#[test]
+fn data_safety_a_drive_that_does_not_answer_does_not_hold_a_cancelled_job() {
+    for (hangs_at, is_cancelled) in [("to", true), ("to", false), ("to/d", true)] {
+        let what = format!("{hangs_at} {is_cancelled}");
+        let world = World::new();
+        let (d, to) = open_tree(&world);
+        let plan = planned(JobKind::Copy, &[&d], &to, PlanOptions::default());
+        let mut fs = DeviceFs::new(Device::Mounted);
+        let control = ExecutionControl::new();
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let (cancel, waits) = (control.clone(), Arc::clone(&gate));
+        let (at, calls) = (world.root.join(hangs_at), Arc::new(AtomicUsize::new(0)));
+        let seen = Arc::clone(&calls);
+        fs.at_call = Some(Arc::new(move |op: &str, path: &Path| {
+            if op == "stat" && path == at && seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                if is_cancelled {
+                    cancel.cancel();
+                }
+                let is_open = waits.0.lock().unwrap();
+                drop(waits.1.wait_while(is_open, |is_open| !*is_open).unwrap());
+            }
+            None
+        }));
+        let runtime = crate::harness::build_runtime();
+        let journal = Journal::open(JobId(JOB), &world.state).unwrap();
+        let (events, _seen) = tokio::sync::mpsc::unbounded_channel();
+        let (id, kind) = (JobId(JOB), JobKind::Copy);
+        let job = execute(
+            Arc::new(fs),
+            id,
+            kind,
+            plan,
+            journal,
+            1,
+            events,
+            control,
+            None,
+        );
+        let limit = std::time::Duration::from_secs(20);
+        let report = runtime.block_on(async { tokio::time::timeout(limit, job).await });
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let report = report.unwrap_or_else(|_| panic!("{what}: still running"));
+        assert!(report.errors.is_empty(), "{what}: {:?}", report.errors);
+        assert_ne!(calls.load(Ordering::SeqCst), 0, "{what}: not asked");
+        assert_eq!(to.join("d/sub/in").exists(), !is_cancelled, "{what}");
+        assert_eq!(to.join("d").exists(), !is_cancelled, "{what}");
     }
 }
