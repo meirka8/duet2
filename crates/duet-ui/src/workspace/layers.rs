@@ -116,6 +116,9 @@ impl Layer {
 /// No key goes to what is behind an open layer: the focus is not in it (it
 /// went with something that closed, say, or a command took it), so the key is
 /// for nobody and the focus goes back.
+///
+/// Nor does one go anywhere that the list of interrupted jobs came in between
+/// of (`RecoveryDialogState::takes_no_key`).
 pub(super) fn keys_go_to_the_layer(window: &Window, cx: &mut Context<Workspace>) -> Subscription {
     let (workspace, ours) = (cx.weak_entity(), window.window_handle());
     cx.intercept_keystrokes(move |_, window, cx| {
@@ -129,6 +132,13 @@ pub(super) fn keys_go_to_the_layer(window: &Window, cx: &mut Context<Workspace>)
         let Some(layer) = workspace.layer_in_use(window) else {
             return;
         };
+        let list = workspace.recovery_dialog.as_ref();
+        let too_early =
+            layer == Layer::Recovery && list.is_some_and(|l| l.read(cx).takes_no_key(cx));
+        if too_early && layer.has_the_keyboard(window) {
+            cx.stop_propagation();
+            return;
+        }
         if layer.has_the_keyboard(window) {
             return;
         }

@@ -362,12 +362,35 @@ pub fn write_protected_targets(
     Ok(found)
 }
 
-/// `plan` with each file removal whose target is in `keep` replaced by a
+/// Why a folder of the selection is not deleted: it is removed as a whole, and
+/// a file in it stays ([`WRITE_PROTECTED_SKIP_REASON`]).
+pub const FOLDER_OF_SKIPPED_REASON: &str =
+    "not deleted: a write-protected file in it was skipped, as chosen";
+
+/// The folders above `kept`: a removal of one of them would take what stays.
+pub fn folders_above(kept: &[VPath]) -> HashSet<VPath> {
+    let mut above = HashSet::new();
+    for path in kept {
+        let mut folder = path.parent();
+        while let Some(path) = folder {
+            folder = path.parent();
+            if !above.insert(path) {
+                break;
+            }
+        }
+    }
+    above
+}
+
+/// `plan` with each removal whose target is in `keep` replaced by a
 /// [`Step::Skip`] carrying [`WRITE_PROTECTED_SKIP_REASON`]: the "skip them"
-/// answer to the write-protected prompt. Every other step, and every
-/// step's position, is unchanged, so nothing that refers to a step by its
-/// index moves. Linear in the plan's length (a hash set over `keep`).
+/// answer to the write-protected prompt. So is the removal of a folder that
+/// one of them is in ([`FOLDER_OF_SKIPPED_REASON`]). Every other step, and
+/// every step's position, is unchanged, so nothing that refers to a step by its
+/// index moves. Linear in the plan's length (hash sets over `keep` and the
+/// folders above).
 pub fn skip_write_protected(plan: Plan, keep: &[VPath]) -> Plan {
+    let above = folders_above(keep);
     let keep: HashSet<&VPath> = keep.iter().collect();
     let Plan {
         steps,
@@ -378,13 +401,13 @@ pub fn skip_write_protected(plan: Plan, keep: &[VPath]) -> Plan {
     let steps = steps
         .into_iter()
         .map(|step| match step {
-            Step::Remove {
-                target,
-                mode: RemoveMode::File,
-                ..
-            } if keep.contains(&target) => Step::Skip {
+            Step::Remove { target, .. } if keep.contains(&target) => Step::Skip {
                 path: target,
                 reason: WRITE_PROTECTED_SKIP_REASON.to_string(),
+            },
+            Step::Remove { target, .. } if above.contains(&target) => Step::Skip {
+                path: target,
+                reason: FOLDER_OF_SKIPPED_REASON.to_string(),
             },
             other => other,
         })
@@ -395,7 +418,11 @@ pub fn skip_write_protected(plan: Plan, keep: &[VPath]) -> Plan {
 /// `true` for a step [`skip_write_protected`] made: a user's "skip it",
 /// which [`crate::plan_from_report`] does not re-run.
 pub(crate) fn is_write_protected_skip(step: &Step) -> bool {
-    matches!(step, Step::Skip { reason, .. } if reason == WRITE_PROTECTED_SKIP_REASON)
+    matches!(
+        step,
+        Step::Skip { reason, .. }
+            if [WRITE_PROTECTED_SKIP_REASON, FOLDER_OF_SKIPPED_REASON].contains(&reason.as_str())
+    )
 }
 
 #[cfg(test)]
@@ -667,6 +694,35 @@ mod tests {
         assert_eq!(std::fs::read(&ro).unwrap(), b"keep");
     }
 
+    /// A folder is removed as a whole: with a skipped file in it, it stays, and
+    /// what else is selected in it goes.
+    #[tokio::test]
+    async fn a_skipped_file_keeps_the_selected_folders_it_is_in() {
+        let dir = TempDir::new().unwrap();
+        let outer = dir.path().join("outer");
+        let inner = outer.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let (ro, rw) = (inner.join("ro.txt"), inner.join("rw.txt"));
+        // A name that only begins with the folder's.
+        let other = dir.path().join("outer2");
+        for file in [&ro, &rw, &other] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        let state = TempDir::new().unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+        let targets = [&outer, &inner, &rw, &ro, &other].map(|path| vpath_for(path));
+        let plan = permanent_plan(&*fs, &targets).await;
+        let plan = skip_write_protected(plan, &[vpath_for(&ro)]);
+        assert_eq!(plan.steps.len(), 5);
+        let kept: Vec<bool> = plan.steps.iter().map(is_write_protected_skip).collect();
+        assert_eq!(kept, [true, true, false, true, false]);
+
+        let report = run(fs, plan, state.path()).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.skipped.len(), 3, "{:?}", report.skipped);
+        assert!(ro.exists() && !rw.exists() && !other.exists());
+    }
+
     /// "Delete them too": the plan runs unchanged and the write-protected
     /// file goes like any other (its own mode does not stop `unlinkat`).
     #[tokio::test]
@@ -726,29 +782,6 @@ mod tests {
         let took = started.elapsed();
         assert!(plan.steps.iter().all(|s| matches!(s, Step::Skip { .. })));
         assert!(took < std::time::Duration::from_secs(10), "{took:?}");
-    }
-
-    /// Only file removals are turned into skips: a directory's recursive
-    /// removal named in `keep` is left as it is.
-    #[test]
-    fn skip_write_protected_leaves_directory_removals_alone() {
-        let dir = vpath_for(Path::new("/tmp/some-dir"));
-        let plan = Plan::new(
-            vec![Step::Remove {
-                target: dir.clone(),
-                mode: RemoveMode::Recursive,
-                depends_on: None,
-            }],
-            PlanOptions::default(),
-        );
-        let plan = skip_write_protected(plan, &[dir]);
-        assert!(matches!(
-            plan.steps[0],
-            Step::Remove {
-                mode: RemoveMode::Recursive,
-                ..
-            }
-        ));
     }
 
     #[tokio::test]

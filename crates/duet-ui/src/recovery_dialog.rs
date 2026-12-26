@@ -69,6 +69,11 @@
 //! why they too bind plain, unmodified letters (`T`, `R`, `P`/`R`/`C`/`O`)
 //! in their own key contexts. `D` for discard follows the same pattern.
 //!
+//! None of them acts in the first 300 ms (`takes_no_key`), nor in the first
+//! 300 ms with the next job under the cursor: the dialog comes by itself, while
+//! the user may be typing for something else, and Enter can go on deleting.
+//! Enter and `D` held down since before never do.
+//!
 //! # Escape: closes without resolving anything, deliberately
 //!
 //! Escape here does *not* call `Journal::resolve` on anything still in
@@ -138,6 +143,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use duet_ops::{
     AnchorRole, ConflictResolver, Discarded, Interrupted, JobId, JobKind, NotTaken, Plan,
@@ -154,6 +160,7 @@ use gpui::{
 };
 
 use crate::copy_move_dialog::JOB_CONCURRENCY;
+use crate::delete_dialog::ENTER_HELD;
 use crate::operation_manager::describe_kind;
 use crate::workspace::{NoticeLevel, Workspace};
 
@@ -228,6 +235,9 @@ pub(crate) struct RecoveryDialogState {
     /// that module).
     state_dir: PathBuf,
     conflict_resolver: Arc<dyn ConflictResolver>,
+    was_drawn: bool,
+    /// See [`Self::takes_no_key`]; `None` until the list is on the screen.
+    keys_held_until: Option<Instant>,
 }
 
 impl RecoveryDialogState {
@@ -259,7 +269,29 @@ impl RecoveryDialogState {
             queue,
             state_dir,
             conflict_resolver,
+            was_drawn: false,
+            keys_held_until: None,
         }
+    }
+
+    /// Whether the user has had [`ENTER_HELD`] to see the job under the cursor,
+    /// as in `ConflictDialogState`.
+    fn was_seen(&self, cx: &App) -> bool {
+        let now = cx.background_executor().now();
+        self.keys_held_until.is_some_and(|until| now >= until)
+    }
+
+    /// No key and no click is for this dialog before it was seen, nor once
+    /// more after the job under the cursor left the list. Of the keys held
+    /// down only Enter and `D` go nowhere ([`Self::is_an_answer`]); the arrows
+    /// may repeat.
+    pub(crate) fn takes_no_key(&self, cx: &App) -> bool {
+        !self.was_seen(cx)
+    }
+
+    /// Whether an Enter or `D` is one for the job under the cursor.
+    fn is_an_answer(&self, cx: &App) -> bool {
+        self.was_seen(cx) && !duet_widgets::compat::key_is_held(cx)
     }
 
     /// Test-only accessors -- same reasoning as every sibling dialog's own
@@ -535,6 +567,9 @@ impl RecoveryDialogState {
             return;
         }
         self.cursor = self.cursor.min(self.reports.len() - 1);
+        // Another job is under the cursor.
+        self.was_drawn = false;
+        self.keys_held_until = None;
         cx.notify();
     }
 }
@@ -623,6 +658,15 @@ fn path_str(p: &VPath) -> &str {
 
 impl Render for RecoveryDialogState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !std::mem::replace(&mut self.was_drawn, true) {
+            // This frame first.
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.keys_held_until = Some(cx.background_executor().now() + ENTER_HELD);
+                });
+            })
+            .detach();
+        }
         let tokens = TokenPalette::current(cx);
         let title = format!(
             "{} interrupted operation{} \u{2014} review",
@@ -696,10 +740,14 @@ impl Render for RecoveryDialogState {
                 }),
             )
             .on_action(cx.listener(|this, _: &RecoveryDialogResume, window, cx| {
-                this.resume_selected(window, cx);
+                if this.is_an_answer(cx) {
+                    this.resume_selected(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &RecoveryDialogDiscard, window, cx| {
-                this.discard_selected(window, cx);
+                if this.is_an_answer(cx) {
+                    this.discard_selected(window, cx);
+                }
             }))
     }
 }

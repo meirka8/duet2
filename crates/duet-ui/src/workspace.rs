@@ -7608,7 +7608,11 @@ fn recovery_dialog_overlay(
                 .rounded_md()
                 .child(state.clone())
                 .on_click_outside(cx.listener(|this, _event, window, cx| {
-                    this.close_recovery_dialog(window, cx);
+                    // Nor is a click for it so early.
+                    let list = this.recovery_dialog.as_ref();
+                    if list.is_some_and(|list| !list.read(cx).takes_no_key(cx)) {
+                        this.close_recovery_dialog(window, cx);
+                    }
                 })),
         )
 }
@@ -7919,6 +7923,16 @@ fn hidden_marks_footer_text(selected: u64, hidden: u64) -> String {
     format!("{selected} selected, {hidden} hidden by the filter")
 }
 
+/// The same with what is typed, where there is no room for more. The marks
+/// first: what is too much at the end is cut off.
+fn short_hidden_marks_text(table: &FileTable, cx: &App) -> Option<String> {
+    let delegate = table.state().read(cx).delegate();
+    let hidden = delegate.model().selected_out_of_view();
+    let selected = delegate.model().selection_stats().count;
+    let filter = delegate.short_filter_text()?;
+    (hidden > 0).then(|| format!("{selected} selected, {hidden} hidden \u{b7} {filter}"))
+}
+
 /// CLDR plural categories English uses; the Fluent bundle (T-9.1.14)
 /// replaces this with the locale's own rules.
 enum PluralCategory {
@@ -8199,9 +8213,12 @@ fn footer_text(
     }
     let shorter = |form| panel_footer_text_as(form, table, cx);
     let (text, fits) = footer_that_fits(width, long, shorter, window);
-    // What is typed comes before all the rest.
+    // What is typed comes before all the rest, but for marks that nobody sees.
     if !fits && let Some(typed) = table.quick_search_indicator_text(cx) {
-        let typed = SharedString::from(typed);
+        let typed = match short_hidden_marks_text(table, cx) {
+            Some(text) => SharedString::from(text),
+            None => SharedString::from(typed),
+        };
         let fits = line_width(&typed, window) <= width;
         return (typed, fits);
     }
@@ -14907,6 +14924,14 @@ mod tests {
         }
     }
 
+    /// Past the time in which a question that just came takes no key.
+    fn questions_take_keys(vcx: &mut VisualTestContext) {
+        vcx.run_until_parked();
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        vcx.run_until_parked();
+        vcx.executor().advance_clock(Duration::from_millis(310));
+    }
+
     /// Opens a [`ConflictDialogState`] directly against `prompt`, bypassing
     /// the real executor/`InteractiveConflictResolver` round trip --
     /// exactly the shape [`Workspace::spawn_conflict_dialog_entity`]
@@ -18103,6 +18128,7 @@ mod tests {
         wait_until(vcx, |vcx| {
             workspace.read_with(vcx, |ws, _| ws.recovery_dialog.is_some())
         });
+        questions_take_keys(vcx);
         workspace
             .read_with(vcx, |ws, _| ws.recovery_dialog.clone())
             .expect("the recovery dialog must be open by now")

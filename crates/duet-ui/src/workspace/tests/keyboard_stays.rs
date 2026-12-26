@@ -145,6 +145,9 @@ fn open(layer: Layer, workspace: &Entity<Workspace>, vcx: &mut VisualTestContext
         assert!(opened.elapsed().as_secs() < 20, "{layer:?} does not open");
         workspace.read_with(vcx, |ws, _| layer.is_open(ws))
     });
+    // The list of interrupted jobs takes no key at first.
+    draw(vcx);
+    vcx.executor().advance_clock(Duration::from_millis(310));
     draw(vcx);
 }
 

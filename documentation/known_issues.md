@@ -786,6 +786,9 @@ focused). What it still does not ask about:
 - **One answer for all of them.** TC asks per file (Delete / All / Skip /
   Skip all); Duet asks once about all selected write-protected files
   (design.md Appendix A). To treat one differently, deselect it.
+- **A selected folder that a skipped file is in** (in search results or a
+  branch view) stays with it, whole: what else is in it goes only if it is
+  selected itself. The prompt, the dialog and the job's report say so.
 - **"Re-run failed and skipped" leaves a skipped write-protected file
   out** on purpose: skipping it was the user's answer. Its report line
   says to delete it again, which asks again.
@@ -1474,7 +1477,7 @@ step's `Completion`, and have the startup scan offer them alongside
 orphaned partials; or add a "clean up stale `.duet-partial-*` files
 here" command.
 
-## FR-OPS-07 / T-10.2.1: two narrower recovery limitations
+## FR-OPS-07 / T-10.2.1: narrower recovery limitations
 
 **Found during:** T-10.2.1. (A third, "a resumed symlink with a relative
 target is reported as a skip", was closed on 2026-12-02 with FR-OPS-01:
@@ -1490,6 +1493,14 @@ compares that.)
   treated the same way. Duet made such files itself: until 2026-12-25 every
   session numbered its jobs from 0, and wrote a second job into the journal
   of an earlier session's that had the same number.
+- **A resumed delete does not compare the files with those chosen.** The
+  dialog does, right before the job is queued, but the job's `Remove` steps
+  have only paths. A file that another program put under the same name after
+  the interruption is deleted when the job is resumed; the list of interrupted
+  jobs shows the paths (Space) but does not say that something is new. To
+  close this, `duet-ops` has to record in the plan which file each path was
+  (the dialog hands that over already, `delete_dialog::Checked`) and compare
+  before the removal, also in a job that waited in the queue.
 - **A crash between the start of a resumed job and closing the old
   journal** (a moment) left both listed as interrupted at the next start,
   and resuming both was not safe with "overwrite": a file changed between the

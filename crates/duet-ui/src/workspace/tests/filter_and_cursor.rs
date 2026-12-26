@@ -167,6 +167,56 @@ fn the_other_panels_job_takes_the_file(cx: &mut TestAppContext) {
     });
 }
 
+/// The same with Shift+F6. The cursor of either goes with the file, but its
+/// mark ends: a surprise in the panel that did not rename it.
+#[gpui::test]
+fn the_other_panels_rename_ends_the_mark(cx: &mut TestAppContext) {
+    with_policy(cx, "never", |workspace, vcx| {
+        for asks in [true, false] {
+            let dir = folder();
+            let right = workspace.read_with(vcx, |ws, cx| ws.table_on(PanelSide::Right, cx));
+            navigate_panel_to(vcx, &right, dir.path().to_path_buf());
+            let left = at(&workspace, vcx, dir.path(), "mine.txt");
+            for table in [&right, &left] {
+                vcx.simulate_keystrokes("tab");
+                table.update(vcx, |t, cx| t.select_file_by_name("mine.txt", cx));
+                vcx.simulate_keystrokes("insert");
+                table.update(vcx, |t, cx| t.select_file_by_name("mine.txt", cx));
+            }
+            vcx.simulate_keystrokes("shift-f6");
+            let dialog = open_rename_dialog_state(&workspace, vcx);
+            dialog.update_in(vcx, |dialog, window, cx| {
+                dialog.set_name_value("yours.txt", window, cx);
+            });
+            press_enter(vcx);
+            let yours = dir.path().join("yours.txt");
+            wait_until(vcx, |_| yours.exists());
+            settle(vcx);
+            for table in [&left, &right] {
+                assert_eq!(cursor_of(vcx, table).as_deref(), Some("yours.txt"));
+                let marked = table.read_with(vcx, |t, cx| {
+                    let state = t.state().read(cx);
+                    state.delegate().model().selection_stats().count
+                });
+                assert_eq!(marked, 0);
+            }
+            if asks {
+                vcx.simulate_keystrokes("tab");
+            }
+            vcx.simulate_keystrokes("f8");
+            if asks {
+                wait_until(vcx, |vcx| !dialogs(&workspace, vcx).is_empty());
+                assert!(yours.exists());
+                vcx.simulate_keystrokes("escape");
+            } else {
+                wait_until(vcx, |_| !yours.exists());
+                assert!(dialogs(&workspace, vcx).is_empty());
+            }
+            settle(vcx);
+        }
+    });
+}
+
 /// The same when the left one's job, which failed, is run again from its
 /// report.
 #[gpui::test]

@@ -76,7 +76,10 @@
 //! The answer is acted on in the same kind of core-runtime task, which
 //! checks the files again first: the plan may have been waiting while the
 //! user read the question. "Skip" skips every file asked about and any
-//! that became write-protected since; "Delete them too" comes back to the
+//! that became write-protected since. A folder of the selection that such a
+//! file is in stays with it, since a folder is deleted as a whole. If the job
+//! does not start after all, both are out of the selection: they stay in either
+//! mode, whatever is there by then. "Delete them too" comes back to the
 //! prompt if a file it was not asked about became write-protected. The
 //! mode of the job is the one the plan was made for, whatever the dialog's
 //! toggle says by then, and Ctrl+T does nothing once Enter was pressed.
@@ -93,8 +96,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use duet_ops::{
-    CancelToken, DeleteMode, JobId, JobKind, Plan, PlanOptions, PlannerError, QueueManager,
-    plan_delete, skip_write_protected, write_protected_targets,
+    CancelToken, DeleteMode, JobId, JobKind, Plan, PlanOptions, PlannerError, QueueManager, Step,
+    WRITE_PROTECTED_SKIP_REASON, folders_above, plan_delete, skip_write_protected,
+    write_protected_targets,
 };
 use duet_search::FileNumbers;
 use duet_types::{EntryKind, FileIdentity, FileKey, VPath};
@@ -210,8 +214,10 @@ pub(crate) struct DeleteDialogState {
     /// asks about them instead of confirming the delete. See the module
     /// doc comment's "Write-protected files" section.
     write_protected: Option<WriteProtectedPrompt>,
-    /// The write-protected files that the user said stay.
+    /// The write-protected files that the user said stay, and the folders
+    /// that stay because of them. They are no [`Self::targets`] any more.
     skipped: Vec<VPath>,
+    kept_folders: Vec<VPath>,
     /// T-6.1.13: the flat listing the targets come from, if any.
     flat: Option<FlatSource>,
     /// See [`crate::own_removals::started_from`].
@@ -241,6 +247,10 @@ pub(crate) struct WriteProtectedPrompt {
     /// `None` while an answer is being acted on.
     plan: Option<Plan>,
     paths: Vec<VPath>,
+    /// How many targets are none of `paths`, and which of those are folders
+    /// that one of `paths` is in.
+    others: usize,
+    folders: Vec<VPath>,
     /// The mode `plan` was made for -- what the job will be, whatever the
     /// dialog's own toggle says.
     permanent: bool,
@@ -352,6 +362,7 @@ impl DeleteDialogState {
             state_dir,
             write_protected: None,
             skipped: Vec::new(),
+            kept_folders: Vec::new(),
             flat: None,
             panel: None,
             why: Vec::new(),
@@ -403,16 +414,54 @@ impl DeleteDialogState {
         }
     }
 
-    /// The answer that Enter goes by when the delete is planned once more.
+    /// The answer that Enter goes by when the delete is planned once more, in
+    /// either mode: whatever has the name of a skipped file stays.
     pub(crate) fn skipped_line(&self) -> Option<String> {
-        if !self.permanent {
-            return None;
-        }
         match self.skipped.len() {
             0 => None,
             1 => Some("The write-protected file you skipped stays.".to_string()),
             n => Some(format!("The {n} write-protected files you skipped stay.")),
         }
+    }
+
+    /// What stays with them.
+    pub(crate) fn kept_folders_line(&self) -> Option<String> {
+        match self.kept_folders.as_slice() {
+            [] => None,
+            [only] => Some(format!(
+                "The folder \u{201c}{}\u{201d} stays too: a file you skipped is in it.",
+                name_for_title(&self.shown_name(only)?).0
+            )),
+            many => Some(format!(
+                "{} selected folders stay too: files you skipped are in them.",
+                many.len()
+            )),
+        }
+    }
+
+    /// The user said that `files` stay.
+    pub(crate) fn skip(&mut self, files: &[VPath]) {
+        let folders = folders_above(files);
+        let names: Vec<Option<String>> = files
+            .iter()
+            .chain(&folders)
+            .map(|path| self.shown_name(path))
+            .collect();
+        let names: HashSet<&String> = names.iter().flatten().collect();
+        self.non_empty_dir_names
+            .retain(|name| !names.contains(name));
+        let skipped: HashSet<&VPath> = files.iter().collect();
+        let stays = |path: &VPath| skipped.contains(path) || folders.contains(path);
+        self.replaced.retain(|target| !stays(&target.path));
+        let kept = self.targets.extract_if(.., |path| stays(path));
+        let kept = kept.filter(|path| !skipped.contains(path));
+        self.kept_folders.extend(kept);
+        self.skipped.extend(files.iter().cloned());
+    }
+
+    /// Everything the user chose stays.
+    fn nothing_goes(&self) -> bool {
+        self.targets.is_empty()
     }
 
     /// The targets the dialog says are folders with something in them.
@@ -491,6 +540,9 @@ impl DeleteDialogState {
     /// The headline: a single target by its name, in a flat listing by its
     /// path; several are counted.
     fn headline(&self) -> String {
+        if self.nothing_goes() {
+            return NOTHING_GOES.to_string();
+        }
         delete_title(
             self.single_name().as_deref(),
             self.targets.len(),
@@ -500,7 +552,9 @@ impl DeleteDialogState {
 
     /// The keys, and that an Enter was not taken.
     pub(crate) fn hint(&self) -> &'static str {
-        if self.enter_ignored {
+        if self.nothing_goes() {
+            "Enter or Esc to close"
+        } else if self.enter_ignored {
             "Press Enter again to confirm, Esc to cancel"
         } else {
             "Enter to confirm, Esc to cancel"
@@ -539,8 +593,12 @@ impl DeleteDialogState {
         self.permanent = permanent;
         // The Enter that asked for the delete may have been a double one.
         self.hold_enter(cx);
+        let above = folders_above(&paths);
+        let folders = self.targets.iter().filter(|path| above.contains(path));
         self.write_protected = Some(WriteProtectedPrompt {
             plan: Some(plan),
+            others: self.targets.len().saturating_sub(paths.len()),
+            folders: folders.cloned().collect(),
             paths,
             permanent,
             focused: WriteProtectedChoice::Skip,
@@ -614,6 +672,11 @@ impl DeleteDialogState {
     }
 
     #[cfg(test)]
+    pub(crate) fn kept_if_skipped_line(&self) -> Option<String> {
+        write_protected_folders_line(&self.write_protected.as_ref()?.folders)
+    }
+
+    #[cfg(test)]
     pub(crate) fn focused_write_protected_choice(&self) -> Option<WriteProtectedChoice> {
         self.write_protected.as_ref().map(|p| p.focused)
     }
@@ -680,6 +743,10 @@ impl DeleteDialogState {
         if let Some(prompt) = &self.write_protected {
             let choice = prompt.focused;
             self.answer_write_protected(choice, window, cx);
+            return;
+        }
+        if self.nothing_goes() {
+            self.cancel(window, cx);
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
@@ -827,7 +894,7 @@ impl DeleteDialogState {
         let asked = prompt.paths.clone();
         // Also if this comes to nothing and Enter plans the delete again.
         if choice == WriteProtectedChoice::Skip {
-            self.skipped.extend(asked.iter().cloned());
+            self.skip(&asked);
         }
         let answer = if choice == WriteProtectedChoice::Skip {
             WriteProtectedAnswer::Skip(asked)
@@ -848,6 +915,9 @@ impl DeleteDialogState {
         self.await_request(rx, handover, window, cx);
     }
 }
+
+/// The title once everything was skipped.
+const NOTHING_GOES: &str = "Nothing is left to delete";
 
 /// In place of the hint while a request takes its time.
 const PREPARING: &str = "Preparing the delete\u{2026} (Esc cancels)";
@@ -978,7 +1048,8 @@ pub(crate) struct DeleteRequest {
     pub(crate) flat: Option<FlatSource>,
     /// What the user chose, and was told about it.
     pub(crate) known: Known,
-    /// Files that stay, whether they are write-protected still or not.
+    /// Files that the user said stay, no `targets` any more: for the job's
+    /// report.
     pub(crate) skipped: Vec<VPath>,
 }
 
@@ -1036,21 +1107,24 @@ pub(crate) fn identity_of(path: &VPath, numbers: &mut FileNumbers) -> Option<Fil
     numbers.metadata(&path, &meta).identity()
 }
 
-/// What the targets of a question were, in their order, once known.
-pub(crate) type Seen = watch::Receiver<Option<Arc<Vec<Option<FileIdentity>>>>>;
+/// What the targets of a question were, once known; one that was not there is
+/// left out.
+pub(crate) type Seen = watch::Receiver<Option<Arc<HashMap<VPath, FileIdentity>>>>;
 
 /// Looks at `targets` on the core runtime.
 fn look_at(tokio_handle: &tokio::runtime::Handle, targets: Vec<VPath>) -> Seen {
     let (tx, rx) = watch::channel(None);
     tokio_handle.spawn_blocking(move || {
         let mut numbers = FileNumbers::default();
-        let mut seen = Vec::with_capacity(targets.len());
-        for path in &targets {
+        let mut seen = HashMap::with_capacity(targets.len());
+        for path in targets {
             // The dialog is closed.
             if tx.is_closed() {
                 return;
             }
-            seen.push(identity_of(path, &mut numbers));
+            if let Some(file) = identity_of(&path, &mut numbers) {
+                seen.insert(path, file);
+            }
         }
         let _ = tx.send(Some(Arc::new(seen)));
     });
@@ -1072,6 +1146,10 @@ async fn check_targets(
     request: &DeleteRequest,
     cancel: &CancelToken,
 ) -> Result<Option<Result<Checked, Vec<ReplacedTarget>>>, String> {
+    // Everything was skipped.
+    if request.targets.is_empty() {
+        return Ok((!cancel.is_cancelled()).then(|| Ok(Checked::new())));
+    }
     let known = request.known.clone();
     let before = match known.seen {
         None => None,
@@ -1089,12 +1167,14 @@ async fn check_targets(
     let stop = cancel.clone();
     let look = move || -> Vec<(VPath, FileIdentity, bool, bool)> {
         let mut numbers = FileNumbers::default();
-        let look = |(i, path): (usize, VPath)| {
+        let look = |path: VPath| {
             let now = identity_of(&path, &mut numbers)?;
             let accepted = accepted.get(&path);
             let then = match accepted {
                 Some(accepted) => Some(accepted.file),
-                None => before.as_ref().and_then(|before| *before.get(i)?),
+                None => before
+                    .as_ref()
+                    .and_then(|before| before.get(&path).copied()),
             };
             let listed = listed.get(&path).filter(|_| accepted.is_none());
             let same = match (accepted, then) {
@@ -1109,8 +1189,8 @@ async fn check_targets(
             );
             Some((path, now, same, was_folder))
         };
-        let targets = targets.into_iter().enumerate();
         targets
+            .into_iter()
             .take_while(|_| !stop.is_cancelled())
             .filter_map(look)
             .collect()
@@ -1311,13 +1391,28 @@ fn write_protected_mode_line(others: usize) -> String {
     }
 }
 
+/// "Skip" keeps more than the files, if they are in folders of the selection.
+fn write_protected_folders_line(folders: &[VPath]) -> Option<String> {
+    match folders {
+        [] => None,
+        [only] => Some(format!(
+            "If you skip, the folder \u{201c}{}\u{201d} stays too: a write-protected file is in \
+             it.",
+            name_for_title(only.inner().file_name().unwrap_or_default()).0
+        )),
+        many => Some(format!(
+            "If you skip, {} selected folders stay too: write-protected files are in them.",
+            many.len()
+        )),
+    }
+}
+
 /// The three answers' labels, with their keys: whole sentences per case
 /// (no assembled fragments), so each can be translated as written. "too"
 /// only when the delete also removes something else, so a lone
 /// write-protected file is not offered to be deleted "too".
-fn write_protected_labels(protected: usize, targets: usize) -> [&'static str; 3] {
-    let others_go = targets > protected;
-    let (delete, skip) = match (protected == 1, others_go) {
+fn write_protected_labels(protected: usize, others: usize) -> [&'static str; 3] {
+    let (delete, skip) = match (protected == 1, others > 0) {
         (true, false) => ("Delete it (Alt+D)", "Skip it (Alt+S)"),
         (true, true) => ("Delete it too (Alt+D)", "Skip it (Alt+S)"),
         (false, false) => ("Delete them (Alt+D)", "Skip them (Alt+S)"),
@@ -1331,11 +1426,12 @@ impl Render for DeleteDialogState {
         let tokens = TokenPalette::current(cx);
         if let Some(prompt) = &self.write_protected {
             let (question, ask) = write_protected_question(&prompt.paths);
-            let others = self.targets.len().saturating_sub(prompt.paths.len());
-            let labels = write_protected_labels(prompt.paths.len(), self.targets.len());
-            let mode_line = write_protected_mode_line(others);
+            let labels = write_protected_labels(prompt.paths.len(), prompt.others);
+            let go = prompt.others.saturating_sub(prompt.folders.len());
+            let mode_line = write_protected_mode_line(go);
+            let folders_line = write_protected_folders_line(&prompt.folders);
             let focused = prompt.focused;
-            let mut choices = div().flex().gap_2();
+            let mut choices = div().flex().flex_wrap().gap_2();
             for (i, (choice, label)) in WriteProtectedChoice::ORDER
                 .into_iter()
                 .zip(labels)
@@ -1383,6 +1479,13 @@ impl Render for DeleteDialogState {
                         .text_color(tokens.color.statusbar_fg)
                         .child(mode_line),
                 )
+                .children(folders_line.map(|line| {
+                    div()
+                        .text_size(px(11.))
+                        .min_w(px(0.))
+                        .text_color(tokens.color.warning_fg)
+                        .child(line)
+                }))
                 .child(div().child(ask))
                 .child(choices)
                 .child(hint_or_preparing(
@@ -1435,6 +1538,7 @@ impl Render for DeleteDialogState {
             replaced_line(&self.replaced),
             non_empty_warning(&self.non_empty_dir_names),
             self.skipped_line(),
+            self.kept_folders_line(),
         ];
 
         div()
@@ -1462,12 +1566,12 @@ impl Render for DeleteDialogState {
                     .text_color(color)
                     .child(line)
             }))
-            .child(
+            .children((!self.nothing_goes()).then(|| {
                 div()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
-                    .child(mode_line),
-            )
+                    .child(mode_line)
+            }))
             .children(warnings.into_iter().flatten().map(|warning| {
                 div()
                     .text_size(px(11.))
@@ -1590,9 +1694,13 @@ pub(crate) fn spawn_delete_job(
                     Ok(mut plan) => {
                         crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref())
                             .await;
-                        // Neither removed nor asked about again.
-                        if !request.skipped.is_empty() {
-                            plan = skip_write_protected(plan, &request.skipped);
+                        // "Skipped files are listed in the job's report."
+                        if permanent {
+                            let skipped = request.skipped.iter().cloned();
+                            plan.steps.extend(skipped.map(|path| Step::Skip {
+                                path,
+                                reason: WRITE_PROTECTED_SKIP_REASON.to_string(),
+                            }));
                         }
                         // Planning a large folder takes a while.
                         let checked = match not_as_asked(&request, &cancel).await {
@@ -1843,11 +1951,11 @@ mod tests {
 
     #[test]
     fn write_protected_labels_say_too_only_when_something_else_goes() {
-        assert_eq!(write_protected_labels(1, 1)[0], "Delete it (Alt+D)");
-        assert_eq!(write_protected_labels(1, 3)[0], "Delete it too (Alt+D)");
-        assert_eq!(write_protected_labels(2, 3)[0], "Delete them too (Alt+D)");
-        assert_eq!(write_protected_labels(2, 3)[1], "Skip them (Alt+S)");
-        assert_eq!(write_protected_labels(2, 2)[2], "Cancel (Esc)");
+        assert_eq!(write_protected_labels(1, 0)[0], "Delete it (Alt+D)");
+        assert_eq!(write_protected_labels(1, 2)[0], "Delete it too (Alt+D)");
+        assert_eq!(write_protected_labels(2, 1)[0], "Delete them too (Alt+D)");
+        assert_eq!(write_protected_labels(2, 1)[1], "Skip them (Alt+S)");
+        assert_eq!(write_protected_labels(2, 0)[2], "Cancel (Esc)");
     }
 
     #[test]

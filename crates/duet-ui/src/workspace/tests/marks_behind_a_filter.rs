@@ -219,3 +219,37 @@ fn marks_a_branch_view_has_not_come_to_yet(cx: &mut TestAppContext) {
         });
     });
 }
+
+/// Where there is little room the footer still has them, before what is typed.
+#[gpui::test]
+fn a_narrow_footer_still_counts_the_hidden_marks(cx: &mut TestAppContext) {
+    with_policy(cx, "never", |workspace, vcx| {
+        let dir = folder();
+        std::fs::write(dir.path().join("e.log"), "").unwrap();
+        let table = at(&workspace, vcx, dir.path(), "a.txt");
+        vcx.simulate_keystrokes("insert ctrl-p l o g");
+        for (width, whole) in [(1600., true), (1024., true), (800., false), (640., false)] {
+            vcx.simulate_resize(gpui::size(px(width), px(480.)));
+            settle(vcx);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            let drawn = DRAWN_FOOTER.with_borrow(|drawn| drawn[&table.entity_id()].to_string());
+            assert!(
+                drawn.starts_with("1 selected, 1 hidden"),
+                "{width}: {drawn}"
+            );
+            // (The font of the tests is wider than any.)
+            assert!(
+                !whole || drawn.contains("filter: log (3 matches)"),
+                "{width}: {drawn}"
+            );
+        }
+        // Only when there are any.
+        vcx.simulate_keystrokes("escape");
+        vcx.dispatch_action(crate::file_table::DeselectAll);
+        vcx.simulate_keystrokes("ctrl-p l o g");
+        settle(vcx);
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        let drawn = DRAWN_FOOTER.with_borrow(|drawn| drawn[&table.entity_id()].to_string());
+        assert!(!drawn.contains("hidden"), "{drawn}");
+    });
+}

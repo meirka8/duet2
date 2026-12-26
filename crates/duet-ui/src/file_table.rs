@@ -1643,11 +1643,17 @@ impl FileTableDelegate {
                 Some(m) => format!("find: {} ({}/{})", session.query, m.ordinal, m.total),
                 None => format!("find: {} (no match)", session.query),
             },
-            QuickSearchMode::Filter => {
-                let count = session.filter_match_count.unwrap_or(0);
-                let noun = if count == 1 { "match" } else { "matches" };
-                format!("filter: {} ({count} {noun}) (Esc to exit)", session.query)
-            }
+            QuickSearchMode::Filter => format!("{} (Esc to exit)", self.short_filter_text()?),
+        })
+    }
+
+    /// The quick filter and how much it finds, if there is one.
+    pub(crate) fn short_filter_text(&self) -> Option<String> {
+        let session = self.quick_search.as_ref()?;
+        (session.mode == QuickSearchMode::Filter).then(|| {
+            let count = session.filter_match_count.unwrap_or(0);
+            let noun = if count == 1 { "match" } else { "matches" };
+            format!("filter: {} ({count} {noun})", session.query)
         })
     }
 
