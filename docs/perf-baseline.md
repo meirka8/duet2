@@ -363,3 +363,15 @@ another costs, and flatters whatever writes much at once. The last row limits th
 disk under the image instead, and counts what the ext4 the image is on writes for
 each flush too, which a stick would not have. Neither is a stick. "One by one" was
 measured in another round, and is why there are groups.
+
+2026-12-26, since one window at a time flushes such a drive (defect 71), both ways
+in turn in the same virtual machine, two rounds each for one and four copies at
+once: no difference beyond the noise.
+
+| 1,000 files of 10 kB | FAT32, before | after | exFAT, before | after |
+|---|---|---|---|---|
+| no delay | 2.4-3.6 | 2.5-4.8 | 1.6-1.8 | 1.4-1.7 |
+| 3 ms for each write | 4.0-4.6 | 4.0-4.7 | 2.7-3.1 | 2.6-3.1 |
+| 10 ms for each write | 6.4-7.9 | 6.8-7.8 | 4.7-6.6 | 4.9-5.9 |
+
+Not measured: NTFS, and two jobs that write to one such drive at once.

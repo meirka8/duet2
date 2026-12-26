@@ -235,6 +235,9 @@ struct Failed {
     files: HashSet<FileIdentity>,
     /// Those whose new ids are not in the file yet ([`learned`]).
     unwritten: Vec<Mount>,
+    /// How many writes failed, and by drive the last of them ([`failed_since`]).
+    count: u64,
+    last: Vec<(Option<u64>, Moment)>,
     /// Where that file is: the folders the journals of this process are in.
     state_dirs: Vec<PathBuf>,
 }
@@ -243,11 +246,84 @@ async fn file_id(fs: &dyn FileSystem, at: &VPath) -> Option<FileIdentity> {
     fs.file_identity(at).await.ok()?
 }
 
+/// How many writes have failed by now in this process, on drives a flush of
+/// which says nothing about earlier ones ([`failed_since`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Moment(u64);
+
+pub(crate) fn now() -> Moment {
+    failed(|failed| Moment(failed.count))
+}
+
+/// Whether a write to the drive `dev` failed after `since`, whoever was told: the
+/// kernel tells only one of those that flush it, so that the others' flushes say
+/// yes. (One that ran out of space has lost nothing that it had taken.) `None`:
+/// it can be any.
+pub(crate) fn failed_since(dev: Option<u64>, since: Moment) -> bool {
+    failed(|failed| {
+        failed
+            .last
+            .iter()
+            .any(|(on, at)| *at > since && (*on == dev || on.is_none() || dev.is_none()))
+    })
+}
+
+/// Why a flush that succeeded is not believed.
+pub(crate) const FAILED_MEANWHILE: &str =
+    "another write to this drive failed meanwhile, and this one may be missing there as well";
+
+/// `Ok` if no write to the drive of `at` failed after `since` ([`failed_since`]).
+///
+/// # Errors
+/// Otherwise.
+pub(crate) async fn none_failed_since(
+    fs: &dyn FileSystem,
+    at: &VPath,
+    since: Moment,
+) -> duet_types::Result<()> {
+    if now() == since || fs.journal_is_certain(at).await {
+        return Ok(());
+    }
+    let folder = at.parent().unwrap_or_else(|| at.clone());
+    let dev = fs.device_of(&folder).await.ok().and_then(|on| on.dev);
+    if failed_since(dev, since) {
+        let e = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, FAILED_MEANWHILE);
+        return Err(Box::new(e.with_path(at.clone())));
+    }
+    Ok(())
+}
+
+/// The turn to flush the drive `dev` (`None`: one that does not say), of all
+/// windows of this process: two that flush it at once would each hear only of
+/// some of the writes that failed, and [`failed_since`] can only tell of those
+/// that were noted. Whoever holds it must not wait for anybody but the drive.
+pub(crate) fn flush_turn(dev: Option<u64>) -> std::sync::Arc<Mutex<()>> {
+    type Turns = std::collections::HashMap<Option<u64>, std::sync::Arc<Mutex<()>>>;
+    static TURNS: Mutex<Option<Turns>> = Mutex::new(None);
+    let mut turns = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    let turns = turns.get_or_insert_default();
+    // (Only here is one given out.)
+    turns.retain(|_, turn| std::sync::Arc::strong_count(turn) > 1);
+    std::sync::Arc::clone(turns.entry(dev).or_default())
+}
+
 static FAILED: Mutex<Option<Failed>> = Mutex::new(None);
 
 fn failed<T>(with: impl FnOnce(&mut Failed) -> T) -> T {
     let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
     with(failed.get_or_insert_default())
+}
+
+/// A write to the drive `dev` failed just now.
+fn failed_now(dev: Option<u64>) {
+    failed(|failed| {
+        failed.count += 1;
+        let now = Moment(failed.count);
+        match failed.last.iter_mut().find(|(on, _)| *on == dev) {
+            Some((_, at)) => *at = now,
+            None => failed.last.push((dev, now)),
+        }
+    });
 }
 
 /// Why a drive is remembered.

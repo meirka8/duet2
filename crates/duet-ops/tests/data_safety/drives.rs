@@ -1768,9 +1768,60 @@ fn a_window_whose_content_was_not_flushed_replaces_nothing() {
         let fs = Arc::new(DriveFs::new(drive));
         let report = run_job(fs, &world.state, JOB, JobKind::Copy, plan, at_once);
         assert_eq!(old_and_gone(&world), (40, 0), "{report:?}");
-        assert!(refused(&report) >= 39, "{report:?}");
+        // All forty and the first. (Those flushed with it are not believed either.)
+        assert_eq!(report.errors.len(), 41, "{report:?}");
         assert!(world.capture().partials().is_empty(), "{report:?}");
     }
+}
+
+/// A copy to a drive somebody mounted read-only fails, and says nothing about the
+/// drive: files on it are replaced as soon as it can be written to, or at once
+/// where it is mounted a second time.
+#[test]
+fn a_drive_mounted_read_only_on_purpose_has_not_failed() {
+    crate::enospc::in_namespace("a_drive_mounted_read_only_on_purpose_has_not_failed");
+}
+
+/// The half in the namespace: `drive` is a mount of its own there.
+pub fn read_only_on_purpose(drive: &Path) {
+    let mount = |args: &[&str]| {
+        let done = std::process::Command::new("mount").args(args).status();
+        assert!(done.unwrap().success(), "{args:?}");
+    };
+    let world = World::new();
+    let src = world.root.join("src");
+    write_file(&src.join("n"), b"new");
+    let there = drive.join(MARKER);
+    write_file(&there.join("src/n"), b"old");
+    let second = drive.with_file_name("second");
+    std::fs::create_dir(&second).unwrap();
+    let (at, second_at) = (drive.to_str().unwrap(), second.to_str().unwrap());
+    let copy = |mounted: u64, into: &Path| {
+        let fs = Arc::new(DriveFs::new(Drive::sound(mounted)));
+        let options = PlanOptions {
+            default_conflict: ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let cancel = CancelToken::new();
+        let (from, to) = ([vp(&src)], vp(into));
+        let plan = block_on(plan_copy(&*fs, &from, &to, options, &cancel)).unwrap();
+        run_job(fs, &world.state, JOB, JobKind::Copy, plan, 1)
+    };
+
+    mount(&["--bind", at, second_at]);
+    mount(&["-o", "remount,bind,ro", second_at]);
+    let report = copy(1, &second.join(MARKER));
+    assert!(mentions(&report, "Read-only"), "{report:?}");
+    let report = copy(1, &there);
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(std::fs::read(there.join("src/n")).unwrap(), b"new");
+
+    mount(&["-o", "remount,bind,ro", at]);
+    let report = copy(2, &there);
+    assert!(mentions(&report, "Read-only"), "{report:?}");
+    mount(&["-o", "remount,bind,rw", at]);
+    let report = copy(2, &there);
+    assert!(report.errors.is_empty(), "{report:?}");
 }
 
 /// Files that replace one and new ones in the same job, whichever flush fails:
@@ -2035,6 +2086,63 @@ fn a_cancel_or_pause_does_not_wait_for_everything_that_is_staged() {
         assert_eq!((old >= 32, gone), (cancels, 0), "{report:?}");
         assert!(report.errors.is_empty(), "{report:?}");
         assert!(world.capture().partials().is_empty(), "{report:?}");
+    }
+}
+
+/// While a copy is flushed, a write of another job to the same drive fails, and
+/// only that job is told. The copy's own flushes say yes, and are not believed. One
+/// that begins after that is.
+#[test]
+fn a_failed_write_another_job_was_told_of_counts_for_a_copy_under_way() {
+    let mut mounted = 770_000;
+    for durability in [Durability::Batched, Durability::PerFile] {
+        for replaces in [false, true] {
+            mounted += 1;
+            let what = format!("{durability:?}, replaces: {replaces}");
+            let world = World::with_second_device();
+            let into = world.far().join(MARKER);
+            std::fs::create_dir_all(into.join("src")).unwrap();
+            let other_state = world.root.join("other state");
+            std::fs::create_dir(&other_state).unwrap();
+            let copy = |from: &str| {
+                let options = PlanOptions {
+                    default_conflict: ConflictPolicy::Overwrite,
+                    durability,
+                    ..PlanOptions::default()
+                };
+                let from = world.root.join(from);
+                write_file(&from.join("n"), b"new");
+                let (from, to, cancel) = ([vp(&from)], vp(&into), CancelToken::new());
+                let sound = DriveFs::new(Drive::sound(mounted));
+                block_on(plan_copy(&sound, &from, &to, options, &cancel)).unwrap()
+            };
+            let (plan, other, later) = (copy("src"), copy("other"), copy("later"));
+            if replaces {
+                write_file(&into.join("src/n"), b"old");
+            }
+            let fs = DriveFs::new(Drive::sound(mounted));
+            let fails = Box::new(move || {
+                let drive = Drive {
+                    failing: Some(1),
+                    fails: Fails::Write,
+                    ..Drive::sound(mounted)
+                };
+                let other = std::thread::spawn(move || {
+                    let fs = Arc::new(DriveFs::new(drive));
+                    run_job(fs, &other_state, 771, JobKind::Copy, other, 1)
+                });
+                assert_eq!(other.join().unwrap().errors.len(), 1);
+            });
+            // (Not of its scratch file.)
+            *fs.meanwhile.lock().unwrap() = Some(("src/n", fails));
+            let fs = Arc::new(fs);
+            let report = run_job(fs.clone(), &world.state, JOB, JobKind::Copy, plan, 1);
+            assert!(fs.meanwhile.lock().unwrap().is_none(), "{what}");
+            assert!(mentions(&report, "failed meanwhile"), "{what}: {report:?}");
+            let fs = Arc::new(DriveFs::new(Drive::sound(mounted)));
+            let report = run_job(fs, &world.state, 772, JobKind::Copy, later, 1);
+            assert!(report.errors.is_empty(), "{what}: {report:?}");
+        }
     }
 }
 

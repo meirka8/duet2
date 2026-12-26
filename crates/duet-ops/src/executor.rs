@@ -5756,6 +5756,12 @@ async fn copy_file_step(
         Box::new(VfsError::new(ErrorKind::Fatal, e.to_string()).with_path(dest.clone()))
     })?;
 
+    // A write to the drive that fails from here on can be one of this copy's.
+    let began = drives::now();
+    if let Some(participant) = lane.and_then(|lane| lane.participant.as_ref()) {
+        participant.began(began);
+    }
+
     // The accelerated path now reports real incremental byte counts of its
     // own (T-5.1.4's ladder rungs each call `on_progress` as they go -- see
     // `local::probe::accelerated_copy`/`sparse_buffered_copy`), so this
@@ -6112,6 +6118,9 @@ async fn copy_file_step(
             && !ctx.fs.entry_is_only_a_name(&folder).await
         {
             coming = ctx.own.groups.join(&ctx.fs, window);
+            if let Some(coming) = &coming {
+                coming.began(began);
+            }
         }
         publish_slot = Some(
             Arc::clone(&lane.publish)
@@ -6229,7 +6238,11 @@ async fn copy_file_step(
         && let Err(e) = {
             // Writing, not stalled, for the progress estimate.
             let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
-            let made = make_published_durable(ctx, &published_at).await;
+            let made = match make_published_durable(ctx, &published_at).await {
+                // One of those flushed beside it may have been told instead.
+                Ok(()) => drives::none_failed_since(&*ctx.fs, &published_at, began).await,
+                made => made,
+            };
             let on = answers_for;
             ctx.folders
                 .published(&*ctx.fs, &published_at, on, &made)

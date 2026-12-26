@@ -189,6 +189,28 @@ many small files on a USB stick slower than copying new ones
 copies that wait for their group keep the space their unfinished files take
 until the job goes on or is cancelled.
 
+There are four cases where more can be lost, or more is refused than needed:
+
+- `ext2`, and `ext4` made without a journal, have no groups: if such a drive
+  fails, every older file the copy has replaced since its last flush can be gone.
+  Each is named in the report.
+- If another drive is mounted inside the destination folder, a failure of the
+  outer one can also cost up to eight older files on the inner one.
+- A network drive that didn't answer in time (`ETIMEDOUT`) counts as one that
+  failed. Files on it aren't replaced until it is mounted again, even if it
+  answers by then.
+- So does a drive that is switched to read-only as a whole
+  (`mount -o remount,ro`) while Duet is asked to write to it: to Duet that looks
+  like what Linux does to a drive that failed. After it is writable again, files
+  on it aren't replaced until it is mounted again. (A second, read-only bind mount
+  of a drive doesn't count against it.)
+
+A failed write is noted when a program is told of it, and the system tells only
+one. Duet flushes such a drive one window at a time, and believes no flush if a
+write of its own failed there meanwhile. It can't know of one that only another
+program was told of, or of one that a flush it had stopped waiting for is told of
+later.
+
 **To close this out:** keep the old file under a private name until the new one
 is confirmed. That needs a journal record, room for both, and recovery that puts
 it back.

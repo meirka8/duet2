@@ -20,8 +20,8 @@ use futures_util::stream::BoxStream;
 use tokio::io::AsyncWrite;
 use tokio::runtime::Handle;
 
-use super::place::mount_over;
-use super::{Because, Mount, add, file_failed, file_id, remember_because};
+use super::place::{mount_over, read_only};
+use super::{Because, Mount, add, failed_now, file_failed, file_id, remember_because};
 
 /// What a call does, for what its error means.
 #[derive(Clone, Copy, PartialEq)]
@@ -36,6 +36,17 @@ enum Call {
 /// When in doubt it can.
 fn lost_a_write(call: Call, e: &VfsError) -> bool {
     means_a_lost_write(call, e.kind(), errno(e))
+}
+
+/// Whether the call only failed because somebody mounted the place `at`
+/// read-only: that says nothing about the drive. (One that failed is made
+/// read-only by the kernel, and its mounts are not.) A flush that finds the drive
+/// itself read-only is no such case: whoever made it so may have been told of a
+/// failed write instead of us. (Nor is `mount -o remount,ro`, with which the drive
+/// looks like one that failed.)
+fn is_so_by_choice(call: Call, e: &VfsError, at: &VPath) -> bool {
+    errno(e) == Some(libc::EROFS)
+        && read_only(at).is_some_and(|is| is.mount && (call == Call::Change || !is.drive))
 }
 
 /// Whether the backend itself refused the call, without asking the drive: a
@@ -160,6 +171,9 @@ impl Notes {
     }
 
     async fn mount_failed(&self, mount: Mount, why: Because) {
+        if why == Because::Broken {
+            failed_now(mount.dev);
+        }
         // At once: another job may be about to remove a source.
         remember_because(std::slice::from_ref(&mount), why);
         let mount = mount.everywhere();
@@ -232,6 +246,7 @@ where
     async fn note<T>(&self, call: Call, on: &Place, answer: Result<T>) -> Result<T> {
         if let Err(e) = &answer
             && lost_a_write(call, e)
+            && !is_so_by_choice(call, e, &on.at)
         {
             self.notes.drive_failed(self, on, reason(e)).await;
         }
@@ -518,6 +533,7 @@ impl WatchedWriter {
             let kind = ErrorKind::from_io_error(e);
             if means_a_lost_write(Call::Change, kind, e.raw_os_error()) {
                 // At once, too: it may only be dropped.
+                failed_now(self.mount.dev);
                 remember_because(std::slice::from_ref(&self.mount), Because::Broken);
                 self.failed = true;
             }
@@ -771,5 +787,38 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 2);
         confined.sync(&file).await.unwrap_err();
         assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    /// The writer may only be dropped after it, and another copy asks at once.
+    #[tokio::test]
+    async fn a_write_that_failed_counts_before_the_writer_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = duet_types::UnixPathBuf::new(dir.path().join("f").to_str().unwrap()).unwrap();
+        let inner = duet_vfs::LocalFs
+            .open_write(&VPath::local(at), WriteOpts::create_new())
+            .await
+            .unwrap();
+        // A drive no other test has.
+        let dev = Some(0x5e5e_0000_0001);
+        let before = super::super::now();
+        let mut writer = WatchedWriter {
+            inner,
+            mount: Mount {
+                dev,
+                ids: vec![1],
+                boot: String::from("another boot"),
+            },
+            notes: Arc::new(Notes {
+                tell: Box::new(|_| Box::pin(async { true })),
+                told: Mutex::default(),
+            }),
+            failed: false,
+        };
+        let _ = writer.saw(Poll::Ready(Err::<(), _>(
+            std::io::Error::from_raw_os_error(libc::EIO),
+        )));
+        assert!(super::super::failed_since(dev, before));
+        assert!(!super::super::failed_since(dev, super::super::now()));
+        assert!(!super::super::failed_since(Some(0x5e5e_0000_0002), before));
     }
 }
