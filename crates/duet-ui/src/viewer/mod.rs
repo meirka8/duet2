@@ -252,6 +252,9 @@ struct Going {
     id: u64,
     /// `None`: only what is shown, for another size, say.
     to: Option<Move>,
+    /// Where he was then: asked for once more, so many rows on is the same
+    /// place, whatever came meanwhile.
+    from: Position,
 }
 
 pub(crate) struct ViewerState {
@@ -862,6 +865,12 @@ impl ViewerState {
         }
     }
 
+    /// The id of the page asked for and not here yet.
+    #[cfg(test)]
+    pub(crate) fn page_under_way(&self) -> Option<u64> {
+        self.going.as_ref().map(|going| going.id)
+    }
+
     #[cfg(test)]
     pub(crate) fn drawn_status(&self) -> (String, String) {
         self.drawn_status.clone()
@@ -900,13 +909,14 @@ impl ViewerState {
     fn request_current(&mut self, cx: &mut Context<Self>) {
         match self.mode {
             Some(Mode::Text | Mode::Hex | Mode::Binary) if self.going_to().is_some() => {
-                if let Some(to) = self.going_to() {
-                    self.request_move(to, cx);
-                }
+                self.request_move_again(cx);
             }
             Some(Mode::Text) => self.request_text(Anchor::At(self.top), cx),
             Some(Mode::Hex) | Some(Mode::Binary) => self.request_hex(self.hex_first_row, cx),
             Some(Mode::Image) => {
+                // A picture doesn't move: a key kept for the file is for nothing.
+                self.wanted = None;
+                self.mind_the_wait(cx);
                 if self.image.is_none()
                     && let Some(worker) = &self.worker
                 {
@@ -921,10 +931,11 @@ impl ViewerState {
     /// The next page's id. `None`: there is nobody to ask, or not yet; the
     /// first page is asked for when the file is open.
     fn next_page(&mut self) -> Option<(u64, &WorkerHandle)> {
+        let from = self.place();
         let worker = self.worker.as_ref().filter(|_| self.detected.is_some())?;
         self.pages_asked += 1;
         let id = self.pages_asked;
-        self.going = Some(Going { id, to: None });
+        self.going = Some(Going { id, to: None, from });
         Some((id, worker))
     }
 
@@ -1044,22 +1055,41 @@ impl ViewerState {
             self.wanted = Some(to);
         } else if under_way != Some(to) || !matches!(to, Move::Start | Move::End) {
             self.leave_the_jump();
-            self.request_move(to, cx);
+            self.request_move(to, self.place(), cx);
         }
         self.mind_the_wait(cx);
         cx.notify();
     }
 
-    fn request_move(&mut self, to: Move, cx: &mut Context<Self>) {
+    /// The top of the screen.
+    fn place(&self) -> Position {
+        match self.mode {
+            Some(Mode::Text) => self.top,
+            _ => Position {
+                row_start: self.current_offset(),
+                piece: 0,
+            },
+        }
+    }
+
+    /// The page the user waits for, for another size, say.
+    fn request_move_again(&mut self, cx: &mut Context<Self>) {
+        if let Some(Going {
+            to: Some(to), from, ..
+        }) = self.going
+        {
+            self.request_move(to, from, cx);
+        }
+    }
+
+    /// `from`: where the user was when he pressed the key.
+    fn request_move(&mut self, to: Move, from: Position, cx: &mut Context<Self>) {
         match self.mode {
             Some(Mode::Text) => {
                 let anchor = match to {
                     Move::Start => Anchor::Start,
                     Move::End => Anchor::End,
-                    Move::Rows(delta) => Anchor::Scroll {
-                        from: self.top,
-                        delta,
-                    },
+                    Move::Rows(delta) => Anchor::Scroll { from, delta },
                     Move::Goto(anchor) => anchor,
                     Move::Hit(offset) if self.shows(offset) => Anchor::At(self.top),
                     Move::Hit(offset) => Anchor::Offset(offset),
@@ -1071,7 +1101,7 @@ impl ViewerState {
                 let first = match to {
                     Move::Start => 0,
                     Move::End | Move::Goto(Anchor::End) => u64::MAX,
-                    Move::Rows(delta) => self.hex_first_row.saturating_add_signed(delta),
+                    Move::Rows(delta) => (from.row_start / width).saturating_add_signed(delta),
                     Move::Goto(Anchor::Offset(o) | Anchor::Line(o)) => o / width,
                     Move::Goto(Anchor::Percent(p)) => (self.len as f64 * p / 100.0) as u64 / width,
                     Move::Goto(_) => 0,
@@ -1083,7 +1113,7 @@ impl ViewerState {
             Some(Mode::Image) | None => return,
         }
         if let Some(going) = &mut self.going {
-            going.to = Some(to);
+            (going.to, going.from) = (Some(to), from);
         }
     }
 
@@ -1104,7 +1134,7 @@ impl ViewerState {
         if self.going.as_ref().is_some_and(|going| going.id == id) {
             self.going = None;
             if let Some(to) = self.wanted.take() {
-                self.request_move(to, cx);
+                self.request_move(to, self.place(), cx);
             }
         }
         self.mind_the_wait(cx);
@@ -1264,9 +1294,13 @@ impl ViewerState {
 
     /// The row at the top once more, unless the user is on his way elsewhere.
     fn request_row_again(&mut self, cx: &mut Context<Self>) {
-        match self.going_to() {
-            Some(to) => self.request_move(to, cx),
-            None => self.request_text(Anchor::Offset(self.top.row_start), cx),
+        match &mut self.going {
+            Some(going) if going.to.is_some() => {
+                // (The piece index changes meaning.)
+                going.from.piece = 0;
+                self.request_move_again(cx);
+            }
+            _ => self.request_text(Anchor::Offset(self.top.row_start), cx),
         }
     }
 
