@@ -58,12 +58,16 @@
 //! same operation the user asked to re-run.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
-use duet_types::VPath;
+use duet_types::{ErrorKind, VPath, VfsError};
+use duet_vfs::FileSystem;
 
 use crate::anchor::DeviceAnchor;
 use crate::job::JobReport;
+use crate::journal::{Interrupted, NotTaken};
 use crate::plan::Plan;
+use crate::recovery::ResumeError;
 use crate::step::{RemoveMode, Step, VerifyAlgorithm};
 
 /// Builds the "re-run what didn't work" plan for a finished job: every
@@ -144,6 +148,107 @@ pub fn plan_from_report(original: &Plan, report: &JobReport) -> Plan {
 
     let copies = copies_of_ungated(original, &redo, &report.landed);
     compare_before_removal(rebuild_subset(original, redo, &report.landed), &copies)
+}
+
+/// What [`run_again`] is to do.
+#[derive(Debug)]
+pub struct Again {
+    /// Never without steps.
+    pub plan: Plan,
+    /// The job was left open, and the new one goes on with it: for
+    /// [`crate::QueueManager::enqueue_resumed`], which closes it.
+    pub goes_on_with: Option<Interrupted>,
+}
+
+/// Why a job is not run again. Nothing was changed but, where its scratch files
+/// had begun to be cleared away, some of those.
+#[derive(Debug)]
+pub enum NotAgain {
+    /// It was left open ([`JobReport::left_open`]), and its journal is not ours.
+    NotTaken(NotTaken),
+    /// It cannot be gone on with now.
+    NotResumed(ResumeError),
+    /// It did nothing, and nothing says what it would have done.
+    NeverBegan,
+    /// All it still had to do turned out to be done. It is closed.
+    AllDone,
+    /// Nothing in it failed that could be tried again.
+    Nothing,
+}
+
+/// The rest of the job `original`, which ended with `report`, once more: its failed
+/// and skipped items ([`plan_from_report`]), or, if its journal was left open, what
+/// that says is left. Two things must not be: that a job ends as done although the
+/// report did not know of all that is left, and that the first one is offered again
+/// after this one did its work, when there is something new at the old names.
+///
+/// # Errors
+/// [`NotAgain`].
+pub async fn run_again(
+    fs: &dyn FileSystem,
+    original: &Plan,
+    report: &JobReport,
+    state_dir: &Path,
+) -> Result<Again, NotAgain> {
+    let never_began = report.started_at.is_none();
+    let Some(left_open) = report.left_open else {
+        if never_began {
+            return Err(NotAgain::NeverBegan);
+        }
+        return again(plan_from_report(original, report), None);
+    };
+    let state_dir = state_dir.to_path_buf();
+    let taken = tokio::task::spawn_blocking(move || Interrupted::take(left_open, &state_dir));
+    let interrupted = match taken.await {
+        Ok(Ok(interrupted)) => interrupted,
+        // There is no record of it.
+        Ok(Err(NotTaken::Closed)) if never_began => return Err(NotAgain::NeverBegan),
+        Ok(Err(why)) => return Err(NotAgain::NotTaken(why)),
+        Err(e) => {
+            let e = Box::new(VfsError::new(ErrorKind::Fatal, e.to_string()));
+            return Err(NotAgain::NotTaken(NotTaken::Journal(e)));
+        }
+    };
+    if interrupted.report().was_interrupted() {
+        let resume = interrupted.prepare_resume(fs).await;
+        let plan = resume.map_err(NotAgain::NotResumed)?.plan;
+        if plan.steps.is_empty() {
+            let close = move || interrupted.resolve("nothing was left to do");
+            // Then it is offered once more, and there is nothing to do again.
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(close).await {
+                tracing::error!("the journal of a job that is done could not be closed: {e}");
+            }
+            return Err(NotAgain::AllDone);
+        }
+        return again(plan, Some(interrupted));
+    }
+    // The user had cancelled it: what was not begun is not wanted, and what failed
+    // is in the report. Only the step that panicked is open in the journal.
+    let partial = |e| NotAgain::NotResumed(ResumeError::Partial(e));
+    let cleared = interrupted.discard_orphaned_partials(fs).await;
+    let cleared = cleared.map_err(partial)?;
+    if let Some(at) = cleared.unseen.first().or(cleared.partials.first()) {
+        let why = "what the job left there can't be cleared away now";
+        let e = VfsError::new(ErrorKind::NotFound, why).with_path(at.clone());
+        return Err(partial(Box::new(e)));
+    }
+    let mut plan = plan_from_report(original, report);
+    let left = cleared.left.into_iter().map(|path| Step::Skip {
+        reason: "left there by the job that is run again: it can be what another program saved \
+                 in the moment Duet renamed a file, so it was neither removed nor renamed. Look \
+                 at it, then rename or delete it."
+            .to_string(),
+        path,
+    });
+    plan.steps.extend(left);
+    again(plan, Some(interrupted))
+}
+
+fn again(plan: Plan, goes_on_with: Option<Interrupted>) -> Result<Again, NotAgain> {
+    if plan.steps.is_empty() {
+        return Err(NotAgain::Nothing);
+    }
+    Ok(Again { plan, goes_on_with })
 }
 
 /// The step the removal of a source waits for.
