@@ -915,7 +915,7 @@ pub(crate) fn complete_against_model(
 pub(crate) fn describe_planner_error(err: &PlannerError) -> String {
     match err {
         PlannerError::Cancelled => "cancelled".to_string(),
-        PlannerError::Vfs(e) => crate::plain_errors::in_plain_words(&e.to_string(), None),
+        PlannerError::Vfs(e) => crate::plain_errors::why_not_begun(e),
         PlannerError::NoFileName(path) => format!("{path} has no file name"),
         PlannerError::Trash { target, message } => format!("{target}: {message}"),
         PlannerError::SameFile { source, dest } => format!(
@@ -925,6 +925,35 @@ pub(crate) fn describe_planner_error(err: &PlannerError) -> String {
             "the folder {folder} can\u{2019}t be copied or moved into itself, and {dest} is that \
              folder or in it. Nothing was changed"
         ),
+        PlannerError::MountedInside {
+            folder,
+            mount,
+            moved,
+        } => {
+            let shown = |name: &str| crate::location::escape_for_display(name).into_owned();
+            let folder = shown(folder.inner().file_name().unwrap_or("/"));
+            let mount = shown(mount);
+            match (mount.as_str(), moved) {
+                ("", false) => format!(
+                    "\u{201c}{folder}\u{201d} is a mounted drive; nothing was deleted. To empty \
+                     it, open it and delete what is inside."
+                ),
+                ("", true) => format!(
+                    "\u{201c}{folder}\u{201d} is a mounted drive; nothing was moved. Copy it, or \
+                     open it and move what is inside."
+                ),
+                (mount, false) => format!(
+                    "\u{201c}{mount}\u{201d} is a mounted drive inside the folder \
+                     \u{201c}{folder}\u{201d}; nothing was deleted. Unmount it first, or leave \
+                     \u{201c}{folder}\u{201d} out of the selection."
+                ),
+                (mount, true) => format!(
+                    "\u{201c}{mount}\u{201d} is a mounted drive inside the folder \
+                     \u{201c}{folder}\u{201d}; nothing was moved. Unmount it first, or copy \
+                     \u{201c}{folder}\u{201d} instead."
+                ),
+            }
+        }
         PlannerError::DestinationGone {
             folder,
             replaced,
@@ -976,6 +1005,41 @@ mod tests {
         m.size = size;
         m.modified = Some(Timestamp::new(0, 0));
         m
+    }
+
+    #[test]
+    fn a_mounted_drive_that_keeps_a_folder_from_going_is_named() {
+        let said = |path: &str, mount: &str, moved| {
+            describe_planner_error(&PlannerError::MountedInside {
+                folder: Box::new(VPath::local(duet_types::UnixPathBuf::new(path).unwrap())),
+                mount: mount.to_string(),
+                moved,
+            })
+        };
+        let inside = "\u{201c}sub/stick\u{201d} is a mounted drive inside the folder \
+                      \u{201c}photos\u{201d}; nothing was";
+        assert_eq!(
+            said("/u/photos", "sub/stick", false),
+            format!(
+                "{inside} deleted. Unmount it first, or leave \u{201c}photos\u{201d} out of the \
+                 selection."
+            )
+        );
+        assert_eq!(
+            said("/u/photos", "sub/stick", true),
+            format!("{inside} moved. Unmount it first, or copy \u{201c}photos\u{201d} instead.")
+        );
+        assert_eq!(
+            said("/u/stick", "", false),
+            "\u{201c}stick\u{201d} is a mounted drive; nothing was deleted. To empty it, open it \
+             and delete what is inside."
+        );
+        assert_eq!(
+            said("/u/stick", "", true),
+            "\u{201c}stick\u{201d} is a mounted drive; nothing was moved. Copy it, or open it and \
+             move what is inside."
+        );
+        assert!(!said("/u/a\u{202e}b", "x\ny", false).contains(['\u{202e}', '\n']));
     }
 
     /// Another folder than the one the panel shows was typed: the panel has
@@ -1045,8 +1109,8 @@ mod tests {
                 OtherDrive::Another,
                 Enter::Only(now),
                 "another drive now: the drive that was there was removed or changed, or mounted \
-                 again. Nothing was moved. Press Enter to move into the folder that is there \
-                 now, Esc to cancel.",
+                 again. Nothing was moved. Check that it is the right drive. Press Enter to move \
+                 into the folder that is there now, Esc to cancel.",
             ),
         ] {
             let gone = PlannerError::DestinationGone {

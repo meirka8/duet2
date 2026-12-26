@@ -5548,6 +5548,23 @@ impl FileTable {
         &self.location
     }
 
+    /// That a running job has files here which are not listed: a folder that
+    /// looks empty may not be. (Not for a branch view, which has another
+    /// listing.)
+    pub(crate) fn unfinished_text(&self) -> Option<String> {
+        let (listed, snap) = self.live.listing.as_ref()?;
+        if self.branch.is_some() || self.location != *listed {
+            return None;
+        }
+        match snap.unfinished {
+            0 => None,
+            1 => Some("1 unfinished file of a running job is not shown".to_string()),
+            n => Some(format!(
+                "{n} unfinished files of running jobs are not shown"
+            )),
+        }
+    }
+
     /// Which folder the listing of `dir` shown here is of; `None` if that is not
     /// known, or it shows another.
     pub(crate) fn shown_folder(&self, dir: &Path) -> Option<duet_ops::ShownFolder> {
@@ -7059,7 +7076,7 @@ impl FileTable {
         self.tokio_handle.spawn(async move {
             let result = list_directory(list_dir)
                 .await
-                .map(|entries| ListingFingerprint::of(&entries));
+                .map(|(entries, unfinished)| (ListingFingerprint::of(&entries), unfinished));
             let _ = tx.send(result);
         });
         cx.spawn(async move |this, cx| {
@@ -7077,7 +7094,7 @@ impl FileTable {
                             .listing
                             .as_ref()
                             .filter(|(at, _)| *at == dir)
-                            .map(|(_, snap)| snap.fingerprint);
+                            .map(|(_, snap)| (snap.fingerprint, snap.unfinished));
                         if shown != Some(fingerprint) {
                             this.live.changes.add(&dir, WatchUpdate::RescanNeeded);
                             this.live_signal(cx);
@@ -8782,6 +8799,8 @@ struct ListingSnap {
     /// When the directory was made, where the filesystem says: one made
     /// again can get the inode number of the one deleted (ext4 does that).
     dir_created: Option<SystemTime>,
+    /// How many files of a running job were left out.
+    unfinished: usize,
     /// The mount the directory is on, see [`duet_ops::ShownFolder::mount`].
     dir_mount: Option<u64>,
 }
@@ -8869,13 +8888,14 @@ fn spawn_listing(
         let seq = crate::live_refresh::next_seq();
         let (dir_mtime, dir_id, dir_created) = dir_stamp(&dir);
         let dir_mount = dir_mount(&dir, dir_id).await;
-        let result = list_directory(dir).await.map(|entries| {
+        let result = list_directory(dir).await.map(|(entries, unfinished)| {
             let snap = ListingSnap {
                 fingerprint: ListingFingerprint::of(&entries),
                 seq,
                 dir_mtime,
                 dir_id,
                 dir_created,
+                unfinished,
                 dir_mount,
             };
             (entries, snap)
@@ -9243,7 +9263,12 @@ const PANEL_FIELDS: ListFields = ListFields::MODIFIED
 /// a panel over a directory with hundreds of thousands of live entries
 /// would want to apply chunks incrementally instead (a future refinement,
 /// not required by this task's AC).
-async fn list_directory(dir: PathBuf) -> Result<Vec<DirEntry>, ListError> {
+///
+/// What a running job of this Duet is still writing is left out
+/// ([`duet_vfs::unfinished`]), so that nothing the panel shows, counts, marks
+/// or filters has it, but for how many there are. A reread after the job shows
+/// what it left.
+async fn list_directory(dir: PathBuf) -> Result<(Vec<DirEntry>, usize), ListError> {
     let vpath = local_vpath(&dir).map_err(ListError::other)?;
 
     let fs = LocalFs;
@@ -9252,15 +9277,19 @@ async fn list_directory(dir: PathBuf) -> Result<Vec<DirEntry>, ListError> {
         follow_symlinks: false,
     };
     let mut stream = fs.read_dir(&vpath, opts);
-    let mut entries = Vec::new();
+    let (mut entries, mut unfinished) = (Vec::new(), 0);
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| ListError {
             failure: ListFailure::of_vfs(e.kind()),
             message: format!("read_dir: {e}"),
         })?;
-        entries.extend(chunk);
+        let count = chunk.len();
+        let before = entries.len();
+        let is_whole = |entry: &DirEntry| !duet_vfs::unfinished::is_in_use(&entry.name);
+        entries.extend(chunk.into_iter().filter(is_whole));
+        unfinished += count - (entries.len() - before);
     }
-    Ok(entries)
+    Ok((entries, unfinished))
 }
 
 /// Starts a background query (T-4.2.7) for the volume's free/total space
@@ -9543,6 +9572,7 @@ mod tests {
             dir_mtime: None,
             dir_id,
             dir_created,
+            unfinished: 0,
             dir_mount: None,
         };
         let shown = snap(Some((1, 7)), at(100));

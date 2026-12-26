@@ -354,12 +354,12 @@ fn error_path(failure: &StepFailure) -> String {
 /// any single row actionable. What the system said is put in plain words,
 /// which say both.
 fn error_detail(failure: &StepFailure) -> String {
-    let plain = crate::plain_errors::in_plain_words(&failure.message, failure.path.as_ref());
-    if plain == failure.message {
-        format!("{} \u{2014} {}", failure.kind, failure.message)
-    } else {
-        plain
+    let why = crate::plain_errors::why_it_failed(failure);
+    let says_it_all = failure.kind == duet_types::ErrorKind::CrossMount;
+    if says_it_all || why != failure.message {
+        return why;
     }
+    format!("{} \u{2014} {why}", failure.kind)
 }
 
 /// A skip row's first line -- a `SkipEntry`'s path is non-optional, unlike
@@ -608,6 +608,21 @@ mod tests {
             error_detail(&f),
             "permission denied \u{2014} EACCES on unlinkat"
         );
+    }
+
+    #[test]
+    fn a_folder_kept_for_a_mounted_drive_says_so_once() {
+        let mut f = failure(Some("/a b"), ErrorKind::CrossMount, "");
+        let why =
+            "\u{201c}x\u{201d} is a mounted drive inside this folder. Nothing on it was deleted";
+        let e = duet_types::VfsError::new(ErrorKind::CrossMount, why);
+        f.message = e.with_path(f.path.clone().unwrap()).to_string();
+        assert!(f.message.contains("file:///"), "{}", f.message);
+        assert_eq!(error_detail(&f), why);
+        // The notice that the job failed says the same.
+        assert_eq!(crate::plain_errors::why_it_failed(&f), why);
+        f.message = why.to_string();
+        assert_eq!(error_detail(&f), why);
     }
 
     #[test]

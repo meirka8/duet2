@@ -51,6 +51,8 @@
 //!   below a file, and a new name for a copy that is taken as well.
 //! - [`while_planned`] -- another folder, or no drive, at the destination by
 //!   the time the job is planned.
+//! - [`panics`] -- a mistake in the code of a step: its job ends, and is
+//!   offered again as after a crash.
 //! - [`checklist`] -- keeps the table in `docs/crash-safety.md` and the
 //!   tests here from drifting apart.
 //!
@@ -70,8 +72,10 @@ mod journal_lock;
 mod late_errors;
 mod linked_folder;
 mod model;
+mod mounted_inside;
 mod new_name;
 mod no_rename_flags;
+mod panics;
 mod permissions;
 mod privileged;
 mod same_name;

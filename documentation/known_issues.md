@@ -869,6 +869,34 @@ gives up that guarantee against a symlink swapped in during the delete.
 leave in place (and their parent directories), enforced inside the
 fd-relative walk; then have the planner walk selected directories with
 `faccessat` relative to the same fds and report what it finds.
+## T-5.1.8: a folder with a drive mounted in it cannot be deleted
+
+Until 2026-12-26 a permanent delete of such a folder emptied the drive (defect
+86 in `docs/crash-safety.md`). Now Duet deletes nothing and names the drive,
+also where a folder or file is mounted in another (a bind mount), for the trash,
+when the trash is emptied, and for F6 to another drive. Unmount it first. What
+follows from that:
+
+- **Nothing of the selection is deleted**, also not the items without a drive in
+  them. Only the first drive found is named.
+- **A mounted drive itself cannot be deleted or moved to another drive.** F6 on
+  it used to move everything on it. Copy it, or go into it and move what is there.
+- **F6 on the same drive still takes the folder**, and the drive stays mounted in
+  it, at the new place. Nothing on it is touched, but the next mount goes to the
+  old place.
+- **A drive mounted while the folder is being deleted** is left alone, but what
+  was deleted before is gone. The report says so.
+- **A drive mounted between the plan of a move and the move, over a folder with
+  files of the same names:** those files are moved in place of the ones below.
+  They are at the destination, and nothing else on the drive goes.
+- **A folder that is mounted in two places**: a drive inside it is seen only at
+  the place where it was mounted. Deleted by the other one, the folder loses
+  what is beside the drive, and then reports "Device or resource busy". The
+  drive stays whole.
+- **A mount Duet cannot see** (in another mount namespace, as a container has) is
+  not found. Nothing on it is deleted either: what goes is what was there below
+  it.
+
 ## FR-OPS-04: the default conflict policy applies to F5/F6 only
 
 **Found during:** the G3 fold-in (2026-12-17) that made the F5/F6
@@ -1559,6 +1587,20 @@ suite's PR.
 step's `Completion`, and have the startup scan offer them alongside
 orphaned partials; or add a "clean up stale `.duet-partial-*` files
 here" command.
+
+## FR-OPS-07: unfinished files in the panels
+
+**Behavior:** what a running job of this Duet is still writing
+(`.duet-partial-*`) is in no panel, branch view or search result, whatever is
+set for hidden files: it can't be marked, filtered or counted there. The
+panel's footer says how many such files the folder has, where it is wide enough
+(not in a branch view). It is
+listed as soon as its step is over and it is still there, or if Duet was
+killed, so that it can be found and deleted. (The panels are read again when
+a job ends; until then a file left by one step of a longer job may not show.)
+Still shown are the unfinished files of another Duet, which can't be told
+from leftovers. Deleting, copying or moving the folder, and its size (Space),
+take in everything that is in it, unfinished files too.
 
 ## FR-OPS-07 / T-10.2.1: narrower recovery limitations
 
@@ -3482,6 +3524,27 @@ When the shown folder is deleted, the panel moves to the nearest folder that
 exists, with the cursor on `..`. If that folder has an entry with the deleted
 folder's name (for example a file replaced it), the cursor goes onto that
 entry, so a file key pressed at that moment acts on it.
+
+## A `.trashinfo` without a file after a crash and a mounted drive
+
+Duet was killed between writing the `.trashinfo` of a folder and moving that folder to the
+trash, and a drive was mounted in the folder before the job is gone on with: the folder stays,
+with an error that says so, and its `.trashinfo` stays in `Trash/info`. No file is lost; other
+trash programs can clear it away, and a later delete of the folder takes another
+name. (Without the crash the `.trashinfo` is removed again.) The resumed job
+doesn't know that it was the first one's own, and one it can't vouch for is kept, since
+another job could rely on it. To fix it, `prepare_resume` would have to hand over
+which ones the first job wrote.
+
+## A job stopped by a mistake in Duet is offered again even if it was run again
+
+If the code of a step panics, the job ends with an error that names the file, and
+the next start offers to go on with it (`docs/crash-safety.md`, "A step that
+panics"). "Re-run failed" works at once, but doesn't close the first job's record,
+so the job is offered at the next start all the same. Going on with it then changes
+no file that is there already; a move reports the sources that are gone. Discard it
+instead. To fix it, a re-run would have to take the first job over, as a resume does
+(`QueueManager::enqueue_resumed`).
 
 ## Names with a line break in them
 

@@ -8670,11 +8670,31 @@ fn footer_line(long: SharedString, panel: Entity<Panel>) -> impl IntoElement {
         )
 }
 
-/// What the footer of `table` says in `width`, and whether it fits: `long`,
+/// What the footer of `table` says in `width`, and whether it fits:
+/// [`footer_text_of_list`], and which files are not in the list if there is room
+/// for that as well.
+fn footer_text(
+    long: SharedString,
+    table: &FileTable,
+    width: Pixels,
+    window: &Window,
+    cx: &App,
+) -> (SharedString, bool) {
+    let (text, fits) = footer_text_of_list(long, table, width, window, cx);
+    if let (true, Some(unfinished)) = (fits, table.unfinished_text()) {
+        let whole = SharedString::from(format!("{text} \u{b7} {unfinished}"));
+        if line_width(&whole, window) <= width {
+            return (whole, true);
+        }
+    }
+    (text, fits)
+}
+
+/// What the footer says of what is in the list of `table`: `long`,
 /// or the longest of the shorter forms there is room for. With nothing
 /// selected, a name its row has no room for comes before the counts: names
 /// that differ in the middle can be cut to the same.
-fn footer_text(
+fn footer_text_of_list(
     long: SharedString,
     table: &FileTable,
     width: Pixels,
@@ -9176,7 +9196,7 @@ fn summarize_job_finished(
             let first = report
                 .errors
                 .first()
-                .map(|e| crate::plain_errors::in_plain_words(&e.message, e.path.as_ref()))
+                .map(crate::plain_errors::why_it_failed)
                 .unwrap_or_else(|| "unknown error".to_string());
             let suffix = if report.errors.len() > 1 {
                 format!(" ({} errors total)", report.errors.len())
@@ -9279,6 +9299,7 @@ mod tests {
     mod prefilled_fields;
     mod stale_rows;
     mod the_same_file;
+    mod unfinished_files;
     mod while_planning;
 
     /// Marks the calling thread as the UI thread for both guards
@@ -19680,6 +19701,47 @@ mod tests {
                 wait_until(vcx, |vcx| {
                     state.read_with(vcx, |s, _| s.entries().len() == 1)
                 });
+            },
+        );
+    }
+
+    /// There is no job for such an item, whose report would say why it stays.
+    #[gpui::test]
+    fn an_item_that_no_job_can_delete_is_told_of_and_stays(cx: &mut TestAppContext) {
+        use std::os::unix::ffi::OsStrExt as _;
+        with_configured_workspace(
+            cx,
+            Some(&delete_settings("trash", "always", true)),
+            |workspace, vcx, data_dir| {
+                let dir = tempfile::tempdir().unwrap();
+                seed_trashed_file(&workspace, vcx, dir.path(), "a.txt");
+                let content = data_dir.join(std::ffi::OsStr::from_bytes(b"odd\xff"));
+                std::fs::write(&content, "odd").unwrap();
+                vcx.dispatch_action(OpenTrashDialog);
+                let state = trash_dialog_state(&workspace, vcx);
+                // (A name that is no text stands for a mounted drive.)
+                state.update(vcx, |s, cx| {
+                    let mut entries = s.entries().to_vec();
+                    assert_eq!(entries.len(), 1);
+                    let mut odd = entries[0].clone();
+                    odd.content_path = content.clone();
+                    entries.push(odd);
+                    s.finish_loading(entries, Vec::new(), cx);
+                });
+                workspace.update(vcx, |ws, _| ws.told.clear());
+                vcx.dispatch_action(TrashDialogEmpty);
+                vcx.dispatch_action(TrashDialogEmpty);
+                let mut told = Vec::new();
+                wait_until(vcx, |vcx| {
+                    told.extend(workspace.update(vcx, |ws, _| std::mem::take(&mut ws.told)));
+                    state.read_with(vcx, |s, _| s.entries().len() == 1 && !s.busy())
+                });
+                vcx.run_until_parked();
+                told.extend(workspace.update(vcx, |ws, _| std::mem::take(&mut ws.told)));
+                let why = told.iter().find(|why| why.contains("is not valid UTF-8"));
+                let why = why.unwrap_or_else(|| panic!("{told:?}"));
+                assert!(why.starts_with("Couldn't delete the item"), "{why}");
+                assert!(content.exists());
             },
         );
     }

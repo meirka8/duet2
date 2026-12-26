@@ -53,6 +53,9 @@ pub struct WalkOptions {
     pub include_dirs: bool,
     /// Skip dot-files and do not descend into dot-directories.
     pub skip_hidden: bool,
+    /// Skip what a running job has not finished yet ([`crate::unfinished`]):
+    /// for a list the user is shown.
+    pub skip_unfinished: bool,
     /// Do not descend into a directory on another filesystem or mount
     /// than the root's (`find -xdev`, and more): a mount point -- `/proc`,
     /// a network or FUSE mount, another drive, or a bind mount of the
@@ -72,6 +75,7 @@ impl Default for WalkOptions {
             batch: DEFAULT_BATCH,
             include_dirs: false,
             skip_hidden: false,
+            skip_unfinished: false,
             one_filesystem: true,
         }
     }
@@ -244,6 +248,9 @@ pub async fn walk(
                 if options.skip_hidden && entry.name.starts_with('.') {
                     continue;
                 }
+                if options.skip_unfinished && crate::unfinished::is_in_use(&entry.name) {
+                    continue;
+                }
                 let path = if rel.is_empty() {
                     entry.name.clone()
                 } else {
@@ -409,6 +416,24 @@ mod tests {
             paths(&events),
             ["a", "a/b", "a/b/two.txt", "a/one.txt", "top.txt"]
         );
+    }
+
+    #[tokio::test]
+    async fn what_a_job_is_writing_is_skipped_on_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (busy, left) = (".duet-partial-9-1-walk-a", ".duet-partial-9-2-walk-a");
+        for name in [busy, left] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let _in_use = crate::unfinished::in_use(busy);
+        for (skip_unfinished, expected) in [(false, vec![busy, left]), (true, vec![left])] {
+            let options = WalkOptions {
+                skip_unfinished,
+                ..WalkOptions::default()
+            };
+            let (_, events) = collect(&LocalFs, &local(dir.path()), options).await;
+            assert_eq!(paths(&events), expected);
+        }
     }
 
     #[tokio::test]
