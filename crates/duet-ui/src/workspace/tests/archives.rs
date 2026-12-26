@@ -1167,6 +1167,65 @@ fn deflated(name: &str, text: &[u8]) -> Vec<u8> {
     out
 }
 
+/// While a jump far into a packed file is under way it is said where to, and
+/// another key takes its place at once; the lines counted meanwhile, or another
+/// size, don't. One pressed before the file is open is made when it is.
+#[gpui::test]
+fn a_jump_in_a_packed_file_waits_for_it_and_gives_way_to_another(cx: &mut TestAppContext) {
+    use crate::file_table::listing_gate;
+    use crate::viewer::worker::page_gate;
+    let text: String = (0..400_000).map(|n| format!("line {n}\n")).collect();
+    let (_dir, dir) = folder(&[("a.zip", deflated("jump.txt", text.as_bytes()))]);
+    with_workspace(cx, |workspace, vcx| {
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "a.zip", "enter");
+        wait_at(vcx, &table, &dir.join("a.zip"));
+        let last = |vcx: &mut VisualTestContext| {
+            viewed(&workspace, vcx).last().cloned().unwrap_or_default()
+        };
+        let first = |vcx: &mut VisualTestContext| {
+            viewed(&workspace, vcx).first().cloned().unwrap_or_default()
+        };
+        press_on(vcx, &table, "jump.txt", "f3");
+        vcx.simulate_keystrokes("ctrl-end");
+        wait_until(vcx, |vcx| last(vcx) == "line 399999");
+        let viewer = workspace.read_with(vcx, |ws, _| ws.viewer.clone().unwrap());
+        let notice = |vcx: &mut VisualTestContext| {
+            draw(vcx);
+            viewer.read_with(vcx, |viewer, _| viewer.drawn_status().0)
+        };
+        vcx.simulate_keystrokes("ctrl-home");
+        wait_until(vcx, |vcx| first(vcx) == "line 0");
+        wait_until(vcx, |vcx| {
+            viewer.read_with(vcx, |viewer, _| !viewer.is_counting())
+        });
+        assert_eq!(notice(vcx), "");
+
+        let held = listing_gate::hold(&page_gate("jump.txt"));
+        vcx.simulate_keystrokes("ctrl-end");
+        assert_eq!(notice(vcx), "", "not said of a short wait");
+        wait_until_live(vcx, |vcx| notice(vcx) == "Going to the end\u{2026}");
+        assert_eq!(first(vcx), "line 0");
+        // At once, though the page at the end is still not there.
+        vcx.simulate_keystrokes("ctrl-home");
+        wait_until(vcx, |vcx| notice(vcx).is_empty());
+        assert_eq!(first(vcx), "line 0");
+
+        vcx.simulate_keystrokes("ctrl-end");
+        viewer.update(vcx, |viewer, cx| {
+            use crate::viewer::worker::Reply;
+            let (fraction, complete) = (1.0, true);
+            viewer.on_reply(Reply::IndexProgress { fraction, complete }, cx);
+        });
+        vcx.simulate_resize(gpui::size(px(700.), px(500.)));
+        wait_until_live(vcx, |vcx| notice(vcx) == "Going to the end\u{2026}");
+        drop(held);
+        wait_until(vcx, |vcx| last(vcx) == "line 399999");
+        // (It was asked for once more, for the other size.)
+        wait_until(vcx, |vcx| notice(vcx).is_empty());
+    });
+}
+
 /// A text that is damaged further on shows its first page, and says for as long
 /// as it is shown that the rest can't be read, beside the keys.
 #[gpui::test]
@@ -1215,10 +1274,40 @@ fn a_text_that_is_damaged_further_on_says_so(cx: &mut TestAppContext) {
                     assert!(viewer.is_counting());
                     viewer.on_reply(Reply::Unproven(Some(Unproven::Unread)), cx);
                     assert!(!viewer.is_counting());
+                    // Counted once more, it isn't known yet that it can't be.
+                    viewer.on_reply(Reply::Unproven(None), cx);
+                    viewer.on_reply(Reply::Unread(SAYS.to_string()), cx);
                 });
+                draw(vcx);
+                let notice = |vcx: &mut VisualTestContext| {
+                    viewer(vcx).read_with(vcx, |viewer, _| viewer.drawn_status().0)
+                };
+                assert_eq!(notice(vcx), SAYS);
+                viewer(vcx).update(vcx, |viewer, cx| {
+                    let (fraction, complete) = (0.0, false);
+                    viewer.on_reply(Reply::IndexProgress { fraction, complete }, cx);
+                });
+                draw(vcx);
+                assert_eq!(notice(vcx), "");
             } else {
                 assert_eq!(notice, SAYS, "{name}");
                 assert_eq!(position(vcx), "Line 1 \u{b7} 0%", "{name}");
+            }
+            if name == "packed.zip" {
+                // The end can't be shown: that is said until a page is there.
+                let notice = |vcx: &mut VisualTestContext| {
+                    draw(vcx);
+                    viewer(vcx).read_with(vcx, |viewer, _| viewer.drawn_status().0)
+                };
+                vcx.simulate_keystrokes("ctrl-end");
+                wait_until(vcx, |vcx| notice(vcx) != SAYS);
+                assert_eq!(
+                    notice(vcx),
+                    "That part can\u{2019}t be read: the file is damaged or cut short."
+                );
+                assert_eq!(viewed(&workspace, vcx)[0], "line 0");
+                vcx.simulate_keystrokes("ctrl-home");
+                wait_until(vcx, |vcx| notice(vcx) == SAYS);
             }
             vcx.simulate_keystrokes("escape");
             vcx.simulate_keystrokes("backspace");

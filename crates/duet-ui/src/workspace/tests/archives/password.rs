@@ -249,6 +249,12 @@ fn f3_asks_for_the_password_of_a_file_in_a_zip(cx: &mut TestAppContext) {
                 .drawn_status()
         });
         assert_eq!(notice, "Password-protected. F3 asks for it.");
+        // Nothing is known of it, and nothing is claimed.
+        let (size, position) = workspace.read_with(vcx, |ws, cx| {
+            let viewer = ws.quick_view.as_ref().unwrap().viewer.read(cx);
+            (viewer.size_text(), viewer.position_text())
+        });
+        assert_eq!((size.as_str(), position.as_str()), ("", ""));
 
         press_on(vcx, &table, &first, "f3");
         wait_asked(&workspace, vcx);

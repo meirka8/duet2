@@ -34,8 +34,9 @@ use super::image::Decoded;
 use super::index::{self, LineIndex};
 use super::search::{self, SearchSpec};
 use super::source::{
-    ByteSource, CHUNK, FileSource, RestState, StopSignal, ViewFile, is_out_of_memory,
-    password_need, read_error_text, unread_text,
+    ByteSource, CHUNK, FileSource, Leave, RestState, StopSignal, ViewFile, is_left,
+    is_out_of_memory, page_error_text, password_need, read_error_text, search_error_text,
+    unread_text,
 };
 use super::text::{self, Detected, HEAD_BYTES, Page, Pager, Position, TextEncoding, Walker};
 
@@ -62,6 +63,8 @@ pub(crate) enum Anchor {
 #[derive(Debug)]
 pub(crate) enum Request {
     TextPage {
+        /// Counts the pages asked for.
+        id: u64,
         anchor: Anchor,
         rows: usize,
         /// `None`: no wrapping.
@@ -70,6 +73,7 @@ pub(crate) enum Request {
         highlight: Option<Range<u64>>,
     },
     HexPage {
+        id: u64,
         first_row: u64,
         rows: usize,
         layout: HexLayout,
@@ -93,6 +97,8 @@ pub(crate) enum Reply {
         mime: Option<&'static str>,
     },
     Text {
+        /// Of the request.
+        id: u64,
         page: Page,
         encoding: TextEncoding,
         /// 0-based line of the top row, when indexed.
@@ -100,9 +106,15 @@ pub(crate) enum Reply {
         total_lines: Option<u64>,
     },
     Hex {
+        id: u64,
         rows: Vec<HexRow>,
         first_row: u64,
         row_count: u64,
+    },
+    /// The page asked for can't be shown, and why. What is shown stays.
+    NoPage {
+        id: u64,
+        why: String,
     },
     Image {
         image: Arc<RenderImage>,
@@ -185,7 +197,7 @@ fn check(src: &mut FileSource, stopped: &AtomicBool) -> std::io::Result<()> {
         }
         #[cfg(test)]
         if at >= src.len() / 2 {
-            src.wait_for(&checking_gate(&src.name()));
+            let _ = src.wait_for(&checking_gate(&src.name()));
         }
     }
     Ok(())
@@ -201,6 +213,12 @@ pub(crate) fn check_gate(name: &str) -> std::path::PathBuf {
 #[cfg(test)]
 pub(crate) fn checking_gate(name: &str) -> std::path::PathBuf {
     std::path::Path::new("\0checking").join(name)
+}
+
+/// Held, no page is read that is not at the beginning of a file of this name.
+#[cfg(test)]
+pub(crate) fn page_gate(name: &str) -> std::path::PathBuf {
+    std::path::Path::new("\0page").join(name)
 }
 
 /// What a read to the end of `file` says about its password.
@@ -240,6 +258,7 @@ pub(crate) struct WorkerHandle {
     stop: Arc<AtomicBool>,
     /// Dropping it ends a read of a slow archive ([`StopSignal`]).
     _reading: tokio::sync::watch::Sender<()>,
+    first_wanted: tokio::sync::watch::Sender<u64>,
     /// Set to abandon the search in flight (Esc).
     pub(crate) search_cancel: Arc<AtomicBool>,
     /// Whether the picture is wanted: from the last request for it until
@@ -259,6 +278,12 @@ impl WorkerHandle {
             Request::Search { .. } => {}
         }
         let _ = self.requests.send(request);
+    }
+
+    /// Nobody waits for a page before the one with this id: one that is being
+    /// read ends ([`Leave`]).
+    pub(crate) fn leave_pages_before(&self, id: u64) {
+        self.first_wanted.send_replace(id);
     }
 }
 
@@ -286,12 +311,14 @@ pub(crate) fn spawn(
     let stop = Arc::new(AtomicBool::new(false));
     let search_cancel = Arc::new(AtomicBool::new(false));
     let (reading, stopped) = tokio::sync::watch::channel(());
+    let (first_wanted, first_wanted_page) = tokio::sync::watch::channel(0);
     let image_wanted = Arc::new(AtomicBool::new(false));
     #[cfg_attr(not(test), allow(unused_mut))]
     let mut handle = WorkerHandle {
         requests: tx,
         stop: stop.clone(),
         _reading: reading,
+        first_wanted,
         search_cancel: search_cancel.clone(),
         image_wanted: image_wanted.clone(),
         #[cfg(test)]
@@ -308,6 +335,7 @@ pub(crate) fn spawn(
                 replies,
                 Signals {
                     stop,
+                    first_wanted_page,
                     search_cancel,
                     image_wanted,
                 },
@@ -359,6 +387,7 @@ struct Worker {
     /// Whether the password is to be checked by reading the file to its end.
     is_checked: bool,
     replies: ReplySender,
+    first_wanted_page: tokio::sync::watch::Receiver<u64>,
     search_cancel: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     image_wanted: Arc<AtomicBool>,
@@ -374,6 +403,7 @@ type DrawSvg = Box<dyn Fn(&[u8], &dyn Fn() -> bool) -> Result<Decoded, Refusal>>
 /// What the view tells a worker while it is busy.
 struct Signals {
     stop: Arc<AtomicBool>,
+    first_wanted_page: tokio::sync::watch::Receiver<u64>,
     search_cancel: Arc<AtomicBool>,
     image_wanted: Arc<AtomicBool>,
 }
@@ -402,6 +432,7 @@ fn serve(
 ) {
     let Signals {
         stop,
+        first_wanted_page,
         search_cancel,
         image_wanted,
     } = signals;
@@ -472,6 +503,7 @@ fn serve(
         index,
         is_checked: unproven == Some(Unproven::Checking),
         replies,
+        first_wanted_page,
         search_cancel,
         stop: stop.clone(),
         image_wanted,
@@ -586,7 +618,7 @@ impl Worker {
                 let mut src = src;
                 #[cfg(test)]
                 if is_checked {
-                    src.wait_for(&check_gate(&src.name()));
+                    let _ = src.wait_for(&check_gate(&src.name()));
                 }
                 let read = match &index {
                     Some(index) => count_lines(&mut src, enc, index, &state, &replies),
@@ -631,21 +663,58 @@ impl Worker {
 
     /// `None`: nobody waits for an answer.
     fn handle(&mut self, request: Request) -> Option<Reply> {
-        let result = match request {
+        let page = match &request {
+            Request::TextPage { id, .. } | Request::HexPage { id, .. } => Some(*id),
+            Request::Image | Request::Search { .. } => None,
+        };
+        self.src.leave = page.map(|page| Leave {
+            page,
+            first_wanted: self.first_wanted_page.clone(),
+        });
+        let result = self.answer(request);
+        self.src.leave = None;
+        match (result, page) {
+            (Ok(reply), _) => reply,
+            (Err(e), Some(_)) if is_left(&e) => None,
+            (Err(e), page) => Some(match (password_need(&self.file, &e), page) {
+                (Some(need), _) => Reply::Locked(need),
+                (None, Some(id)) => Reply::NoPage {
+                    id,
+                    why: page_error_text(&e),
+                },
+                (None, None) => Reply::Error(search_error_text(&e)),
+            }),
+        }
+    }
+
+    fn answer(&mut self, request: Request) -> std::io::Result<Option<Reply>> {
+        #[cfg(test)]
+        if !matches!(
+            request,
             Request::TextPage {
+                anchor: Anchor::Start | Anchor::At(Position { row_start: 0, .. }),
+                ..
+            } | Request::HexPage { first_row: 0, .. }
+        ) {
+            self.src.wait_for(&page_gate(&self.src.name()))?;
+        }
+        match request {
+            Request::TextPage {
+                id,
                 anchor,
                 rows,
                 cols,
                 encoding,
                 highlight,
-            } => self.text_page(anchor, rows, cols, encoding, highlight),
+            } => self.text_page(id, anchor, rows, cols, encoding, highlight),
             Request::HexPage {
+                id,
                 first_row,
                 rows,
                 layout,
                 highlight,
-            } => self.hex_page(first_row, rows, layout, highlight),
-            Request::Image => return self.image(),
+            } => self.hex_page(id, first_row, rows, layout, highlight),
+            Request::Image => return Ok(self.image()),
             Request::Search {
                 query,
                 from,
@@ -653,12 +722,13 @@ impl Worker {
                 fold_case,
                 encoding,
             } => self.search(&query, from, backward, fold_case, encoding),
-        };
-        Some(result.unwrap_or_else(|e| failed(&self.file, &e)))
+        }
+        .map(Some)
     }
 
     fn text_page(
         &mut self,
+        id: u64,
         anchor: Anchor,
         rows: usize,
         cols: Option<usize>,
@@ -686,9 +756,10 @@ impl Worker {
             Anchor::Line(_) => match line_offset.flatten() {
                 Some(offset) => walker.position_at(offset)?,
                 None => {
-                    return Ok(Reply::Error(
-                        "That line isn't indexed yet (or doesn't exist)".to_string(),
-                    ));
+                    return Ok(Reply::NoPage {
+                        id,
+                        why: "That line isn't indexed yet (or doesn't exist)".to_string(),
+                    });
                 }
             },
             Anchor::Percent(pct) => {
@@ -715,6 +786,7 @@ impl Worker {
             None => (None, None),
         };
         Ok(Reply::Text {
+            id,
             page,
             encoding: pager.enc,
             line,
@@ -742,6 +814,7 @@ impl Worker {
 
     fn hex_page(
         &mut self,
+        id: u64,
         first_row: u64,
         rows: usize,
         layout: HexLayout,
@@ -752,6 +825,7 @@ impl Worker {
         let first_row = first_row.min(floor);
         let rows = hex::rows(&mut self.src, layout, first_row, rows, highlight)?;
         Ok(Reply::Hex {
+            id,
             rows,
             first_row,
             row_count,
@@ -915,6 +989,7 @@ mod tests {
 
     fn page(anchor: Anchor, rows: usize, cols: Option<usize>) -> Request {
         Request::TextPage {
+            id: 0,
             anchor,
             rows,
             cols,
@@ -1029,6 +1104,7 @@ mod tests {
         assert_eq!(text_rows(recv(&rt, &mut rx, 5)), ["line", " 1", "line"]);
 
         handle.send(Request::HexPage {
+            id: 0,
             first_row: 0,
             rows: 2,
             layout: HexLayout {
@@ -1043,6 +1119,7 @@ mod tests {
                 rows,
                 first_row,
                 row_count,
+                ..
             } => {
                 assert_eq!(first_row, 0);
                 assert_eq!(row_count, (body.len() as u64).div_ceil(16));
@@ -1101,12 +1178,19 @@ mod tests {
     /// isn't confirmed; not if it was told to end, or said more itself.
     #[test]
     fn a_check_that_ends_without_a_verdict_is_said() {
-        for (is_stopped, has_verdict) in [(false, false), (true, false), (false, true)] {
+        // Also of a file without a password, whose lines were counted.
+        let cases = [(false, false), (true, false), (false, true)];
+        for (n, (is_stopped, has_verdict)) in cases.into_iter().cycle().take(6).enumerate() {
+            let is_checked = n < 3;
+            let otherwise = match is_checked {
+                true => Reply::Unproven(Some(Unproven::Unread)),
+                false => Reply::Unread("why".to_string()),
+            };
             let (replies, mut said) = tokio::sync::mpsc::unbounded_channel();
             let state = Arc::new(RestState::default());
             let ending = Ending {
                 state: state.clone(),
-                otherwise: Some((replies, Reply::Unproven(Some(Unproven::Unread)))),
+                otherwise: Some((replies, otherwise)),
             };
             state.stopped.store(is_stopped, Ordering::Relaxed);
             let thread = std::thread::spawn(move || {
@@ -1118,7 +1202,11 @@ mod tests {
             });
             assert!(thread.join().is_err());
             assert!(state.ended.load(Ordering::Relaxed));
-            let is_said = matches!(said.try_recv(), Ok(Reply::Unproven(Some(Unproven::Unread))));
+            let is_said = match said.try_recv() {
+                Ok(Reply::Unproven(Some(Unproven::Unread))) => is_checked,
+                Ok(Reply::Unread(why)) => !is_checked && why == "why",
+                _ => false,
+            };
             assert_eq!(is_said, !is_stopped && !has_verdict);
         }
     }
@@ -1263,6 +1351,7 @@ mod tests {
             is_checked: false,
             index: None,
             replies: tokio::sync::mpsc::unbounded_channel().0,
+            first_wanted_page: tokio::sync::watch::channel(0).1,
             search_cancel: Arc::default(),
             stop: Arc::default(),
             image_wanted: Arc::new(AtomicBool::new(true)),
@@ -1458,6 +1547,7 @@ mod tests {
         let search_in = search_started.elapsed();
         assert_eq!(hit.start, needle_at);
         handle.send(Request::TextPage {
+            id: 0,
             anchor: Anchor::Offset(hit.start),
             rows: 30,
             cols: None,

@@ -31,6 +31,7 @@ use gpui::{
 
 use super::Workspace;
 use crate::pause::Pause;
+use crate::viewer::Move;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -154,6 +155,10 @@ pub(super) fn keys_go_to_the_layer(window: &Window, cx: &mut Context<Workspace>)
                 || workspace.is_for_what_closed(&event.keystroke.key, window, cx)
         });
         if is_early {
+            cx.stop_propagation();
+            return;
+        }
+        if workspace.update(cx, |ws, cx| ws.moves_the_viewer(event, window, cx)) {
             cx.stop_propagation();
             return;
         }
@@ -334,6 +339,34 @@ impl Workspace {
             Some(Layer::Delete | Layer::Attributes)
         );
         self.repeats_are_from_before && !says_why
+    }
+
+    /// Whether this is Home or End pressed right after the password of the file
+    /// in the viewer, which is still being tried. The field takes nothing then,
+    /// and the user takes the file for open: it is for that.
+    fn moves_the_viewer(
+        &self,
+        event: &KeystrokeEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (Some(dialog), Some(viewer)) = (&self.password_dialog, &self.viewer) else {
+            return false;
+        };
+        let modifiers = event.keystroke.modifiers;
+        let to = match event.keystroke.key.as_str() {
+            "home" => Move::Start,
+            "end" => Move::End,
+            _ => return false,
+        };
+        if modifiers.shift || modifiers.alt || modifiers.platform {
+            return false;
+        }
+        if !dialog.read(cx).is_trying() || self.layer_in_use(window) != Some(Layer::Password) {
+            return false;
+        }
+        viewer.update(cx, |viewer, cx| viewer.go(to, cx));
+        true
     }
 
     /// The pause of the dialogs that have one of their own.

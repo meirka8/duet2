@@ -448,6 +448,39 @@ fn noise_found_out_late_goes_and_the_password_is_asked_for(cx: &mut TestAppConte
     });
 }
 
+/// Ctrl+End right after the password: while that is tried, and before the file
+/// is open. It is shown at its end then.
+#[gpui::test]
+fn a_jump_right_after_the_password_is_made(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let text: String = (0..1_500_000).map(|n| format!("line {n}\n")).collect();
+        let archive = weak_zip(&[("a.txt", text.as_bytes(), "one", None)]);
+        let (_dir, dir) = folder(&[("m.zip", archive.clone()), ("n.zip", archive)]);
+        let table = left_at(&workspace, vcx, &dir);
+        for (name, is_tried) in [("m.zip", true), ("n.zip", false)] {
+            press_on(vcx, &table, name, "enter");
+            wait_at(vcx, &table, &dir.join(name));
+            press_on(vcx, &table, "a.txt", "f3");
+            wait_asked(&workspace, vcx);
+            give(vcx, "one");
+            if is_tried {
+                assert!(is_trying(&workspace, vcx), "too fast for this test");
+            } else {
+                wait_until(vcx, |vcx| !is_asked(&workspace, vcx));
+                assert!(viewed(&workspace, vcx).is_empty());
+            }
+            vcx.simulate_keystrokes("ctrl-end");
+            wait_until(vcx, |vcx| {
+                viewed(&workspace, vcx).last().map(String::as_str) == Some("line 1499999")
+            });
+            vcx.simulate_keystrokes("escape");
+            questions_take_keys(vcx);
+            vcx.simulate_keystrokes("backspace");
+            wait_at(vcx, &table, &dir);
+        }
+    });
+}
+
 /// Until the end of a large file was read, the viewer says that its password
 /// isn't confirmed. It reads on by itself: a wrong one is found out with no
 /// key pressed, and with the right one the line goes. The quick view, which
