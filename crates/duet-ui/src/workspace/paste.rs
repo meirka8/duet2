@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::as_shown::{Act, AsShown, Replaced};
 use crate::dialog_job::{
-    Handover, NoPlan, SAID_AFTER, checked, prepare, prepare_and_queue, stop_late,
+    Gone, Handover, NoPlan, SAID_AFTER, checked, prepare, prepare_and_queue, stop_late,
 };
 
 pub(super) struct StartingPaste {
@@ -81,6 +81,8 @@ struct NotPasted {
     message: String,
     /// Or `message` is all there is to say.
     whole: bool,
+    /// The folder it goes to was replaced: the panel may not know yet.
+    other_destination: bool,
     /// Files that were cut are not the ones that are there.
     replaced: bool,
 }
@@ -90,6 +92,7 @@ impl From<String> for NotPasted {
         Self {
             message,
             whole: false,
+            other_destination: false,
             replaced: false,
         }
     }
@@ -99,11 +102,29 @@ impl From<NoPlan> for NotPasted {
     fn from(why: NoPlan) -> Self {
         match why {
             NoPlan::Because(why) => why.into(),
-            NoPlan::Whole(message) => Self {
-                message,
-                whole: true,
-                replaced: false,
-            },
+            NoPlan::DestinationGone {
+                why, kind, gone, ..
+            } => {
+                let replaced = !matches!(gone, Gone::Nothing);
+                let done = match kind {
+                    JobKind::Move => "moved",
+                    _ => "copied",
+                };
+                let mut message = format!("{why}. Nothing was {done}.");
+                message.push_str(match gone {
+                    Gone::Nothing => "",
+                    Gone::OnOwnDisk => {
+                        " Connect the drive again, or look at the panel, before you paste again."
+                    }
+                    _ => " The panel is being read again: look at it, then paste again.",
+                });
+                Self {
+                    message,
+                    whole: true,
+                    other_destination: replaced,
+                    replaced: false,
+                }
+            }
         }
     }
 }
@@ -113,6 +134,7 @@ impl From<Replaced> for NotPasted {
         Self {
             message,
             whole: false,
+            other_destination: false,
             replaced: true,
         }
     }
@@ -120,8 +142,8 @@ impl From<Replaced> for NotPasted {
 
 impl Workspace {
     /// Copies or moves `sources`, those of the clipboard's `files` that are
-    /// not there yet, into `dest`, the folder the panel shows: prepared off the UI thread and then put in
-    /// the queue, as the copy/move dialog does.
+    /// not there yet, into `dest`, the folder the panel shows: prepared off the
+    /// UI thread and then put in the queue, as the copy/move dialog does.
     pub(super) fn start_paste(
         &mut self,
         kind: JobKind,
@@ -157,7 +179,9 @@ impl Workspace {
             default_conflict: ConflictPolicy::Skip,
             ..PlanOptions::default()
         };
-        let handover = Handover::new();
+        // As with F6, what goes is a surprise in every other panel.
+        let panel = files.cut.then(|| CutMarks::panel_of(cx, &sources));
+        let handover = Handover::new().of_panel(panel.flatten());
         // Another file of the name, put there since, was not cut.
         let shown = files.cut.then(|| {
             let listed = CutMarks::listed(cx);
@@ -227,6 +251,11 @@ impl Workspace {
                             format!("Couldn't paste: {}", why.message)
                         };
                         this.push_pending_notice(NoticeLevel::Error, message, cx);
+                        if why.other_destination {
+                            this.paste_refused_until =
+                                Some(cx.background_executor().now() + ENTER_HELD);
+                            this.request_panel_refresh(cx);
+                        }
                         if why.replaced {
                             // Nor compared with a later cut of the same path,
                             // which another program may make. The panel may

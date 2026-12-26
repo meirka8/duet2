@@ -39,13 +39,38 @@ pub const HOTLIST_SCHEMA_VERSION: u32 = 1;
 pub type HotlistFile = ConfigFile<Hotlist>;
 
 /// Loads `hotlist.toml` from `path`, migrating it to
-/// [`HOTLIST_SCHEMA_VERSION`] if needed (backup written first).
+/// [`HOTLIST_SCHEMA_VERSION`] if needed (written, with a backup, by the next
+/// save).
 pub fn load(path: &std::path::Path) -> Result<HotlistFile> {
     HotlistFile::load(
         path,
         &MigrationRegistry::generic_v0_to_v1(),
         HOTLIST_SCHEMA_VERSION,
     )
+}
+
+/// For a `path` with no file: an empty hotlist, whose save makes the file.
+pub fn new_file(path: &std::path::Path) -> Result<HotlistFile> {
+    HotlistFile::for_new_file(
+        path,
+        "schema_version = 1\nentries = []\n",
+        &MigrationRegistry::generic_v0_to_v1(),
+        HOTLIST_SCHEMA_VERSION,
+    )
+}
+
+/// Puts `entries` into `file` and saves it. Not one of a newer Duet, which can
+/// have more to say of an entry than this one knows.
+pub fn save(file: &mut HotlistFile, entries: &[HotlistEntry]) -> Result<()> {
+    if file.schema_version() > HOTLIST_SCHEMA_VERSION {
+        return Err(crate::ConfigError::NewerSchema {
+            path: file.path().to_path_buf(),
+            found: file.schema_version(),
+            supported: HOTLIST_SCHEMA_VERSION,
+        });
+    }
+    file.set(&["entries"], Hotlist::entries_to_toml_array(entries));
+    file.save()
 }
 
 /// Typed read view of `hotlist.toml`. `#[serde(default)]` on every field
@@ -200,5 +225,43 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["/b", "/a", "/c"]
         );
+    }
+
+    /// One of a newer Duet, one that was edited since, one that came since:
+    /// each stays as it is.
+    #[test]
+    fn a_hotlist_that_is_not_the_one_read_is_not_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hotlist.toml");
+        let mine = "schema_version = 1\nentries = [{path = \"/a\"}]\n";
+        let newer = mine.replace("= 1", "= 2");
+        std::fs::write(&path, &newer).unwrap();
+        let mut file = load(&path).unwrap();
+        assert_eq!(file.typed().unwrap().entries, [entry("/a")]);
+        let refused = save(&mut file, &[entry("/b")]);
+        assert!(matches!(
+            refused,
+            Err(crate::ConfigError::NewerSchema { .. })
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+
+        std::fs::write(&path, mine).unwrap();
+        let mut file = load(&path).unwrap();
+        save(&mut file, &[entry("/b")]).unwrap();
+        save(&mut file, &[entry("/c")]).unwrap();
+        assert_eq!(load(&path).unwrap().typed().unwrap().entries, [entry("/c")]);
+        std::fs::write(&path, mine).unwrap();
+        for _ in 0..2 {
+            let refused = save(&mut file, &[entry("/b")]);
+            assert!(matches!(refused, Err(crate::ConfigError::Changed { .. })));
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), mine);
+
+        std::fs::remove_file(&path).unwrap();
+        let mut file = new_file(&path).unwrap();
+        std::fs::write(&path, mine).unwrap();
+        let refused = save(&mut file, &[entry("/b")]);
+        assert!(matches!(refused, Err(crate::ConfigError::Changed { .. })));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), mine);
     }
 }

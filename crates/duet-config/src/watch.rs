@@ -10,7 +10,7 @@
 //! 200 ms (T-3.3.1 AC); the ~50 ms debounce plus a parse of a config file
 //! (kilobytes, not gigabytes) comfortably fits inside that.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,9 +42,6 @@ const IDLE_POLL: Duration = Duration::from_millis(200);
 pub struct ConfigWatcher {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
-    // Kept alive only so the OS-level watch (inotify) stays registered;
-    // never read directly after construction.
-    _watcher: RecommendedWatcher,
 }
 
 impl Drop for ConfigWatcher {
@@ -71,7 +68,10 @@ impl Drop for ConfigWatcher {
 /// `path`'s *parent directory* is what's actually watched (not the file
 /// inode itself), because editors commonly save via write-to-temp +
 /// rename-over-target, which would silently orphan a watch on the original
-/// inode.
+/// inode. If `path` is a link, so are the folders of all it leads to: that is
+/// where a file in a dotfiles repository is edited.
+///
+/// Nothing is ever written: what is read can be the first half of a save.
 pub fn watch<T>(
     path: impl Into<PathBuf>,
     migrations: MigrationRegistry,
@@ -87,8 +87,6 @@ where
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let file_name = path.file_name().map(OsStr::to_owned);
-
     let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
     let mut watcher = notify::recommended_watcher(tx).map_err(|source| ConfigError::Watch {
         path: path.clone(),
@@ -101,6 +99,8 @@ where
             source,
         })?;
 
+    let names = watch_links(&path, &mut watcher);
+
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
     let thread_path = path.clone();
@@ -110,7 +110,8 @@ where
         .spawn(move || {
             run_loop(
                 &thread_path,
-                &file_name,
+                watcher,
+                names,
                 &migrations,
                 target_version,
                 &rx,
@@ -124,14 +125,14 @@ where
     Ok(ConfigWatcher {
         stop,
         handle: Some(handle),
-        _watcher: watcher,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_loop<T: DeserializeOwned>(
     path: &Path,
-    file_name: &Option<std::ffi::OsString>,
+    mut watcher: RecommendedWatcher,
+    mut names: Vec<OsString>,
     migrations: &MigrationRegistry,
     target_version: u32,
     rx: &mpsc::Receiver<notify::Result<Event>>,
@@ -152,7 +153,7 @@ fn run_loop<T: DeserializeOwned>(
         };
         match rx.recv_timeout(wait) {
             Ok(Ok(event)) => {
-                if event_touches(&event, file_name.as_deref()) {
+                if event_touches(&event, &names) {
                     pending_deadline = Some(Instant::now() + DEBOUNCE);
                 }
             }
@@ -165,6 +166,8 @@ fn run_loop<T: DeserializeOwned>(
                     && Instant::now() >= deadline
                 {
                     pending_deadline = None;
+                    // It can lead somewhere else now.
+                    names = watch_links(path, &mut watcher);
                     reload(path, migrations, target_version, on_change, on_error);
                 }
             }
@@ -173,17 +176,26 @@ fn run_loop<T: DeserializeOwned>(
     }
 }
 
-fn event_touches(event: &Event, file_name: Option<&OsStr>) -> bool {
+/// Watches the folders of what `path` leads to (its own is already), and gives
+/// the names to look for there. A folder that can't be watched is left out.
+fn watch_links(path: &Path, watcher: &mut RecommendedWatcher) -> Vec<OsString> {
+    let all = crate::io::links_from(path);
+    for folder in all.iter().skip(1).filter_map(|link| link.parent()) {
+        let _ = watcher.watch(folder, RecursiveMode::NonRecursive);
+    }
+    let names = all.iter().filter_map(|link| link.file_name());
+    names.map(OsStr::to_owned).collect()
+}
+
+fn event_touches(event: &Event, names: &[OsString]) -> bool {
     if !matches!(
         event.kind,
         EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
     ) {
         return false;
     }
-    match file_name {
-        Some(name) => event.paths.iter().any(|p| p.file_name() == Some(name)),
-        None => true,
-    }
+    let is_one = |p: &PathBuf| names.iter().any(|name| p.file_name() == Some(name));
+    event.paths.iter().any(is_one)
 }
 
 fn reload<T: DeserializeOwned>(
@@ -297,5 +309,82 @@ mod tests {
             change_rx.try_recv().is_err(),
             "on_change must not fire for a malformed reload"
         );
+    }
+
+    /// A watcher that sends what `panels.show_hidden` is, or `None` for a
+    /// mistake.
+    fn watched(path: &Path) -> (ConfigWatcher, mpsc::Receiver<Option<bool>>) {
+        let (tx, rx) = channel();
+        let failed = tx.clone();
+        let watcher = watch::<Settings>(
+            path,
+            MigrationRegistry::settings(),
+            SETTINGS_SCHEMA_VERSION,
+            move |settings| tx.send(Some(settings.panels.show_hidden)).unwrap_or(()),
+            move |_| failed.send(None).unwrap_or(()),
+        );
+        (watcher.unwrap(), rx)
+    }
+
+    /// Waits for a reload that gives `wanted`.
+    fn wait_for(rx: &mpsc::Receiver<Option<bool>>, wanted: Option<bool>) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while let Ok(seen) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            if seen == wanted {
+                return;
+            }
+        }
+        panic!("{wanted:?} was not seen");
+    }
+
+    /// An editor that empties the file, and takes its time to write the rest
+    /// through the same handle: whatever the watcher reads in between, it is
+    /// not written, and the edit is not lost.
+    #[test]
+    fn a_file_that_is_written_in_two_steps_is_not_written_over() {
+        use std::io::Write as _;
+        let new = "[panels]\nshow_hidden = true\n# my edit\n";
+        for cut in [0, "[panels]\n".len()] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.toml");
+            std::fs::write(&path, "schema_version = 1\n").unwrap();
+            let (_watcher, rx) = watched(&path);
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(&new.as_bytes()[..cut]).unwrap();
+            wait_for(&rx, Some(false));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), new[..cut]);
+            file.write_all(&new.as_bytes()[cut..]).unwrap();
+            drop(file);
+            wait_for(&rx, Some(true));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), new);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    /// The file is linked into the config folder and edited where it is, also
+    /// after the link was changed to lead to another.
+    #[test]
+    fn an_edit_of_what_a_link_leads_to_is_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        for name in ["config", "dotfiles", "others"] {
+            std::fs::create_dir(at(name)).unwrap();
+        }
+        let good = "schema_version = 1\n[panels]\nshow_hidden = true\n";
+        std::fs::write(at("dotfiles/s.toml"), good).unwrap();
+        std::fs::write(at("others/t.toml"), "schema_version = 1\n").unwrap();
+        let path = at("config/settings.toml");
+        std::os::unix::fs::symlink("../dotfiles/s.toml", &path).unwrap();
+        let (_watcher, rx) = watched(&path);
+        std::fs::write(at("dotfiles/s.toml"), "[panels\n").unwrap();
+        wait_for(&rx, None);
+        std::fs::write(at("dotfiles/s.toml"), good).unwrap();
+        wait_for(&rx, Some(true));
+
+        std::os::unix::fs::symlink("../others/t.toml", at("config/new")).unwrap();
+        std::fs::rename(at("config/new"), &path).unwrap();
+        wait_for(&rx, Some(false));
+        std::fs::write(at("others/t.toml"), good).unwrap();
+        wait_for(&rx, Some(true));
     }
 }

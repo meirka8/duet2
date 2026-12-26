@@ -162,7 +162,8 @@ pub struct Session {
 /// Any failure -- the file doesn't exist yet (first launch), isn't valid
 /// JSON, doesn't match [`Session`]'s shape, or names a future
 /// `schema_version` this build predates -- is reported as
-/// [`ConfigError::SessionParse`]/[`ConfigError::Read`] rather than crashing
+/// [`ConfigError::SessionParse`], [`ConfigError::NewerSchema`] or
+/// [`ConfigError::Read`] rather than crashing
 /// or discarding anything: session state is the kind of thing a fresh
 /// default degrades to gracefully (matching T-4.3.7's own explicit AC, "a
 /// corrupt session file degrades to defaults with a notice", applied here
@@ -171,21 +172,51 @@ pub struct Session {
 /// it as a startup failure.
 pub fn load(path: &Path) -> Result<Session> {
     let text = io::read_to_string(path)?;
+    // First, as a newer one may have another shape altogether.
+    #[derive(Deserialize)]
+    struct Version {
+        schema_version: u32,
+    }
+    if let Ok(Version { schema_version }) = serde_json::from_str(&text)
+        && schema_version > SESSION_SCHEMA_VERSION
+    {
+        return Err(ConfigError::NewerSchema {
+            path: path.to_path_buf(),
+            found: schema_version,
+            supported: SESSION_SCHEMA_VERSION,
+        });
+    }
     let session: Session =
         serde_json::from_str(&text).map_err(|source| ConfigError::SessionParse {
             path: path.to_path_buf(),
             source,
         })?;
-    if session.schema_version > SESSION_SCHEMA_VERSION {
-        return Err(ConfigError::SessionParse {
-            path: path.to_path_buf(),
-            source: serde::de::Error::custom(format!(
-                "session schema_version {} is newer than this build supports ({})",
-                session.schema_version, SESSION_SCHEMA_VERSION
-            )),
-        });
-    }
     Ok(session)
+}
+
+/// Copies the file at `path`, which this build can't use, to `<file>.kept`
+/// beside it (in place of an earlier one, once the copy is whole), before the
+/// first save takes its place: a newer Duet may want it back. Gives the copy.
+pub fn keep_copy(path: &Path) -> Result<PathBuf> {
+    crate::guard::assert_not_ui_thread(path);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".kept");
+    let copy = path.with_file_name(name);
+    let failed = |source| ConfigError::Backup {
+        path: copy.clone(),
+        source,
+    };
+    // (Not `io::atomic_write`: it need not be text.)
+    let mut unfinished = copy.clone().into_os_string();
+    unfinished.push(format!(".tmp-{}", std::process::id()));
+    let copied = std::fs::copy(path, &unfinished)
+        .and_then(|_| std::fs::File::open(&unfinished)?.sync_all())
+        .and_then(|()| std::fs::rename(&unfinished, &copy));
+    if let Err(source) = copied {
+        let _ = std::fs::remove_file(&unfinished);
+        return Err(failed(source));
+    }
+    Ok(copy)
 }
 
 /// Writes `session` to `path` atomically (via [`io::atomic_write`], the
@@ -291,7 +322,10 @@ mod tests {
             r#"{"schema_version":9999,"left":{"tabs":[],"active_tab":0},"right":{"tabs":[],"active_tab":0}}"#,
         )
         .unwrap();
-        assert!(matches!(load(&path), Err(ConfigError::SessionParse { .. })));
+        assert!(matches!(
+            load(&path),
+            Err(ConfigError::NewerSchema { found: 9999, .. })
+        ));
     }
 
     #[test]
@@ -387,5 +421,26 @@ mod tests {
         tab.unsorted = false;
         let json = serde_json::to_value(&tab).unwrap();
         assert!(json.get("unsorted").is_none());
+    }
+
+    /// A copy that can't be made costs neither the file nor the last copy.
+    #[test]
+    fn a_failed_copy_leaves_the_one_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        std::fs::write(&path, "one").unwrap();
+        let kept = keep_copy(&path).unwrap();
+        std::fs::write(&path, "two").unwrap();
+        // As if the disk were full: the unfinished copy can't be written.
+        let mut unfinished = kept.clone().into_os_string();
+        unfinished.push(format!(".tmp-{}", std::process::id()));
+        std::fs::create_dir(&unfinished).unwrap();
+        assert!(keep_copy(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+        std::fs::remove_dir(&unfinished).unwrap();
+        assert_eq!(keep_copy(&path).unwrap(), kept);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "two");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

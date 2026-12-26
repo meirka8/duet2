@@ -96,7 +96,7 @@ use duet_types::{ErrorKind, UnixPathBuf, VPath};
 use duet_vfs::FileSystem;
 
 use crate::plan::{Plan, PlanOptions};
-use crate::planner::{CancelToken, PlannerError};
+use crate::planner::{CancelToken, PlannerError, refuse_mounted};
 use crate::step::{RemoveMode, Step};
 
 /// Builds the [`Plan`] `trash.restore` runs: for each of `entries`, recreate
@@ -198,7 +198,8 @@ pub async fn plan_trash_restore(
 /// established.
 ///
 /// # Errors
-/// Same as [`plan_trash_restore`]'s [`PlannerError::Cancelled`]/
+/// [`PlannerError::MountedInside`] if a drive is mounted in one of them: none
+/// is removed then. Otherwise the same as [`plan_trash_restore`]'s [`PlannerError::Cancelled`]/
 /// [`PlannerError::Vfs`]/[`PlannerError::Trash`] cases.
 pub async fn plan_trash_purge(
     fs: &dyn FileSystem,
@@ -208,6 +209,12 @@ pub async fn plan_trash_purge(
 ) -> Result<Plan, PlannerError> {
     let mut steps: Vec<Step> = Vec::new();
     let mut roots: Vec<crate::JobRoot> = Vec::new();
+
+    let mut contents = Vec::with_capacity(entries.len());
+    for entry in entries {
+        contents.push(path_to_vpath(&entry.content_path)?);
+    }
+    refuse_mounted(fs, &contents, false, cancel).await?;
 
     for entry in entries {
         if cancel.is_cancelled() {

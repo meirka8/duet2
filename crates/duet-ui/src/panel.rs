@@ -264,6 +264,11 @@ pub struct Panel {
 }
 
 impl Panel {
+    #[cfg(test)]
+    pub(crate) fn layout_store_for_test(&self) -> Entity<ColumnLayoutStore> {
+        self.layout_store.clone()
+    }
+
     /// What the tab strip shows, without the headers' own truncation.
     #[cfg(test)]
     pub(crate) fn tab_labels_for_test(&self, cx: &App) -> Vec<SharedString> {

@@ -150,7 +150,13 @@ fn nothing_opens_under_a_dialog(cx: &mut TestAppContext) {
             });
             vcx.simulate_keystrokes("escape");
             assert!(!covered(vcx));
-            draw(vcx);
+            // The same Esc twice does not close both. (The search is no such
+            // dialog: it keeps what was typed.)
+            if name != "search" {
+                vcx.simulate_keystrokes("escape");
+                assert!(workspace.read_with(vcx, |ws, _| ws.a_dialog_is_open()));
+            }
+            questions_take_keys(vcx);
             vcx.simulate_keystrokes("escape");
             assert!(workspace.read_with(vcx, |ws, _| !ws.a_dialog_is_open()));
             draw(vcx);

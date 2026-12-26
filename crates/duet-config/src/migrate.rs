@@ -4,8 +4,8 @@
 //! Per `docs/config-schema.md` ("Schema versioning and migration"):
 //! migrations are forward-only, keyed on `(file_kind, schema_version)`, and
 //! run synchronously on load before the document is handed to its consumer.
-//! A timestamped backup of the pre-migration file is written before any
-//! upgraded content is saved back.
+//! Loading writes nothing: a timestamped backup of the pre-migration file is
+//! written by the save that puts the upgraded content back.
 //!
 //! This module defines the mechanism -- a [`Migration`] trait and a
 //! [`MigrationRegistry`] that chains steps from a document's current

@@ -99,6 +99,97 @@ pub(super) struct ReadOnly {
     pub(super) drive: bool,
 }
 
+/// Below these, and at them, is the system. (Atomic systems have `/mnt` in
+/// `/var`.)
+const SYSTEM: [&str; 10] = [
+    "/home", "/root", "/usr", "/var", "/boot", "/efi", "/opt", "/srv", "/nix", "/etc",
+];
+/// What is at these is the system's too; what is mounted below them need not be
+/// (`/run/media`).
+const SYSTEM_ITSELF: [&str; 2] = ["/run", "/tmp"];
+const NOT_SYSTEM: [&str; 2] = ["/var/mnt", "/var/media"];
+/// Here only the folders of the users are: what is mounted in one of those is
+/// somebody's stick or cloud folder.
+const HOMES: [&str; 2] = ["/home", "/var/home"];
+
+/// Of the drive `at` is on: whether the system runs from it or the user's own
+/// files are on it, by any of the places it is mounted at; and whether that is
+/// more than one.
+pub(super) fn standing_of(at: &Path, home: Option<&Path>) -> Option<(bool, bool)> {
+    let on = entry_of(&open(at).ok()?)?;
+    let table = std::fs::read("/proc/self/mountinfo").ok()?;
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let home = home.map(real);
+    Some(standing(
+        &mountinfo::parse_mountinfo(&table),
+        &on,
+        home.as_deref(),
+    ))
+}
+
+fn standing(table: &[MountEntry], on: &MountEntry, home: Option<&Path>) -> (bool, bool) {
+    // (The mounts of one btrfs have a device number each.)
+    let is_it = |other: &MountEntry| {
+        (other.dev_major, other.dev_minor) == (on.dev_major, on.dev_minor)
+            || (on.fs_type == "btrfs" && other.fs_type == "btrfs" && other.source == on.source)
+    };
+    let holds = |place: &Path| {
+        let mut above = place.ancestors();
+        above
+            .find_map(|at| mounted_at(table, at))
+            .is_some_and(is_it)
+    };
+    let is_system = |at: &Path| {
+        let below = |parts: &[&str]| parts.iter().any(|part| at.starts_with(part));
+        let is_users = home.is_some_and(|home| at.starts_with(home));
+        let is_in_a_home = HOMES.iter().any(|homes| {
+            let below = at.strip_prefix(homes);
+            below.is_ok_and(|below| below.components().count() > 1)
+        });
+        below(&SYSTEM) && !below(&NOT_SYSTEM) && !is_users && !is_in_a_home
+    };
+    let places: Vec<_> = table.iter().filter(|entry| is_it(entry)).collect();
+    let system = holds(Path::new("/"))
+        || home.is_some_and(holds)
+        || SYSTEM
+            .iter()
+            .chain(&SYSTEM_ITSELF)
+            .any(|part| holds(Path::new(part)))
+        || places.iter().any(|entry| is_system(&entry.mount_point));
+    (system, places.len() > 1)
+}
+
+/// Filesystems of other computers. (Not told by the lack of a block device: ZFS and
+/// btrfs have none either.)
+const REMOTE: [&str; 17] = [
+    "9p",
+    "afs",
+    "ceph",
+    "cifs",
+    "coda",
+    "davfs",
+    "fuse.curlftpfs",
+    "fuse.davfs2",
+    "fuse.glusterfs",
+    "fuse.gvfsd-fuse",
+    "fuse.rclone",
+    "fuse.s3fs",
+    "fuse.sshfs",
+    "nfs",
+    "nfs4",
+    "smb3",
+    "smbfs",
+];
+
+pub(super) fn is_remote(at: &Path) -> bool {
+    let on = open(at).ok().and_then(|there| entry_of(&there));
+    on.is_some_and(|on| is_another_computers(&on))
+}
+
+fn is_another_computers(on: &MountEntry) -> bool {
+    REMOTE.contains(&on.fs_type.as_str())
+}
+
 pub(super) fn read_only(at: &VPath) -> Option<ReadOnly> {
     let there = open(&local_path(at).ok()?).ok()?;
     Some(ReadOnly::of(&entry_of(&there)?))
@@ -107,9 +198,12 @@ pub(super) fn read_only(at: &VPath) -> Option<ReadOnly> {
 impl ReadOnly {
     fn of(entry: &MountEntry) -> ReadOnly {
         let has = |options: &str| options.split(',').any(|option| option == "ro");
+        let mut options = entry.super_options.split(',');
+        let emergency = options.any(|option| option == "emergency_ro");
         ReadOnly {
             mount: has(&entry.mount_options),
-            drive: has(&entry.super_options),
+            // (ext4 says the second one since Linux 6.15.)
+            drive: has(&entry.super_options) || emergency,
         }
     }
 }
@@ -204,17 +298,108 @@ mod tests {
         let table = b"20 1 8:1 / /made rw - ext4 a rw\n\
             21 1 8:2 / /asked ro,noatime - vfat b ro\n\
             22 1 8:1 / /bind nosuid,ro - vfat a rw\n\
-            23 1 8:3 / /failed rw,nosuid - vfat c ro,errors=remount-ro\n";
+            23 1 8:3 / /failed rw,nosuid - vfat c ro,errors=remount-ro\n\
+            24 1 8:4 / /shut ro - ext4 d rw,emergency_ro\n";
         let table = mountinfo::parse_mountinfo(table);
         let read_only = |i: usize| {
             let is = ReadOnly::of(&table[i]);
             (is.mount, is.drive)
         };
         assert_eq!(
-            [0, 1, 2, 3].map(read_only),
-            [(false, false), (true, true), (true, false), (false, true)]
+            [0, 1, 2, 3, 4].map(read_only),
+            [
+                (false, false),
+                (true, true),
+                (true, false),
+                (false, true),
+                (true, true)
+            ]
         );
         assert!(super::read_only(&path(Path::new("/proc/self"))).is_some());
+    }
+
+    /// By its device, not by the place it was looked at.
+    #[test]
+    fn a_drive_of_the_system_is_one_wherever_it_is_mounted() {
+        let table = b"20 1 0:30 /@ / rw - btrfs /dev/mapper/root rw\n\
+            21 20 0:31 /@log /var/log rw - btrfs /dev/mapper/root rw\n\
+            22 20 8:2 / /data rw - ext4 /dev/sda2 rw\n\
+            23 20 8:2 /share /mnt/share rw - ext4 /dev/sda2 rw\n\
+            24 22 8:17 / /data/me/stick rw - vfat /dev/sdb1 rw\n\
+            25 20 8:33 / /mnt/two rw - ext4 /dev/sdc1 rw\n\
+            26 20 8:33 / /mnt/three rw - ext4 /dev/sdc1 rw\n\
+            27 20 8:49 / /opt/games rw - ext4 /dev/sdd1 rw\n\
+            28 20 0:40 / /mnt/btrfs rw - btrfs /dev/sde1 rw\n\
+            29 20 8:65 / /var/mnt/usb rw - vfat /dev/sdf1 rw\n\
+            30 20 0:31 /@log /mnt/log rw - btrfs /dev/mapper/root rw\n\
+            31 20 8:81 / /home/other/x rw - ext4 /dev/sdg1 rw\n\
+            37 20 8:129 / /home/other rw - ext4 /dev/sdj1 rw\n\
+            38 20 0:60 / /var/home/me/vault rw - fuse.gocryptfs v rw\n\
+            32 20 0:50 / /run rw - tmpfs run rw\n\
+            33 32 8:97 / /run/media/me/usb rw - vfat /dev/sdh1 rw\n\
+            34 20 0:51 / /tmp rw - tmpfs tmp rw\n\
+            35 34 0:52 / /tmp/x rw - tmpfs x rw\n\
+            36 20 8:113 / /root rw - ext4 /dev/sdi1 rw\n";
+        let table = mountinfo::parse_mountinfo(table);
+        let of = |at: &str, home: Option<&str>| {
+            let on = mounted_at(&table, Path::new(at)).expect(at);
+            standing(&table, on, home.map(Path::new))
+        };
+        for (at, expected) in [
+            ("/", (true, true)),
+            ("/var/log", (true, true)),
+            ("/mnt/log", (true, true)),
+            ("/data", (true, true)),
+            // The drive of the home folder, somewhere else.
+            ("/mnt/share", (true, true)),
+            ("/data/me/stick", (false, false)),
+            ("/mnt/two", (false, true)),
+            ("/opt/games", (true, false)),
+            ("/mnt/btrfs", (false, false)),
+            ("/var/mnt/usb", (false, false)),
+            ("/home/other/x", (false, false)),
+            ("/home/other", (true, false)),
+            ("/var/home/me/vault", (false, false)),
+            ("/run", (true, false)),
+            ("/run/media/me/usb", (false, false)),
+            ("/tmp", (true, false)),
+            ("/tmp/x", (false, false)),
+            ("/root", (true, false)),
+        ] {
+            assert_eq!(of(at, Some("/data/me")), expected, "{at}");
+        }
+        assert_eq!(of("/mnt/share", None), (false, true));
+        assert_eq!(of("/home/other/x", Some("/home/other")), (false, false));
+    }
+
+    #[test]
+    fn a_home_folder_on_a_server_is_not_on_this_computers_disk() {
+        for (home, is_remote) in [
+            ("0:50 / /home rw - nfs4 nas:/home rw", true),
+            ("0:51 / /home rw - cifs //nas/home rw", true),
+            ("0:52 / /home rw - fuse.sshfs u@h: rw", true),
+            ("0:53 /@home /home rw - btrfs /dev/sda1 rw", false),
+            ("0:54 / /home rw - zfs tank/home rw", false),
+            ("8:2 / /home rw - fuseblk /dev/sda2 rw", false),
+        ] {
+            let table = format!("20 1 8:1 / / rw - ext4 a rw\n21 20 {home}\n");
+            let table = mountinfo::parse_mountinfo(table.as_bytes());
+            let on = mounted_at(&table, Path::new("/home")).unwrap();
+            assert_eq!(is_another_computers(on), is_remote, "{home}");
+            // (What helps when it is damaged is still that of the system's.)
+            assert!(standing(&table, on, Some(Path::new("/home/me"))).0);
+        }
+    }
+
+    #[test]
+    fn the_home_folder_is_found_behind_a_link() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let link = dir.path().join("home");
+        std::os::unix::fs::symlink("/proc/self", &link).unwrap();
+        let standing = standing_of(Path::new("/proc/sys"), Some(&link)).unwrap();
+        assert!(standing.0, "its drive is that of the home folder");
+        assert!(standing_of(Path::new("/"), None).unwrap().0);
+        assert!(!standing_of(Path::new("/proc"), None).unwrap().0);
     }
 
     #[test]

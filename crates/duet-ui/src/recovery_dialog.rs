@@ -69,6 +69,12 @@
 //! why they too bind plain, unmodified letters (`T`, `R`, `P`/`R`/`C`/`O`)
 //! in their own key contexts. `D` for discard follows the same pattern.
 //!
+//! None of them acts in the first 300 ms (`takes_no_key`), nor in the first
+//! 300 ms with the next job under the cursor, or after a dialog that lay over
+//! the list is gone ([`RecoveryDialogState::came_back`]): the dialog comes by itself, while
+//! the user may be typing for something else, and Enter can go on deleting.
+//! Enter and `D` held down since before never do.
+//!
 //! # Escape: closes without resolving anything, deliberately
 //!
 //! Escape here does *not* call `Journal::resolve` on anything still in
@@ -138,6 +144,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use duet_ops::{
     AnchorRole, ConflictResolver, Discarded, Interrupted, JobId, JobKind, NotTaken, Plan,
@@ -154,6 +161,8 @@ use gpui::{
 };
 
 use crate::copy_move_dialog::JOB_CONCURRENCY;
+use crate::delete_dialog::ENTER_HELD;
+use crate::follow_cursor::{FollowCursor, least_height};
 use crate::operation_manager::describe_kind;
 use crate::workspace::{NoticeLevel, Workspace};
 
@@ -208,6 +217,7 @@ pub(crate) struct RecoveryDialogState {
     /// The selected row, as an index into `reports` -- see the module doc
     /// comment's "mirrors `crate::operation_manager`" section.
     cursor: usize,
+    follow_cursor: FollowCursor,
     /// Whether the cursor row's detail is expanded -- see the module doc
     /// comment's "Inspect is an inline toggle" section.
     inspecting: bool,
@@ -228,6 +238,9 @@ pub(crate) struct RecoveryDialogState {
     /// that module).
     state_dir: PathBuf,
     conflict_resolver: Arc<dyn ConflictResolver>,
+    was_drawn: bool,
+    /// See [`Self::takes_no_key`]; `None` until the list is on the screen.
+    keys_held_until: Option<Instant>,
 }
 
 impl RecoveryDialogState {
@@ -251,6 +264,7 @@ impl RecoveryDialogState {
         Self {
             reports,
             cursor: 0,
+            follow_cursor: FollowCursor::default(),
             inspecting: false,
             busy: false,
             focus_handle,
@@ -259,7 +273,36 @@ impl RecoveryDialogState {
             queue,
             state_dir,
             conflict_resolver,
+            was_drawn: false,
+            keys_held_until: None,
         }
+    }
+
+    /// Whether the user has had [`ENTER_HELD`] to see the job under the cursor,
+    /// as in `ConflictDialogState`.
+    fn was_seen(&self, cx: &App) -> bool {
+        let now = cx.background_executor().now();
+        self.keys_held_until.is_some_and(|until| now >= until)
+    }
+
+    /// No key and no click is for this dialog before it was seen, nor once
+    /// more after the job under the cursor left the list. Of the keys held
+    /// down only Enter and `D` go nowhere ([`Self::is_an_answer`]); the arrows
+    /// may repeat.
+    pub(crate) fn takes_no_key(&self, cx: &App) -> bool {
+        !self.was_seen(cx)
+    }
+
+    /// Something lay over the list and is gone: as if it had just come.
+    pub(crate) fn came_back(&mut self, cx: &mut Context<Self>) {
+        self.was_drawn = false;
+        self.keys_held_until = None;
+        cx.notify();
+    }
+
+    /// Whether an Enter or `D` is one for the job under the cursor.
+    fn is_an_answer(&self, cx: &App) -> bool {
+        self.was_seen(cx) && !duet_widgets::compat::key_is_held(cx)
     }
 
     /// Test-only accessors -- same reasoning as every sibling dialog's own
@@ -523,9 +566,10 @@ impl RecoveryDialogState {
     /// (see the module doc comment). Looks the report up by `job_id` rather than assuming it
     /// is still at `self.cursor`: the async gap between firing the action
     /// and this landing means the cursor may have moved on to a different
-    /// report in the meantime. Clamps the cursor into the shrunk list, and
-    /// closes the dialog once nothing is left to review.
+    /// report in the meantime, which then stays under it. Otherwise clamps
+    /// the cursor into the shrunk list, and closes the dialog once nothing is left to review.
     fn retire(&mut self, job_id: JobId, window: &mut Window, cx: &mut Context<Self>) {
+        let at_cursor = self.reports.get(self.cursor).map(|r| r.job_id);
         self.reports.retain(|r| r.job_id != job_id);
         if self.reports.is_empty() {
             let workspace = self.workspace.clone();
@@ -534,8 +578,14 @@ impl RecoveryDialogState {
             });
             return;
         }
-        self.cursor = self.cursor.min(self.reports.len() - 1);
-        cx.notify();
+        // The user may have gone on to another one meanwhile.
+        let same = self
+            .reports
+            .iter()
+            .position(|r| Some(r.job_id) == at_cursor);
+        self.cursor = same.unwrap_or(self.cursor.min(self.reports.len() - 1));
+        // Another job is under the cursor, or at least the rows have moved.
+        self.came_back(cx);
     }
 }
 
@@ -623,6 +673,25 @@ fn path_str(p: &VPath) -> &str {
 
 impl Render for RecoveryDialogState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !std::mem::replace(&mut self.was_drawn, true) {
+            // This frame first.
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.keys_held_until = Some(cx.background_executor().now() + ENTER_HELD);
+                });
+            })
+            .detach();
+        }
+        // The row that is looked into, the cursor's, is higher.
+        let count = self.reports.len();
+        let shape = match self.inspecting {
+            true => (self.cursor + 1) * (count + 1) + count,
+            false => count,
+        };
+        let scroll = self
+            .follow_cursor
+            .follow(self.cursor, shape, window, cx)
+            .clone();
         let tokens = TokenPalette::current(cx);
         let title = format!(
             "{} interrupted operation{} \u{2014} review",
@@ -660,15 +729,19 @@ impl Render for RecoveryDialogState {
             .flex_col()
             .gap_2()
             .p_3()
+            .max_h(crate::workspace::dialog_height(window))
             .child(div().font_weight(FontWeight::BOLD).child(title))
             .child(
                 div()
                     .id("recovery-dialog-list")
+                    .debug_selector(|| "recovery-dialog-list".into())
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .max_h(crate::workspace::list_height(window, 320., 110.))
+                    .min_h(least_height(self.reports.len()))
+                    .max_h(px(320.))
                     .overflow_y_scroll()
+                    .track_scroll(&scroll)
                     .children(rows),
             )
             .child(
@@ -696,10 +769,14 @@ impl Render for RecoveryDialogState {
                 }),
             )
             .on_action(cx.listener(|this, _: &RecoveryDialogResume, window, cx| {
-                this.resume_selected(window, cx);
+                if this.is_an_answer(cx) {
+                    this.resume_selected(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &RecoveryDialogDiscard, window, cx| {
-                this.discard_selected(window, cx);
+                if this.is_an_answer(cx) {
+                    this.discard_selected(window, cx);
+                }
             }))
     }
 }
@@ -724,7 +801,8 @@ fn render_report_row(
         .px_2()
         .py_1()
         .when(selected, |this| {
-            this.bg(tokens.color.selection_bg)
+            this.debug_selector(|| "recovery-dialog-cursor".into())
+                .bg(tokens.color.selection_bg)
                 .text_color(tokens.color.selection_fg)
         })
         .child(

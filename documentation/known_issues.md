@@ -227,10 +227,10 @@ one. Duet flushes such a drive one window at a time, and believes no flush if a
 write of its own failed there meanwhile. It can't know of one that only another
 program was told of, or of one that a flush it had stopped waiting for is told of
 later.
-This goes for the content of copies: a link or an empty folder made on
-such a drive at that moment can still count as made. If a link replaced an old
-file just then, that file can be gone without the report naming it. (A move looks for a failed
-drive again before it removes a source.)
+This goes for the content of copies, and for a link or folder that replaced
+something. A link or an empty folder made on such a drive at that moment, where
+nothing was, can still count as made. (A move looks for a failed drive again
+before it removes a source.)
 
 **To close this out:** keep the old file under a private name until the new one
 is confirmed. That needs a journal record, room for both, and recovery that puts
@@ -858,6 +858,9 @@ focused). What it still does not ask about:
 - **One answer for all of them.** TC asks per file (Delete / All / Skip /
   Skip all); Duet asks once about all selected write-protected files
   (design.md Appendix A). To treat one differently, deselect it.
+- **A selected folder that a skipped file is in** (in search results or a
+  branch view) stays with it, whole: what else is in it goes only if it is
+  selected itself. The prompt, the dialog and the job's report say so.
 - **"Re-run failed and skipped" leaves a skipped write-protected file
   out** on purpose: skipping it was the user's answer. Its report line
   says to delete it again, which asks again.
@@ -872,6 +875,34 @@ gives up that guarantee against a symlink swapped in during the delete.
 leave in place (and their parent directories), enforced inside the
 fd-relative walk; then have the planner walk selected directories with
 `faccessat` relative to the same fds and report what it finds.
+## T-5.1.8: a folder with a drive mounted in it cannot be deleted
+
+Until 2026-12-26 a permanent delete of such a folder emptied the drive (defect
+86 in `docs/crash-safety.md`). Now Duet deletes nothing and names the drive,
+also where a folder or file is mounted in another (a bind mount), for the trash,
+when the trash is emptied, and for F6 to another drive. Unmount it first. What
+follows from that:
+
+- **Nothing of the selection is deleted**, also not the items without a drive in
+  them. Only the first drive found is named.
+- **A mounted drive itself cannot be deleted or moved to another drive.** F6 on
+  it used to move everything on it. Copy it, or go into it and move what is there.
+- **F6 on the same drive still takes the folder**, and the drive stays mounted in
+  it, at the new place. Nothing on it is touched, but the next mount goes to the
+  old place.
+- **A drive mounted while the folder is being deleted** is left alone, but what
+  was deleted before is gone. The report says so.
+- **A drive mounted between the plan of a move and the move, over a folder with
+  files of the same names:** those files are moved in place of the ones below.
+  They are at the destination, and nothing else on the drive goes.
+- **A folder that is mounted in two places**: a drive inside it is seen only at
+  the place where it was mounted. Deleted by the other one, the folder loses
+  what is beside the drive, and then reports "Device or resource busy". The
+  drive stays whole.
+- **A mount Duet cannot see** (in another mount namespace, as a container has) is
+  not found. Nothing on it is deleted either: what goes is what was there below
+  it.
+
 ## FR-OPS-04: the default conflict policy applies to F5/F6 only
 
 **Found during:** the G3 fold-in (2026-12-17) that made the F5/F6
@@ -980,8 +1011,21 @@ and what is left:
     before: `/run/media/me/stick/new`, typed when the stick is out, is made on
     the system's drive if that can be written to. There is no warning, although
     a panel, the hotlist or the drive list may know that a drive was there.
-  - If a network or cloud folder was mounted again since the panel listed it, it
-    counts as another one. Reload the panel (Ctrl+R) and open the dialog again.
+  - If a drive was taken out and its folder is on the computer's own disk now,
+    Enter in the dialog does nothing until the drive is back; Esc and a new F5 or
+    F6 is about what the panel shows then. That is so too in the rare case that
+    the folder was meant to be there: the panel listed the drive, it was unmounted
+    on purpose, or `/home` was mounted again under another number.
+  - A drive that was mounted again since the panel listed it (a network or cloud
+    folder, an encrypted drive unlocked again, a stick plugged in again) counts as
+    another one, since only its number tells them apart. The dialog says so, and
+    the next Enter goes into the folder that is there then. After a paste, paste
+    again.
+  - Files that were cut in another program are not compared before the paste:
+    what has their names by then is moved. Only what was cut in Duet is known.
+  - FAT and exFAT keep a folder's time of birth in steps of 10 ms, and nothing
+    else tells two folders there: one that took the place of another within that
+    time counts as the same.
   - The top folder of a FAT32 stick has no number of its own and no time of
     birth. If a stick is taken out and another one put in at the same path and
     under the same device number after the panel listed the first, but before the
@@ -1550,7 +1594,7 @@ step's `Completion`, and have the startup scan offer them alongside
 orphaned partials; or add a "clean up stale `.duet-partial-*` files
 here" command.
 
-## FR-OPS-07 / T-10.2.1: two narrower recovery limitations
+## FR-OPS-07 / T-10.2.1: narrower recovery limitations
 
 **Found during:** T-10.2.1. (A third, "a resumed symlink with a relative
 target is reported as a skip", was closed on 2026-12-02 with FR-OPS-01:
@@ -1566,6 +1610,14 @@ compares that.)
   treated the same way. Duet made such files itself: until 2026-12-25 every
   session numbered its jobs from 0, and wrote a second job into the journal
   of an earlier session's that had the same number.
+- **A resumed delete does not compare the files with those chosen.** The
+  dialog does, right before the job is queued, but the job's `Remove` steps
+  have only paths. A file that another program put under the same name after
+  the interruption is deleted when the job is resumed; the list of interrupted
+  jobs shows the paths (Space) but does not say that something is new. To
+  close this, `duet-ops` has to record in the plan which file each path was
+  (the dialog hands that over already, `delete_dialog::Checked`) and compare
+  before the removal, also in a job that waited in the queue.
 - **A crash between the start of a resumed job and closing the old
   journal** (a moment) left both listed as interrupted at the next start,
   and resuming both was not safe with "overwrite": a file changed between the
@@ -1917,6 +1969,9 @@ PR #101 (both merged 2026-12-18).
   changed: the change is dropped, the user sees once "Couldn't save the
   setting -- settings.toml can't be read: ... Fix the file; Duet will not
   change it until then.", and the next change after the fix is written.
+  (Since 2026-12-26 a file with a mistake in it has one notice that names the
+  line and stays until it is mended, also when Duet starts with it; nor is a
+  file written that has a value of the wrong kind.)
   A key the file holds as a table, or under a non-table parent, is left
   out and reported; the other keys are still saved. `hotlist.toml` and
   `session.json` are written by a second, serial writer that runs the
@@ -1925,18 +1980,52 @@ PR #101 (both merged 2026-12-18).
   Quitting waits up to 500 ms (once, not per window) for queued saves; a
   save queued after that wait, by a window closing later in the quit, is
   best-effort and can be lost. Every config save keeps a symlinked file
-  a symlink when the link is the user's own (a link owned by someone
-  else, or, for root, one leading to a file root does not own, is
-  replaced by a regular file instead of followed), keeps the file's
-  permission bits (not setuid/setgid/sticky), and leaves no temp file
-  behind on failure.
-- **Open: a setting changed by another program can be lost.** The
-  settings writer loads `settings.toml`, sets its keys and saves it; a
-  change another program (an editor, a dotfiles sync) writes between that
-  load and save is overwritten. The window is short (one save). Apart
-  from the three sort settings (FR-NAV-06), the running app does not
-  reload `settings.toml` when it changes, so an edit made while Duet
-  runs takes effect at the next start.
+  a symlink when the links on the way are the user's own or root's, keeps the
+  file's permission bits (not setuid/setgid/sticky), and leaves no temp file
+  behind on failure. Through a link of someone else, or, for root, to a file
+  root does not own, nothing is saved (until 2026-12-26 the link was replaced by
+  a regular file), nor in a file its owner made read-only.
+- **A setting changed by another program at the same moment can be lost.**
+  The settings writer loads `settings.toml`, sets its keys and saves it. If
+  the file changes meanwhile, also while the new text is put on the disk, it
+  loads it again. A file that another program puts in its place in the last
+  moment is noticed and put back, except on filesystems that can't exchange two
+  files (exFAT, for one; FAT can): there it is overwritten. If Duet is killed
+  in that moment, or the file can't be put back, it is beside `settings.toml`
+  as `settings.toml.kept-<time>`. Duet never removes such a file later.
+  **An editor that writes the file in two steps** (empties it, then writes
+  through the same handle): Duet waits up to 0.3 s before it saves a setting in
+  an empty file. If the editor takes longer, or Duet saves when only a part is
+  written and that part has no mistake, the edit is lost, and with an emptied
+  file the older settings too: the editor goes on writing to the old file.
+  Reading alone never writes since 2026-12-26 (an old file was migrated as soon
+  as it was read). Of the columns only
+  what was changed in Duet is written; widths, order and comments edited in
+  the file stay. Apart from the three sort settings (FR-NAV-06), the running
+  app does not reload `settings.toml` when it changes, so an edit made while
+  Duet runs takes effect at the next start.
+- **A setting changed in Duet while `settings.toml` has a mistake in it is
+  not saved, also not later.** The file is left as it is and a notice says so;
+  once it is fixed, the next change is saved. If the mistake was there when Duet
+  started, Duet runs with its default settings (also for the question before a
+  delete) until it is restarted, and says so when the file is fixed.
+- **`hotlist.toml` is read only at the start.** If it is edited while Duet
+  runs, or another Duet saves its hotlist, a folder added to, moved in or removed
+  from the hotlist after that is not saved, and Duet says so until it is started
+  again. (Until 2026-12-26 the edit was overwritten.) One that can't be used at
+  the start, or that a newer Duet wrote, is not written either. Keys of an entry
+  that Duet does not know, and comments in the list, are lost with a save.
+- **A config file with a second name (a hard link) loses it with the first
+  save:** the other name keeps the old text. Use a symbolic link.
+- **`session.json` that can't be read** (a mistake, a newer Duet) is copied to
+  `session.json.kept` before a new one takes its place. Only the last such copy is
+  there.
+- **The trash with thousands of entries is slow to move in** (each key draws
+  every row: 6 s for 2,000 entries in a debug build). Its rows are not of one height,
+  as long names and folders wrap, so the list for rows of one height
+  (`uniform_list`) can't be used.
+- **`keymap.toml` is not read yet.** Only the built-in Total Commander keys
+  apply, and nothing is said about a mistake in the file.
 - **FR-OPS-03: no current-file progress.** The operation manager showed
   the job's totals only; the per-file fields were always 0.
   *Closed 2026-12-17 by PR #98 (`feature/G3-current-file-progress`)*: a running
@@ -2083,9 +2172,6 @@ PR #101 (both merged 2026-12-18).
   comes first. Entries that tie on the active column (same size, same
   date) are ordered by their name's raw bytes, so `Zeta` comes before
   `alpha` among equal-sized files.
-- **A malformed edit to `settings.toml` is only logged.** The sort
-  settings in effect stay, and nothing on screen says the file was not
-  read (`duet_ui::file_table` warns in the log).
 - **A re-sort runs on the UI thread.** A header click, a sort key or a
   settings change re-sorts the listing synchronously: for a 1M-entry
   directory that is a visible pause (`docs/perf-baseline.md`, "Sorting").
@@ -2207,8 +2293,11 @@ file. A delete or move started from the other panel counts as another
 program's in this one. The quick filter puts the cursor on the first name that
 matches, or on nothing; Esc brings it back. What that leaves:
 
-- **A job that is not started from one panel** (a paste, Shift+F6, "Re-run
-  failed and skipped") counts as the user's own in both.
+- **A job that no panel started counts as another program's in both**: a paste
+  of files that another program cut, and one that was taken up again after a
+  crash. A paste of files cut in Duet, and "Re-run failed and skipped", count
+  as the user's own in the panel the files were cut in, or the first job was
+  started from.
 - **A job that failed or was cancelled part of the way asks once more than
   needed.** Its files do not count as removed by the user, not even those it
   did remove, unless the panel saw them go while the job was still running.
@@ -2239,6 +2328,32 @@ matches, or on nothing; Esc brings it back. What that leaves:
 - **A folder returned to asks once more than needed** when the user's own
   job took the file away meanwhile, and after marks were left behind there:
   marks do not come back, so F8 would be about the file under the cursor.
+
+## FR-SEL-04 / FR-NAV-07: marked files that the quick filter hides
+
+While anything is marked, no command takes the file under the cursor instead.
+F5, F6, F8, Shift+F8, Ctrl+A, copy, cut, copying names and paths, Open and Open
+With act on the marked files in view. If the filter hides some, the footer says
+"2 selected, 1 hidden by the filter", the dialog says that the hidden ones stay
+as they are, and F8 asks even with `confirm_delete = "never"`. If it hides all
+of them nothing is done, and a notice says to press Esc. The same goes for a
+branch view that is read again, until it has come to the marked files again.
+What that leaves:
+
+- **Commands on one file act on the cursor's** whatever is marked or hidden:
+  Enter, F3, Shift+F6, the two link dialogs, and inserting a name into the
+  command line, as in Total Commander.
+- **A dialog ends the filter, also one that is cancelled.** With
+  `confirm_delete = "never"` and nothing marked, a delete ends it as well: F8
+  pressed again and again goes on with the files that the filter had hidden, as
+  soon as the listing shows them. (F8 held down deletes one file.)
+- **Folders are never hidden by the filter**, so a marked folder that doesn't
+  match is still acted on. It is in view.
+- **With `restore_selection_after_operation = false`** a finished job ends the
+  hidden marks with the others.
+- **Hidden files can't be switched off while Duet runs**, so nothing but the
+  filter hides a marked file today. A switch for them (Ctrl+H) has to go
+  through the listing's filter, where the same rule holds.
 
 ## T-5.2.6: what the delete question does and does not notice
 
@@ -2315,12 +2430,6 @@ compared. The panel uses the same rule. What is left:
 
 Duet follows the desktop's light or dark preference whatever
 `appearance.theme_follow_system` says, and `appearance.theme` is not used.
-
-## A small window with stacked panels loses the command line and the F-key bar
-
-At 640x600 with the panels one above the other, the command line and the
-F-key bar are pushed out of the window. A larger window, or panels side by
-side, shows them.
 
 ## A narrow panel leaves columns out
 

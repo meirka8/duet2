@@ -110,6 +110,27 @@ const CHANGES_BYPASS_INOTIFY: &[i64] = &[
     0x1373_9001u32 as i64, // ORANGEFS (pvfs2)
 ];
 
+/// Whether the kernel has found errors in the ext2, ext3 or ext4 filesystem
+/// `path` is on since it was last checked. Such a one can say that it is full with
+/// room left. `false` for any other. Blocking.
+pub fn is_damaged(path: &Path) -> bool {
+    guard::assert_not_ui_thread();
+    fs::stat(path).is_ok_and(|on| has_errors(Path::new("/sys"), on.st_dev))
+}
+
+fn has_errors(sys: &Path, dev: u64) -> bool {
+    let number = format!("{}:{}", fs::major(dev), fs::minor(dev));
+    // "../../devices/.../sdb1"
+    let Ok(device) = std::fs::read_link(sys.join("dev/block").join(number)) else {
+        return false;
+    };
+    let Some(name) = device.file_name() else {
+        return false;
+    };
+    let errors = std::fs::read_to_string(sys.join("fs/ext4").join(name).join("errors_count"));
+    errors.is_ok_and(|errors| errors.trim().parse().is_ok_and(|errors: u64| errors > 0))
+}
+
 /// Whether the time of birth of a folder on this filesystem says little: on
 /// overlayfs it is another one once something is written into a folder of the lower
 /// layer, which is copied up then. Blocking.
@@ -891,6 +912,26 @@ mod tests {
     fn tmpfs_tempdir() -> Option<TempDir> {
         let dir = TempDir::new_in("/dev/shm").ok()?;
         (probe(&vp(&dir)).ok()?.kind == FsKind::Tmpfs).then_some(dir)
+    }
+
+    #[test]
+    fn a_drive_with_errors_is_damaged() {
+        let sys = tempfile::tempdir().unwrap();
+        let (block, ext4) = (
+            sys.path().join("dev/block"),
+            sys.path().join("fs/ext4/sdz1"),
+        );
+        std::fs::create_dir_all(&block).unwrap();
+        std::os::unix::fs::symlink("../../devices/usb/sdz/sdz1", block.join("8:9")).unwrap();
+        let dev = rustix::fs::makedev(8, 9);
+        assert!(!has_errors(sys.path(), dev), "not ext4");
+        std::fs::create_dir_all(&ext4).unwrap();
+        for (errors, damaged) in [("0\n", false), ("3\n", true), ("", false)] {
+            std::fs::write(ext4.join("errors_count"), errors).unwrap();
+            assert_eq!(has_errors(sys.path(), dev), damaged, "{errors:?}");
+        }
+        std::fs::write(ext4.join("errors_count"), "3\n").unwrap();
+        assert!(!has_errors(sys.path(), rustix::fs::makedev(8, 10)));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    thread::{self, ThreadId},
     time::{Duration, Instant},
 };
 use util::post_inc;
@@ -40,6 +41,57 @@ struct TestDispatcherState {
     deprioritized_task_labels: HashSet<TaskLabel>,
     block_on_ticks: RangeInclusive<usize>,
     last_parked: Option<Unparker>,
+    // DUET PATCH (drains that end)
+    drain: Option<Drain>,
+    held_back: Vec<HeldBack>,
+}
+
+// DUET PATCH (drains that end)
+/// A [`TestDispatcher::run_until_parked`] under way.
+#[derive(Copy, Clone)]
+struct Drain {
+    thread: ThreadId,
+    /// What other threads wake from then on is left for later.
+    until: Instant,
+}
+
+// DUET PATCH (drains that end)
+enum HeldBack {
+    Foreground(TestDispatcherId, Runnable),
+    Background(Runnable, Option<TaskLabel>),
+}
+
+// DUET PATCH (drains that end)
+/// How long `run_until_parked` runs what other threads keep waking.
+const DRAIN_BUDGET: Duration = Duration::from_millis(250);
+
+impl TestDispatcherState {
+    // DUET PATCH (drains that end)
+    fn holds_back(&self) -> bool {
+        self.drain.is_some_and(|drain| {
+            drain.thread != thread::current().id() && Instant::now() >= drain.until
+        })
+    }
+
+    fn push_background(&mut self, runnable: Runnable, label: Option<TaskLabel>) {
+        if label.is_some_and(|label| self.deprioritized_task_labels.contains(&label)) {
+            self.deprioritized_background.push(runnable);
+        } else {
+            self.background.push(runnable);
+        }
+    }
+
+    // DUET PATCH (drains that end)
+    fn take_held_back(&mut self) {
+        for held in std::mem::take(&mut self.held_back) {
+            match held {
+                HeldBack::Foreground(id, runnable) => {
+                    self.foreground.entry(id).or_default().push_back(runnable)
+                }
+                HeldBack::Background(runnable, label) => self.push_background(runnable, label),
+            }
+        }
+    }
 }
 
 impl TestDispatcher {
@@ -60,6 +112,8 @@ impl TestDispatcher {
             deprioritized_task_labels: Default::default(),
             block_on_ticks: 0..=1000,
             last_parked: None,
+            drain: None,
+            held_back: Vec::new(),
         };
 
         TestDispatcher {
@@ -120,6 +174,13 @@ impl TestDispatcher {
     }
 
     pub fn tick(&self, background_only: bool) -> bool {
+        // DUET PATCH (drains that end): whoever waits for something may be
+        // waiting for this.
+        self.state.lock().take_held_back();
+        self.tick_without_held_back(background_only)
+    }
+
+    fn tick_without_held_back(&self, background_only: bool) -> bool {
         let mut state = self.state.lock();
 
         while let Some((deadline, _)) = state.delayed.first() {
@@ -143,6 +204,7 @@ impl TestDispatcher {
 
         let runnable;
         let main_thread;
+        let mut from = None;
         if foreground_len == 0 && background_len == 0 {
             let deprioritized_background_len = state.deprioritized_background.len();
             if deprioritized_background_len == 0 {
@@ -158,14 +220,14 @@ impl TestDispatcher {
             );
             if main_thread {
                 let state = &mut *state;
-                runnable = state
+                let (id, runnables) = state
                     .foreground
-                    .values_mut()
-                    .filter(|runnables| !runnables.is_empty())
+                    .iter_mut()
+                    .filter(|(_, runnables)| !runnables.is_empty())
                     .choose(&mut state.random)
-                    .unwrap()
-                    .pop_front()
                     .unwrap();
+                from = Some(*id);
+                runnable = runnables.pop_front().unwrap();
             } else {
                 let ix = state.random.random_range(0..background_len);
                 runnable = state.background.swap_remove(ix);
@@ -175,8 +237,21 @@ impl TestDispatcher {
         let was_main_thread = state.is_main_thread;
         state.is_main_thread = main_thread;
         drop(state);
-        runnable.run();
-        self.state.lock().is_main_thread = was_main_thread;
+        let yielded = runnable.run();
+        let mut state = self.state.lock();
+        state.is_main_thread = was_main_thread;
+        // DUET PATCH (drains that end): a task on the main thread that gave way
+        // to others was put at the end of its queue again. One that handles
+        // what comes from another thread does that forever if it is slower.
+        if yielded
+            && !background_only
+            && let Some(id) = from
+            && state.drain.is_some_and(|drain| Instant::now() >= drain.until)
+            && let Some(again) = state.foreground.get_mut(&id).and_then(|q| q.pop_back())
+        {
+            state.held_back.push(HeldBack::Foreground(id, again));
+        }
+        drop(state);
 
         true
     }
@@ -188,8 +263,22 @@ impl TestDispatcher {
             .insert(task_label);
     }
 
+    // DUET PATCH (drains that end): was `while self.tick(false) {}`, which
+    // never returns if another thread (Duet's tests have a real Tokio runtime)
+    // wakes something at intervals, and running that takes longer than the
+    // interval. What this thread causes is still run to its end, but for a task
+    // that gives way to others: it goes on in the next call.
     pub fn run_until_parked(&self) {
-        while self.tick(false) {}
+        let outer = {
+            let mut state = self.state.lock();
+            state.take_held_back();
+            state.drain.replace(Drain {
+                thread: thread::current().id(),
+                until: Instant::now() + DRAIN_BUDGET,
+            })
+        };
+        while self.tick_without_held_back(false) {}
+        self.state.lock().drain = outer;
     }
 
     pub fn parking_allowed(&self) -> bool {
@@ -280,22 +369,28 @@ impl PlatformDispatcher for TestDispatcher {
     fn dispatch(&self, runnable: Runnable, label: Option<TaskLabel>) {
         {
             let mut state = self.state.lock();
-            if label.is_some_and(|label| state.deprioritized_task_labels.contains(&label)) {
-                state.deprioritized_background.push(runnable);
+            if state.holds_back() {
+                state.held_back.push(HeldBack::Background(runnable, label));
             } else {
-                state.background.push(runnable);
+                state.push_background(runnable, label);
             }
         }
         self.unpark_last();
     }
 
     fn dispatch_on_main_thread(&self, runnable: Runnable) {
-        self.state
-            .lock()
-            .foreground
-            .entry(self.id)
-            .or_default()
-            .push_back(runnable);
+        {
+            let mut state = self.state.lock();
+            if state.holds_back() {
+                state.held_back.push(HeldBack::Foreground(self.id, runnable));
+            } else {
+                state
+                    .foreground
+                    .entry(self.id)
+                    .or_default()
+                    .push_back(runnable);
+            }
+        }
         self.unpark_last();
     }
 

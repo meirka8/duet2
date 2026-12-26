@@ -49,6 +49,7 @@
 //! marks its UI thread, every read, write and backup here panics on it in
 //! a debug build.
 
+mod columns_by_hand;
 /// `connections.toml` loading (remote backend profiles).
 pub mod connections;
 mod document;
