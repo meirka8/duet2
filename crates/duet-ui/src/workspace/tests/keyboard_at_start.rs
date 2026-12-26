@@ -26,28 +26,22 @@ fn with_an_unfinished_job(
     );
 }
 
-/// Permanent deletes that the last run left, of `files`, one job each.
-fn with_unfinished_deletes(
+/// Jobs that the last run left, which make one of the folders each.
+fn with_unfinished_jobs(
     cx: &mut TestAppContext,
     f: impl FnOnce(Entity<Workspace>, &mut VisualTestContext, &[PathBuf]),
 ) {
     let dir = tempfile::tempdir().unwrap();
-    let files: Vec<PathBuf> = (0..3).map(|i| dir.path().join(format!("f{i}"))).collect();
-    for file in &files {
-        std::fs::write(file, "of the interrupted delete").unwrap();
-    }
-    let paths = files.clone();
+    let folders: Vec<PathBuf> = (0..3).map(|i| dir.path().join(format!("f{i}"))).collect();
+    let paths = folders.clone();
     with_configured_workspace_and_recovery_seed(
         cx,
         move |state_dir| {
-            for (i, file) in paths.iter().enumerate() {
-                let step = duet_ops::Step::Remove {
-                    target: crate::file_table::local_vpath(file).unwrap(),
-                    mode: duet_ops::RemoveMode::File,
-                    depends_on: None,
-                };
+            for (i, folder) in paths.iter().enumerate() {
+                let dest = crate::file_table::local_vpath(folder).unwrap();
+                let step = duet_ops::Step::CreateDir { dest, mode: None };
                 let plan = duet_ops::Plan::new(vec![step], duet_ops::PlanOptions::default());
-                let kind = JobKind::Delete { permanent: true };
+                let kind = JobKind::CreateDir;
                 write_dangling_journal(state_dir, JobId(7 + i as u64), kind, &plan, 0, None);
             }
         },
@@ -57,7 +51,7 @@ fn with_unfinished_deletes(
             });
             workspace.update_in(vcx, |ws, window, cx| ws.focus_at_start(window, cx));
             vcx.run_until_parked();
-            f(workspace, vcx, &files);
+            f(workspace, vcx, &folders);
         },
     );
 }
@@ -69,8 +63,8 @@ pub(super) fn hold_down(vcx: &mut VisualTestContext, key: &str) {
     });
 }
 
-fn there(files: &[PathBuf]) -> usize {
-    files.iter().filter(|file| file.exists()).count()
+fn not_made(folders: &[PathBuf]) -> usize {
+    folders.iter().filter(|folder| !folder.exists()).count()
 }
 
 fn listed(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> usize {
@@ -84,11 +78,15 @@ fn listed(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> usize {
 /// goes on with one or discards it, nor one held down, however long.
 #[gpui::test]
 fn no_early_or_held_key_is_an_answer_to_the_recovery_dialog(cx: &mut TestAppContext) {
-    with_unfinished_deletes(cx, |workspace, vcx, files| {
+    with_unfinished_jobs(cx, |workspace, vcx, folders| {
         for key in ["enter", "d", "escape"] {
             vcx.simulate_keystrokes(key);
             fast_keys::give_it_time(vcx, Duration::from_millis(50));
-            assert_eq!((there(files), listed(&workspace, vcx)), (3, 3), "{key}");
+            assert_eq!(
+                (not_made(folders), listed(&workspace, vcx)),
+                (3, 3),
+                "{key}"
+            );
         }
         vcx.simulate_click(gpui::point(px(5.), px(400.)), gpui::Modifiers::default());
         assert_eq!(listed(&workspace, vcx), 3, "a click beside it");
@@ -96,7 +94,11 @@ fn no_early_or_held_key_is_an_answer_to_the_recovery_dialog(cx: &mut TestAppCont
         for key in ["enter", "d"] {
             hold_down(vcx, key);
             fast_keys::give_it_time(vcx, Duration::from_millis(400));
-            assert_eq!((there(files), listed(&workspace, vcx)), (3, 3), "{key}");
+            assert_eq!(
+                (not_made(folders), listed(&workspace, vcx)),
+                (3, 3),
+                "{key}"
+            );
         }
         hold_down(vcx, "down");
         let state = workspace.read_with(vcx, |ws, _| ws.recovery_dialog.clone().unwrap());
@@ -109,7 +111,7 @@ fn no_early_or_held_key_is_an_answer_to_the_recovery_dialog(cx: &mut TestAppCont
 fn after_each_job_the_recovery_dialog_waits_again(cx: &mut TestAppContext) {
     count_no_draws();
     for key in ["enter", "d"] {
-        with_unfinished_deletes(cx, |workspace, vcx, files| {
+        with_unfinished_jobs(cx, |workspace, vcx, folders| {
             for left in [2, 1] {
                 questions_take_keys(vcx);
                 vcx.simulate_keystrokes(key);
@@ -118,7 +120,7 @@ fn after_each_job_the_recovery_dialog_waits_again(cx: &mut TestAppContext) {
                 fast_keys::give_it_time(vcx, Duration::from_millis(50));
                 assert_eq!(listed(&workspace, vcx), left, "{key}");
                 if key == "enter" {
-                    wait_until(vcx, |_| there(files) == left);
+                    wait_until(vcx, |_| not_made(folders) == left);
                 }
             }
             questions_take_keys(vcx);
@@ -133,7 +135,7 @@ fn after_each_job_the_recovery_dialog_waits_again(cx: &mut TestAppContext) {
 /// under the cursor.
 #[gpui::test]
 fn the_cursor_stays_on_its_job_when_another_leaves(cx: &mut TestAppContext) {
-    with_unfinished_deletes(cx, |workspace, vcx, _| {
+    with_unfinished_jobs(cx, |workspace, vcx, _| {
         let state = recovery_dialog_state(&workspace, vcx);
         let at = |vcx: &mut VisualTestContext| {
             state.read_with(vcx, |state, _| state.reports()[state.cursor()].job_id)
@@ -181,7 +183,7 @@ fn after_a_question_over_it_the_recovery_dialog_waits_again(cx: &mut TestAppCont
         ("alt-n", "d"),
         ("alt-r q enter", "enter"),
     ] {
-        with_unfinished_deletes(cx, |workspace, vcx, files| {
+        with_unfinished_jobs(cx, |workspace, vcx, folders| {
             questions_take_keys(vcx);
             let answered = ask_over_it(&workspace, vcx);
             vcx.simulate_keystrokes(answer);
@@ -190,12 +192,20 @@ fn after_a_question_over_it_the_recovery_dialog_waits_again(cx: &mut TestAppCont
                 vcx.simulate_keystrokes(next);
                 hold_down(vcx, next);
                 fast_keys::give_it_time(vcx, Duration::from_millis(50));
-                assert_eq!((there(files), listed(&workspace, vcx)), (3, 3), "{answer}");
+                assert_eq!(
+                    (not_made(folders), listed(&workspace, vcx)),
+                    (3, 3),
+                    "{answer}"
+                );
             }
             questions_take_keys(vcx);
             hold_down(vcx, next);
             fast_keys::give_it_time(vcx, Duration::from_millis(50));
-            assert_eq!((there(files), listed(&workspace, vcx)), (3, 3), "{answer}");
+            assert_eq!(
+                (not_made(folders), listed(&workspace, vcx)),
+                (3, 3),
+                "{answer}"
+            );
             vcx.simulate_keystrokes(next);
             wait_until(vcx, |vcx| listed(&workspace, vcx) == 2);
         });

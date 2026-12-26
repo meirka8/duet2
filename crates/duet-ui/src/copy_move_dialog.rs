@@ -683,6 +683,7 @@ impl CopyMoveDialogState {
                 fs,
                 state_dir,
                 resolver: conflict_resolver,
+                goes_on_with: None,
             })
         };
         let work = checked::<NotPrepared, _>(self.shown.clone(), work, handover.token().clone());

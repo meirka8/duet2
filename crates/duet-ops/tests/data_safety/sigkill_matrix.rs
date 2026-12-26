@@ -24,7 +24,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use duet_ops::{JobReport, RecoveryReport, Step};
+use duet_ops::{JobKind, JobReport, RecoveryReport, Step};
 use duet_vfs::{FileSystem, LocalFs};
 
 use crate::harness::{
@@ -203,6 +203,10 @@ pub fn finish_by_resume(crashed: &Crashed<'_>, backend: Backend) -> Option<Resum
         Some(report) if report.needs_attention() => Some(resume(world, backend, report)),
         _ => None,
     };
+    if deletes_for_good(crashed.scenario.kind) {
+        assert_only_named(crashed, resumed.as_ref());
+        return resumed;
+    }
     let kept: Vec<(PathBuf, PathBuf)> = plan
         .steps
         .iter()
@@ -281,6 +285,45 @@ pub fn finish_by_resume(crashed: &Crashed<'_>, backend: Backend) -> Option<Resum
     }
     assert_nothing_left_to_recover(world);
     resumed
+}
+
+fn deletes_for_good(kind: JobKind) -> bool {
+    matches!(
+        kind,
+        JobKind::Delete { permanent: true } | JobKind::PurgeTrash
+    )
+}
+
+/// A resumed permanent delete removes nothing: what the kill left is there as it
+/// was, each item named once, and the job is closed.
+#[track_caller]
+fn assert_only_named(crashed: &Crashed<'_>, resumed: Option<&Resumed>) {
+    let left: Vec<PathBuf> = crashed
+        .scenario
+        .plan
+        .steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Remove { target, .. } => Some(real(target)),
+            _ => None,
+        })
+        .filter(|target| crashed.after.get(target).is_some())
+        .collect();
+    let finished = crashed.world.capture();
+    if let Err(why) = compare(&crashed.after, &finished) {
+        panic!("the resumed delete changed something:\n{why}");
+    }
+    if let Some(Resumed {
+        report: Some(report),
+        ..
+    }) = resumed
+    {
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_reports_exactly(report, &left, "the resumed delete");
+    } else if resumed.is_some() {
+        assert!(left.is_empty(), "not named: {left:?}");
+    }
+    assert_nothing_left_to_recover(crashed.world);
 }
 
 /// Discards the crashed job the way the product does: afterwards no
@@ -511,8 +554,7 @@ fn copy_rows_before_publish(opts: fn() -> CopyOpts) {
 
 /// The partial holds the whole file and nothing has been renamed: right
 /// after staging (`copy.before_publish`), while waiting in the sync window
-/// (`copy.awaiting_data_sync`, the accelerated path only -- the buffered
-/// one `fsync`s as it commits), and once the window has made it durable
+/// (`copy.awaiting_data_sync`), and once the window has made it durable
 /// (`copy.data_synced`). Under `SIGKILL` the three look the same on disk;
 /// they differ in what a power cut would keep, which `privileged::` tests.
 fn copy_rows_staged_not_renamed(opts: fn() -> CopyOpts, failpoint: &str, backends: &[Backend]) {
@@ -694,7 +736,7 @@ fn copyfile_sigkill_staged_waiting_in_the_sync_window_partial_is_complete_dest_u
     copy_rows_staged_not_renamed(
         CopyOpts::small,
         "copy.awaiting_data_sync@0",
-        &[Backend::Local],
+        &[Backend::Local, Backend::Buffered],
     );
 }
 

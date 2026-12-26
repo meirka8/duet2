@@ -183,6 +183,17 @@ pub struct JobReport {
     /// to be on disk does not set this: everything else was done.
     #[serde(default)]
     pub no_destination: bool,
+    /// The number of a journal that was left open: Duet offers to go on with
+    /// that job. So whoever runs this one again has to go on with it instead
+    /// ([`crate::run_again`]). Otherwise its work would be offered a second time,
+    /// when something new can have the names it was about.
+    #[serde(default)]
+    pub left_open: Option<JobId>,
+    /// The user cancelled it. Its journal may not say so, if it could not be
+    /// written, and then it looks as after a crash; but what was not begun is not
+    /// wanted any more ([`crate::run_again`]).
+    #[serde(default)]
+    pub was_cancelled: bool,
 }
 
 /// One item of a finished job that was carried over under another name
@@ -219,6 +230,7 @@ pub struct SkipEntry {
 /// which is all either consumer needs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepFailure {
+    /// [`u32::MAX`]: no step's, but the job's own.
     pub step_index: u32,
     pub path: Option<VPath>,
     pub kind: ErrorKind,

@@ -145,7 +145,7 @@ fn write_crash_report(dir: &Path, report: &str) -> std::io::Result<()> {
     let mut file = std::fs::File::create(&path)?;
     file.write_all(report.as_bytes())?;
     file.sync_all()?;
-    Ok(())
+    duet_vfs::local::close_written(file)
 }
 
 #[cfg(test)]

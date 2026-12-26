@@ -28,8 +28,9 @@ use duet_ops::{
 };
 use duet_types::{Caps, MetaPatch, Metadata, Result as VfsResult, UnixPathBuf, VPath, VfsError};
 use duet_vfs::{
-    AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
-    LocalFs, Mode, RemoveKind, RenameFlags, SyncFsOutcome, VolumeStats, WriteOpts,
+    AsyncReadSeek, AsyncWriteCommit, ChangeEvent, ConfineRoot, ContentTraits, CopyOutcome,
+    DeviceIdentity, DirEntry, FileIdentity, FileSystem, ListOpts, LocalFs, Mode, RemoveKind,
+    RenameFlags, SyncFsOutcome, SyncHandle, VolumeStats, WriteOpts, Writers,
 };
 use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
@@ -234,8 +235,11 @@ impl Backend {
     pub fn fs(self) -> Arc<dyn FileSystem> {
         match self {
             Backend::Local => Arc::new(LocalFs),
-            Backend::Buffered => Arc::new(BufferedOnly { stick: false }),
-            Backend::Stick => Arc::new(BufferedOnly { stick: true }),
+            Backend::Buffered => Arc::new(BufferedOnly::default()),
+            Backend::Stick => Arc::new(BufferedOnly {
+                stick: true,
+                ..BufferedOnly::default()
+            }),
             Backend::Device(device) => Arc::new(crate::unmount::DeviceFs::new(device)),
             Backend::Drive(drive) => Arc::new(crate::drives::DriveFs::new(drive)),
             Backend::FoldCase => Arc::new(crate::same_name::FoldCaseFs::default()),
@@ -679,58 +683,75 @@ pub fn assert_nothing_left_to_recover(world: &World) {
     }
 }
 
-/// `LocalFs` that never accelerates a copy.
+/// `LocalFs`, or its view for a job, that never accelerates a copy, as the
+/// router is for a copy out of an archive: all else is done as there, the
+/// flushes above all.
+#[derive(Clone)]
 pub struct BufferedOnly {
-    /// See [`Backend::Stick`].
+    fs: Arc<dyn FileSystem>,
+    /// See [`Backend::Stick`]: none of the ways to flush but the plain one.
     pub stick: bool,
+    /// `WriteOpts::flushed_later` of each file written.
+    pub later: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+impl Default for BufferedOnly {
+    fn default() -> Self {
+        BufferedOnly {
+            fs: Arc::new(LocalFs),
+            stick: false,
+            later: Arc::default(),
+        }
+    }
 }
 
 #[async_trait]
 impl FileSystem for BufferedOnly {
     fn scheme(&self) -> &'static str {
-        LocalFs.scheme()
+        self.fs.scheme()
     }
     fn caps(&self) -> Caps {
-        LocalFs.caps()
+        self.fs.caps()
     }
     fn caps_for(&self, p: &VPath) -> Caps {
-        LocalFs.caps_for(p)
+        self.fs.caps_for(p)
     }
     fn read_dir(&self, p: &VPath, opts: ListOpts) -> BoxStream<'_, VfsResult<Vec<DirEntry>>> {
-        LocalFs.read_dir(p, opts)
+        self.fs.read_dir(p, opts)
     }
     async fn stat(&self, p: &VPath, follow: bool) -> VfsResult<Metadata> {
-        LocalFs.stat(p, follow).await
+        self.fs.stat(p, follow).await
     }
     async fn volume_stats(&self, p: &VPath) -> VfsResult<VolumeStats> {
-        LocalFs.volume_stats(p).await
+        self.fs.volume_stats(p).await
     }
     async fn open_read(&self, p: &VPath) -> VfsResult<Box<dyn AsyncReadSeek>> {
-        LocalFs.open_read(p).await
+        self.fs.open_read(p).await
     }
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> VfsResult<Box<dyn AsyncWriteCommit>> {
-        LocalFs.open_write(p, o).await
+        self.later.lock().unwrap().push(o.flushed_later);
+        self.fs.open_write(p, o).await
     }
     async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> VfsResult<()> {
-        LocalFs.create_dir(p, mode).await
+        self.fs.create_dir(p, mode).await
     }
     async fn remove(&self, p: &VPath, kind: RemoveKind) -> VfsResult<()> {
-        LocalFs.remove(p, kind).await
+        self.fs.remove(p, kind).await
     }
     async fn rename(&self, from: &VPath, to: &VPath, flags: RenameFlags) -> VfsResult<()> {
-        LocalFs.rename(from, to, flags).await
+        self.fs.rename(from, to, flags).await
     }
     async fn link(&self, source: &VPath, dest: &VPath) -> VfsResult<()> {
-        LocalFs.link(source, dest).await
+        self.fs.link(source, dest).await
     }
     async fn symlink(&self, target: &str, link_path: &VPath) -> VfsResult<()> {
-        LocalFs.symlink(target, link_path).await
+        self.fs.symlink(target, link_path).await
     }
     async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> VfsResult<()> {
-        LocalFs.set_meta(p, m).await
+        self.fs.set_meta(p, m).await
     }
     fn watch(&self, p: &VPath) -> VfsResult<BoxStream<'_, ChangeEvent>> {
-        LocalFs.watch(p)
+        self.fs.watch(p)
     }
     async fn server_side_copy(
         &self,
@@ -751,7 +772,7 @@ impl FileSystem for BufferedOnly {
                 std::io::Error::from_raw_os_error(5),
             )));
         }
-        LocalFs.sync(p).await
+        self.fs.sync(p).await
     }
     async fn entry_is_only_a_name(&self, _: &VPath) -> bool {
         !self.stick
@@ -760,16 +781,78 @@ impl FileSystem for BufferedOnly {
         if self.stick {
             return Ok(SyncFsOutcome::Unsupported);
         }
-        LocalFs.sync_fs(p).await
+        self.fs.sync_fs(p).await
     }
     async fn entry_identity(&self, p: &VPath) -> VfsResult<duet_vfs::EntryIdentity> {
-        LocalFs.entry_identity(p).await
+        self.fs.entry_identity(p).await
     }
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
-        LocalFs.exchange_replace_supported(p).await
+        self.fs.exchange_replace_supported(p).await
     }
     async fn journal_is_certain(&self, p: &VPath) -> bool {
-        LocalFs.journal_is_certain(p).await
+        self.fs.journal_is_certain(p).await
+    }
+    fn confined(&self, roots: &[ConfineRoot]) -> Option<Arc<dyn FileSystem>> {
+        let fs = self.fs.confined(roots)?;
+        Some(Arc::new(BufferedOnly { fs, ..self.clone() }))
+    }
+    fn content_traits(&self, p: &VPath) -> ContentTraits {
+        self.fs.content_traits(p)
+    }
+    fn read_locality(&self, p: &VPath) -> Option<u64> {
+        self.fs.read_locality(p)
+    }
+    async fn stat_fresh(&self, p: &VPath) -> VfsResult<Metadata> {
+        self.fs.stat_fresh(p).await
+    }
+    async fn open_regular(&self, p: &VPath) -> VfsResult<Option<Box<dyn AsyncReadSeek>>> {
+        self.fs.open_regular(p).await
+    }
+    async fn open_regular_with_metadata(
+        &self,
+        p: &VPath,
+    ) -> VfsResult<Option<(Box<dyn AsyncReadSeek>, Metadata)>> {
+        self.fs.open_regular_with_metadata(p).await
+    }
+    async fn hold_off_writers(&self, p: &VPath) -> VfsResult<Writers> {
+        self.fs.hold_off_writers(p).await
+    }
+    async fn sync_published(&self, p: &VPath) -> VfsResult<()> {
+        if !self.stick {
+            return self.fs.sync_published(p).await;
+        }
+        self.sync(p).await?;
+        self.sync(&p.parent().unwrap()).await
+    }
+    async fn confirm_flushed(&self, p: &VPath) -> VfsResult<()> {
+        self.fs.confirm_flushed(p).await
+    }
+    async fn sync_handle(&self, p: &VPath) -> VfsResult<Option<Box<dyn SyncHandle>>> {
+        if self.stick {
+            return Ok(None);
+        }
+        self.fs.sync_handle(p).await
+    }
+    fn sync_handles_supported(&self) -> bool {
+        !self.stick && self.fs.sync_handles_supported()
+    }
+    fn pending_writeback_bytes(&self) -> Option<u64> {
+        self.fs.pending_writeback_bytes()
+    }
+    fn pending_writeback_upper_bound(&self) -> Option<u64> {
+        self.fs.pending_writeback_upper_bound()
+    }
+    async fn device_of(&self, p: &VPath) -> VfsResult<DeviceIdentity> {
+        self.fs.device_of(p).await
+    }
+    async fn file_identity(&self, p: &VPath) -> VfsResult<Option<FileIdentity>> {
+        self.fs.file_identity(p).await
+    }
+    async fn numbers_are_lent(&self, p: &VPath) -> bool {
+        self.fs.numbers_are_lent(p).await
+    }
+    async fn may_miss_new_names(&self, p: &VPath) -> bool {
+        self.fs.may_miss_new_names(p).await
     }
 }
 

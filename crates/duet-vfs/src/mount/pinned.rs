@@ -20,23 +20,34 @@
 //! A container that changed cannot be read again by trying again, so that
 //! is `Fatal` here, with [`ArchiveChanged`] as the reason, and so is
 //! whatever else fails to be read once it has.
+//!
+//! Members are opened, read, looked after and closed on the blocking pool
+//! ([`super::errand`]), whatever the format does by itself: a job that is
+//! cancelled gives up on them at once, also when the archive's drive does
+//! not answer. A thread that is left behind holds no lease, so that the
+//! archive can be closed meanwhile.
 
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::ops::Range;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
+use std::time::{Duration, Instant};
 
 use duet_types::{ErrorKind, MountId, Result, VPath, VfsError};
-use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, ReadBuf, SeekFrom};
+use tokio::runtime::Handle;
 
+use super::busy::BusyGuard;
+use super::errand::{Errand, drop_elsewhere, set_out};
 use super::leased::LeasedReader;
 use super::provider::MountOptions;
 use super::router::Vfs;
-use super::table::{MountLease, is_gone};
-use crate::AsyncReadSeek;
+use super::table::{Look, MountLease, is_gone};
+use crate::{AsyncReadSeek, FileSystem};
 
 /// Why a pinned router ([`Vfs::pinned`]) cannot read an archive any more:
 /// its file is not the one that was opened, or is gone. The `source` of a
@@ -95,7 +106,31 @@ pub(super) struct Pins {
     /// The archives on disk that are read in place, held open: FAT and
     /// exFAT give a file nobody has open a new number when memory runs
     /// short, and it would no longer be known.
-    _held: Mutex<Vec<Box<dyn AsyncReadSeek>>>,
+    held: Mutex<Vec<Held>>,
+    /// Of the pinning. The last one to hold this can be a thread without a runtime.
+    handle: Option<Handle>,
+}
+
+/// A file and the mark that its archive is not closed yet, in this order.
+type Held = (Box<dyn AsyncReadSeek>, BusyGuard);
+
+impl Drop for Pins {
+    /// The end of a job. Its drive may have gone away, and then closing a
+    /// file can take for ever. (Whoever waits to unmount one that is there
+    /// sees the marks.) The archives themselves are let go of here and now.
+    fn drop(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        let held = self.held.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for file in held.drain(..) {
+            drop_elsewhere(&handle, file);
+        }
+        for lease in self.leases.drain(..) {
+            let busy = lease.busy();
+            drop_elsewhere(&handle, (lease.close(), busy));
+        }
+    }
 }
 
 impl fmt::Debug for Pins {
@@ -145,15 +180,17 @@ impl Vfs {
         let mut held = Vec::new();
         // One archive on disk may have many in it.
         for lease in leases.iter().filter(|l| l.id().depth() == 1) {
-            held.extend(
-                lease
-                    .hold_open()
-                    .await
-                    .map_err(|e| gone_is_changed(lease, e))?,
-            );
+            let file = lease.hold_open().await;
+            let file = file.map_err(|e| gone_is_changed(lease, e))?;
+            held.extend(file.map(|file| (file, lease.busy())));
         }
-        let _held = Mutex::new(held);
-        Ok(self.with_pins(Arc::new(Pins { leases, _held })))
+        let held = Mutex::new(held);
+        let handle = Handle::try_current().ok();
+        Ok(self.with_pins(Arc::new(Pins {
+            leases,
+            held,
+            handle,
+        })))
     }
 
     /// `leases` and those around them, each once, if a job may read there.
@@ -224,16 +261,76 @@ impl Vfs {
         self.pin_set().map_or(&[], |p| &p.leases)
     }
 
-    /// `e`, met while reading through `lease`, or what it comes from if
-    /// the archive changed.
-    pub(super) async fn explained(&self, lease: &MountLease, e: Box<VfsError>) -> Box<VfsError> {
-        if self.pin_set().is_none() || ArchiveChanged::of(&e).is_some() {
-            return e;
+    /// The blocking pool, if what goes through `lease` is read for a job.
+    pub(super) fn for_a_job(&self, lease: &MountLease) -> Option<Handle> {
+        (self.pin_set().is_some() && lease.id().is_nested())
+            .then(|| Handle::try_current().ok())
+            .flatten()
+    }
+
+    /// Runs `open`, which opens a member of `lease`'s mount: for a job on a
+    /// thread it can leave behind, and with what an error comes from if the
+    /// archive changed.
+    pub(super) async fn opening<T: Send + 'static>(
+        &self,
+        lease: &MountLease,
+        open: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
+        if self.pin_set().is_none() {
+            return open.await;
         }
-        match unchanged(lease).await {
-            Err(changed) if ArchiveChanged::of(&changed).is_some() => changed,
-            _ => e,
-        }
+        let look = lease.look();
+        let open = async move {
+            match open.await {
+                Err(e) if ArchiveChanged::of(&e).is_none() => {
+                    match unchanged(look.as_ref()).await {
+                        Err(changed) if ArchiveChanged::of(&changed).is_some() => Err(changed),
+                        _ => Err(e),
+                    }
+                }
+                opened => opened,
+            }
+        };
+        let Some(handle) = self.for_a_job(lease) else {
+            return open.await;
+        };
+        let pair = set_out().map_err(VfsError::from_io)?;
+        let busy = lease.busy();
+        let opening = Errand::start(&handle, pair, async move { (open.await, busy) });
+        opening.await.map_err(VfsError::from_io)?.0
+    }
+
+    /// Opens a member for a job, on `handle`'s blocking pool, and reads its
+    /// first bytes while there: for a small one that is all, and a way there
+    /// and back takes longer than reading it. (Not an encrypted one: it may
+    /// be opened to try a password only.)
+    pub(super) async fn open_for_a_job(
+        &self,
+        handle: Handle,
+        lease: MountLease,
+        fs: Arc<dyn FileSystem>,
+        p: VPath,
+    ) -> Result<Box<dyn AsyncReadSeek>> {
+        let look = lease.look().map(Arc::new);
+        let (its_look, busy) = (look.clone(), lease.busy());
+        let opening = self.opening(&lease, async move {
+            let to_be_tried = fs.content_traits(&p).encrypted;
+            let inner = (fs.open_read(&p).await?, busy);
+            if to_be_tried {
+                return Ok(Back::with(inner));
+            }
+            // One byte more than there are, to see the end.
+            let size = fs.stat(&p, true).await?.size.saturating_add(1);
+            let first = usize::try_from(size).map_or(FIRST, |size| size.min(FIRST));
+            let mut back = fetch(inner, vec![0; first], its_look).await;
+            if matches!(back.found, Found::Bytes(_, Then::End)) {
+                // Closed here, which saves another way.
+                back.inner = None;
+            }
+            Ok(back)
+        });
+        let back = opening.await?;
+        Ok(leased(PinnedReader::new(handle, look, back), lease))
     }
 
     pub(super) fn reader(
@@ -241,21 +338,20 @@ impl Vfs {
         inner: Box<dyn AsyncReadSeek>,
         lease: MountLease,
     ) -> Box<dyn AsyncReadSeek> {
-        let pinned = self.pin_set().is_some() && lease.id().is_nested();
-        let inner = LeasedReader {
-            inner,
-            _lease: lease,
+        let Some(handle) = self.for_a_job(&lease) else {
+            return leased(inner, lease);
         };
-        if !pinned {
-            return Box::new(inner);
-        }
-        Box::new(PinnedReader {
-            inner,
-            check: None,
-            failed: None,
-            vouched: false,
-        })
+        let (look, back) = (lease.look(), Back::with((inner, lease.busy())));
+        leased(PinnedReader::new(handle, look.map(Arc::new), back), lease)
     }
+}
+
+/// The lease stays outside of what an errand may take with it.
+fn leased(inner: impl AsyncReadSeek + 'static, lease: MountLease) -> Box<dyn AsyncReadSeek> {
+    Box::new(LeasedReader {
+        inner: Box::new(inner),
+        _lease: lease,
+    })
 }
 
 fn unsteady(lease: &MountLease) -> Box<VfsError> {
@@ -271,13 +367,16 @@ fn unsteady(lease: &MountLease) -> Box<VfsError> {
     })
 }
 
-/// Fails with [`ArchiveChanged`] if the container that reads through
-/// `lease` go to is not the one that was opened, or is gone.
-async fn unchanged(lease: &MountLease) -> Result<()> {
-    match lease.still_reads_what_was_opened().await {
+/// Fails with [`ArchiveChanged`] if the container that reads go to is not
+/// the one that was opened, or is gone.
+async fn unchanged(look: Option<&Look>) -> Result<()> {
+    let Some(look) = look else {
+        return Ok(());
+    };
+    match look.is_the_same().await {
         Ok(true) => Ok(()),
-        Ok(false) => Err(changed(lease)),
-        Err(e) => Err(gone_is_changed(lease, e)),
+        Err(e) if !is_gone(&e) => Err(e),
+        _ => Err(ArchiveChanged::error(look.path.clone())),
     }
 }
 
@@ -291,66 +390,264 @@ fn gone_is_changed(lease: &MountLease, e: Box<VfsError>) -> Box<VfsError> {
     if is_gone(&e) { changed(lease) } else { e }
 }
 
-type Check = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+/// Bytes read on one errand at most, and how many on the first: most files
+/// are small, and one of them should cost no megabyte of memory.
+const MOST: usize = 1024 * 1024;
+const FIRST: usize = 128 * 1024;
+
+/// An errand comes back after this long with what it has, so that a slow
+/// drive can be seen to get on.
+const LONG_ENOUGH: Duration = Duration::from_millis(100);
 
 /// A member's reader that says it is at the end, or failed, only after it
 /// has looked whether the archive is still the same. Until it has said "end"
 /// nothing vouches for the bytes, so a copy is read until then, not until it
 /// is long enough.
+///
+/// All that is done on errands, which have `inner` with them. One that was
+/// given up is waited for by the next call, and if there is none, it is left
+/// behind.
 struct PinnedReader {
-    inner: LeasedReader,
-    /// The look in progress.
-    check: Option<Check>,
-    /// What the read failed with that the look is for; `None`: the end.
-    failed: Option<io::Error>,
-    /// Nothing was read since the last look.
-    vouched: bool,
+    handle: Handle,
+    look: Option<Arc<Look>>,
+    /// `None` while on an errand, for good if that broke down, and if
+    /// `buf` has the whole member.
+    inner: Option<Held>,
+    errand: Option<Errand<Back>>,
+    buf: Vec<u8>,
+    /// The member's size, if all of it is in `buf`.
+    whole: Option<usize>,
+    /// What of `buf` the caller has not got yet.
+    unread: Range<usize>,
+    /// What comes behind that.
+    then: Then,
+    /// Where the caller is.
+    pos: u64,
+    /// Where the caller wants to be.
+    seek: Option<SeekFrom>,
+}
+
+enum Then {
+    More,
+    End,
+    Failed(io::Error),
+}
+
+/// What an errand comes back with.
+struct Back {
+    /// `None` if `buf` has the whole member.
+    inner: Option<Held>,
+    buf: Vec<u8>,
+    found: Found,
+}
+
+impl Back {
+    /// As if from an errand that read nothing.
+    fn with(inner: Held) -> Back {
+        Back {
+            inner: Some(inner),
+            buf: Vec::new(),
+            found: Found::Bytes(0, Then::More),
+        }
+    }
+}
+
+enum Found {
+    /// So many bytes, and what comes behind them.
+    Bytes(usize, Then),
+    /// The position after a seek.
+    At(io::Result<u64>),
+}
+
+/// Reads on until `buf` is full or it takes long, and looks at the archive
+/// if that is the end.
+async fn fetch(mut inner: Held, mut buf: Vec<u8>, look: Option<Arc<Look>>) -> Back {
+    let began = Instant::now();
+    let mut n = 0;
+    let then = loop {
+        let failed = match inner.0.read(&mut buf[n..]).await {
+            Ok(0) => None,
+            Ok(more) => {
+                n += more;
+                if n == buf.len() || began.elapsed() > LONG_ENOUGH {
+                    break Then::More;
+                }
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => break Then::Failed(e),
+            Err(e) => Some(e),
+        };
+        break match (unchanged(look.as_deref()).await, failed) {
+            (Err(e), _) if ArchiveChanged::of(&e).is_some() => Then::Failed(io::Error::other(*e)),
+            (_, Some(e)) => Then::Failed(e),
+            (Ok(()), None) => Then::End,
+            (Err(e), None) => Then::Failed(as_io(*e)),
+        };
+    };
+    Back {
+        inner: Some(inner),
+        buf,
+        found: Found::Bytes(n, then),
+    }
 }
 
 impl PinnedReader {
-    fn look(&mut self, failed: Option<io::Error>) {
-        let lease = self.inner._lease.clone();
-        self.failed = failed;
-        self.check = Some(Box::pin(async move { unchanged(&lease).await }));
+    fn new(handle: Handle, look: Option<Arc<Look>>, back: Back) -> PinnedReader {
+        let mut new = PinnedReader {
+            handle,
+            look,
+            inner: None,
+            errand: None,
+            buf: Vec::new(),
+            whole: None,
+            unread: 0..0,
+            then: Then::More,
+            pos: 0,
+            seek: None,
+        };
+        new.take_back(back);
+        new
     }
+
+    /// Takes what an errand came back with. `Some`: it was to seek and
+    /// could not.
+    fn take_back(&mut self, back: Back) -> Option<io::Error> {
+        self.inner = back.inner;
+        self.buf = back.buf;
+        match back.found {
+            Found::Bytes(n, then) => {
+                self.whole = self.inner.is_none().then_some(n);
+                (self.unread, self.then) = (0..n, then);
+            }
+            Found::At(Ok(pos)) => self.pos = pos,
+            Found::At(Err(e)) => return Some(e),
+        }
+        None
+    }
+
+    fn set_out<F>(&mut self, errand: impl FnOnce(Held, Vec<u8>) -> F) -> io::Result<()>
+    where
+        F: Future<Output = Back> + Send + 'static,
+    {
+        let pair = set_out()?;
+        let Some(inner) = self.inner.take() else {
+            return Err(io::Error::other("reading this file broke down before"));
+        };
+        let errand = errand(inner, std::mem::take(&mut self.buf));
+        self.errand = Some(Errand::start(&self.handle, pair, errand));
+        Ok(())
+    }
+
+    /// Waits for the errand under way, if there is one, and goes where the
+    /// caller wants to be. Fails if it cannot.
+    fn poll_there(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            if let Some(errand) = &mut self.errand {
+                let back = ready!(Pin::new(errand).poll(cx));
+                self.errand = None;
+                // (Never mind where one could not go if the caller wants to be
+                // somewhere else by now.)
+                if let Some(e) = self.take_back(back?)
+                    && self.seek.is_none()
+                {
+                    // `inner` may be ahead of the caller, who stays.
+                    self.seek = Some(SeekFrom::Start(self.pos));
+                    return Poll::Ready(Err(e));
+                }
+            }
+            let Some(to) = self.seek else {
+                return Poll::Ready(Ok(()));
+            };
+            if let Some(size) = self.whole {
+                self.seek = None;
+                self.pos = seek_target(to, self.pos, size as u64)?;
+                let from = usize::try_from(self.pos).map_or(size, |pos| pos.min(size));
+                self.unread = from..size;
+                continue;
+            }
+            self.set_out(|mut inner, buf| async move {
+                let at = inner.0.seek(to).await;
+                Back {
+                    inner: Some(inner),
+                    buf,
+                    found: Found::At(at),
+                }
+            })?;
+            self.seek = None;
+            (self.unread, self.then) = (0..0, Then::More);
+        }
+    }
+}
+
+/// Where `to` leads in `size` bytes for who is at `pos`. Past the end is
+/// allowed, as for files.
+fn seek_target(to: SeekFrom, pos: u64, size: u64) -> io::Result<u64> {
+    match to {
+        SeekFrom::Start(n) => Some(n),
+        SeekFrom::End(d) => size.checked_add_signed(d),
+        SeekFrom::Current(d) => pos.checked_add_signed(d),
+    }
+    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek out of range"))
 }
 
 impl AsyncRead for PinnedReader {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
+        out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        if buf.remaining() == 0 {
+        if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if this.check.is_none() {
-            let before = buf.filled().len();
-            match ready!(Pin::new(&mut this.inner).poll_read(cx, buf)) {
-                Ok(()) if buf.filled().len() > before => {
-                    this.vouched = false;
+        loop {
+            ready!(this.poll_there(cx))?;
+            if !this.unread.is_empty() {
+                let n = this.unread.len().min(out.remaining());
+                out.put_slice(&this.buf[this.unread.start..][..n]);
+                this.unread.start += n;
+                this.pos += n as u64;
+                return Poll::Ready(Ok(()));
+            }
+            match std::mem::replace(&mut this.then, Then::More) {
+                Then::More => {}
+                Then::End => {
+                    this.then = Then::End;
                     return Poll::Ready(Ok(()));
                 }
-                Ok(()) if this.vouched => return Poll::Ready(Ok(())),
-                Ok(()) => this.look(None),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Poll::Ready(Err(e)),
-                Err(e) => this.look(Some(e)),
+                Then::Failed(e) => return Poll::Ready(Err(e)),
             }
+            let size = if this.buf.is_empty() { FIRST } else { MOST };
+            let look = this.look.clone();
+            this.set_out(|inner, mut buf| {
+                buf.resize(size, 0);
+                fetch(inner, buf, look)
+            })?;
         }
-        let check = this.check.as_mut().expect("just made");
-        let found = ready!(check.as_mut().poll(cx));
-        this.check = None;
-        let failed = this.failed.take();
-        Poll::Ready(match (found, failed) {
-            (Err(e), _) if ArchiveChanged::of(&e).is_some() => Err(io::Error::other(*e)),
-            (_, Some(e)) => Err(e),
-            (Ok(()), None) => {
-                this.vouched = true;
-                Ok(())
-            }
-            (Err(e), None) => Err(as_io(*e)),
-        })
+    }
+}
+
+impl AsyncSeek for PinnedReader {
+    fn start_seek(mut self: Pin<&mut Self>, position: SeekFrom) -> io::Result<()> {
+        self.seek = Some(match position {
+            // `inner` may be further on than the caller.
+            SeekFrom::Current(_) => SeekFrom::Start(seek_target(position, self.pos, 0)?),
+            from_an_end => from_an_end,
+        });
+        Ok(())
+    }
+
+    fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        ready!(self.poll_there(cx))?;
+        Poll::Ready(Ok(self.pos))
+    }
+}
+
+impl Drop for PinnedReader {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            drop_elsewhere(&self.handle, inner);
+        }
     }
 }
 
@@ -363,17 +660,4 @@ fn as_io(e: VfsError) -> io::Error {
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, e)
-}
-
-impl AsyncSeek for PinnedReader {
-    fn start_seek(mut self: Pin<&mut Self>, position: io::SeekFrom) -> io::Result<()> {
-        // The read that wanted to know was given up.
-        self.check = None;
-        self.failed = None;
-        Pin::new(&mut self.inner).start_seek(position)
-    }
-
-    fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
-        Pin::new(&mut self.inner).poll_complete(cx)
-    }
 }
