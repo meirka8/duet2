@@ -92,6 +92,7 @@ use crate::journal::{Interrupted, RecoveryReport};
 use crate::plan::Plan;
 use crate::planner::{Passwords, left_out, unchecked};
 use crate::step::{Step, StepKind};
+use unplugged::{Drive, Found};
 
 mod archives;
 mod deletes;
@@ -324,12 +325,14 @@ async fn decide(
     let containers = archives::unchanged(fs, &report.plan, &archives::open_steps(report)).await?;
     let mut plan = report.plan.clone().with_roots_as_numbered_now(fs).await;
     plan.containers = containers;
-    let report = &RecoveryReport {
+    let mut report = RecoveryReport {
         plan,
         ..report.clone()
     };
     // Also for a delete: with the drive back, more can be said of what it left.
-    roots_are_there(fs, report).await?;
+    let made_anew = roots_are_there(fs, &report).await?;
+    unplugged::leave_alone(&mut report, &made_anew);
+    let report = &report;
     if report.kind.deletes_for_good() {
         return Ok(deletes::decide(fs, report, only).await);
     }
@@ -803,10 +806,13 @@ fn tell(report: &RecoveryReport, state_dir: &Path) -> crate::drives::Tell {
 /// Of several that are not, one that may come back is reported before one
 /// that is lost for good: the user is told to give the job up only if no
 /// drive is worth waiting for.
+///
+/// `Ok`: the folders of a delete whose drive is made anew at every start. Nothing is
+/// to be done there.
 async fn roots_are_there(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
-) -> std::result::Result<(), ResumeError> {
+) -> std::result::Result<Vec<VPath>, ResumeError> {
     let plan = &report.plan;
     let wrong = |path: &VPath, kind, why: &str| {
         let message = format!("{}: {why}", path.inner().as_str());
@@ -839,6 +845,7 @@ async fn roots_are_there(
     let guard = plan.confined(fs);
     let deletes = matches!(report.kind, JobKind::Delete { .. } | JobKind::PurgeTrash);
     let mut sources = Vec::new();
+    let mut made_anew = Vec::new();
     for root in &plan.roots {
         // (Archives are looked at before: `archives::unchanged`.)
         if out_of_reach(fs, &root.path) || root.path.mount().parent().is_some() {
@@ -881,16 +888,38 @@ async fn roots_are_there(
                 }
             }
         };
-        match (root.role, away) {
-            (AnchorRole::Destination, away) => problems.extend(away),
-            // (One that is lost for good is not worth keeping back what can be said of
-            // the others.)
-            (AnchorRole::Source, Some(away @ ResumeError::Away { .. }))
-                if deletes && unplugged::is_unplugged(fs, root).await =>
-            {
-                problems.push(away);
+        // (One that is lost for good is not worth keeping back what can be said of the
+        // others.)
+        let found = match &away {
+            _ if !deletes => None,
+            None => Some(Found::ItsNumbers),
+            Some(ResumeError::Away { error, .. }) if error.kind() == ErrorKind::NotFound => {
+                Some(Found::Missing)
             }
-            (AnchorRole::Source, away) => sources.push(away),
+            Some(ResumeError::Away { .. }) => Some(Found::Another),
+            Some(_) => None,
+        };
+        let drive = match found {
+            Some(found) => unplugged::drive_of(fs, root, found, plan.began).await,
+            None => Drive::There,
+        };
+        let away = match drive {
+            Drive::Unplugged => {
+                problems.push(away.unwrap_or_else(|| ResumeError::Away {
+                    role,
+                    error: wrong(&root.path, ErrorKind::Fatal, "another drive is there"),
+                }));
+                continue;
+            }
+            Drive::MadeAnew => {
+                made_anew.push(root.path.clone());
+                None
+            }
+            Drive::There => away,
+        };
+        match root.role {
+            AnchorRole::Destination => problems.extend(away),
+            AnchorRole::Source => sources.push(away),
         }
     }
     // Another job than a copy may have removed the folder itself; one that is there and
@@ -909,7 +938,7 @@ async fn roots_are_there(
     let first = problems.iter().position(may_come_back).unwrap_or(0);
     match problems.into_iter().nth(first) {
         Some(problem) => Err(problem),
-        None => Ok(()),
+        None => Ok(made_anew),
     }
 }
 
@@ -2033,6 +2062,7 @@ mod tests {
                 id: is.id + if dev == NONE { NO_MOUNT } else { 0 },
                 boot: boot.to_string(),
                 lent,
+                in_memory: false,
                 top: None,
             });
             match prepare_resume(&duet_vfs::LocalFs, &report, no_journals()).await {

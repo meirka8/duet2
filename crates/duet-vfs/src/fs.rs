@@ -944,6 +944,13 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Whether what is on the filesystem `p` is on (symlinks followed) is only kept in
+    /// memory, as on tmpfs: unmounted, or after a restart, it is gone for good. The
+    /// provided implementation answers `false`: not known to.
+    async fn is_in_memory(&self, _p: &VPath) -> bool {
+        false
+    }
+
     /// Whether entries in the folder `p` may be replaced by swapping
     /// another entry in with [`RenameFlags::EXCHANGE`] and then deciding
     /// what to do with the one that came out -- `duet_ops`'s parallel

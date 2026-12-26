@@ -169,7 +169,16 @@ the user may have deleted it. So each root records what its mount is mounted at,
 when that folder was made (`RootMount::top`, in `JobStarted`; missing in older
 journals, where a folder below `/run/media`, `/media` or `/mnt` stands for it). If
 nothing is mounted there now, or another drive, the job waits (`recovery/unplugged.rs`),
-also if only one of its folders is on that drive. It can always be discarded. The job
+also if only one of its folders is on that drive. It can always be discarded.
+Equal numbers prove nothing here: the next stick gets the device number of the one
+before, and the first folders on any drive have the same inode numbers. So the time of
+birth of the drive's top folder is compared also where the guard accepts the folder. If
+the filesystem keeps none, a missing folder is the user's doing only while the recorded
+mount is still there. What is made anew at every start is not waited for, since nobody
+can plug it in: what was only in memory (`RootMount::in_memory`: tmpfs, ramfs), and,
+outside those three folders, a filesystem made after the job began and since a restart
+(an encrypted or compressed `/tmp`, a live system). There a delete for good names what it
+had left, and a move to the trash skips it: what has the names now is something else. The job
 that names has no folders of its own to wait for (`Plan::roots` is empty). A move is not
 meant: its sources are compared with their copies.
 
@@ -179,6 +188,7 @@ meant: its sources are compared with their copies.
 | Something is there | It stays, whatever it is, and is named. With an `Intent` and no `Completion`, a folder is said to be perhaps partly deleted. | `left_deletes::data_safety_an_interrupted_delete_takes_nothing_new`, `left_deletes::data_safety_a_re_run_of_a_delete_takes_nothing_new_cancelled_or_not` |
 | All its folders are other ones by now, or one of the trash or its drive is missing | Refused (`Away`, or `NeverAgain` for FAT and exFAT); the journal stays. | `left_deletes::an_interrupted_delete_waits_for_its_drive`, `drive_trash::restore_and_purge_wait_for_a_drive_that_is_away`, `privileged::fat_a_job_planned_on_one_stick_touches_nothing_on_another` |
 | One of its folders is missing, or another one, and the drive that was on is not mounted | Refused (`Away`); the journal stays. The same for a move to the trash. | `left_deletes::an_interrupted_delete_waits_for_a_stick_that_is_unplugged` |
+| The drive was in memory, or is formatted at every start | The job goes on without it: named, or skipped as gone. | `left_deletes::an_interrupted_delete_does_not_wait_for_a_drive_made_anew` |
 | The folder is missing with its drive there, or one of several is another one, or it can't be looked at | Named: “Duet can't tell whether this is still there”. Never taken for done. | `left_deletes::an_interrupted_delete_says_what_it_cannot_tell` |
 | A `.trashinfo` without its content | It stays and is named: a program that moves something into the trash writes this first. One whose content stays is not named as well. | `left_deletes::data_safety_an_interrupted_emptying_of_the_trash_takes_nothing_new` |
 | The job that only names is itself interrupted, or run again | Offered again with the same list; “Re-run failed” has nothing to do. | `left_deletes::data_safety_what_an_interrupted_delete_left_is_never_run_again` |

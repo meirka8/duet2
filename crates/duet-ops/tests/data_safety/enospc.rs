@@ -579,6 +579,9 @@ pub fn run_case(case: &str, small: &Path) {
         "an_interrupted_delete_waits_for_a_stick_that_is_unplugged" => {
             crate::left_deletes::unplugged(small)
         }
+        "an_interrupted_delete_does_not_wait_for_a_drive_made_anew" => {
+            crate::left_deletes::made_anew(small)
+        }
         "what_is_in_a_linked_folder_goes_to_that_drives_trash" => {
             crate::linked_folder::trashes_through_a_link(small)
         }

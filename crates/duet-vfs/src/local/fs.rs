@@ -206,6 +206,10 @@ impl FileSystem for LocalFs {
         UNCONFINED.numbers_are_lent(p).await
     }
 
+    async fn is_in_memory(&self, p: &VPath) -> bool {
+        UNCONFINED.is_in_memory(p).await
+    }
+
     async fn file_identity(&self, p: &VPath) -> Result<Option<crate::FileIdentity>> {
         UNCONFINED.file_identity(p).await
     }
@@ -685,6 +689,10 @@ impl FileSystem for Confined {
     async fn numbers_are_lent(&self, p: &VPath) -> bool {
         let numbers = self.f_type(p).map(duet_types::numbers_on);
         numbers == Some(duet_types::Numbers::Lent)
+    }
+
+    async fn is_in_memory(&self, p: &VPath) -> bool {
+        self.f_type(p).is_some_and(super::probe::is_in_memory)
     }
 
     async fn may_miss_new_names(&self, p: &VPath) -> bool {

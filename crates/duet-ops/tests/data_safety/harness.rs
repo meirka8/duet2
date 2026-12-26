@@ -851,6 +851,9 @@ impl FileSystem for BufferedOnly {
     async fn numbers_are_lent(&self, p: &VPath) -> bool {
         self.fs.numbers_are_lent(p).await
     }
+    async fn is_in_memory(&self, p: &VPath) -> bool {
+        self.fs.is_in_memory(p).await
+    }
     async fn may_miss_new_names(&self, p: &VPath) -> bool {
         self.fs.may_miss_new_names(p).await
     }

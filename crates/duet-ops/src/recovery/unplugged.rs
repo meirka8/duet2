@@ -5,46 +5,112 @@
 //! removes it when that is pulled out. To a job on the stick its folder is then
 //! missing, as if the user had deleted it.
 
-use duet_types::{UnixPathBuf, VPath};
+use duet_types::{Timestamp, UnixPathBuf, VPath};
 use duet_vfs::{DeviceIdentity, FileSystem};
 
-use crate::plan::{JobRoot, birth_of, is_other_mount};
+use crate::drives::boot_id;
+use crate::journal::RecoveryReport;
+use crate::plan::{JobRoot, NO_MOUNT_IDS, birth_of, is_other_mount};
+use crate::step::Step;
 
 /// Where drives are mounted, for a job of an older Duet, which did not note what
 /// its folders were mounted at.
 const FOR_DRIVES: [&str; 3] = ["/run/media", "/media", "/mnt"];
 
-/// Whether the drive the job's folder `root` was on is not mounted there now. `false`
-/// if the job had it on the disk that is always there, or nothing says.
-///
-/// Only asked about a folder that is missing or another one: with the drive there, it
-/// is the user who took that away.
-pub(super) async fn is_unplugged(fs: &dyn FileSystem, root: &JobRoot) -> bool {
-    let Some(top) = root.mount.as_ref().and_then(|mount| mount.top.as_ref()) else {
-        return is_missing_among_drives(fs, &root.path).await;
-    };
-    let Some(above) = top.path.parent() else {
-        return false;
-    };
-    let (Some(now), Some(above)) = (on(fs, &top.path).await, on(fs, &above).await) else {
-        return true;
-    };
-    if !is_other_mount(now, above) {
-        return true;
+/// What has become of the drive a folder of the job was on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Drive {
+    /// Nothing is mounted there, or another one: worth waiting for.
+    Unplugged,
+    /// It is made anew at every start, as `/tmp` is on many systems: what the job left
+    /// there is gone, and nobody can plug it in.
+    MadeAnew,
+    /// It is there, or was on the disk that always is, or nothing says.
+    There,
+}
+
+/// How the job's folder looks now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Found {
+    Missing,
+    /// Another one is there.
+    Another,
+    /// By its numbers, the job's own. The next stick has the same: it gets the device
+    /// number of the one before, and the first folders on any drive have the same
+    /// inode numbers.
+    ItsNumbers,
+}
+
+/// With the drive there, a folder that is missing or another one is the user's doing.
+/// `began`: when the job did.
+pub(super) async fn drive_of(
+    fs: &dyn FileSystem,
+    root: &JobRoot,
+    found: Found,
+    began: Option<Timestamp>,
+) -> Drive {
+    if root.is_gone_from_memory(on(fs, &root.path).await) {
+        return Drive::MadeAnew;
     }
-    // Another drive in its place.
+    let mount = root.mount.as_ref();
+    let Some((mount, top)) = mount.and_then(|mount| Some((mount, mount.top.as_ref()?))) else {
+        return match found != Found::ItsNumbers && is_missing_among_drives(fs, &root.path).await {
+            true => Drive::Unplugged,
+            false => Drive::There,
+        };
+    };
+    let is_the_systems = top.path.parent().is_none();
+    let now = on(fs, &top.path).await;
+    if let Some(above) = top.path.parent()
+        && found != Found::ItsNumbers
+    {
+        let both = now.zip(on(fs, &above).await);
+        if !both.is_some_and(|(now, above)| is_other_mount(now, above)) {
+            return Drive::Unplugged;
+        }
+    }
     let born = match fs.stat(&top.path, true).await {
         Ok(meta) => birth_of(&meta),
-        Err(_) => return true,
+        Err(_) => return Drive::Unplugged,
     };
-    top.born.zip(born).is_some_and(|(then, now)| then != now)
+    match (top.born, born) {
+        (Some(then), Some(now)) if then == now => Drive::There,
+        (Some(_), Some(now)) => {
+            // Formatted at this start: an encrypted `/tmp` with a new key every time,
+            // one in compressed memory, or what a live system writes to. Not where
+            // sticks are, which somebody may have formatted.
+            let was_restarted = mount.boot != boot_id();
+            let is_later = began.is_some_and(|began| now.secs > began.secs);
+            if was_restarted && is_later && among_drives(&top.path).is_none() {
+                Drive::MadeAnew
+            } else if is_the_systems {
+                Drive::There
+            } else {
+                Drive::Unplugged
+            }
+        }
+        // Nothing tells it from another but that it was mounted all the time.
+        _ if found == Found::Missing && !is_the_systems => {
+            let id = now.and_then(|now| now.mount_id).unwrap_or(NO_MOUNT_IDS);
+            match mount.boot == boot_id() && mount.id == id {
+                true => Drive::There,
+                false => Drive::Unplugged,
+            }
+        }
+        _ => Drive::There,
+    }
+}
+
+/// The one of [`FOR_DRIVES`] that `path` is in.
+fn among_drives(path: &VPath) -> Option<VPath> {
+    let folders = FOR_DRIVES.iter().filter_map(|at| UnixPathBuf::new(at).ok());
+    let is_in = |folder: &VPath| path != folder && crate::plan::is_within(path, folder);
+    folders.map(VPath::local).find(is_in)
 }
 
 /// The same by the name alone. A drive that is mounted there counts as the job's.
 async fn is_missing_among_drives(fs: &dyn FileSystem, path: &VPath) -> bool {
-    let folders = FOR_DRIVES.iter().filter_map(|at| UnixPathBuf::new(at).ok());
-    let is_in = |folder: &VPath| path != folder && crate::plan::is_within(path, folder);
-    let Some(drives) = folders.map(VPath::local).find(is_in) else {
+    let Some(drives) = among_drives(path) else {
         return false;
     };
     let its = on(fs, &drives).await;
@@ -60,4 +126,51 @@ async fn is_missing_among_drives(fs: &dyn FileSystem, path: &VPath) -> bool {
 
 async fn on(fs: &dyn FileSystem, path: &VPath) -> Option<DeviceIdentity> {
     fs.device_of(path).await.ok()
+}
+
+const GONE: &str = "Gone: what was on this drive is deleted whenever it is unmounted or the \
+                    computer restarts.";
+
+/// In a move to the trash: nothing is done any more to what was in the folders
+/// `made_anew`. What has the names there now is something else.
+pub(super) fn leave_alone(report: &mut RecoveryReport, made_anew: &[VPath]) {
+    if made_anew.is_empty() || report.kind.deletes_for_good() {
+        return;
+    }
+    let roots: Vec<VPath> = report.plan.roots.iter().map(|r| r.path.clone()).collect();
+    let is_anew = |path: &VPath| {
+        let above = roots
+            .iter()
+            .filter(|root| crate::plan::is_within(path, root));
+        above
+            .max_by_key(|root| depth(root))
+            .is_some_and(|root| made_anew.contains(root))
+    };
+    let mut notes = Vec::new();
+    for step in &mut report.plan.steps {
+        if let Step::Rename {
+            source, depends_on, ..
+        } = step
+            && is_anew(source)
+        {
+            notes.extend(*depends_on);
+            *step = Step::Skip {
+                path: source.clone(),
+                reason: GONE.to_string(),
+            };
+        }
+    }
+    // Their `.trashinfo` is nothing to tell the user about.
+    let is_one = |index: &u32| notes.contains(index);
+    for steps in [
+        &mut report.incomplete_steps,
+        &mut report.not_started_steps,
+        &mut report.unsuccessful_steps,
+    ] {
+        steps.retain(|index| !is_one(index));
+    }
+}
+
+fn depth(path: &VPath) -> usize {
+    std::iter::successors(path.parent(), VPath::parent).count()
 }

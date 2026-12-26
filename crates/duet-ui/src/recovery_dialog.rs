@@ -1097,8 +1097,8 @@ fn not_resumed(job: &RecoveryReport, error: &ResumeError) -> String {
             let folder = folder_in(*role);
             let then = match job.kind.deletes_for_good() {
                 true => {
-                    "Nothing was deleted. Once it is back, Enter shows what is left. Or press D \
-                     to discard this job without that list."
+                    "Nothing more was deleted. Once it is back, Enter shows what is left. Or \
+                     press D to discard this job without that list."
                 }
                 false => {
                     "Nothing was changed. You can resume once it is back, or press D to discard \
@@ -1207,8 +1207,8 @@ mod tests {
                 ),
                 (
                     JobKind::Delete { permanent: true },
-                    "Nothing was deleted. Once it is back, Enter shows what is left. Or press \
-                     D to discard this job without that list.",
+                    "Nothing more was deleted. Once it is back, Enter shows what is left. Or \
+                     press D to discard this job without that list.",
                 ),
             ];
             for (kind, end) in ends {

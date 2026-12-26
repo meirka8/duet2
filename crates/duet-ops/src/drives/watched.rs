@@ -580,6 +580,10 @@ where
         self.fs.numbers_are_lent(p).await
     }
 
+    async fn is_in_memory(&self, p: &VPath) -> bool {
+        self.fs.is_in_memory(p).await
+    }
+
     async fn exchange_replace_supported(&self, p: &VPath) -> bool {
         self.fs.exchange_replace_supported(p).await
     }
