@@ -519,18 +519,28 @@ impl PathBarState {
         });
     }
 
+    /// Where what is typed leads.
+    fn target(&self, cx: &App) -> Option<PathBuf> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let base = self.current.typed_base();
+        let target = expand_path(&self.value(cx), &base, home.as_deref())?;
+        Some(self.current.as_meant(target))
+    }
+
+    /// Whether the keyboard is here with nothing typed since Enter, whose
+    /// path is still on its way.
+    pub(crate) fn only_waits(&self, window: &Window, cx: &App) -> bool {
+        self.awaiting.is_some() && self.awaiting == self.target(cx) && self.is_focused(window, cx)
+    }
+
     /// `Enter`: resolve what was typed ([`expand_path`]), check off the UI
     /// thread that it is a directory, then navigate the panel and close --
     /// or keep the bar open with a notice saying why not.
     pub(crate) fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let typed = self.value(cx);
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let base = self.current.typed_base();
-        let Some(target) = expand_path(&typed, &base, home.as_deref()) else {
+        let Some(target) = self.target(cx) else {
             self.cancel(window, cx);
             return;
         };
-        let target = self.current.as_meant(target);
 
         if self.awaiting.as_ref() == Some(&target) {
             return;

@@ -118,6 +118,9 @@
 //! needed) is the policy this dialog offers instead for "keep renaming
 //! everything from here on."
 //!
+//! None of them acts in the first 300 ms (`takes_no_key`): the question may
+//! come between two keys meant for something else.
+//!
 //! Two more on-demand actions, with no TC precedent (hashing was not part
 //! of Total Commander's own conflict dialog): `Alt+H` hashes the source
 //! side, `Alt+Shift+H` the destination side.
@@ -170,6 +173,7 @@
 //! conflict-per-job count).
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use duet_ops::{
     ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ConflictScope,
@@ -188,6 +192,7 @@ use gpui::{
 };
 use tokio::io::AsyncReadExt;
 
+use crate::delete_dialog::ENTER_HELD;
 use crate::file_table::{write_byte_count, write_date};
 use crate::rename_dialog::split_stem_extension;
 use crate::workspace::Workspace;
@@ -416,6 +421,9 @@ pub(crate) struct ConflictDialogState {
     /// `Window`" section for why this can't simply be built in `Self::new`.
     rename_input: Option<NameField>,
     rename_error: Option<String>,
+    was_drawn: bool,
+    /// See [`Self::takes_no_key`]; `None` until the question is on the screen.
+    keys_held_until: Option<Instant>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -444,8 +452,25 @@ impl ConflictDialogState {
             renaming: false,
             rename_input: None,
             rename_error: None,
+            was_drawn: false,
+            keys_held_until: None,
             _subscriptions: Vec::new(),
         }
+    }
+
+    /// Whether the user has had [`ENTER_HELD`] to see the question.
+    fn was_seen(&self, cx: &App) -> bool {
+        let now = cx.background_executor().now();
+        self.keys_held_until.is_some_and(|until| now >= until)
+    }
+
+    /// The question comes whenever the job gets there, also between two keys
+    /// meant for something else, and a letter of it overwrites a file. So
+    /// none is for it before the user has had [`ENTER_HELD`] to see it, nor
+    /// one held down since before. What was pressed while the question was
+    /// being drawn comes before that time begins.
+    pub(crate) fn takes_no_key(&self, cx: &App) -> bool {
+        !self.was_seen(cx) || (!self.renaming && duet_widgets::compat::key_is_held(cx))
     }
 
     /// Test-only accessors -- same reasoning as `CopyMoveDialogState`'s
@@ -781,7 +806,32 @@ impl ConflictDialogState {
         )
     }
 
-    /// One policy's full row: its name, plus one [`Self::action_span`] per
+    /// One that answers the question. Like a key it does not count before the
+    /// question was seen: it may be the second click of a double-click on what
+    /// was there before.
+    fn answer_span(
+        cx: &mut Context<Self>,
+        id: (&'static str, usize),
+        hint: &str,
+        handler: PolicyHandler,
+    ) -> impl IntoElement {
+        let hint = hint.to_string();
+        div()
+            .id(id)
+            .debug_selector(move || format!("{}-{}", id.0, id.1))
+            .cursor_pointer()
+            .child(hint)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, window, cx| {
+                    if this.was_seen(cx) {
+                        handler(this, window, cx);
+                    }
+                }),
+            )
+    }
+
+    /// One policy's full row: its name, plus one [`Self::answer_span`] per
     /// scope it supports (one for `RenameTarget`/`AutoRename`'s
     /// this-only-only callers via `all_hint: None`, two otherwise).
     #[allow(clippy::too_many_arguments)]
@@ -793,15 +843,11 @@ impl ConflictDialogState {
         this_handler: PolicyHandler,
         all: Option<(&str, PolicyHandler)>,
     ) -> impl IntoElement {
-        let this_span = Self::action_span(cx, (id_prefix, 0), this_hint.to_string(), this_handler);
+        let this_span = Self::answer_span(cx, (id_prefix, 0), this_hint, this_handler);
         let mut controls = div().flex().gap_3().child(this_span);
         if let Some((all_hint, all_handler)) = all {
-            controls = controls.child(Self::action_span(
-                cx,
-                (id_prefix, 1),
-                all_hint.to_string(),
-                all_handler,
-            ));
+            let all_span = Self::answer_span(cx, (id_prefix, 1), all_hint, all_handler);
+            controls = controls.child(all_span);
         }
         div()
             .flex()
@@ -837,6 +883,15 @@ fn metadata_lines(meta: &duet_types::Metadata) -> (String, String) {
 
 impl Render for ConflictDialogState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !std::mem::replace(&mut self.was_drawn, true) {
+            // This frame first.
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.keys_held_until = Some(cx.background_executor().now() + ENTER_HELD);
+                });
+            })
+            .detach();
+        }
         // Extracted as plain `Hsla` values (not a held `&TokenPalette`)
         // specifically so this doesn't keep an immutable borrow of `cx`
         // alive across the `cx.listener(...)` calls further down --

@@ -23,4 +23,6 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+# What the libraries of the UI log with; a test sends some through it.
+log = "0.4"
 tempfile = "3"

@@ -24,6 +24,7 @@ pub mod input;
 pub mod layout;
 pub mod list;
 pub mod menu;
+pub mod password;
 pub mod resizable;
 pub mod select;
 pub mod table;
@@ -48,4 +49,5 @@ pub mod toast;
 /// window-open callback re-syncs with the real `Window` handle.
 pub fn init(cx: &mut gpui::App) {
     gpui_component::init(cx);
+    password::bind_keys(cx);
 }

@@ -58,16 +58,19 @@
 //! unpacks the packed table and the links itself, since the parser would
 //! only notice at its next read of the file. A read nobody waits for ends
 //! the same way, or, while its decoder gives nothing out, after some 1 MiB
-//! of the file ([`worker`]). Two things run to their end:
-//! making a key from the password (under a second at the highest work
-//! factor), and parsing a table once it is unpacked, which a look at large
-//! ones beforehand keeps short ([`table`]).
+//! of the file ([`worker`]). Making a key from the password takes seconds
+//! at the highest work factor with the longest password
+//! ([`LONGEST_PASSWORD`]). Nobody waits for one that is not wanted any more,
+//! but the work itself runs to its end, on a thread of its own ([`key`]).
+//! So does parsing a table once it is unpacked, which a look at large ones
+//! beforehand keeps short ([`table`]).
 //!
 //! Not supported: split archives (`.7z.001`), self-extracting ones, and
 //! archives with a name that is not valid UTF-16 (refused as a whole by the
 //! header parser).
 
 mod block;
+mod key;
 mod parse;
 mod password;
 mod source;
@@ -88,7 +91,7 @@ use tokio::runtime::Handle;
 
 pub use block::{MAX_BLOCK_MEMORY, MAX_CODERS};
 pub use parse::{LINK_BUDGET, header_limit};
-pub use password::PASSWORD_TRIAL;
+pub use password::{LONGEST_PASSWORD, PASSWORD_TRIAL};
 pub use worker::{MIN_CHARGE, POOL_SIZE};
 
 use crate::container::open_container;
