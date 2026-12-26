@@ -334,3 +334,101 @@ fn without_a_dialog_the_left_panel_has_it(cx: &mut TestAppContext) {
         assert!(left_panel_has_the_focus(&workspace, vcx));
     });
 }
+
+/// Jobs whose folder is away, looked at in the smallest window: why one was refused
+/// is there with its commands, and the row at the cursor too. No key of the one that
+/// was refused, held down or pressed twice, is one for what has come then.
+#[gpui::test]
+fn a_refusal_fits_and_takes_no_key_at_first(cx: &mut TestAppContext) {
+    const JOBS: u64 = 12;
+    let dir = tempfile::tempdir().unwrap();
+    let away = dir.path().join("away");
+    let (new, folder) = (away.join("new"), away.clone());
+    with_configured_workspace_and_recovery_seed(
+        cx,
+        move |state_dir| {
+            for id in 1..=JOBS {
+                let path = |p: &Path| crate::file_table::local_vpath(p).unwrap();
+                let step = duet_ops::Step::CreateDir {
+                    dest: path(&new),
+                    mode: None,
+                };
+                let mut plan = duet_ops::Plan::new(vec![step], duet_ops::PlanOptions::default());
+                plan.roots = vec![duet_ops::JobRoot {
+                    path: path(&folder),
+                    identity: None,
+                    born: None,
+                    mount: None,
+                    role: duet_ops::AnchorRole::Destination,
+                }];
+                write_dangling_journal(state_dir, JobId(id), JobKind::CreateDir, &plan, 0, None);
+            }
+        },
+        |workspace, vcx, _| {
+            let state = recovery_dialog_state(&workspace, vcx);
+            workspace.update_in(vcx, |ws, window, cx| ws.focus_at_start(window, cx));
+            let size = gpui::size(px(640.), px(480.));
+            vcx.simulate_resize(size);
+            questions_take_keys(vcx);
+            let is_refused = |vcx: &mut VisualTestContext| {
+                state.read_with(vcx, |state, _| state.refusal().is_some())
+            };
+            let bounds = |vcx: &mut VisualTestContext, what: &'static str| {
+                vcx.debug_bounds(what)
+                    .unwrap_or_else(|| panic!("{what} is not drawn"))
+            };
+            let all_fits = |vcx: &mut VisualTestContext, refused: bool, at: &str| {
+                draw(vcx);
+                draw(vcx);
+                let list = bounds(vcx, "recovery-dialog-list");
+                let row = bounds(vcx, "recovery-dialog-cursor");
+                let hint = bounds(vcx, "recovery-hint");
+                let card = bounds(vcx, "recovery-dialog-card");
+                let whole =
+                    row.top() >= list.top() - px(1.) && row.bottom() <= list.bottom() + px(1.);
+                assert!(whole, "{at}: {row:?} in {list:?}");
+                assert!(list.bottom() <= hint.top(), "{at}: {list:?} {hint:?}");
+                assert!(hint.bottom() <= card.bottom(), "{at}: {hint:?} {card:?}");
+                assert!(card.bottom() <= size.height, "{at}: {card:?}");
+                assert_eq!(is_refused(vcx), refused, "{at}");
+                if refused {
+                    let shown = bounds(vcx, "recovery-refusal");
+                    assert!(shown.size.height >= px(100.), "{at}: {shown:?}");
+                    assert!(shown.bottom() <= list.top(), "{at}: {shown:?} {list:?}");
+                }
+            };
+            for at in [0, 6, JOBS as usize - 1] {
+                while state.read_with(vcx, |state, _| state.cursor()) < at {
+                    vcx.simulate_keystrokes("down");
+                    all_fits(vcx, false, &format!("on the way to {at}"));
+                }
+                vcx.simulate_keystrokes("enter");
+                wait_until(vcx, |vcx| state.read_with(vcx, |state, _| !state.busy()));
+                all_fits(vcx, true, &format!("{at}"));
+                vcx.update(|_, cx| crate::clipboard::write_text(cx, "before".to_string()));
+                // (Enter last: what it starts takes the pause away.)
+                let nothing_began = |vcx: &mut VisualTestContext, key: &str| {
+                    let busy = state.read_with(vcx, |state, _| state.busy());
+                    assert!(!busy && is_refused(vcx), "{at}: {key}");
+                };
+                for key in ["c", "d", "enter"] {
+                    vcx.simulate_keystrokes(key);
+                    nothing_began(vcx, key);
+                }
+                questions_take_keys(vcx);
+                for key in ["c", "d", "enter"] {
+                    hold_down(vcx, key);
+                    nothing_began(vcx, key);
+                }
+                let copied = |vcx: &mut VisualTestContext| {
+                    vcx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap())
+                };
+                assert_eq!(copied(vcx), "before");
+                vcx.simulate_keystrokes("c");
+                assert!(copied(vcx).starts_with("sudo sh"), "{}", copied(vcx));
+                all_fits(vcx, true, "copied");
+            }
+            assert_eq!(listed(&workspace, vcx), JOBS as usize);
+        },
+    );
+}

@@ -44,7 +44,7 @@
 
 use std::path::{Path, PathBuf};
 
-use duet_ops::Mend;
+use duet_ops::DriveCheck;
 use duet_types::VPath;
 use duet_widgets::layout::WindowExt as _;
 use duet_widgets::toast;
@@ -70,7 +70,7 @@ pub(crate) struct SpacePause {
     /// Those of them that show enough free space all the same, and how much.
     showing_room: Vec<(String, u64)>,
     /// Those of them that are damaged.
-    damaged: Vec<(String, Mend)>,
+    damaged: Vec<(String, DriveCheck)>,
     /// The toast does not say what it should (or is not shown yet).
     outdated: bool,
     /// The toast was put up and not taken down since.
@@ -111,11 +111,13 @@ impl SpacePause {
         if !self.paused || generation != self.generation {
             return;
         }
-        let Some(FullDrive { name, mend }) = drive else {
+        let Some(FullDrive { name, damaged }) = drive else {
             return;
         };
-        if mend.is_damaged && !self.is_damaged(&name) {
-            self.damaged.push((name.clone(), mend));
+        if let Some(check) = damaged
+            && !self.is_damaged(&name)
+        {
+            self.damaged.push((name.clone(), check));
             self.outdated = true;
         }
         if let Some(bytes) = shows_free
@@ -136,13 +138,16 @@ impl SpacePause {
 
     /// After a restart there is no queue to resume, but the jobs are offered.
     fn needs_restart(&self) -> bool {
-        self.damaged.iter().any(|(_, mend)| mend.is_system)
+        self.damaged.iter().any(|(_, check)| check.is_the_systems())
     }
 
     /// What the user does before Shift+R, and after.
     fn what_first(&self) -> (&'static str, &'static str) {
         let sound = self.filesystems.iter().any(|name| !self.is_damaged(name));
-        let unmounted = self.damaged.iter().any(|(_, mend)| !mend.is_system);
+        let unmounted = self
+            .damaged
+            .iter()
+            .any(|(_, check)| !check.is_the_systems());
         match (sound || self.filesystems.is_empty(), unmounted) {
             (true, _) => ("free some space, then ", ""),
             // (Freeing space would not help.)
@@ -153,15 +158,14 @@ impl SpacePause {
 
     /// What to add to the names: for each drive that is damaged or has room.
     fn room_text(&self) -> String {
-        let damaged = self.damaged.iter().map(|(name, mend)| {
+        let damaged = self.damaged.iter().map(|(name, check)| {
             let which = match &self.filesystems[..] {
                 [_] => "The drive",
                 _ => name,
             };
-            let check = match (mend.is_system, mend.is_mounted_twice) {
-                (true, _) => RESTART,
-                (false, true) => "Unmount it everywhere it is mounted and check it with fsck.",
-                (false, false) => "Unmount it and check it with fsck.",
+            let check = match check.is_the_systems() {
+                true => RESTART,
+                false => "Unmount it everywhere it is mounted and check it with fsck.",
             };
             format!(" {which} is damaged and may only seem full. {check}")
         });
@@ -277,7 +281,8 @@ const RESTART: &str = "Restart the computer, which usually checks it while start
 pub(crate) struct FullDrive {
     /// Its mount point for a local path, the address itself otherwise.
     pub(crate) name: String,
-    mend: Mend,
+    /// How to check it, if the kernel has found errors on it.
+    damaged: Option<DriveCheck>,
 }
 
 /// The one that holds `path`. Does blocking I/O (`stat` up the ancestor
@@ -288,12 +293,12 @@ pub(crate) fn full_drive(path: &VPath) -> FullDrive {
     {
         return FullDrive {
             name: mount.display().to_string(),
-            mend: Mend::of_folder(&mount),
+            damaged: DriveCheck::of_a_damaged(&mount),
         };
     }
     FullDrive {
         name: path.to_string(),
-        mend: Mend::default(),
+        damaged: None,
     }
 }
 
@@ -331,7 +336,7 @@ mod tests {
     fn sound(name: &str) -> Option<FullDrive> {
         Some(FullDrive {
             name: name.to_string(),
-            mend: Mend::default(),
+            damaged: None,
         })
     }
 
@@ -343,14 +348,12 @@ mod tests {
         assert_eq!(pause.notice_change(false), Some(true));
         let damaged = FullDrive {
             name: "/mnt/a".to_string(),
-            mend: Mend {
-                is_damaged: true,
-                ..Mend::default()
-            },
+            damaged: Some(DriveCheck::UNKNOWN),
         };
         pause.resolved(generation, Some(damaged), Some(40 << 20));
         assert_eq!(pause.notice_change(false), Some(true));
-        let check = "is damaged and may only seem full. Unmount it and check it with fsck.";
+        let check = "is damaged and may only seem full. Unmount it everywhere it is mounted and \
+                     check it with fsck.";
         for text in [pause.notice_text(), pause.banner_text().unwrap()] {
             assert!(
                 text.contains(&format!("on /mnt/a. The drive {check}")),
@@ -380,11 +383,7 @@ mod tests {
         let generation = pause.begin();
         let system = FullDrive {
             name: "/".to_string(),
-            mend: Mend {
-                is_damaged: true,
-                is_system: true,
-                is_mounted_twice: true,
-            },
+            damaged: Some(DriveCheck::of_the_system_for_tests()),
         };
         pause.resolved(generation, Some(system), None);
         assert_eq!(

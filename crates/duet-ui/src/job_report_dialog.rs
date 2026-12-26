@@ -12,7 +12,7 @@
 //! `duet_ops::JobReport` already carries every `StepFailure` and
 //! `SkipEntry` a job accumulated, and `JobState::Terminal` makes carrying
 //! one a type-level fact rather than a convention. The *re-planning* half
-//! is `duet_ops::plan_from_report` (T-5.2.4's `duet-ops` side). This
+//! is `duet_ops::run_again` (T-5.2.4's `duet-ops` side). This
 //! module is only the view on top: a read-only list, and one key that
 //! re-enqueues the rebuilt plan.
 //!
@@ -36,11 +36,15 @@
 //!   `"JobReport"` key context -- so it never competes with the operation
 //!   manager's own bare `R` (resume), which lives in the
 //!   `"OperationManager"` context and is not in this dialog's dispatch
-//!   path. **Enter** is bound to the same action, matching every other
-//!   dialog in this crate where Enter means "do the thing."
+//!   path. **Enter** does the same, matching every other
+//!   dialog in this crate where Enter means "do the thing" -- unless a
+//!   reason says to check the drive first: then only `R` does.
+//! - **C** copies the commands with which the reasons say to check a drive, as
+//!   in `crate::recovery_dialog`.
+//! - **PgUp** and **PgDn** scroll, as there.
 //! - **Escape** closes, like every sibling overlay.
 //!
-//! Both chords were confirmed unclaimed against every other
+//! All were confirmed unclaimed against every other
 //! `KeyBinding::new` call site in this crate.
 //!
 //! # A snapshot, not a live handle
@@ -93,24 +97,27 @@
 //! makes that unrepresentable; Escape here restores focus to the panel
 //! Ctrl+O was pressed in, and Ctrl+O reopens the list.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use duet_ops::{
-    ConflictResolver, JobId, JobKind, JobReport, Plan, QueueManager, SkipEntry, StepFailure,
-    plan_from_report,
+    ConflictResolver, DriveCheck, JobId, JobKind, JobReport, NotAgain, NotTaken, Plan,
+    QueueManager, SkipEntry, StepFailure, run_again,
 };
+use duet_vfs::{FileSystem, LocalFs};
 use duet_widgets::input::Escape;
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Context, FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement,
-    KeyBinding, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    WeakEntity, Window, actions, div, px,
+    KeyBinding, ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _,
+    Styled as _, WeakEntity, Window, actions, div, px,
 };
 
 use crate::dialog_job::{
-    Handover, JobStart, Planning, Plans, hint_or_preparing, planning_cover, prepare, start_job,
+    Handover, JobStart, NotPrepared, Planning, Plans, Prepared, hint_or_preparing, planning_cover,
+    start_job,
 };
 use crate::operation_manager::describe_kind;
 use crate::pause::Pause;
@@ -120,7 +127,17 @@ use crate::workspace::Workspace;
 // chords are this codebase's own disclosed defaults rather than verified
 // TC bindings, and why bare `R` here can never collide with the operation
 // manager's own bare `R` (resume).
-actions!(duet_job_report_dialog, [RerunFailedItems, CloseJobReport]);
+actions!(
+    duet_job_report_dialog,
+    [
+        RerunFailedItems,
+        RerunOnEnter,
+        CopyCheckCommands,
+        ScrollReportUp,
+        ScrollReportDown,
+        CloseJobReport
+    ]
+);
 
 /// Registers this dialog's own keybindings, scoped to `"JobReport"` (set
 /// on [`JobReportDialogState::render`]'s own root `div`). Called once from
@@ -129,7 +146,10 @@ actions!(duet_job_report_dialog, [RerunFailedItems, CloseJobReport]);
 pub(crate) fn bind_job_report_dialog_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("r", RerunFailedItems, Some("JobReport")),
-        KeyBinding::new("enter", RerunFailedItems, Some("JobReport")),
+        KeyBinding::new("enter", RerunOnEnter, Some("JobReport")),
+        KeyBinding::new("c", CopyCheckCommands, Some("JobReport")),
+        KeyBinding::new("pageup", ScrollReportUp, Some("JobReport")),
+        KeyBinding::new("pagedown", ScrollReportDown, Some("JobReport")),
         KeyBinding::new("escape", CloseJobReport, Some("JobReport")),
     ]);
 }
@@ -146,14 +166,22 @@ pub(crate) struct JobReportDialogState {
     /// copy) and the title can name it.
     kind: JobKind,
     /// The finished job's whole plan -- the step list
-    /// `duet_ops::plan_from_report` clones the redo set out of. See the
+    /// `duet_ops::run_again` clones the redo set out of. See the
     /// module doc comment on why this is a snapshot. Shared with the
     /// queue's `Job`, never copied.
     plan: Arc<Plan>,
     report: JobReport,
+    /// [`rows`] of it.
+    rows: [Vec<Row>; 2],
+    /// [`asks_for_a_check`] of it.
+    to_check: bool,
+    /// [`commands_of`] it, one on each line.
+    commands: String,
+    copied: bool,
+    scroll: ScrollHandle,
     focus_handle: FocusHandle,
     /// The Enter that opened this can come twice, and the list of jobs may
-    /// have had another one: neither runs the job again.
+    /// have had another one: neither runs the job again, nor is a `C` for it.
     pause: Pause,
     /// Whether the job is being prepared.
     planning: Planning,
@@ -205,6 +233,11 @@ impl JobReportDialogState {
             job,
             kind,
             plan,
+            rows: rows(&report),
+            to_check: asks_for_a_check(&report),
+            commands: commands_of(&report).join("\n"),
+            copied: false,
+            scroll: ScrollHandle::new(),
             report,
             focus_handle,
             pause: Pause::begun(),
@@ -228,20 +261,26 @@ impl JobReportDialogState {
 
     #[cfg(test)]
     pub(crate) fn error_lines(&self) -> Vec<String> {
-        self.report
-            .errors
+        let [errors, _] = &self.rows;
+        errors
             .iter()
-            .map(|failure| format!("{} {}", error_path(failure), error_detail(failure)))
+            .map(|(at, why)| format!("{at} {why}"))
             .collect()
     }
 
     #[cfg(test)]
     pub(crate) fn skip_lines(&self) -> Vec<String> {
-        self.report
-            .skipped
+        let [_, skipped] = &self.rows;
+        skipped
             .iter()
-            .map(|entry| format!("{} {}", skip_path(entry), entry.reason))
+            .map(|(at, why)| format!("{at} {why}"))
             .collect()
+    }
+
+    /// How far down the list is, and how far that can be.
+    #[cfg(test)]
+    pub(crate) fn scrolled(&self) -> [gpui::Pixels; 2] {
+        [-self.scroll.offset().y, self.scroll.max_offset().height]
     }
 
     #[cfg(test)]
@@ -259,23 +298,35 @@ impl JobReportDialogState {
         });
     }
 
-    /// `R`/Enter: rebuilds the failed-and-skipped subset of this job's plan
-    /// (`duet_ops::plan_from_report`) and enqueues it as a fresh job of the
-    /// same kind, off the UI thread through the shared
-    /// [`prepare`]. The rebuilt plan is already in hand and
-    /// needs no planner run at all, so the closure simply hands it back as
-    /// `Ok(...)` -- the same shape `crate::link_dialog`'s own
-    /// `LinkKind::Symlink` arm uses for the equally synchronous,
-    /// infallible `plan_symlink`.
+    /// Whether a key is one for this report ([`Pause`]).
+    fn is_an_answer(&self, cx: &App) -> bool {
+        self.pause.takes_a_press(cx)
+    }
+
+    /// `C`.
+    fn copy_commands(&mut self, cx: &mut Context<Self>) {
+        if self.is_an_answer(cx) && !self.commands.is_empty() {
+            crate::clipboard::write_text(cx, self.commands.clone());
+            self.copied = true;
+            cx.notify();
+        }
+    }
+
+    fn scroll_by_pages(&mut self, by: f32, cx: &mut Context<Self>) {
+        crate::follow_cursor::scroll_by_pages(&self.scroll, by);
+        cx.notify();
+    }
+
+    /// `R`/Enter: enqueues what is left of this job (`duet_ops::run_again`: its
+    /// failed and skipped items, or, if it was left open, what its journal says)
+    /// as a fresh job of the same kind, prepared off the UI thread.
     ///
     /// On success the dialog closes immediately without waiting for the
     /// retry job itself (this app's own "dialog closes, operation proceeds
     /// in background" convention); on failure it stays open and says why.
     fn rerun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.pause.takes_a_press(cx)
-            || !self.planning.takes_enter(cx)
-            || !has_anything_to_report(&self.report)
-        {
+        let is_for_it = self.is_an_answer(cx) && self.planning.takes_enter(cx);
+        if !is_for_it || !has_anything_to_report(&self.report) {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
@@ -284,14 +335,22 @@ impl JobReportDialogState {
             return;
         };
 
-        let plan = plan_from_report(&self.plan, &self.report);
-        let work = prepare(
-            self.kind,
-            state_dir,
-            self.conflict_resolver.clone(),
-            None,
-            move |_fs| async move { Ok(plan) },
-        );
+        let (kind, plan, report) = (self.kind, Arc::clone(&self.plan), self.report.clone());
+        let resolver = self.conflict_resolver.clone();
+        let work = async move {
+            let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+            let again = run_again(&*fs, &plan, &report, &state_dir).await;
+            let again = again.map_err(|why| NotPrepared::new(not_again(&why)))?;
+            Ok::<_, NotPrepared>(Prepared {
+                kind,
+                plan: again.plan,
+                priority: 0,
+                fs,
+                state_dir,
+                resolver: Some(resolver),
+                goes_on_with: again.goes_on_with,
+            })
+        };
         let start = JobStart {
             tokio_handle: self.tokio_handle.clone(),
             queue: self.queue.clone(),
@@ -308,6 +367,32 @@ impl JobReportDialogState {
 impl Focusable for JobReportDialogState {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+/// Why nothing was run again.
+fn not_again(why: &NotAgain) -> String {
+    const LATER: &str = "Nothing was re-run. Duet offers to go on with this job the next time it \
+                         starts.";
+    match why {
+        NotAgain::NotTaken(NotTaken::Closed) => {
+            "This job was already continued or discarded, so nothing was re-run.".to_string()
+        }
+        NotAgain::NotTaken(why) => format!("This job can't be continued now: {why}. {LATER}"),
+        NotAgain::NotResumed(why) => {
+            let why = crate::plain_errors::in_plain_words(&why.to_string(), None);
+            format!("This job can't be continued now: {why}. {LATER}")
+        }
+        NotAgain::NeverBegan => "This job never began: nothing was changed, and there is nothing \
+                                 to continue. Close this and start it again."
+            .to_string(),
+        NotAgain::AllDone => {
+            "Everything this job still had to do turned out to be done. Nothing was re-run."
+                .to_string()
+        }
+        NotAgain::Nothing => {
+            "There is nothing in this job to run again. Nothing was re-run.".to_string()
+        }
     }
 }
 
@@ -336,6 +421,56 @@ fn report_title(kind: JobKind, report: &JobReport) -> String {
     format!("{} \u{2014} {counts}", describe_kind(kind))
 }
 
+fn reasons(report: &JobReport) -> impl Iterator<Item = &str> {
+    let errors = report.errors.iter().map(|failure| &*failure.message);
+    errors.chain(report.skipped.iter().map(|entry| &*entry.reason))
+}
+
+/// Whether a reason in `report` asks for a check of the drive before anything
+/// is written there or deleted.
+fn asks_for_a_check(report: &JobReport) -> bool {
+    reasons(report).any(DriveCheck::is_asked_for_in)
+}
+
+/// The commands for that, each once.
+fn commands_of(report: &JobReport) -> Vec<&str> {
+    let mut all = Vec::new();
+    for command in reasons(report).flat_map(DriveCheck::commands_in) {
+        if !all.contains(&command) {
+            all.push(command);
+        }
+    }
+    all
+}
+
+/// The two lines of a [`report_row`].
+type Row = (String, String);
+
+/// The rows of the errors and of what was skipped. How to check a drive is long,
+/// and a drive that fails can refuse thousands of files for the same reason: the
+/// first of them says it, the others name that one.
+fn rows(report: &JobReport) -> [Vec<Row>; 2] {
+    let mut said: HashMap<String, String> = HashMap::new();
+    let mut row = |at: String, why: String| {
+        // (Up to and with the "for errors" it is asked for with.)
+        let Some(asked) = DriveCheck::asked_for_until(&why) else {
+            return (at, why);
+        };
+        if let Some(first) = said.get(&why) {
+            let why = format!("{}, as it says for {first}.", &why[..asked]);
+            return (at, why);
+        }
+        said.insert(why.clone(), at.clone());
+        (at, why)
+    };
+    let errors = report.errors.iter();
+    let errors =
+        Vec::from_iter(errors.map(|failure| row(error_path(failure), error_detail(failure))));
+    let skipped = report.skipped.iter();
+    let skipped = Vec::from_iter(skipped.map(|entry| row(skip_path(entry), entry.reason.clone())));
+    [errors, skipped]
+}
+
 fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
@@ -362,22 +497,12 @@ fn error_path(failure: &StepFailure) -> String {
 /// any single row actionable. What the system said is put in plain words,
 /// which say both.
 fn error_detail(failure: &StepFailure) -> String {
-    let plain = crate::plain_errors::in_plain_words(&failure.message, failure.path.as_ref());
-    if plain != failure.message {
-        return plain;
+    let why = crate::plain_errors::why_it_failed(failure);
+    let says_it_all = failure.kind == duet_types::ErrorKind::CrossMount;
+    if says_it_all || why != failure.message {
+        return why;
     }
-    if failure.kind != duet_types::ErrorKind::CrossMount {
-        return format!("{} \u{2014} {}", failure.kind, failure.message);
-    }
-    // A sentence that says it all, between the kind and the path.
-    let said = failure.message.as_str();
-    let said = said
-        .strip_prefix(&format!("{}: ", failure.kind))
-        .unwrap_or(said);
-    let path = failure.path.as_ref().map(|path| format!(" ({path})"));
-    path.and_then(|path| said.strip_suffix(&path))
-        .unwrap_or(said)
-        .to_string()
+    format!("{} \u{2014} {why}", failure.kind)
 }
 
 /// A skip row's first line -- a `SkipEntry`'s path is non-optional, unlike
@@ -392,33 +517,27 @@ impl Render for JobReportDialogState {
         crate::dialog_job::drawn(self, cx);
         let tokens = TokenPalette::current(cx);
         let title = report_title(self.kind, &self.report);
+        let hint = if self.to_check {
+            "After checking the drive, press R to re-run the failed and skipped items. \
+             PgUp/PgDn scroll, Esc closes."
+        } else {
+            "Enter/R to re-run the failed and skipped items, PgUp/PgDn to scroll, Esc to close"
+        };
+        let hint = match (self.commands.is_empty(), self.copied) {
+            (true, _) => hint.to_string(),
+            (false, false) => format!("C copies the commands. {hint}"),
+            (false, true) => format!("Commands copied. {hint}"),
+        };
 
-        let error_rows: Vec<_> = self
-            .report
-            .errors
-            .iter()
-            .map(|failure| {
-                report_row(
-                    error_path(failure),
-                    error_detail(failure),
-                    tokens.color.error,
-                    tokens.color.statusbar_fg,
-                )
-            })
-            .collect();
-        let skip_rows: Vec<_> = self
-            .report
-            .skipped
-            .iter()
-            .map(|entry| {
-                report_row(
-                    skip_path(entry),
-                    entry.reason.clone(),
-                    tokens.color.warning,
-                    tokens.color.statusbar_fg,
-                )
-            })
-            .collect();
+        let shown = |rows: &[Row], color| -> Vec<_> {
+            let one = |(at, why): &Row| {
+                report_row(at.clone(), why.clone(), color, tokens.color.statusbar_fg)
+            };
+            rows.iter().map(one).collect()
+        };
+        let [errors, skipped] = &self.rows;
+        let error_rows = shown(errors, tokens.color.error);
+        let skip_rows = shown(skipped, tokens.color.warning);
 
         div()
             .id("job-report-dialog")
@@ -433,6 +552,8 @@ impl Render for JobReportDialogState {
             .child(
                 div()
                     .id("job-report-list")
+                    .debug_selector(|| "job-report-list".to_string())
+                    .track_scroll(&self.scroll)
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -455,7 +576,8 @@ impl Render for JobReportDialogState {
                 div()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
-                    .child("Enter/R to re-run the failed and skipped items, Esc to close"),
+                    .debug_selector(|| "job-report-hint".to_string())
+                    .child(hint),
                 &self.planning,
                 "Preparing the new job\u{2026} (Esc cancels)",
                 tokens,
@@ -464,6 +586,16 @@ impl Render for JobReportDialogState {
             // Esc, as `planning_cover` has it.
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &RerunFailedItems, window, cx| this.rerun(window, cx)))
+            .on_action(cx.listener(|this, _: &RerunOnEnter, window, cx| {
+                if !this.to_check {
+                    this.rerun(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CopyCheckCommands, _, cx| this.copy_commands(cx)))
+            .on_action(cx.listener(|this, _: &ScrollReportUp, _, cx| this.scroll_by_pages(-1., cx)))
+            .on_action(
+                cx.listener(|this, _: &ScrollReportDown, _, cx| this.scroll_by_pages(1., cx)),
+            )
             .on_action(cx.listener(|this, _: &CloseJobReport, window, cx| this.cancel(window, cx)))
     }
 }
@@ -607,6 +739,67 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn a_reason_that_asks_for_a_check_is_seen_in_either_list() {
+        let says = "check it for errors first: unmount it";
+        assert!(asks_for_a_check(&JobReport {
+            errors: vec![failure(None, ErrorKind::Space, says)],
+            ..Default::default()
+        }));
+        let mut report = JobReport {
+            skipped: vec![skip("/c", "already there")],
+            ..Default::default()
+        };
+        assert!(!asks_for_a_check(&report));
+        report.skipped.push(skip("/d", says));
+        assert!(asks_for_a_check(&report));
+    }
+
+    /// The steps and the commands once, and that they come first with every file.
+    /// Another drive, or another reason, says its own.
+    #[test]
+    fn the_steps_of_a_check_are_said_once_for_the_same_reason() {
+        let says = |device: &str| {
+            let check = DriveCheck::for_tests(device);
+            let how = check.how();
+            format!(
+                "not replaced. Before that, check it for errors: {how}. Then try again.{}",
+                check.below()
+            )
+        };
+        let of = |at, device| failure(Some(at), ErrorKind::Fatal, &says(device));
+        let report = JobReport {
+            errors: vec![
+                of("/a", "/dev/sdb1"),
+                failure(Some("/x"), ErrorKind::Permission, "denied"),
+                of("/b", "/dev/sdb1"),
+                of("/c", "/dev/sdc1"),
+                failure(Some("/y"), ErrorKind::Permission, "denied"),
+            ],
+            skipped: vec![skip("/d", &says("/dev/sdb1"))],
+            ..Default::default()
+        };
+        let [errors, skipped] = rows(&report);
+        let why = |n: usize| &*errors[n].1;
+        assert_eq!(
+            errors.iter().map(|row| &*row.0).collect::<String>(),
+            "/a/x/b/c/y"
+        );
+        assert_eq!(why(0), error_detail(&report.errors[0]));
+        assert_eq!(
+            why(2),
+            "fatal error \u{2014} not replaced. Before that, check it for errors, as it says for /a."
+        );
+        assert_eq!(why(3), error_detail(&report.errors[3]));
+        assert!(why(1).ends_with("denied") && why(1) == why(4));
+        // (Without the kind of an error before it that is another text.)
+        assert_eq!(skipped[0].1, says("/dev/sdb1"));
+        let commands = ["/dev/sdb1", "/dev/sdc1"];
+        let commands = commands.map(|device| DriveCheck::for_tests(device).commands().concat());
+        assert_eq!(commands_of(&report), commands);
+        assert!(commands_of(&JobReport::default()).is_empty());
+    }
+
     // -- row text ----------------------------------------------------------------
 
     #[test]
@@ -638,6 +831,10 @@ mod tests {
         let e = duet_types::VfsError::new(ErrorKind::CrossMount, why);
         f.message = e.with_path(f.path.clone().unwrap()).to_string();
         assert!(f.message.contains("file:///"), "{}", f.message);
+        assert_eq!(error_detail(&f), why);
+        // The notice that the job failed says the same.
+        assert_eq!(crate::plain_errors::why_it_failed(&f), why);
+        f.message = why.to_string();
         assert_eq!(error_detail(&f), why);
     }
 

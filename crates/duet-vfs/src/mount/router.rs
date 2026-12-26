@@ -557,6 +557,36 @@ mod tests {
         assert!(why.is::<crate::local::NeverKnownAgain>(), "{e}");
     }
 
+    /// Two mounts are asked, and what the second one finds is where it is among
+    /// all folders, not among its own.
+    #[tokio::test]
+    async fn the_first_folder_with_a_mount_is_counted_among_all_of_them() {
+        use duet_types::{MountId, Scheme, UnixPathBuf};
+        let at = |path: &str| UnixPathBuf::new(path).unwrap();
+        let elsewhere = MountId::Root {
+            scheme: Scheme::new("other").unwrap(),
+            authority: None,
+        };
+        let archived = MountId::Nested {
+            scheme: Scheme::new("zip").unwrap(),
+            parent: Arc::new(VPath::local(at("/not there.zip"))),
+        };
+        let table = MountTable::new(Default::default());
+        table.register_root(MountId::local(), Arc::new(crate::LocalFs));
+        table.register_root(elsewhere.clone(), Arc::new(crate::LocalFs));
+        let router = Vfs::new(table);
+        let dir = tempfile::TempDir::new().unwrap();
+        let empty = VPath::local(at(dir.path().to_str().unwrap()));
+        let mounted = VPath::local(at("/proc"));
+        for first in [elsewhere, archived] {
+            let folders = [VPath::new(first, at("/x")), empty.clone(), mounted.clone()];
+            let found = router.mount_inside(&folders).await.unwrap();
+            assert_eq!(found, Some((2, String::new())));
+            let found = router.mount_inside(&folders[..2]).await.unwrap();
+            assert_eq!(found, None);
+        }
+    }
+
     /// Each method forwards to the backend serving the path, or answers
     /// for the whole router on purpose, as `caps` does.
     #[test]

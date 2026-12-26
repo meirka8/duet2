@@ -42,7 +42,8 @@ fn a_click_on_a_notice_leaves_the_dialog_under_it_open(cx: &mut TestAppContext) 
         push_notice(vcx);
         let focused = vcx.update(|window, cx| window.focused(cx));
         assert!(focused.is_some());
-        let at = vcx.debug_bounds("the-notice").expect("drawn").center();
+        // (Where it ends up: it slides in, and the test draws one frame.)
+        let at = vcx.debug_bounds("notice").expect("drawn").center();
         vcx.simulate_click(at, gpui::Modifiers::default());
         assert!(workspace.read_with(vcx, |ws, _| ws.mkdir_dialog.is_some()));
         assert_eq!(vcx.update(|window, cx| window.focused(cx)), focused);
@@ -107,5 +108,295 @@ fn an_operation_that_worked_shows_no_notice(cx: &mut TestAppContext) {
         }
         draw(vcx);
         assert_eq!(vcx.update(|window, cx| window.notifications(cx).len()), 0);
+    });
+}
+
+/// Long ones too: their first line is inside the smallest window, and one that
+/// has commands stays when it is clicked, but gives them to the clipboard.
+#[gpui::test]
+fn a_long_notice_stays_inside_a_small_window(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let size = gpui::size(px(640.), px(420.));
+        vcx.simulate_resize(size);
+        let commands = vec!["lsblk -f".to_string(), "sudo check /dev/…".to_string()];
+        for count in 1..=4 {
+            workspace.update(vcx, |ws, cx| {
+                let text = format!("{count}. {}", "Check the drive first. ".repeat(60));
+                ws.push_notice_with_commands(NoticeLevel::Error, text, commands.clone(), cx);
+            });
+            draw(vcx);
+            draw(vcx);
+            let drawn = vcx.debug_bounds("notice").unwrap();
+            assert!(drawn.size.height > px(60.), "{count}: {drawn:?}");
+            assert!(drawn.bottom() <= size.height, "{count}: {drawn:?}");
+            let tops = drawn.size.height * (count.min(3) as f32);
+            assert!(tops < size.height, "{count}: {drawn:?}");
+            assert!(drawn.top() >= px(0.), "{count}: {drawn:?}");
+        }
+        let last = vcx.debug_bounds("notice").unwrap();
+        vcx.simulate_click(last.center(), gpui::Modifiers::default());
+        assert_eq!(vcx.update(|window, cx| window.notifications(cx).len()), 4);
+        vcx.update(|window, cx| window.clear_notifications(cx));
+        let short = "Check the drive.".to_string();
+        workspace.update(vcx, |ws, cx| {
+            ws.push_notice_with_commands(NoticeLevel::Error, short, commands.clone(), cx);
+        });
+        draw(vcx);
+        draw(vcx);
+        assert!(vcx.debug_bounds("notice-copied").is_none());
+        let at = vcx.debug_bounds("notice-commands").unwrap().center();
+        vcx.simulate_click(at, gpui::Modifiers::default());
+        let copied = vcx.update(|_, cx| cx.read_from_clipboard()).unwrap();
+        assert_eq!(copied.text().unwrap(), commands.join("\n"));
+        draw(vcx);
+        assert!(vcx.debug_bounds("notice-copied").is_some());
+        assert_eq!(vcx.update(|window, cx| window.notifications(cx).len()), 1);
+    });
+}
+
+fn push_check(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext, text: String) {
+    let commands = vec!["check /dev/a".to_string(), "check /dev/b".to_string()];
+    workspace.update(vcx, |ws, cx| {
+        ws.push_notice_with_commands(NoticeLevel::Error, text, commands, cx);
+    });
+}
+
+fn draw_until_settled(vcx: &mut VisualTestContext) {
+    for _ in 0..4 {
+        draw(vcx);
+    }
+}
+
+/// Its commands are needed somewhere else first: Esc, for whatever else it is
+/// pressed, leaves it. Its x takes it down, which is there without the mouse.
+#[gpui::test]
+fn esc_leaves_a_notice_with_commands(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        focus_left_panel_at(&workspace, vcx, dir.path());
+        push_check(&workspace, vcx, "Check the drive.".to_string());
+        workspace.update(vcx, |ws, cx| {
+            ws.push_pending_notice(NoticeLevel::Error, "Another.", cx);
+        });
+        draw_until_settled(vcx);
+        let count =
+            |vcx: &mut VisualTestContext| vcx.update(|window, cx| window.notifications(cx).len());
+        assert_eq!(count(vcx), 2);
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(count(vcx), 1);
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(count(vcx), 1);
+        draw_until_settled(vcx);
+        assert!(vcx.debug_bounds("notice-commands").is_some());
+        let close = vcx.debug_bounds("notice-close").unwrap().center();
+        vcx.simulate_click(close, gpui::Modifiers::default());
+        // (It fades first.)
+        wait_until(vcx, |vcx| count(vcx) == 0);
+    });
+}
+
+/// Shift+Esc takes down all, and so does the command. With a dialog open only its
+/// own keys act: the notices stay, and so does the dialog.
+#[gpui::test]
+fn shift_esc_closes_every_notice(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        focus_left_panel_at(&workspace, vcx, dir.path());
+        let count =
+            |vcx: &mut VisualTestContext| vcx.update(|window, cx| window.notifications(cx).len());
+        push_check(&workspace, vcx, "Check the drive.".to_string());
+        push_notice(vcx);
+        draw_until_settled(vcx);
+        assert_eq!(count(vcx), 2);
+        vcx.simulate_keystrokes("shift-escape");
+        assert_eq!(count(vcx), 0);
+
+        push_check(&workspace, vcx, "Check the drive.".to_string());
+        vcx.simulate_keystrokes("f7");
+        draw_until_settled(vcx);
+        vcx.simulate_keystrokes("shift-escape");
+        assert!(workspace.read_with(vcx, |ws, _| ws.mkdir_dialog.is_some()));
+        assert_eq!(count(vcx), 1);
+        vcx.simulate_keystrokes("escape");
+        draw(vcx);
+        vcx.simulate_keystrokes("shift-escape");
+        assert_eq!(count(vcx), 0);
+
+        push_check(&workspace, vcx, "Check the drive.".to_string());
+        run_palette_entry(&workspace, vcx, "app.close_notices");
+        assert_eq!(count(vcx), 0);
+    });
+}
+
+/// The line that says there is more is not there for its own sake: after a smaller
+/// window it goes where it would not be without one.
+#[gpui::test]
+fn the_line_about_scrolling_is_only_there_with_more_to_see(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let resize = |vcx: &mut VisualTestContext, height: f32| {
+            vcx.simulate_resize(gpui::size(px(640.), px(height)));
+            draw_until_settled(vcx);
+        };
+        // The height of a text, and whether the line is below it. (`debug_bounds`
+        // keeps what an earlier frame drew, so the place says that.)
+        let seen = |vcx: &mut VisualTestContext| {
+            let text = vcx.debug_bounds("notice-text").unwrap();
+            let commands = vcx.debug_bounds("notice-commands").unwrap();
+            let has_line = commands.top() > text.bottom() + px(1.);
+            (text.size.height, has_line)
+        };
+        let mut lines = [0, 0];
+        for height in (340..440).step_by(6).map(|height| height as f32) {
+            vcx.update(|window, cx| window.clear_notifications(cx));
+            resize(vcx, height);
+            push_check(&workspace, vcx, "Check it. ".repeat(17));
+            draw_until_settled(vcx);
+            let at_first = seen(vcx);
+            resize(vcx, 200.);
+            resize(vcx, height);
+            let after = seen(vcx);
+            let is_same = after.1 == at_first.1 && (after.0 - at_first.0).abs() < px(2.);
+            assert!(is_same, "{height}: {after:?}, at first {at_first:?}");
+            lines[usize::from(at_first.1)] += 1;
+        }
+        assert!(lines[0] > 2 && lines[1] > 2, "{lines:?}");
+    });
+}
+
+/// The commands are in sight whatever the length of the text, and a line says
+/// that there is more of that.
+#[gpui::test]
+fn the_commands_of_a_long_notice_stay_in_sight(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        vcx.simulate_resize(gpui::size(px(640.), px(420.)));
+        push_check(&workspace, vcx, "Check it.".to_string());
+        draw_until_settled(vcx);
+        assert!(vcx.debug_bounds("notice-scrolls").is_none());
+        vcx.update(|window, cx| window.clear_notifications(cx));
+        draw(vcx);
+        push_check(&workspace, vcx, "Check the drive first. ".repeat(60));
+        draw_until_settled(vcx);
+        let bounds = |vcx: &mut VisualTestContext, name| vcx.debug_bounds(name).unwrap();
+        let notice = bounds(vcx, "notice");
+        let text = bounds(vcx, "notice-text");
+        let commands = bounds(vcx, "notice-commands");
+        let cue = bounds(vcx, "notice-scrolls");
+        assert!(notice.top() >= px(0.), "{notice:?}");
+        assert!(
+            commands.bottom() <= notice.bottom(),
+            "{commands:?} {notice:?}"
+        );
+        assert!(text.size.height >= px(40.), "{text:?}");
+        assert!(text.bottom() <= cue.top(), "{text:?} {cue:?}");
+        assert!(cue.bottom() <= commands.top(), "{cue:?} {commands:?}");
+    });
+}
+
+/// A long one beside two short ones gets the room those do not need.
+#[gpui::test]
+fn short_notices_leave_their_room_to_a_long_one(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        vcx.simulate_resize(gpui::size(px(640.), px(420.)));
+        push_check(&workspace, vcx, "Check the drive first. ".repeat(60));
+        draw_until_settled(vcx);
+        let alone = vcx.debug_bounds("notice").unwrap().size.height;
+        for _ in 0..2 {
+            workspace.update(vcx, |ws, cx| {
+                ws.push_pending_notice(NoticeLevel::Error, "Short.", cx);
+            });
+        }
+        draw_until_settled(vcx);
+        // (The last one drawn, a short one.)
+        let short = vcx.debug_bounds("notice").unwrap();
+        // The only one with commands.
+        let commands = vcx.debug_bounds("notice-commands").unwrap();
+        let long = alone - (short.size.height + px(8.)) * 2.;
+        assert!(long > alone / 3., "{long:?} of {alone:?}");
+        // Right above the short ones: the long one ends there, and has begun
+        // inside the window with all the height that was left.
+        let cue = vcx.debug_bounds("notice-scrolls").unwrap();
+        assert!(
+            commands.bottom() < short.top() - short.size.height,
+            "{commands:?}"
+        );
+        // (The hint under the commands takes two lines here.)
+        assert!(cue.top() > px(40.), "{cue:?}");
+    });
+}
+
+/// The commands in the reasons of a job's report are copied with C, each once, and
+/// the dialog stays; without any C does nothing.
+#[gpui::test]
+fn c_copies_the_commands_of_a_job_report(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let check = duet_ops::DriveCheck::UNKNOWN;
+        let asks = format!("check it for errors: {}.{}", check.how(), check.below());
+        for (reason, copied) in [
+            (asks, check.commands().join("\n")),
+            ("already there".to_string(), "before".to_string()),
+        ] {
+            let error = |at: &str| duet_ops::StepFailure {
+                step_index: 0,
+                path: Some(crate::file_table::local_vpath(Path::new(at)).unwrap()),
+                kind: duet_types::ErrorKind::Fatal,
+                message: reason.clone(),
+            };
+            let report = duet_ops::JobReport {
+                errors: vec![error("/nowhere/a"), error("/nowhere/b")],
+                ..duet_ops::JobReport::default()
+            };
+            let plan = duet_ops::Plan::new(vec![], duet_ops::PlanOptions::default());
+            let job = duet_ops::Job {
+                id: JobId(1),
+                kind: JobKind::Copy,
+                plan: Arc::new(plan),
+                state: JobState::Terminal {
+                    outcome: JobOutcome::CompletedWithSkips,
+                    report,
+                },
+                priority: 0,
+            };
+            vcx.update(|_, cx| crate::clipboard::write_text(cx, "before".to_string()));
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.open_job_report_dialog(job, window, cx)
+            });
+            vcx.simulate_resize(gpui::size(px(640.), px(480.)));
+            draw(vcx);
+            // All of a long reason can be read with the keyboard.
+            let scrolled = |vcx: &mut VisualTestContext| {
+                draw(vcx);
+                let state = workspace.read_with(vcx, |ws, _| ws.job_report_dialog.clone());
+                state.unwrap().read_with(vcx, |state, _| state.scrolled())
+            };
+            let [_, most] = scrolled(vcx);
+            assert_eq!(most > px(0.), reason != "already there", "{most:?}");
+            vcx.simulate_keystrokes("pagedown");
+            assert_eq!(scrolled(vcx)[0] > px(0.), most > px(0.));
+            for (key, at) in [("pagedown", most), ("pageup", px(0.))] {
+                for _ in 0..20 {
+                    vcx.simulate_keystrokes(key);
+                }
+                assert_eq!(scrolled(vcx)[0], at, "{key}");
+            }
+            let hint = vcx.debug_bounds("job-report-hint").unwrap();
+            assert!(hint.bottom() <= px(480.), "{hint:?}");
+            let in_clipboard = |vcx: &mut VisualTestContext| {
+                vcx.update(|_, cx| cx.read_from_clipboard().unwrap().text())
+            };
+            // Too early, and held down.
+            vcx.simulate_keystrokes("c");
+            questions_take_keys(vcx);
+            vcx.simulate_event(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("c").unwrap(),
+                is_held: true,
+            });
+            assert_eq!(in_clipboard(vcx).as_deref(), Some("before"));
+            vcx.simulate_keystrokes("c");
+            let text = in_clipboard(vcx);
+            assert_eq!(text.as_deref(), Some(&*copied));
+            assert!(workspace.read_with(vcx, |ws, _| ws.job_report_dialog.is_some()));
+            vcx.simulate_keystrokes("escape");
+            draw(vcx);
+        }
     });
 }

@@ -42,6 +42,11 @@
 //! `<dir>/release` exists (at most five minutes), then carries on. That is
 //! how a root-only test freezes the process at a point while it does
 //! something to the device underneath it.
+//!
+//! # Panicking instead
+//!
+//! With `DUET_FAILPOINT_PANIC` set, the selected point panics: a mistake in the
+//! code there, which ends a step or a thread and not the process.
 
 /// The system calls `local` acts as if the filesystem refused, below a
 /// folder of one of these names: a mount of a filesystem without them needs
@@ -237,6 +242,9 @@ mod imp {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             return;
+        }
+        if std::env::var_os("DUET_FAILPOINT_PANIC").is_some() {
+            panic!("the test asked for it at {name}");
         }
         // A real SIGKILL to ourselves: the kernel tears the process down
         // with whatever is in the page cache and nothing else -- no

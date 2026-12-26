@@ -6,6 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Once, OnceLock};
 
 use duet_platform::mounts::mountinfo::{self, MountEntry};
 use duet_types::{UnixPathBuf, VPath};
@@ -112,22 +113,35 @@ const NOT_SYSTEM: [&str; 2] = ["/var/mnt", "/var/media"];
 /// somebody's stick or cloud folder.
 const HOMES: [&str; 2] = ["/home", "/var/home"];
 
-/// Of the drive `at` is on: whether the system runs from it or the user's own
-/// files are on it, by any of the places it is mounted at; and whether that is
-/// more than one.
-pub(super) fn standing_of(at: &Path, home: Option<&Path>) -> Option<(bool, bool)> {
-    let on = entry_of(&open(at).ok()?)?;
-    let table = std::fs::read("/proc/self/mountinfo").ok()?;
-    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let home = home.map(real);
-    Some(standing(
-        &mountinfo::parse_mountinfo(&table),
-        &on,
-        home.as_deref(),
-    ))
+/// The folder of the user, without links. It can be on a drive of another computer
+/// that does not answer: so it is looked at once, by a thread of its own, and until
+/// that has answered it is what `HOME` says. Never waits.
+pub(crate) fn home() -> Option<PathBuf> {
+    static REAL: OnceLock<PathBuf> = OnceLock::new();
+    static ASKED: Once = Once::new();
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    ASKED.call_once(|| {
+        let at = home.clone();
+        let look = move || {
+            if let Ok(real) = std::fs::canonicalize(at) {
+                let _ = REAL.set(real);
+            }
+        };
+        let _ = std::thread::Builder::new().name("home".into()).spawn(look);
+    });
+    Some(REAL.get().cloned().unwrap_or(home))
 }
 
-fn standing(table: &[MountEntry], on: &MountEntry, home: Option<&Path>) -> (bool, bool) {
+/// Whether the system runs from the drive `at` is on, or the user's own files are on
+/// it (`home`, without links), by any of the places it is mounted at.
+pub(super) fn is_the_systems(at: &Path, home: Option<&Path>) -> bool {
+    let on = open(at).ok().and_then(|there| entry_of(&there));
+    let table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+    on.is_some_and(|on| holds_the_system(&mountinfo::parse_mountinfo(&table), &on, home))
+}
+
+/// The same of the mount `on`, by the table alone.
+pub(super) fn holds_the_system(table: &[MountEntry], on: &MountEntry, home: Option<&Path>) -> bool {
     // (The mounts of one btrfs have a device number each.)
     let is_it = |other: &MountEntry| {
         (other.dev_major, other.dev_minor) == (on.dev_major, on.dev_minor)
@@ -148,15 +162,13 @@ fn standing(table: &[MountEntry], on: &MountEntry, home: Option<&Path>) -> (bool
         });
         below(&SYSTEM) && !below(&NOT_SYSTEM) && !is_users && !is_in_a_home
     };
-    let places: Vec<_> = table.iter().filter(|entry| is_it(entry)).collect();
-    let system = holds(Path::new("/"))
+    holds(Path::new("/"))
         || home.is_some_and(holds)
         || SYSTEM
             .iter()
             .chain(&SYSTEM_ITSELF)
             .any(|part| holds(Path::new(part)))
-        || places.iter().any(|entry| is_system(&entry.mount_point));
-    (system, places.len() > 1)
+        || (table.iter()).any(|entry| is_it(entry) && is_system(&entry.mount_point))
 }
 
 /// Filesystems of other computers. (Not told by the lack of a block device: ZFS and
@@ -343,33 +355,33 @@ mod tests {
         let table = mountinfo::parse_mountinfo(table);
         let of = |at: &str, home: Option<&str>| {
             let on = mounted_at(&table, Path::new(at)).expect(at);
-            standing(&table, on, home.map(Path::new))
+            holds_the_system(&table, on, home.map(Path::new))
         };
         for (at, expected) in [
-            ("/", (true, true)),
-            ("/var/log", (true, true)),
-            ("/mnt/log", (true, true)),
-            ("/data", (true, true)),
+            ("/", true),
+            ("/var/log", true),
+            ("/mnt/log", true),
+            ("/data", true),
             // The drive of the home folder, somewhere else.
-            ("/mnt/share", (true, true)),
-            ("/data/me/stick", (false, false)),
-            ("/mnt/two", (false, true)),
-            ("/opt/games", (true, false)),
-            ("/mnt/btrfs", (false, false)),
-            ("/var/mnt/usb", (false, false)),
-            ("/home/other/x", (false, false)),
-            ("/home/other", (true, false)),
-            ("/var/home/me/vault", (false, false)),
-            ("/run", (true, false)),
-            ("/run/media/me/usb", (false, false)),
-            ("/tmp", (true, false)),
-            ("/tmp/x", (false, false)),
-            ("/root", (true, false)),
+            ("/mnt/share", true),
+            ("/data/me/stick", false),
+            ("/mnt/two", false),
+            ("/opt/games", true),
+            ("/mnt/btrfs", false),
+            ("/var/mnt/usb", false),
+            ("/home/other/x", false),
+            ("/home/other", true),
+            ("/var/home/me/vault", false),
+            ("/run", true),
+            ("/run/media/me/usb", false),
+            ("/tmp", true),
+            ("/tmp/x", false),
+            ("/root", true),
         ] {
             assert_eq!(of(at, Some("/data/me")), expected, "{at}");
         }
-        assert_eq!(of("/mnt/share", None), (false, true));
-        assert_eq!(of("/home/other/x", Some("/home/other")), (false, false));
+        assert!(!of("/mnt/share", None));
+        assert!(!of("/home/other/x", Some("/home/other")));
     }
 
     #[test]
@@ -386,20 +398,19 @@ mod tests {
             let table = mountinfo::parse_mountinfo(table.as_bytes());
             let on = mounted_at(&table, Path::new("/home")).unwrap();
             assert_eq!(is_another_computers(on), is_remote, "{home}");
-            // (What helps when it is damaged is still that of the system's.)
-            assert!(standing(&table, on, Some(Path::new("/home/me"))).0);
+            // (It cannot be unmounted all the same.)
+            assert!(holds_the_system(&table, on, Some(Path::new("/home/me"))));
         }
     }
 
     #[test]
-    fn the_home_folder_is_found_behind_a_link() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let link = dir.path().join("home");
-        std::os::unix::fs::symlink("/proc/self", &link).unwrap();
-        let standing = standing_of(Path::new("/proc/sys"), Some(&link)).unwrap();
-        assert!(standing.0, "its drive is that of the home folder");
-        assert!(standing_of(Path::new("/"), None).unwrap().0);
-        assert!(!standing_of(Path::new("/proc"), None).unwrap().0);
+    fn the_drive_of_the_home_folder_is_the_systems() {
+        assert!(is_the_systems(
+            Path::new("/proc/sys"),
+            Some(Path::new("/proc"))
+        ));
+        assert!(is_the_systems(Path::new("/"), None));
+        assert!(!is_the_systems(Path::new("/proc"), None));
     }
 
     #[test]

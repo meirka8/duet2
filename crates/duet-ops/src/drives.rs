@@ -53,9 +53,12 @@ use duet_vfs::{DeviceIdentity, FileIdentity, FileSystem, LocalFs};
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 
+pub use check::DriveCheck;
+
 use crate::anchor::AnchorRole;
 use crate::plan::Plan;
 
+mod check;
 mod learned;
 mod place;
 mod watched;
@@ -558,71 +561,26 @@ pub(crate) struct ShowsRoom {
     /// A write to it failed before, so that it is not believed; without that
     /// there can be a quota, or a folder that takes no more names.
     pub(crate) is_broken: bool,
-    /// What helps then.
-    pub(crate) mend: Mend,
+    /// How to check it then.
+    pub(crate) check: DriveCheck,
 }
 
-/// What a user can do about a drive on which writes fail.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Mend {
-    /// The kernel has found errors in the filesystem.
-    pub is_damaged: bool,
-    /// The system runs from it, or the user's own files are on it, so it cannot
-    /// be unmounted.
-    pub is_system: bool,
-    /// Unmounting it in one place is not enough.
-    pub is_mounted_twice: bool,
+/// So that it is known, without links, when it is asked for.
+pub(crate) fn look_for_home() {
+    let _ = place::home();
 }
 
-impl Mend {
-    /// Of the drive `at` is on.
-    pub(crate) async fn of(at: &VPath) -> Mend {
-        let Ok(at) = duet_vfs::local::local_path(at) else {
-            return Mend::default();
-        };
-        let ask = tokio::task::spawn_blocking(move || Mend::of_folder(&at));
-        ask.await.unwrap_or_default()
-    }
-
-    /// Of the drive `folder` is on. Blocking.
-    #[must_use]
-    pub fn of_folder(folder: &Path) -> Mend {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let (is_system, is_mounted_twice) =
-            place::standing_of(folder, home.as_deref()).unwrap_or_default();
-        Mend {
-            is_damaged: duet_vfs::local::is_damaged(folder),
-            is_system,
-            is_mounted_twice,
-        }
-    }
-
-    /// As the beginning of a sentence.
-    pub(crate) fn said(self) -> &'static str {
-        // (The first " it" is the drive: the executor puts "the drive" there. A
-        // drive whose sixth field in fstab is 0 is not checked at the start.)
-        match (self.is_damaged, self.is_system, self.is_mounted_twice) {
-            (false, false, false) => "Unmount it and mount it again (unplug a USB drive)",
-            (false, false, true) => {
-                "Unmount it everywhere it is mounted and mount it again (unplug a USB drive)"
-            }
-            (true, false, false) => "Unmount it, check it with fsck and mount it again",
-            (true, false, true) => {
-                "Unmount it everywhere it is mounted, check it with fsck and mount it again"
-            }
-            (false, true, _) => "Restart the computer",
-            (true, true, _) => {
-                "Restart the computer, which usually checks this drive while starting (if this \
-                 comes back, start from a USB system and run fsck on the drive)"
-            }
-        }
-    }
-}
-
-/// Whether the files in `folder` are on another computer, as far as its kind of
-/// filesystem says so. Blocking.
-pub(crate) fn is_remote(folder: &Path) -> bool {
-    place::is_remote(folder)
+/// Whether `folder` is on a drive of this computer that the system runs from or the
+/// user's own files are on.
+pub(crate) async fn is_on_own_disk(folder: &VPath) -> bool {
+    let Ok(folder) = duet_vfs::local::local_path(folder) else {
+        return false;
+    };
+    let ask = move || {
+        let home = place::home();
+        place::is_the_systems(&folder, home.as_deref()) && !place::is_remote(&folder)
+    };
+    tokio::task::spawn_blocking(ask).await.unwrap_or(false)
 }
 
 /// Room to spare for what a filesystem needs besides the content.
@@ -660,9 +618,9 @@ pub(crate) async fn says_full(
     is_enough.then_some(ShowsRoom {
         bytes: shows.available_bytes,
         is_broken,
-        mend: match is_broken {
-            true => Mend::of(&folder).await,
-            false => Mend::default(),
+        check: match is_broken {
+            true => DriveCheck::of_a_failing(&folder).await,
+            false => DriveCheck::UNKNOWN,
         },
     })
 }
@@ -698,25 +656,38 @@ pub(crate) async fn why_kept(
         };
         let failed = has_failed(&now);
         if failed.as_ref().is_some_and(|mount| mount.dev.is_none()) {
+            // (After a restart it can have another name.)
+            let check = DriveCheck::of(at).of_one_not_seen();
             return Some(format!(
                 "a write failed, and it could not be told on which drive, so it can have been the \
-                 one {at} is on. Restart the computer, then move again"
+                 one {at} is on. Before you copy or delete anything there, restart the computer and \
+                 check the drive for errors: {}. Then move again{}",
+                check.how(),
+                check.below()
             ));
         }
         if failed.is_some() {
-            let mend = Mend::of(at).await.said();
+            let check = DriveCheck::of_a_failing(at).await;
             return Some(format!(
                 "a write to the drive {at} is on failed, and Duet can't tell whether more is \
-                 missing there. {mend}, then move again"
+                 missing there. Before you copy or delete anything there, check it for errors: {}. \
+                 Then move again{}",
+                check.how_after_a_failure(),
+                check.below()
             ));
         }
         if let Some(began_on) = began_on
             && !began_on.iter().any(|then| then.is_surely(&now))
         {
+            // (What is there now can be another one.)
+            let check = DriveCheck::of(at).of_a_failed_one().of_one_not_seen();
             return Some(format!(
                 "the drive {at} is on was mounted again since the operation began, or that cannot \
                  be told. It keeps no journal, so a copy finished before can be damaged without a \
-                 sign of it. Check the drive for errors, then move again"
+                 sign of it. Before you copy or delete anything there, check it for errors: {}. \
+                 Then move again{}",
+                check.how(),
+                check.below()
             ));
         }
     }
@@ -726,27 +697,6 @@ pub(crate) async fn why_kept(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn what_helps_can_be_done_with_the_drive() {
-        for bits in 0..8 {
-            let [is_damaged, is_system, is_mounted_twice] = [1, 2, 4].map(|bit| bits & bit != 0);
-            let mend = Mend {
-                is_damaged,
-                is_system,
-                is_mounted_twice,
-            };
-            let said = mend.said();
-            assert_eq!(said.contains("nmount"), !is_system, "{mend:?}");
-            assert_eq!(said.contains("fsck"), is_damaged, "{mend:?}");
-            let everywhere = is_mounted_twice && !is_system;
-            assert_eq!(said.contains("everywhere"), everywhere, "{mend:?}");
-            // (What the executor makes of it.)
-            let named = said.replacen(" it", " the drive", 1);
-            let starts = named.starts_with("Unmount the drive") || said == named;
-            assert!(starts && (!is_system || said == named), "{named}");
-        }
-    }
 
     fn mount(dev: u64, ids: &[u64]) -> Mount {
         Mount {

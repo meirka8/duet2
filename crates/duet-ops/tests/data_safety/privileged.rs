@@ -625,6 +625,202 @@ fn fat_trash_works_more_than_once() {
     }
 }
 
+/// The line a text gives for a FAT or exFAT drive, in the shells that are here,
+/// typed while the drive is mounted: `fsck.vfat` doesn't notice that and destroys
+/// healthy files, so the line must not get to it. Then for the device below it, with
+/// its name not filled in, once the drive is unmounted, and with the drive mounted
+/// while `sudo` waits for the password.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_fat_the_check_does_nothing_while_the_drive_is_mounted() {
+    for (kind, tool, made) in [
+        ("vfat", "fsck.fat", FlakeyFs::vfat as fn(u32) -> FlakeyFs),
+        ("exfat", "exfatprogs", FlakeyFs::exfat),
+    ] {
+        if !installed(&format!("mkfs.{kind}")) {
+            eprintln!("skipped: mkfs.{kind} is not installed");
+            continue;
+        }
+        let fs = made(64);
+        let good = fs.mnt.join("good");
+        let content = pattern(1, 3 << 20);
+        std::fs::write(&good, &content).unwrap();
+        // The path through a link is not said to be fine because the link is.
+        let link = fs.mnt.with_file_name("link");
+        std::os::unix::fs::symlink(&fs.mnt, &link).unwrap();
+        let by_link = duet_ops::DriveCheck::of(&vp(&link.join("good")));
+        assert!(!by_link.commands().is_empty(), "{by_link:?}");
+
+        let commands = duet_ops::DriveCheck::of(&vp(&good)).commands();
+        let [named] = &commands[..] else {
+            panic!("{commands:?}");
+        };
+        let name = format!("/dev/mapper/{}", fs.name);
+        // The one of a text that names no device, with the name filled in once.
+        let nth = usize::from(kind == "exfat");
+        let unfilled = by_link.commands().swap_remove(nth);
+        assert_eq!(&unfilled.replacen("/dev/…", &name, 1), named);
+        let wrong = by_link.commands().swap_remove(1 - nth);
+        let wrong = wrong.replacen("/dev/…", &name, 1);
+        // What it is on, as a whole disk is what its partition is on.
+        let state = Path::new("/run/duet-data-safety").join(&fs.name);
+        let state = std::fs::read_to_string(state).unwrap();
+        let below = state.split(' ').next().unwrap();
+        assert!(below.starts_with("/dev/loop"), "{state}");
+        let whole = unfilled.replacen("/dev/…", below, 1);
+
+        // A `sudo` that takes so long that the desktop mounts the drive.
+        let bin = fs.mnt.with_file_name("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let sudo = std::env::split_paths(&path).map(|dir| dir.join("sudo"));
+        let sudo = sudo.into_iter().find(|sudo| sudo.exists()).unwrap();
+        let sudo = sudo.display();
+        let mnt = fs.mnt.display();
+        let slow = format!(
+            "#!/bin/sh\n{sudo} -n '{SCRIPT}' flakey-mount {} '{mnt}'\nexec {sudo} \"$@\"\n",
+            fs.name
+        );
+        std::fs::write(bin.join("sudo"), slow).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(bin.join("sudo"), mode).unwrap();
+        let slow = format!("{}:{path}", bin.display());
+
+        let run = |shell: &str, path: &str, line: &str| {
+            let mut ran = Command::new(shell);
+            let ran = ran.args(["-c", line]).env("PATH", path).output().unwrap();
+            let out = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            (out(&ran.stdout), out(&ran.stderr))
+        };
+        let all = ["sh", "bash", "zsh", "fish"].into_iter();
+        let shells = all.filter(|shell| Path::new("/usr/bin").join(shell).exists());
+        let still = "Still mounted: unmount it first\n";
+        let unmount = || device(&["bind-down", fs.mnt.to_str().unwrap()]);
+        for shell in shells {
+            for line in [named, &whole] {
+                assert_eq!(run(shell, &path, line).0, still, "{kind} {shell}: {line}");
+            }
+            let (said, why) = run(shell, &path, &unfilled);
+            assert_eq!(said, "", "{kind} {shell}");
+            assert!(why.contains("lsblk: /dev/…: "), "{kind} {shell}: {why}");
+            assert!(std::fs::read(&good).unwrap() == content);
+            unmount();
+            let (said, why) = run(shell, &path, named);
+            assert!(said.contains(tool), "{kind} {shell}: {said}{why}");
+            // With the line for the other kind it is taken for another drive.
+            let (said, why) = run(shell, &path, &wrong);
+            let refused = said.starts_with("This is not a") && said.ends_with(" drive\n");
+            assert!(refused, "{kind} {shell}: {said}{why}");
+            assert_eq!(run(shell, &slow, named).0, still, "{kind} {shell}");
+            // (Which has mounted it.)
+            assert!(std::fs::read(&good).unwrap() == content, "{kind} {shell}");
+        }
+    }
+}
+
+/// Takes the disk of `partitioned-up` away again.
+struct Partitioned(String);
+
+impl Drop for Partitioned {
+    fn drop(&mut self) {
+        device(&["partitioned-down", &self.0]);
+    }
+}
+
+/// The line with the name of the whole disk in place of its partition's. What is left
+/// from before the disk was partitioned can still look like a drive of that kind, and
+/// a "repair" of it would write over the healthy partition.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_the_check_leaves_a_disk_with_partitions_alone() {
+    let mut taken_for_one = Vec::new();
+    for (kind, command, tool, size) in [
+        ("vfat", "fsck.vfat", "fsck.fat", "64"),
+        ("exfat", "fsck.exfat", "exfatprogs", "64"),
+        // (It asks for a terminal, and has none here.)
+        ("ext4", "e2fsck", "e2fsck 1.", "64"),
+        ("btrfs", "btrfs check", "Checking filesystem", "320"),
+        ("xfs", "xfs_repair", "Phase 1", "320"),
+        ("f2fs", "fsck.f2fs", "Info: ", "128"),
+    ] {
+        let program = command.split(' ').next().unwrap();
+        if !installed(&format!("mkfs.{kind}")) || !installed(program) {
+            eprintln!("skipped: no tools for {kind} are installed");
+            continue;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image");
+        let name = format!("duet-ds-parts-{kind}-{}", std::process::id());
+        let disk = Partitioned(name.clone());
+        device(&["partitioned-up", &name, image.to_str().unwrap(), size, kind]);
+        let state = Path::new("/run/duet-data-safety").join(&name);
+        let whole = std::fs::read_to_string(state).unwrap().trim().to_owned();
+        assert!(whole.starts_with("/dev/loop"), "{whole}");
+
+        let lines = duet_ops::DriveCheck::all_commands_for_tests();
+        let line = lines.iter().find(|line| line.contains(command)).unwrap();
+        let run = |device: &str| {
+            let line = line.replacen("/dev/…", device, 1);
+            let ran = Command::new("sh").args(["-c", &line]).output().unwrap();
+            let why = String::from_utf8_lossy(&ran.stderr).into_owned();
+            (String::from_utf8_lossy(&ran.stdout).into_owned(), why)
+        };
+        let before = std::fs::read(&image).unwrap();
+        let (said, why) = run(&whole);
+        assert!(said.starts_with("This is not "), "{kind}: {said}{why}");
+        if said.starts_with("This is not it") {
+            taken_for_one.push(kind);
+        }
+        assert!(std::fs::read(&image).unwrap() == before, "{kind}");
+        let (said, why) = run(&format!("{whole}p1"));
+        let all = format!("{said}{why}");
+        assert!(
+            all.contains(tool) && !all.contains("This is not"),
+            "{kind}: {all}"
+        );
+        drop(disk);
+    }
+    eprintln!("the whole disk looks like a drive of its own: {taken_for_one:?}");
+    if installed("mkfs.vfat") {
+        assert!(taken_for_one.contains(&"vfat"), "{taken_for_one:?}");
+    }
+}
+
+/// A drive on two partitions of one disk: it is checked by its own name, and neither
+/// by that of the disk nor of a partition.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_the_check_of_a_raid_on_one_disk_needs_its_own_name() {
+    if !["mdadm", "mkfs.vfat", "fsck.vfat"]
+        .into_iter()
+        .all(installed)
+    {
+        eprintln!("skipped: no mdadm or no tools for vfat are installed");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("image");
+    let name = format!("duet-ds-raid-{}", std::process::id());
+    let _disk = Partitioned(name.clone());
+    device(&["partitioned-raid-up", &name, image.to_str().unwrap(), "128"]);
+    let state = std::fs::read_to_string(Path::new("/run/duet-data-safety").join(&name));
+    let state = state.unwrap();
+    let (whole, array) = state.trim().split_once(' ').unwrap();
+    assert!(whole.starts_with("/dev/loop") && array.starts_with("/dev/md"));
+    let line = &duet_ops::DriveCheck::for_tests("/dev/…").commands()[0];
+    for (device, says) in [
+        (whole, "This is not it: lsblk shows others below it\n"),
+        (&format!("{whole}p1"), "This is not a vfat drive\n"),
+        (&format!("{whole}p2"), "This is not a vfat drive\n"),
+        (array, "fsck.fat "),
+    ] {
+        let line = line.replacen("/dev/…", device, 1);
+        let ran = Command::new("sh").args(["-c", &line]).output().unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(said.starts_with(says), "{device}: {said} {ran:?}");
+    }
+}
+
 /// Writes everything on `drive` out: the kernel keeps what it still has to
 /// write, and every folder above it.
 fn write_out(drive: &Path) {
@@ -2974,7 +3170,10 @@ fn a_new_move_leaves_its_source(state: &Path, src: &Path, to: &Path) -> bool {
     let fs = std::sync::Arc::new(LocalFs);
     let report = run_job(fs, state, 990, JobKind::Move, plan.unwrap(), 2);
     assert!(src.join("f").exists(), "{report:?}");
-    let told = |skip: &duet_ops::SkipEntry| skip.reason.contains("Unmount it and mount it again");
+    let told = |skip: &duet_ops::SkipEntry| {
+        skip.reason
+            .contains("delete anything there, check it for errors")
+    };
     let copied = to.join(src.file_name().unwrap()).join("f").exists();
     assert!(!copied || report.skipped.iter().any(told), "{report:?}");
     copied

@@ -58,12 +58,16 @@
 //! same operation the user asked to re-run.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
-use duet_types::VPath;
+use duet_types::{ErrorKind, VPath, VfsError};
+use duet_vfs::FileSystem;
 
 use crate::anchor::DeviceAnchor;
 use crate::job::JobReport;
+use crate::journal::{Interrupted, NotTaken};
 use crate::plan::Plan;
+use crate::recovery::ResumeError;
 use crate::step::{RemoveMode, Step, VerifyAlgorithm};
 
 /// Builds the "re-run what didn't work" plan for a finished job: every
@@ -87,30 +91,7 @@ use crate::step::{RemoveMode, Step, VerifyAlgorithm};
 /// a different build, and "silently do less work" is the only safe
 /// interpretation available.
 pub fn plan_from_report(original: &Plan, report: &JobReport) -> Plan {
-    // A `BTreeSet` does two jobs at once: it dedups an index that shows up
-    // in *both* lists (an executor could plausibly record a step as
-    // skipped and later as failed), and iterating it yields ascending
-    // indices, which is precisely the original relative order the
-    // positional-ordering step kinds depend on.
-    let mut redo: BTreeSet<u32> = BTreeSet::new();
-    redo.extend(report.errors.iter().map(|failure| failure.step_index));
-    // A write-protected file the user chose to skip stays skipped: that
-    // was an answer, not a failure, and only a new delete -- which asks
-    // again -- may overturn it. Re-running the `Skip` would only report it
-    // again; it is left out instead (the report's reason says how to
-    // delete the file after all).
-    redo.extend(
-        report
-            .skipped
-            .iter()
-            .filter(|skip| {
-                !original
-                    .steps
-                    .get(skip.step_index as usize)
-                    .is_some_and(crate::deleter::is_write_protected_skip)
-            })
-            .map(|skip| skip.step_index),
-    );
+    let mut redo = steps_that_failed(original, report);
 
     // A comparison that let a source go says nothing about it by now.
     let removals = redo
@@ -144,6 +125,132 @@ pub fn plan_from_report(original: &Plan, report: &JobReport) -> Plan {
 
     let copies = copies_of_ungated(original, &redo, &report.landed);
     compare_before_removal(rebuild_subset(original, redo, &report.landed), &copies)
+}
+
+/// The steps `report` names as failed or skipped, but for what the user chose to
+/// skip.
+fn steps_that_failed(original: &Plan, report: &JobReport) -> BTreeSet<u32> {
+    // A `BTreeSet` does two jobs at once: it dedups an index that shows up
+    // in *both* lists (an executor could plausibly record a step as
+    // skipped and later as failed), and iterating it yields ascending
+    // indices, which is precisely the original relative order the
+    // positional-ordering step kinds depend on.
+    let mut redo: BTreeSet<u32> = BTreeSet::new();
+    redo.extend(report.errors.iter().map(|failure| failure.step_index));
+    // A write-protected file the user chose to skip stays skipped: that
+    // was an answer, not a failure, and only a new delete -- which asks
+    // again -- may overturn it. Re-running the `Skip` would only report it
+    // again; it is left out instead (the report's reason says how to
+    // delete the file after all).
+    redo.extend(
+        report
+            .skipped
+            .iter()
+            .filter(|skip| {
+                !original
+                    .steps
+                    .get(skip.step_index as usize)
+                    .is_some_and(crate::deleter::is_write_protected_skip)
+            })
+            .map(|skip| skip.step_index),
+    );
+    redo
+}
+
+/// What [`run_again`] is to do.
+#[derive(Debug)]
+pub struct Again {
+    /// Never without steps.
+    pub plan: Plan,
+    /// The job was left open, and the new one goes on with it: for
+    /// [`crate::QueueManager::enqueue_resumed`], which closes it.
+    pub goes_on_with: Option<Interrupted>,
+}
+
+/// Why a job is not run again. Nothing was changed but, where its scratch files
+/// had begun to be cleared away, some of those.
+#[derive(Debug)]
+pub enum NotAgain {
+    /// It was left open ([`JobReport::left_open`]), and its journal is not ours.
+    NotTaken(NotTaken),
+    /// It cannot be gone on with now.
+    NotResumed(ResumeError),
+    /// It did nothing, and nothing says what it would have done.
+    NeverBegan,
+    /// All it still had to do turned out to be done. It is closed.
+    AllDone,
+    /// Nothing in it failed that could be tried again.
+    Nothing,
+}
+
+/// The rest of the job `original`, which ended with `report`, once more: its failed
+/// and skipped items ([`plan_from_report`]), or, if its journal was left open, what
+/// that says is left. Two things must not be: that a job ends as done although the
+/// report did not know of all that is left, and that the first one is offered again
+/// after this one did its work, when there is something new at the old names.
+///
+/// # Errors
+/// [`NotAgain`].
+pub async fn run_again(
+    fs: &dyn FileSystem,
+    original: &Plan,
+    report: &JobReport,
+    state_dir: &Path,
+) -> Result<Again, NotAgain> {
+    let never_began = report.started_at.is_none();
+    let Some(left_open) = report.left_open else {
+        if never_began {
+            return Err(NotAgain::NeverBegan);
+        }
+        return again(plan_from_report(original, report), None);
+    };
+    // (What it was to go on with is another job, and still offered.)
+    if never_began && report.was_cancelled {
+        return Err(NotAgain::Nothing);
+    }
+    let state_dir = state_dir.to_path_buf();
+    let taken = tokio::task::spawn_blocking(move || Interrupted::take(left_open, &state_dir));
+    let interrupted = match taken.await {
+        Ok(Ok(interrupted)) => interrupted,
+        // There is no record of it.
+        Ok(Err(NotTaken::Closed)) if never_began => return Err(NotAgain::NeverBegan),
+        Ok(Err(why)) => return Err(NotAgain::NotTaken(why)),
+        Err(e) => {
+            let e = Box::new(VfsError::new(ErrorKind::Fatal, e.to_string()));
+            return Err(NotAgain::NotTaken(NotTaken::Journal(e)));
+        }
+    };
+    // Of one the user cancelled, what was not begun is not wanted, and what failed is
+    // in the report. (This one never began: in that of the one it was to go on with.)
+    let only = if never_began {
+        original.tries_again.clone()
+    } else if report.was_cancelled || !interrupted.report().was_interrupted() {
+        Some(steps_that_failed(original, report))
+    } else {
+        None
+    };
+    let resume = match &only {
+        None => interrupted.prepare_resume(fs).await,
+        Some(only) => interrupted.prepare_re_run(fs, only).await,
+    };
+    let mut plan = resume.map_err(NotAgain::NotResumed)?.plan;
+    plan.tries_again = only;
+    if plan.steps.is_empty() {
+        let close = move || interrupted.resolve("nothing was left to do");
+        // Then it is offered once more, and there is nothing to do again.
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(close).await {
+            tracing::error!("the journal of a job that is done could not be closed: {e}");
+        }
+        return Err(NotAgain::AllDone);
+    }
+    again(plan, Some(interrupted))
+}
+
+fn again(plan: Plan, goes_on_with: Option<Interrupted>) -> Result<Again, NotAgain> {
+    if plan.steps.is_empty() {
+        return Err(NotAgain::Nothing);
+    }
+    Ok(Again { plan, goes_on_with })
 }
 
 /// The step the removal of a source waits for.

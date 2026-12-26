@@ -135,3 +135,112 @@ fn no_text_names_our_papers() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+/// Texts that say to delete a file without a word about a check, and may: their
+/// drive has a journal, or answered just before and two names of one file, or two
+/// files of the job, were seen there. None is about what a cut can leave.
+const NOT_AFTER_A_CUT: [&str; 5] = [
+    "Delete that copy and",
+    "a second hard link; delete one of the two",
+    "look before you delete either name",
+    "another program saved it again; compare",
+    // Another deletion, by Duet.
+    "not deleted (delete it again to be asked",
+];
+
+/// Whether `text` advises to delete a file, and names no check before that. (Also
+/// `{check}` is one: what `DriveCheck::asked_for` says.)
+fn deletes_unchecked(text: &str) -> bool {
+    let text = text.to_lowercase().replace("don't delete", "keep");
+    let advice = [
+        "delete it",
+        "delete them",
+        "delete one",
+        "delete the one",
+        "delete either",
+        "delete that",
+        "delete the file",
+        "delete this",
+        "delete both",
+        "can be deleted",
+        "can be removed",
+        "can delete",
+        "can remove",
+        "by hand",
+    ];
+    let first = advice.iter().filter_map(|advice| text.find(advice)).min();
+    first.is_some_and(|at| {
+        let mut words = text[..at].split(|c: char| !c.is_alphanumeric());
+        !words.any(|word| word == "check" || word == "checked")
+    })
+}
+
+/// Whether `text` advises to mount a drive again, and names no check before that:
+/// mounted again it takes writes as if nothing had been.
+fn mounts_unchecked(text: &str) -> bool {
+    let text = text.to_lowercase();
+    text.find("mount it again").is_some_and(|at| {
+        let mut words = text[..at].split(|c: char| !c.is_alphanumeric());
+        !words.any(|word| word == "check" || word == "checked")
+    })
+}
+
+/// On a drive that lost its power or was pulled out, deleting what a job left
+/// can destroy a finished file, and so can a new copy
+/// (`duet_ops::DriveCheck`): what a job or its recovery says has to name the
+/// check, and before the deletion.
+#[test]
+fn no_text_of_a_job_says_to_delete_leftovers_without_a_check() {
+    for bad in [
+        "you can delete them.",
+        "look at it, then rename or delete it",
+        "Delete it. If it was unplugged, check the drive first.",
+        "Its checksum is wrong: delete it",
+        "Don't delete it now; you can delete it later",
+    ] {
+        assert!(deletes_unchecked(bad), "{bad}");
+    }
+    for good in [
+        "Check the drive before you delete it.",
+        "It was kept. {check} Then delete it.",
+        "Don't delete it yet.",
+    ] {
+        assert!(!deletes_unchecked(good), "{good}");
+    }
+    for (text, is_bad) in [
+        ("Unmount the drive and mount it again, then try again", true),
+        ("Mount it again and check it", true),
+        (
+            "Check it for errors: {}. Unplug it before you mount it again",
+            false,
+        ),
+    ] {
+        assert_eq!(mounts_unchecked(text), is_bad, "{text}");
+    }
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files = vec![crates.join("duet-ui/src/recovery_dialog.rs")];
+    rust_files(&crates.join("duet-ops/src"), &mut files);
+    let (mut bad, mut excepted) = (Vec::new(), 0);
+    for file in files {
+        let source = std::fs::read_to_string(&file).unwrap();
+        for (line, text) in literals(&source) {
+            // (As it is shown: without the breaks of its lines in the source.)
+            let lines = text.split("\\\n").map(str::trim_start);
+            let text = lines.collect::<String>();
+            // (The steps of the check itself are there.)
+            if mounts_unchecked(&text) && !file.ends_with("drives/check.rs") {
+                bad.push(format!("{}:{line}: {text}", file.display()));
+            }
+            if !deletes_unchecked(&text) {
+                continue;
+            }
+            if NOT_AFTER_A_CUT.iter().any(|known| text.contains(known)) {
+                excepted += 1;
+            } else {
+                bad.push(format!("{}:{line}: {text}", file.display()));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    assert_eq!(excepted, NOT_AFTER_A_CUT.len());
+}

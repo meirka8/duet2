@@ -2,7 +2,7 @@
 //! A dialog between Enter and its job being in the queue, which takes a
 //! while on a slow drive.
 
-use super::fast_keys::told;
+use super::fast_keys::{settle, told};
 use super::stale_rows::with_no_confirmation;
 use super::*;
 use crate::dialog_job::planning_gate::{Held, Where, hold};
@@ -396,6 +396,79 @@ fn a_re_run_that_takes_long_to_prepare(cx: &mut TestAppContext) {
         let_go(vcx, held);
         assert_eq!(jobs(&workspace, vcx), 1, "only the first job");
         assert!(files[0].exists());
+    });
+}
+
+/// "Re-run" for a job that a mistake in Duet stopped: the first one is gone on with,
+/// and closed. Where that can't be, the dialog says so and nothing begins.
+#[gpui::test]
+fn a_re_run_goes_on_with_a_job_that_was_left_open(cx: &mut TestAppContext) {
+    use crate::dialog_job::Plans as _;
+    use duet_ops::{Interrupted, Journal, JournalRecord, NotTaken};
+    with_workspace(cx, |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        let (locked, files) = locked_dir_with_files(dir.path(), 2);
+        let (queue, state_dir, runtime) = queue_state_dir_and_handle(&workspace, vcx);
+        let at = |file: &PathBuf| crate::file_table::local_vpath(file).unwrap();
+        let targets = files.iter().map(at).collect();
+        let id = enqueue_permanent_delete(&runtime, queue.clone(), targets, state_dir.clone());
+        assert_eq!(wait_for_terminal(vcx, &queue, id), JobOutcome::Failed);
+        unlock_dir(&locked);
+        // As if it had stopped before its first step, with nothing to say but that.
+        let mut job = queue.job(id).unwrap();
+        let first = duet_ops::JobId(id.0 + 1_000);
+        let mut journal = Journal::create(first, &state_dir).unwrap();
+        let started = JournalRecord::JobStarted {
+            job_id: first,
+            started_at: duet_types::Timestamp::new(1, 0),
+            plan: (*job.plan).clone(),
+            kind: job.kind,
+        };
+        journal.append(&started).unwrap();
+        let duet_ops::JobState::Terminal { report, .. } = &mut job.state else {
+            panic!("{:?}", job.state);
+        };
+        report.left_open = Some(first);
+        report.errors.truncate(1);
+        report.errors[0].step_index = u32::MAX;
+        let open = |vcx: &mut VisualTestContext| {
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.open_job_report_dialog(job.clone(), window, cx);
+            });
+            settle(vcx);
+            vcx.simulate_keystrokes("r");
+        };
+        let refused = |vcx: &mut VisualTestContext| {
+            let dialog = job_report_state(&workspace, vcx);
+            wait_until(vcx, |vcx| {
+                dialog.update(vcx, |d, _| d.planning().failure().is_some())
+            });
+            let why = dialog.update(vcx, |d, _| d.planning().failure().unwrap().to_string());
+            vcx.simulate_keystrokes("escape");
+            settle(vcx);
+            why
+        };
+        // Somebody has it: `journal` does.
+        open(vcx);
+        let why = refused(vcx);
+        assert!(why.contains("the next time it starts"), "{why}");
+        assert_eq!(jobs(&workspace, vcx), 1);
+        assert!(files.iter().all(|file| file.exists()));
+
+        drop(journal);
+        open(vcx);
+        wait_until(vcx, |_| files.iter().all(|file| !file.exists()));
+        let is_closed = || {
+            let taken = Interrupted::take(first, &state_dir);
+            matches!(taken, Err(NotTaken::Closed))
+        };
+        wait_until(vcx, |_| is_closed());
+        assert_eq!(jobs(&workspace, vcx), 2);
+
+        open(vcx);
+        let why = refused(vcx);
+        assert!(why.contains("already continued"), "{why}");
+        assert_eq!(jobs(&workspace, vcx), 2);
     });
 }
 
