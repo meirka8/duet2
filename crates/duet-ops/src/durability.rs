@@ -1194,7 +1194,9 @@ pub(crate) struct Folders {
     /// Whether the job was cancelled: then nobody waits for flushes that are not
     /// its own ([`drives::others_done`]).
     control: Option<ExecutionControl>,
-    /// It was, while somebody did: what a flush said is not known.
+    /// How long anybody waits for those, if there is no job yet to be cancelled.
+    patience: drives::Patience,
+    /// One of the two ended while somebody did: what a flush said is not known.
     given_up: AtomicBool,
 }
 
@@ -1209,6 +1211,7 @@ impl Default for Folders {
             entries: Mutex::default(),
             settling: tokio::sync::Mutex::default(),
             control: None,
+            patience: drives::Patience::default(),
             given_up: AtomicBool::new(false),
         }
     }
@@ -1245,12 +1248,19 @@ impl Folders {
         self
     }
 
+    /// For a look at what is there, which nobody can cancel.
+    pub(crate) fn with(mut self, patience: drives::Patience) -> Folders {
+        self.patience = patience;
+        self
+    }
+
     /// [`Folders::given_up`]
     pub(crate) fn was_given_up(&self) -> bool {
         self.given_up.load(Ordering::SeqCst)
     }
 
-    /// [`drives::none_failed_since`]; `None`: cancelled while it waited.
+    /// [`drives::none_failed_since`]; `None`: cancelled while it waited, or that took
+    /// too long.
     pub(crate) async fn nobody_was_told(
         &self,
         fs: &dyn FileSystem,
@@ -1261,8 +1271,8 @@ impl Folders {
             let control = self.control.as_ref();
             control.is_some_and(|control| control.state() == ControlState::Cancelled)
         };
-        let answer =
-            unless_cancelled(&is_cancelled, drives::none_failed_since(fs, at, since)).await;
+        let asked = drives::none_failed_since(fs, at, since, &self.patience);
+        let answer = unless_cancelled(&is_cancelled, asked).await.flatten();
         if answer.is_none() {
             self.given_up.store(true, Ordering::SeqCst);
         }
@@ -1351,7 +1361,7 @@ impl Folders {
                     Some(answer) => answer.map(|()| named),
                     // (Of a kind that says nothing about the drive.)
                     None => Err(Box::new(
-                        VfsError::new(ErrorKind::Conflict, "the operation was cancelled")
+                        VfsError::new(ErrorKind::Conflict, "the flush was not waited for")
                             .with_path(folder.clone()),
                     )),
                 }
@@ -1542,7 +1552,8 @@ const CANCEL_POLL: Duration = Duration::from_millis(20);
 
 /// [`settle`] for entries that have no content to flush first -- links and
 /// folders a job made. One answer per entry, in order; an entry that is not
-/// there is an error. `None`: `cancelled` said so before all were flushed.
+/// there is an error. `None`: `cancelled` said so before all were flushed, or the
+/// patience of `folders` ended.
 ///
 /// Many of them are flushed together, with one [`FileSystem::sync_fs`] of
 /// the drive they are on ([`flush_together`]; it needs the backend as
@@ -1667,8 +1678,8 @@ async fn flush_together(
                     Err(e)
                 }
                 Ok(()) => {
-                    let asked = drives::none_failed_in(fs, &dir, folders.began);
-                    let answer = unless_cancelled(cancelled, asked).await?;
+                    let asked = drives::none_failed_in(fs, &dir, folders.began, &folders.patience);
+                    let answer = unless_cancelled(cancelled, asked).await.flatten()?;
                     if answer.is_err() {
                         folders.failed.lock().unwrap().insert(Some(*dev));
                     }
@@ -1855,8 +1866,8 @@ async fn settle_one_by_one(
             return None;
         }
         if answer.is_ok() {
-            let asked = drives::none_failed_since(fs, at, folders.began);
-            answer = unless_cancelled(cancelled, asked).await?;
+            let asked = drives::none_failed_since(fs, at, folders.began, &folders.patience);
+            answer = unless_cancelled(cancelled, asked).await.flatten()?;
             if let Err(e) = &answer {
                 let parent = at.parent().unwrap_or_else(|| (*at).clone());
                 folders.note(fs, &parent, e).await;

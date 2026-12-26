@@ -865,6 +865,9 @@ fn progress_line(job: &Job, progress: Option<ProgressSnapshot>) -> String {
         JobState::Held { why } => match why {
             duet_ops::HeldFor::Check(_) => "Its drive has to be checked for errors first.",
             duet_ops::HeldFor::Drive(_) => "Waiting for its drive to be mounted again.",
+            duet_ops::HeldFor::Look(_) => {
+                "Looking at its drive first. If this does not end, the drive may not answer."
+            }
             duet_ops::HeldFor::Notes(_) => {
                 "Whether its drive has to be checked first can't be read."
             }

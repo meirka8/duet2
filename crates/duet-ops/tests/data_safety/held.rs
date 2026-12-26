@@ -18,7 +18,7 @@ use duet_vfs::FileSystem;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::cut::{cut_in_the_middle, plugged_in_again, stick};
-use crate::drives::{Drive, DriveFs, Moved};
+use crate::drives::{Drive, DriveFs, MARKER, Moved};
 use crate::harness::{JOB, vp, write_file};
 use crate::model::real;
 
@@ -351,11 +351,228 @@ fn notes_that_cannot_be_read_hold_a_job_until_they_can_or_it_goes_on_anyway() {
     });
 }
 
+/// Duet was only killed, and the rest of the job waits for its turn. Then the drive is
+/// pulled out, and the check damages what had arrived: size, time and number stay. What
+/// had been found finished before must not be called done.
+#[test]
+fn what_is_left_of_a_job_is_worked_out_again_after_a_check() {
+    let kinds = [JobKind::Copy, JobKind::Move];
+    for (i, (kind, by)) in kinds
+        .iter()
+        .flat_map(|k| [(*k, "it"), (*k, "another job")])
+        .enumerate()
+    {
+        let drive = stick(76_000 + 100 * i as u64);
+        let moved = Moved::new();
+        let src = moved.world.root.join("src");
+        let to = real(&moved.to).join("src");
+        let mut spec = moved.spec(drive);
+        if kind == JobKind::Copy {
+            spec.kind = kind;
+            spec.plan = crate::harness::block_on(copy_to(&DriveFs::new(drive), &src, &moved.to));
+        }
+        let is_content = |step: &duet_ops::Step| matches!(step, duet_ops::Step::CopyFile { dest, .. } if dest.to_string().ends_with(".bin"));
+        let last = spec.plan.steps.iter().rposition(is_content).unwrap();
+        crate::harness::crash_at(&moved.world, &spec, &format!("copy.before_publish@{last}"));
+        moved.world.scan(JOB);
+        run(async {
+            let state = moved.world.state.clone();
+            let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let queue = QueueManager::new(1, sender);
+            let fs = Arc::new(DriveFs::new(drive));
+            let taken = Interrupted::take(JobId(JOB), &state).unwrap();
+            let plan = taken.prepare_resume(&*fs).await.unwrap().plan;
+
+            fs.again.fetch_add(1, Ordering::SeqCst);
+            let mut damaged = Vec::new();
+            for name in ["a.bin", "d/b.bin", "e/c.bin"] {
+                let at = to.join(name);
+                let Ok(was) = std::fs::metadata(&at) else {
+                    continue;
+                };
+                std::fs::write(&at, vec![0; was.len() as usize]).unwrap();
+                let file = std::fs::File::options().write(true).open(&at).unwrap();
+                file.set_modified(was.modified().unwrap()).unwrap();
+                damaged.push(name);
+            }
+            assert!(damaged.len() > 1, "{damaged:?}");
+            if by == "another job" {
+                let cut = duet_ops::unchecked_drives(&*fs, &state, kind, &plan).await;
+                duet_ops::drives_checked(&state, &cut.unwrap()).unwrap();
+            }
+            let (id, closed) =
+                queue.enqueue_resumed(taken, plan, 0, fs.clone(), state.clone(), 1, None);
+            let why = held(&mut events, id).await;
+            match by {
+                "it" => {
+                    let answer = queue.drives_checked(id, cuts(why)).await;
+                    answer.unwrap().unwrap();
+                }
+                _ => assert!(matches!(why, HeldFor::Look(_)), "{why:?}"),
+            }
+            let (outcome, report) = finished(&mut events, id).await;
+            closed.await.unwrap().unwrap();
+            assert_ne!(outcome, JobOutcome::Completed, "{kind:?}, {by}");
+            for name in damaged {
+                let is_told = report.skipped.iter().any(|skip| {
+                    skip.path
+                        .to_string()
+                        .ends_with(&format!("{MARKER}/src/{name}"))
+                });
+                assert!(is_told, "{kind:?}, {by}, {name}: {report:?}");
+            }
+        });
+    }
+}
+
+/// If that cannot be done, the job has not begun, and the interrupted one is there as
+/// before.
+#[test]
+fn a_rest_that_cannot_be_worked_out_again_leaves_the_interrupted_job() {
+    run(async {
+        let mut on = Held::new(stick(77_000)).await;
+        let state = on.moved.world.state.clone();
+        let before = on.journals();
+        let taken = Interrupted::take(JobId(JOB), &state).unwrap();
+        let (plan, fs) = (taken.report().plan.clone(), Arc::clone(&on.fs));
+        let resumed = on
+            .queue
+            .enqueue_resumed(taken, plan, 0, fs, state.clone(), 1, None);
+        let (id, closed) = resumed;
+        let cut = cuts(held(&mut on.events, id).await);
+        // What it left there cannot be looked for.
+        use std::os::unix::fs::PermissionsExt;
+        let to = real(&on.moved.to).join("src");
+        let allow = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&to, mode).unwrap();
+        };
+        allow(0);
+        on.queue.drives_checked(id, cut).await.unwrap().unwrap();
+        let (outcome, report) = finished(&mut on.events, id).await;
+        allow(0o755);
+        assert_eq!(outcome, JobOutcome::Failed, "{report:?}");
+        assert!(report.started_at.is_none());
+        assert!(
+            report.errors[0].message.contains("offers it again"),
+            "{report:?}"
+        );
+        closed.await.unwrap_err();
+        assert_eq!(on.journals(), before);
+        assert!(Interrupted::take(JobId(JOB), &state).is_ok());
+    });
+}
+
+/// The look that runs then has read the notes before.
+#[test]
+fn an_answer_during_a_look_is_not_lost() {
+    run(async {
+        let mut on = Held::new(stick(81_000)).await;
+        let id = on.copy("waiting", true).await;
+        let cut = cuts(held(&mut on.events, id).await);
+        on.fs.hangs.store(true, Ordering::SeqCst);
+        on.queue.look_again();
+        while on.fs.asking.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        on.queue.drives_checked(id, cut).await.unwrap().unwrap();
+        on.fs.hangs.store(false, Ordering::SeqCst);
+        let end = finished(&mut on.events, id).await.0;
+        assert_eq!(end, JobOutcome::Completed);
+    });
+}
+
+/// It did not say its name when the job was held, and does after the answer. It is
+/// mounted as it was.
+#[test]
+fn a_drive_whose_name_was_unknown_for_a_moment_is_the_same() {
+    run(async {
+        let mut on = Held::new(stick(78_000)).await;
+        on.fs.nameless.store(true, Ordering::SeqCst);
+        let id = on.copy("waiting", true).await;
+        let cut = cuts(held(&mut on.events, id).await);
+        on.fs.nameless.store(false, Ordering::SeqCst);
+        on.queue.drives_checked(id, cut).await.unwrap().unwrap();
+        let (outcome, report) = finished(&mut on.events, id).await;
+        assert_eq!(outcome, JobOutcome::Completed, "{report:?}");
+    });
+}
+
+/// Mounts can change all the time.
+#[test]
+fn a_job_is_held_and_released_however_often_it_is_to_be_looked_at() {
+    run(async {
+        let mut on = Held::new(stick(79_000)).await;
+        on.fs.slow.store(20, Ordering::SeqCst);
+        let is_over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (queue, over) = (Arc::clone(&on.queue), Arc::clone(&is_over));
+        let calls = tokio::spawn(async move {
+            while !over.load(Ordering::SeqCst) {
+                queue.look_again();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let id = on.copy("waiting", true).await;
+        let cut = cuts(held(&mut on.events, id).await);
+        let other = on.copy("other", false).await;
+        let end = finished(&mut on.events, other).await.0;
+        assert_eq!(end, JobOutcome::Completed);
+        on.fs.asked_at_once.store(0, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(on.fs.asked_at_once.load(Ordering::SeqCst), 1);
+        on.queue.drives_checked(id, cut).await.unwrap().unwrap();
+        let end = finished(&mut on.events, id).await.0;
+        assert_eq!(end, JobOutcome::Completed);
+        is_over.store(true, Ordering::SeqCst);
+        calls.await.unwrap();
+    });
+}
+
+/// A drive that does not answer the first look holds up only its own job, which says
+/// so, can be cancelled, and goes on once it answers.
+#[test]
+fn a_job_whose_drive_hangs_says_so_and_gives_its_turn_away() {
+    run(async {
+        let mut on = Held::new(stick(80_000)).await;
+        let first = on.copy("first", true).await;
+        let cut = cuts(held(&mut on.events, first).await);
+        let root = on.moved.world.root.join("new/hangs");
+        write_file(&root, b"hangs");
+        let plans = [0, 1].map(|_| copy_to(&*on.fs, &root, &on.moved.to));
+        let [one, two] = plans;
+        let (one, two) = (one.await, two.await);
+        on.fs.hangs.store(true, Ordering::SeqCst);
+        let (hangs, cancelled) = (on.enqueue(one), on.enqueue(two));
+        let other = on.copy("other", false).await;
+        for id in [hangs, cancelled] {
+            let why = held(&mut on.events, id).await;
+            assert!(
+                matches!(&why, HeldFor::Look(at) if at.contains(&on.moved.to)),
+                "{why:?}"
+            );
+        }
+        let end = finished(&mut on.events, other).await.0;
+        assert_eq!(end, JobOutcome::Completed);
+        on.queue.cancel(cancelled).unwrap();
+        let end = finished(&mut on.events, cancelled).await.0;
+        assert_eq!(end, JobOutcome::Cancelled);
+
+        on.fs.hangs.store(false, Ordering::SeqCst);
+        assert_eq!(cuts(held(&mut on.events, hangs).await), cut);
+        on.queue.drives_checked(hangs, cut).await.unwrap().unwrap();
+        let end = finished(&mut on.events, hangs).await.0;
+        assert_eq!(end, JobOutcome::Completed);
+        assert!(on.arrived("hangs"));
+    });
+}
+
 /// While the job is looked at whose turn it is.
 #[test]
 fn an_answer_a_cancel_or_a_pause_in_the_moment_a_job_is_held_is_not_lost() {
     run(async {
-        for meanwhile in ["checked", "cancel", "pause"] {
+        let mut cases = vec![("cancel", 0), ("pause", 0)];
+        cases.extend((0..8).map(|asks| ("checked", asks)));
+        for (meanwhile, asks) in cases {
             let mut on = Held::new(stick(74_000)).await;
             let first = on.copy("first", true).await;
             let cut = cuts(held(&mut on.events, first).await);
@@ -366,6 +583,7 @@ fn an_answer_a_cancel_or_a_pause_in_the_moment_a_job_is_held_is_not_lost() {
             let root = on.moved.world.root.join("new/now");
             write_file(&root, b"now");
             let plan = copy_to(&*on.fs, &root, &on.moved.to).await;
+            on.fs.not_when_asked.store(asks, Ordering::SeqCst);
             *on.fs.when_asked.lock().unwrap() = Some(Box::new(move || {
                 let jobs = queue.jobs_where(|job| matches!(job.state, JobState::Running { .. }));
                 match meanwhile {
@@ -378,6 +596,15 @@ fn an_answer_a_cancel_or_a_pause_in_the_moment_a_job_is_held_is_not_lost() {
                 }
             }));
             let id = on.enqueue(plan);
+            // The look did not ask that often: then it is a later answer.
+            while meanwhile == "checked" && !on.arrived("now") {
+                let is_held = on.is_held(id);
+                let late = on.fs.when_asked.lock().unwrap().take_if(|_| is_held);
+                if let Some(happens) = late {
+                    happens();
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
             if meanwhile == "pause" {
                 assert_eq!(cuts(held(&mut on.events, id).await), cut);
                 on.queue.drives_checked(id, cut).await.unwrap().unwrap();

@@ -386,6 +386,28 @@ once: no difference beyond the noise.
 
 Not measured: NTFS, and two jobs that write to one such drive at once.
 
+## Measured 2026-12-26: the flush at the end of a job, on drives without a journal
+
+A job writes such a drive out before it counts as done (`docs/crash-safety.md`,
+"Drives that were cut off"). Median of 7 copies in a virtual machine (Linux 6.18),
+without and with that flush, in ms. "Slow" is `dm-delay` with 20 ms for each write.
+
+| | 1 file, no delay | 1 file, slow | 20 files, slow |
+|---|---|---|---|
+| ext4 (nothing new runs there) | 8.1, 6.9 | 261, 264 | 297, 317 |
+| ext2 | 8.2, 8.8 | 94, 138 | 130, 161 |
+| FAT32 | 6.4, 16.7 | 115, 158 | 122, 190 |
+| exFAT | 7.7, 8.2 | 130, 165 | 132, 188 |
+| ntfs3 | 7.0, 8.6 | 330, 383 | 365, 440 |
+
+So 30 to 75 ms for a job on the slow drive, and more if other programs have written
+to it. The differences of ext4 are noise.
+
+**Not measured: moves of many small files.** Each file waits there for the flushes
+beside its own (defect 81). A review put that at 20 to 40 % more time on drives
+without a certain journal; there is no measurement of ours for it. To be measured on a
+real stick, as `dm-delay` holds up any number of writes at the same time.
+
 ## Measured 2026-12-26: copying out of an archive, and what it costs local copies
 
 T-6.1.10, step 4: files of one archive are read one at a time, and their copies are

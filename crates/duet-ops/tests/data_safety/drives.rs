@@ -206,8 +206,18 @@ pub struct DriveFs {
     pub plug: AtomicU64,
     pub away: AtomicBool,
     pub another: AtomicBool,
+    /// It does not say which one it is.
+    pub nameless: AtomicBool,
+    /// While set, it does not answer that at all.
+    pub hangs: AtomicBool,
+    /// So many ms it needs for that; how many ask it now, and did at most.
+    pub slow: AtomicU64,
+    pub asking: AtomicU64,
+    pub asked_at_once: AtomicU64,
     /// What happens when somebody asks which drive it is.
     pub when_asked: Mutex<Option<Happens>>,
+    /// Not the first so many times.
+    pub not_when_asked: AtomicU64,
 }
 
 fn on_drive(p: &VPath) -> bool {
@@ -241,7 +251,13 @@ impl DriveFs {
             plug: AtomicU64::new(0),
             away: AtomicBool::new(false),
             another: AtomicBool::new(false),
+            nameless: AtomicBool::new(false),
+            hangs: AtomicBool::new(false),
+            slow: AtomicU64::new(0),
+            asking: AtomicU64::new(0),
+            asked_at_once: AtomicU64::new(0),
             when_asked: Mutex::default(),
+            not_when_asked: AtomicU64::new(0),
         }
     }
 
@@ -552,10 +568,25 @@ impl FileSystem for DriveFs {
         self.drive.journal || !on_drive(p)
     }
     async fn drive_of(&self, p: &VPath) -> VfsResult<duet_vfs::Drive> {
+        let less = |left: u64| left.checked_sub(1);
         if on_drive(p)
+            && self
+                .not_when_asked
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, less)
+                .is_err()
             && let Some(happens) = self.when_asked.lock().unwrap().take()
         {
             happens();
+        }
+        if on_drive(p) {
+            let asking = self.asking.fetch_add(1, Ordering::SeqCst) + 1;
+            self.asked_at_once.fetch_max(asking, Ordering::SeqCst);
+            let ms = self.slow.load(Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            while self.hangs.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            self.asking.fetch_sub(1, Ordering::SeqCst);
         }
         let mount = self.device_of(p).await?;
         let another = u64::from(self.another.load(Ordering::SeqCst));
@@ -566,7 +597,7 @@ impl FileSystem for DriveFs {
             Some(id) => duet_vfs::Drive::Is(duet_vfs::OnDrive {
                 mount,
                 journal_is_certain: self.drive.journal,
-                id: (id > 0).then(|| duet_vfs::DriveId {
+                id: (id > 0 && !self.nameless.load(Ordering::SeqCst)).then(|| duet_vfs::DriveId {
                     uuid: format!("{id:08X}"),
                     size: 1 << 30,
                 }),

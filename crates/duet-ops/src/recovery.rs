@@ -83,8 +83,8 @@ use tokio::io::AsyncReadExt;
 use crate::anchor::AnchorRole;
 use crate::conflict::ConflictPolicy;
 use crate::destination::file_in_the_way;
-use crate::drives::Watched;
 use crate::drives::cut::{self, CutDrive, Unchecked};
+use crate::drives::{Patience, Watched};
 use crate::executor::sources::{Asked, Look, Looks};
 use crate::job::JobKind;
 #[cfg(any(test, feature = "failpoints"))]
@@ -313,6 +313,8 @@ pub(crate) async fn decide(
     state_dir: &Path,
     places: Arc<dyn FileSystem>,
 ) -> std::result::Result<ResumePlan, ResumeError> {
+    // For whoever runs it later ([`cut::is_as_prepared`]).
+    let drives_before = cut::written_by(fs, report.kind, &report.plan).await;
     // First: a folder in an archive that is gone is not there either.
     let containers = archives::unchanged(fs, &report.plan, &archives::open_steps(report)).await?;
     let mut plan = report.plan.clone().with_roots_as_numbered_now(fs).await;
@@ -328,7 +330,9 @@ pub(crate) async fn decide(
     if !drives.is_empty() {
         return Err(ResumeError::Unchecked(drives));
     }
-    let cleared = clear_up_and_flush(fs, report, &unchecked, state_dir, places).await;
+    // For the flushes of others all told, here and below.
+    let patience = Patience::of(cut::LONGEST);
+    let cleared = clear_up_and_flush(fs, report, &unchecked, state_dir, places, &patience).await;
     let mut cleared = cleared.map_err(ResumeError::Partial)?;
     if let Some(partial) = cleared.left_alone.pop() {
         return Err(ResumeError::Partial(partial.why));
@@ -352,7 +356,7 @@ pub(crate) async fn decide(
     // resumed job would say "done" of a copy no flush has covered.
     let durable = report.plan.options.durability != crate::plan::Durability::None
         || crate::executor::needs_durable_publish(&report.plan);
-    let folders = crate::durability::Folders::of(&report.plan);
+    let folders = crate::durability::Folders::of(&report.plan).with(patience);
     let is_durable = async |step: &Step| {
         let (published, content) = match step {
             Step::CopyFile { dest, .. } | Step::Reflink { dest, .. } => (dest, true),
@@ -365,9 +369,11 @@ pub(crate) async fn decide(
             && crate::durability::settle(fs, &report.plan, &folders, published)
                 .await
                 .is_ok()
-            && crate::drives::none_failed_since(fs, published, folders.began())
+            // (If that takes too long it is not known, and it is copied again.)
+            && folders
+                .nobody_was_told(fs, published, folders.began())
                 .await
-                .is_ok()
+                .is_some_and(|told| told.is_ok())
     };
 
     let landed = landings(&report.plan);
@@ -504,10 +510,11 @@ pub(crate) async fn decide(
             &entries,
             &|| false,
         )
-        .await
-        .expect("nothing cancels it");
-        for ((index, _), answer) in made.into_iter().zip(answers) {
-            if answer.is_err() {
+        .await;
+        // (Without answers the wait took too long: all are made again.)
+        let mut answers = answers.unwrap_or_default().into_iter();
+        for (index, _) in made {
+            if !answers.next().is_some_and(|answer| answer.is_ok()) {
                 redo.insert(index);
             }
         }
@@ -793,6 +800,10 @@ pub(crate) async fn decide(
             path,
         });
     }
+    let drives = cut::written_by(fs, report.kind, &plan).await;
+    // (Or one was mounted again in the middle of this.)
+    let stayed = drives.iter().all(|drive| drives_before.contains(drive));
+    plan.drives.written = stayed.then_some(drives);
     Ok(ResumePlan {
         plan,
         redo: redo_list,
@@ -1178,7 +1189,8 @@ pub(crate) async fn discard(
     places: Arc<dyn FileSystem>,
 ) -> Result<Discarded> {
     let unchecked = Unchecked::now(fs, state_dir, Some(report)).await?;
-    let cleared = clear_up_and_flush(fs, report, &unchecked, state_dir, places).await?;
+    let patience = Patience::of(cut::LONGEST);
+    let cleared = clear_up_and_flush(fs, report, &unchecked, state_dir, places, &patience).await?;
     let mut unseen: Vec<VPath> = cleared.unseen.into_iter().map(|(dir, _)| dir).collect();
     for dir in cleared.gone {
         if !unseen.contains(&dir) {
@@ -1214,7 +1226,7 @@ pub struct Discarded {
 }
 
 /// A file with a partial name that nothing is known about, and why.
-struct LeftAlone {
+pub(crate) struct LeftAlone {
     file: VPath,
     why: Box<VfsError>,
     /// It was withdrawn ([`RecoveryReport::withdrawn`]): it can be another
@@ -1223,13 +1235,13 @@ struct LeftAlone {
 }
 
 /// What [`clear_up`] found.
-struct Cleared {
+pub(crate) struct Cleared {
     /// Private files that stay ([`settle_set_aside`]), each once.
     left: Vec<VPath>,
     /// Folders that could not be searched for them, and why.
     unseen: Vec<(VPath, Box<VfsError>)>,
     /// Partial files that may be left because of [`why_untouchable`].
-    left_alone: Vec<LeftAlone>,
+    pub(crate) left_alone: Vec<LeftAlone>,
     /// Folders of renames where no private file was found, and which are not
     /// there or not the job's: one may be in the folder that was. For the
     /// user to know when the job is discarded; a resume goes on without them,
@@ -1267,7 +1279,7 @@ async fn why_untouchable(fs: &dyn FileSystem, plan: &Plan, path: &VPath) -> Opti
 async fn unless_untouchable<T>(
     fs: &dyn FileSystem,
     plan: &Plan,
-    unchecked: &Unchecked,
+    may: May<'_>,
     path: &VPath,
     act: impl Future<Output = T>,
 ) -> std::result::Result<T, Box<VfsError>> {
@@ -1275,7 +1287,7 @@ async fn unless_untouchable<T>(
         return Err(why);
     }
     if let Some(folder) = path.parent()
-        && let Some(why) = unchecked.forbids(fs, &folder).await
+        && let Some(why) = may.forbids(fs, &folder).await
     {
         return Err(why);
     }
@@ -1296,19 +1308,45 @@ async fn clear_up_and_flush(
     unchecked: &Unchecked,
     state_dir: &Path,
     places: Arc<dyn FileSystem>,
+    patience: &Patience,
 ) -> Result<Cleared> {
     let clearing = cut::before_clearing(places, state_dir, report).await?;
-    let cleared = clear_up(fs, report, unchecked).await;
-    let flushed = clearing.done(cut::LONGEST).await;
+    let may = May {
+        unchecked,
+        clearing: &clearing,
+    };
+    let cleared = clear_up(fs, report, may).await;
+    let began = std::time::Instant::now();
+    let longest = patience.left().unwrap_or(cut::LONGEST);
+    let flushed = clearing.done(longest).await;
+    patience.spend(began.elapsed());
     let cleared = cleared?;
     flushed.map(|()| cleared)
 }
 
-async fn clear_up(
+/// Where something may be removed.
+#[derive(Clone, Copy)]
+pub(crate) struct May<'a> {
+    pub(crate) unchecked: &'a Unchecked,
+    pub(crate) clearing: &'a cut::Clearing,
+}
+
+impl May<'_> {
+    /// Why nothing is to be removed in the folder `at`.
+    async fn forbids(&self, fs: &dyn FileSystem, at: &VPath) -> Option<Box<VfsError>> {
+        match self.unchecked.forbids(fs, at).await {
+            None => self.clearing.forbids(at).await,
+            why => why,
+        }
+    }
+}
+
+pub(crate) async fn clear_up(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
-    unchecked: &Unchecked,
+    may: May<'_>,
 ) -> Result<Cleared> {
+    let unchecked = may.unchecked;
     // Removed under the job's own symlink-swap guard (`Plan::roots`): a
     // folder swapped for a symlink since then fails the removal (and so
     // keeps the journal) rather than removing a file outside the tree.
@@ -1330,7 +1368,7 @@ async fn clear_up(
         }
         if let Some(folder) = path.parent()
             && why_untouchable(fs, &plan, &path).await.is_none()
-            && let Some(why) = unchecked.forbids(fs, &folder).await
+            && let Some(why) = may.forbids(fs, &folder).await
         {
             // Those that are there: they can be seen.
             let is_one = |n: &str| n == partial_name || is_staging_of(n, partial_name);
@@ -1363,7 +1401,7 @@ async fn clear_up(
             let source = copied_from(report, *step_index);
             let whole = report.withdrawn.contains(step_index);
             let clear = keep_what_is_not_in(fs, source, &folder, partial_name, whole);
-            match unless_untouchable(fs, &plan, unchecked, &path, clear).await {
+            match unless_untouchable(fs, &plan, may, &path, clear).await {
                 Ok(kept) => not_of_its_source.extend(kept?),
                 Err(why) => left_alone.push(LeftAlone {
                     file: path,
@@ -1374,7 +1412,7 @@ async fn clear_up(
             continue;
         }
         let remove = remove_partial(fs, report, *step_index, &path, partial_name);
-        match unless_untouchable(fs, &plan, unchecked, &path, remove).await {
+        match unless_untouchable(fs, &plan, may, &path, remove).await {
             Ok(removed) => {
                 if !removed? {
                     left.push(path);
@@ -1391,7 +1429,7 @@ async fn clear_up(
     if report.was_interrupted() && report.not_started_steps.len() == report.plan.steps.len() {
         use crate::executor::one_folder::{is_mark_of, remove_mark};
         for anchor in &report.plan.anchors {
-            if unchecked.forbids(fs, &anchor.path).await.is_some() {
+            if may.forbids(fs, &anchor.path).await.is_some() {
                 continue;
             }
             let marks = siblings(fs, &anchor.path, |n| is_mark_of(n, report.job_id)).await;
@@ -1409,7 +1447,7 @@ async fn clear_up(
             // What such a file holds is not known any more.
             if unchecked.was_cut_off(fs, &parent).await {
                 let there = siblings(fs, &parent, |n| is_staging_of(n, name));
-                match unless_untouchable(fs, &plan, unchecked, info_path, there).await {
+                match unless_untouchable(fs, &plan, may, info_path, there).await {
                     Ok(there) => not_of_its_source.extend(there?),
                     Err(why) => unseen.push((parent.clone(), why)),
                 }
@@ -1417,13 +1455,13 @@ async fn clear_up(
             }
             // (Listing the folder itself is not refused, only what is in it.)
             let remove = remove_staging_siblings(fs, &parent, name);
-            match unless_untouchable(fs, &plan, unchecked, info_path, remove).await {
+            match unless_untouchable(fs, &plan, may, info_path, remove).await {
                 Ok(removed) => removed?,
                 Err(why) => unseen.push((parent.clone(), why)),
             }
         }
     }
-    let mut cleared = settle_set_aside(fs, &plan, unchecked, report).await?;
+    let mut cleared = settle_set_aside(fs, &plan, may, report).await?;
     unseen.retain(|(dir, _)| !cleared.unseen.iter().any(|(seen, _)| seen == dir));
     cleared.unseen.append(&mut unseen);
     cleared.left_alone = left_alone;
@@ -1527,7 +1565,7 @@ fn is_staging_of(name: &str, final_name: &str) -> bool {
 async fn settle_set_aside(
     fs: &dyn FileSystem,
     plan: &Plan,
-    unchecked: &Unchecked,
+    may: May<'_>,
     report: &RecoveryReport,
 ) -> Result<Cleared> {
     use duet_vfs::local::set_aside_for;
@@ -1556,7 +1594,7 @@ async fn settle_set_aside(
             continue;
         }
         if !listed.contains_key(&dir)
-            && let Some(why) = unchecked.forbids(fs, &dir).await
+            && let Some(why) = may.forbids(fs, &dir).await
         {
             cleared.unseen.push((dir.clone(), why));
             listed.insert(dir.clone(), Vec::new());

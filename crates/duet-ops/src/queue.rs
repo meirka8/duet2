@@ -73,10 +73,15 @@
 //! - [`QueueManager::drives_checked`] is the answer. It holds for the cuts that were
 //!   shown, not for one that came since.
 //! - After it, and whenever [`QueueManager::look_again`] is called, every held job is
-//!   looked at again. One that has nothing to wait for goes back to its place among
+//!   looked at again: one look at a time, and one more if it was called meanwhile. One that has nothing to wait for goes back to its place among
 //!   the waiting ones. (The check needs the drive unmounted: until it is there again
 //!   the job stays held. `crate::drives::held`.)
 //! - [`QueueManager::go_on_anyway`] is for notes that cannot be read.
+//! - A job that goes on with an interrupted one has a plan that leaves out what was
+//!   finished when it was made. If it was held, or a drive was mounted again since,
+//!   that is worked out anew before it is released: a check can have damaged it.
+//! - A drive can hang while it is looked at. The job is held then too
+//!   ([`HeldFor::Look`]), and the look goes on.
 //!
 //! # Scope cuts (disclosed, not silently omitted)
 //!
@@ -96,6 +101,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use duet_types::{ErrorKind, Result, Timestamp};
 use duet_vfs::FileSystem;
@@ -104,7 +110,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::conflict::ConflictResolver;
 use crate::drives::CutDrive;
-use crate::drives::held::{self, HeldFor, Stood};
+use crate::drives::cut;
+use crate::drives::held::{self, Found, Held, HeldFor, Stood};
 use crate::event::JobEvent;
 use crate::executor::{ControlState, ExecutionControl, execute};
 use crate::job::{Job, JobId, JobKind, JobOutcome, JobReport, JobState, StepFailure};
@@ -159,12 +166,17 @@ struct JobEntry {
     /// [`pause_queue_for_space`]'s "every active job" scan not needing a
     /// separate liveness check beyond `Job::state`).
     control: Option<ExecutionControl>,
-    /// The interrupted job this one goes on with, until it has begun.
+    /// The interrupted job this one goes on with, until it has begun. (A look at a
+    /// held job has it meanwhile.)
     taken_over: Option<TakenOver>,
-    /// While it is held.
+    /// While it is held, and once somebody could look.
     stood: Option<Arc<Stood>>,
-    /// Counts the looks at a held job: only the last one counts.
-    looks: u64,
+    /// While it is held: somebody is looking.
+    looking: bool,
+    /// And has to look once more: something has changed meanwhile.
+    once_more: bool,
+    /// How long its first look may take while it has its turn.
+    patience: Duration,
     /// [`QueueManager::go_on_anyway`].
     anyway: bool,
 }
@@ -208,9 +220,14 @@ struct QueueState {
     /// an unrelated space-recovery action.
     space_paused_jobs: HashSet<JobId>,
     /// How often the held jobs were to be looked at again. A job that is found to
-    /// have to wait by a look from before the last time is looked at once more.
+    /// have to wait by a look from before the last time is looked at once more, held.
     looks: u64,
 }
+
+/// So long a look at a job's drives may take before the job is said to wait for it.
+/// The first look of the job, that is: it has its turn. Twice as long the next time,
+/// so that a drive that is only slow does not keep it from beginning.
+const SOON: Duration = Duration::from_secs(5);
 
 /// The number of the first job of a queue: the time in microseconds. A job's
 /// number names its journal, and journals are kept. If there is one of that name
@@ -377,7 +394,9 @@ impl QueueManager {
                     control: None,
                     taken_over,
                     stood: None,
-                    looks: 0,
+                    looking: false,
+                    once_more: false,
+                    patience: SOON,
                     anyway: false,
                 },
             );
@@ -590,7 +609,7 @@ impl QueueManager {
             ) {
                 return Err(QueueError::NotHeld(id));
             }
-            if entry.taken_over.is_some() {
+            if entry.job.plan.goes_on_with.is_some() {
                 return Err(QueueError::NotAnyway(id));
             }
             entry.anyway = true;
@@ -702,81 +721,185 @@ impl Scheduler {
         let mut state = self.state.lock().unwrap();
         state.looks += 1;
         for entry in state.jobs.values_mut() {
-            let (JobState::Held { .. }, Some(stood)) = (&entry.job.state, &entry.stood) else {
-                continue;
-            };
-            entry.looks += 1;
-            let (look, id, anyway) = (entry.looks, entry.job.id, entry.anyway);
-            let (fs, stood) = (Arc::clone(&entry.fs), Arc::clone(stood));
-            let (state_dir, plan) = (entry.state_dir.clone(), Arc::clone(&entry.job.plan));
-            let queue = self.clone();
-            self.runtime.spawn(async move {
-                let found = held::look_again(&*fs, &state_dir, &plan, &stood, anyway).await;
-                queue.looked_at(id, look, found);
-            });
+            self.look_at(entry);
         }
     }
 
-    fn looked_at(&self, id: JobId, look: u64, found: Result<Plan, HeldFor>) {
+    /// Looks whether the job still has to wait, if it is held.
+    fn look_at(&self, entry: &mut JobEntry) {
+        if !matches!(entry.job.state, JobState::Held { .. }) {
+            return;
+        }
+        if entry.looking {
+            entry.once_more = true;
+            return;
+        }
+        entry.looking = true;
+        let (id, kind, anyway) = (entry.job.id, entry.job.kind, entry.anyway);
+        let (fs, stood) = (Arc::clone(&entry.fs), entry.stood.clone());
+        let (state_dir, plan) = (entry.state_dir.clone(), Arc::clone(&entry.job.plan));
+        let taken_over = entry.taken_over.take();
+        let queue = self.clone();
+        self.runtime.spawn(async move {
+            let held = Held {
+                kind,
+                plan: &plan,
+                stood: stood.as_deref(),
+                interrupted: taken_over.as_ref().map(|taken| &taken.interrupted),
+                anyway,
+            };
+            let mut look = Box::pin(held.look(&*fs, &state_dir));
+            let found = match tokio::time::timeout(SOON, &mut look).await {
+                Ok(found) => found,
+                Err(_) => {
+                    queue.waits_for(id, HeldFor::Look(held::folders_of(&plan)));
+                    look.as_mut().await
+                }
+            };
+            drop(look);
+            queue.looked_at(id, found, taken_over);
+        });
+    }
+
+    /// Job `id`, if it is still held, is so for `why`.
+    fn waits_for(&self, id: JobId, why: HeldFor) {
         let mut state = self.state.lock().unwrap();
-        let Some(entry) = state.jobs.get_mut(&id).filter(|entry| entry.looks == look) else {
+        if let Some(entry) = state.jobs.get_mut(&id) {
+            self.now_waits_for(entry, why);
+        }
+    }
+
+    fn now_waits_for(&self, entry: &mut JobEntry, why: HeldFor) {
+        if let JobState::Held { why: was } = &mut entry.job.state
+            && *was != why
+        {
+            was.clone_from(&why);
+            let job_id = entry.job.id;
+            let _ = self.events.send(JobEvent::Held { job_id, why });
+        }
+    }
+
+    fn looked_at(&self, id: JobId, found: Found, taken_over: Option<TakenOver>) {
+        let mut state = self.state.lock().unwrap();
+        // (It can have been cancelled. The interrupted one is given back then, once
+        // the queue is free again: that closes a file.)
+        let Some(entry) = (state.jobs.get_mut(&id))
+            .filter(|entry| matches!(entry.job.state, JobState::Held { .. }))
+        else {
+            drop(state);
+            drop(taken_over);
             return;
         };
-        let JobState::Held { why: was } = &entry.job.state else {
-            return;
-        };
+        entry.looking = false;
+        let once_more = std::mem::take(&mut entry.once_more);
         match found {
-            Err(why) if why == *was => {}
-            Err(why) => {
-                entry.job.state = JobState::Held { why: why.clone() };
-                let _ = self.events.send(JobEvent::Held { job_id: id, why });
+            Found::Waits(why, stood) => {
+                entry.taken_over = taken_over;
+                if let Some(stood) = stood {
+                    entry.stood = Some(Arc::new(stood));
+                }
+                self.now_waits_for(entry, why);
+                if once_more {
+                    self.look_at(entry);
+                }
             }
-            Ok(plan) => {
-                entry.job.plan = Arc::new(plan);
+            // (Before it starts it is looked at again anyway.)
+            Found::Free(plan) => {
+                entry.taken_over = taken_over;
+                entry.job.plan = Arc::new(*plan);
                 entry.job.state = JobState::Queued;
                 entry.stood = None;
                 let _ = self.events.send(JobEvent::Released { job_id: id });
                 drop(state);
                 self.try_start_next();
             }
+            Found::Over(why) => {
+                let message = format!(
+                    "what is left of the interrupted operation could not be worked out again \
+                     after its drive had been cut off or mounted again: {why}. It was not gone \
+                     on with. Duet offers it again the next time it is started."
+                );
+                end_unstarted(
+                    entry,
+                    &self.events,
+                    JobOutcome::Failed,
+                    vec![unstarted(message)],
+                );
+                drop(state);
+                drop(taken_over);
+            }
         }
     }
 
     /// Job `id`, whose turn it is, has to wait for `why`, by a look from after the
-    /// `seen`th time all were to be looked at. `false`: that is not the last one.
+    /// `seen`th time all were to be looked at. `stood`: `None` if that look did not
+    /// come to its end, and has to be made while it is held.
     fn hold(
         &self,
         id: JobId,
-        (why, stood): (HeldFor, Stood),
-        taken_over: &mut Option<TakenOver>,
-        seen: &mut u64,
-    ) -> bool {
+        (why, stood): (HeldFor, Option<Stood>),
+        taken_over: Option<TakenOver>,
+        seen: u64,
+    ) {
         let mut state = self.state.lock().unwrap();
-        if state.looks != *seen {
-            *seen = state.looks;
-            return false;
-        }
+        let is_old = state.looks != seen;
         let was_paused_for_space = state.space_paused_jobs.remove(&id);
         state.running = state.running.saturating_sub(1);
         let Some(entry) = state.jobs.get_mut(&id) else {
-            return true;
+            return;
         };
         let control = entry.control.clone().unwrap_or_default();
         if control.state() == ControlState::Cancelled {
-            if let Some(taken_over) = taken_over.take() {
-                self.runtime.spawn_blocking(move || drop(taken_over));
-            }
             end_unstarted(entry, &self.events, JobOutcome::Cancelled, Vec::new());
-            return true;
+            drop(state);
+            drop(taken_over);
+            return;
         }
         if was_paused_for_space {
             control.resume();
         }
-        entry.taken_over = taken_over.take();
-        entry.stood = Some(Arc::new(stood));
+        let is_unknown = stood.is_none();
+        entry.taken_over = taken_over;
+        entry.stood = stood.map(Arc::new);
         entry.job.state = JobState::Held { why: why.clone() };
         let _ = self.events.send(JobEvent::Held { job_id: id, why });
-        true
+        if is_old || is_unknown {
+            self.look_at(entry);
+        }
+    }
+
+    /// What job `id`, whose turn it is, has to wait for; `None` if it can begin.
+    async fn look_first(
+        &self,
+        id: JobId,
+        fs: &dyn FileSystem,
+        state_dir: &std::path::Path,
+        (kind, plan): (JobKind, &Plan),
+        anyway: bool,
+    ) -> Option<(HeldFor, Option<Stood>)> {
+        let look = async {
+            if let Some((why, stood)) = held::at_the_start(fs, state_dir, kind, plan, anyway).await
+            {
+                return Some((why, Some(stood)));
+            }
+            // Its drive was mounted again and perhaps checked while it waited for its
+            // turn, and another job had asked.
+            let is_old = plan.goes_on_with.is_some() && !cut::is_as_prepared(fs, kind, plan).await;
+            is_old.then(|| (HeldFor::Look(held::folders_of(plan)), None))
+        };
+        let patience = {
+            let state = self.state.lock().unwrap();
+            state.jobs.get(&id).map_or(SOON, |entry| entry.patience)
+        };
+        match tokio::time::timeout(patience, look).await {
+            Ok(found) => found,
+            Err(_) => {
+                if let Some(entry) = self.state.lock().unwrap().jobs.get_mut(&id) {
+                    entry.patience *= 2;
+                }
+                Some((HeldFor::Look(held::folders_of(plan)), None))
+            }
+        }
     }
 }
 
@@ -893,12 +1016,12 @@ fn spawn_job(
             events: events.clone(),
             runtime: runtime.clone(),
         };
-        let mut seen = state.lock().unwrap().looks;
-        while let Some(found) = held::at_the_start(&*fs, &state_dir, kind, &plan, anyway).await {
-            if queue.hold(id, found, &mut taken_over, &mut seen) {
-                queue.try_start_next();
-                return;
-            }
+        let seen = state.lock().unwrap().looks;
+        let look = queue.look_first(id, &*fs, &state_dir, (kind, &plan), anyway);
+        if let Some(found) = look.await {
+            queue.hold(id, found, taken_over, seen);
+            queue.try_start_next();
+            return;
         }
         // Opening the journal creates directories and fsyncs: blocking
         // I/O, kept off whatever thread started the job.
@@ -981,15 +1104,18 @@ fn fail_unstarted_job(
 ) {
     let mut guard = state.lock().unwrap();
     if let Some(entry) = guard.jobs.get_mut(&id) {
-        let failure = StepFailure {
-            step_index: 0,
-            path: None,
-            kind: ErrorKind::Fatal,
-            message,
-        };
-        end_unstarted(entry, events, JobOutcome::Failed, vec![failure]);
+        end_unstarted(entry, events, JobOutcome::Failed, vec![unstarted(message)]);
     }
     guard.running = guard.running.saturating_sub(1);
+}
+
+fn unstarted(message: String) -> StepFailure {
+    StepFailure {
+        step_index: 0,
+        path: None,
+        kind: ErrorKind::Fatal,
+        message,
+    }
 }
 
 /// The end of a job that has no journal.
@@ -1417,13 +1543,13 @@ mod tests {
         let (_, closed) = queue.enqueue_resumed(take(), plan, 0, Arc::new(LocalFs), at, 1, None);
         closed.await.unwrap_err();
         take();
-        assert!(matches!(
-            rx.recv().await.unwrap(),
-            JobEvent::Finished {
-                outcome: JobOutcome::Failed,
-                ..
+        // (Its plan was not prepared, so that is done first, held.)
+        let end = loop {
+            if let JobEvent::Finished { outcome, .. } = rx.recv().await.unwrap() {
+                break outcome;
             }
-        ));
+        };
+        assert_eq!(end, JobOutcome::Failed);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

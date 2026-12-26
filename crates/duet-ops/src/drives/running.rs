@@ -13,6 +13,7 @@
 //! that the wait ends whenever the drive answers.
 
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
@@ -100,10 +101,48 @@ pub(crate) async fn others_done(dev: Option<u64>) {
     }
 }
 
+/// How long somebody still waits for flushes that are not its own, all told.
+#[derive(Debug, Default)]
+pub(crate) struct Patience {
+    /// `None`: as long as it takes.
+    left: Option<Mutex<Duration>>,
+}
+
+impl Patience {
+    pub(crate) fn of(most: Duration) -> Patience {
+        Patience {
+            left: Some(Mutex::new(most)),
+        }
+    }
+
+    pub(crate) fn left(&self) -> Option<Duration> {
+        let left = self.left.as_ref()?;
+        Some(*left.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(crate) fn spend(&self, waited: Duration) {
+        if let Some(left) = &self.left {
+            let mut left = left.lock().unwrap_or_else(|e| e.into_inner());
+            *left = left.saturating_sub(waited);
+        }
+    }
+
+    /// [`others_done`]; `false`: they are not, and it waits no longer. (At its end it
+    /// still sees that there are none.)
+    pub(crate) async fn others_done(&self, dev: Option<u64>) -> bool {
+        let Some(left) = self.left() else {
+            others_done(dev).await;
+            return true;
+        };
+        let began = Instant::now();
+        let are_done = tokio::time::timeout(left, others_done(dev)).await.is_ok();
+        self.spend(began.elapsed());
+        are_done
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     /// (Numbers no other test has. One of an unknown drive counts for all, so a
@@ -131,6 +170,21 @@ mod tests {
         assert!(waits(DEV).await);
         second.noted();
         assert!(!waits(DEV).await);
+    }
+
+    #[tokio::test]
+    async fn patience_ends_once_for_all_and_only_where_there_is_something_to_wait_for() {
+        let patience = Patience::of(Duration::from_millis(150));
+        assert!(patience.others_done(DEV).await);
+        let flush = Flushing::of(DEV);
+        let began = Instant::now();
+        assert!(!patience.others_done(DEV).await);
+        assert!(!patience.others_done(DEV).await);
+        assert!(began.elapsed() < Duration::from_secs(10));
+        assert_eq!(patience.left(), Some(Duration::ZERO));
+        assert!(patience.others_done(OTHER).await);
+        flush.noted();
+        assert!(patience.others_done(DEV).await);
     }
 
     #[tokio::test]

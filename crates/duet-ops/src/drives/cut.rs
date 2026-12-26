@@ -449,6 +449,16 @@ async fn written_to(fs: &dyn FileSystem, at: &VPath) -> Option<WrittenTo> {
     }
 }
 
+/// Whether `plan`, the rest of an interrupted job, was made with its drives mounted as
+/// they are now. If not, what it found finished can be damaged by now: by the cut, or
+/// by the check after it. In doubt it was not.
+pub(crate) async fn is_as_prepared(fs: &dyn FileSystem, kind: JobKind, plan: &Plan) -> bool {
+    match &plan.drives.written {
+        Some(then) => written_by(fs, kind, plan).await == *then,
+        None => false,
+    }
+}
+
 /// `plan` as the journal of a job of `kind` has it that began now, for a report a
 /// test makes up.
 #[doc(hidden)]
@@ -802,6 +812,20 @@ pub(crate) async fn before_clearing(
 }
 
 impl Clearing {
+    /// Why nothing is to be removed in the folder `at`: its drive was mounted after
+    /// they were noted, so a cut of it would go unnoticed.
+    pub(crate) async fn forbids(&self, at: &VPath) -> Option<Box<VfsError>> {
+        let now = written_to(&*self.fs, at).await?;
+        let is_it = |cut: &CutDrive| {
+            let noted = &cut.drive;
+            noted.mount == now.mount && noted.name == now.name || noted.mount.is_surely(&now.mount)
+        };
+        (!self.drives.iter().any(is_it)).then(|| {
+            let why = "its drive was mounted only a moment ago; try again";
+            Box::new(VfsError::new(ErrorKind::Fatal, why).with_path(at.clone()))
+        })
+    }
+
     /// What could be removed is: the drives are flushed as at the end of a job, and
     /// those that have everything are not cut off.
     ///
@@ -874,6 +898,25 @@ const NAME: &str = "cut-drives";
 enum Note {
     Cut(CutDrive),
     Checked(CutDrive),
+    /// The line before it is one that a crash cut off: [`is_cut_off`].
+    Torn,
+}
+
+/// Whether a line that is no note is only the beginning of one: a crash cut it off
+/// before anybody relied on it. The filesystem can have filled it with zeros.
+fn is_cut_off(line: &[u8]) -> bool {
+    let end = line
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |i| i + 1);
+    let written = &line[..end];
+    written.is_empty()
+        || end < line.len() && is_note(written)
+        || matches!(serde_json::from_slice::<serde_json::Value>(written), Err(e) if e.is_eof())
+}
+
+fn is_note(line: &[u8]) -> bool {
+    serde_json::from_slice::<Note>(line).is_ok()
 }
 
 /// The cuts in it, and those that were answered for.
@@ -900,17 +943,29 @@ impl Notes {
             Err(e) => return Err(error(&at, e)),
         };
         let mut notes = Notes::default();
-        for line in text.split(|byte| *byte == b'\n') {
+        let mut lines = text.split(|byte| *byte == b'\n').peekable();
+        while let Some(line) = lines.next() {
             match serde_json::from_slice(line) {
                 Ok(Note::Cut(cut)) => notes.cut.push(cut),
                 Ok(Note::Checked(cut)) => notes.checked.push(cut),
+                Ok(Note::Torn) => {}
                 // A newer Duet's, which this one must not pass over.
                 Err(_) if serde_json::from_slice::<serde_json::Value>(line).is_ok() => {
                     let why = "it was written by a newer Duet";
                     return Err(error(&at, Error::new(IoKind::InvalidData, why)));
                 }
-                // Empty, or cut off by a crash before anybody relied on it.
-                Err(_) => {}
+                Err(_) if line.is_empty() => {}
+                // At the end, or where it was the end.
+                Err(_)
+                    if is_cut_off(line)
+                        && lines.peek().is_none_or(|next| {
+                            matches!(serde_json::from_slice(next), Ok(Note::Torn))
+                        }) => {}
+                // It can have been a cut.
+                Err(_) => {
+                    let why = "a line of it is damaged";
+                    return Err(error(&at, Error::new(IoKind::InvalidData, why)));
+                }
             }
         }
         Ok(notes)
@@ -975,7 +1030,14 @@ fn append(state_dir: &Path, notes: &[Note]) -> Result<()> {
         tracing::warn!("the notes of drives that were cut off were not shortened: {e}");
     }
     let mut text = Vec::new();
-    for note in notes {
+    // From now on it is not at the end any more.
+    let there = learned::content(&at).unwrap_or_default();
+    let last = there
+        .rsplit(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    let torn = !last.is_empty() && !is_note(last) && is_cut_off(last);
+    for note in torn.then_some(&Note::Torn).into_iter().chain(notes) {
         // A line of its own also after one that a crash cut off.
         text.push(b'\n');
         serde_json::to_writer(&mut text, note).map_err(|e| error(&at, e.into()))?;
@@ -1384,6 +1446,100 @@ mod tests {
         let cleared = cleared(&fs, dir.path(), &elsewhere, LONGEST);
         cleared.await.unwrap();
         assert_eq!(stick.flushes.load(Ordering::SeqCst), 2);
+    }
+
+    /// It was not there when the drives were noted: nothing is removed from it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_is_removed_from_a_drive_that_was_mounted_after_the_note() {
+        for mounted in [1, 0] {
+            let (dir, stick) = (TempDir::new().unwrap(), Stick::new());
+            let path = |p: &str| VPath::local(UnixPathBuf::new(p).unwrap());
+            let mut report = stick.interrupted(dir.path()).await;
+            report.plan.steps = vec![Step::CopyFile {
+                source: path("/elsewhere/file"),
+                dest: path("/stick/file"),
+                conflict: None,
+                size: 1,
+            }];
+            report.incomplete_steps = vec![0];
+            report.orphaned_partials = vec![(0, ".duet-partial-1-file".to_string())];
+            let fs: Arc<dyn FileSystem> = stick.clone();
+            let unchecked = Unchecked::now(&*stick, dir.path(), None).await.unwrap();
+            assert!(unchecked.is_empty());
+            stick.mounted.store(mounted, Ordering::SeqCst);
+            let clearing = before_clearing(fs, dir.path(), &report).await.unwrap();
+            stick.mounted.store(1, Ordering::SeqCst);
+            let may = crate::recovery::May {
+                unchecked: &unchecked,
+                clearing: &clearing,
+            };
+            let cleared = crate::recovery::clear_up(&*stick, &report, may).await;
+            // (Any removal fails on this one.)
+            assert_eq!(cleared.is_ok(), mounted == 0);
+            assert_eq!(
+                clearing.forbids(&path("/stick")).await.is_some(),
+                mounted == 0
+            );
+            drop(clearing);
+        }
+    }
+
+    /// Only what a crash cut off while it was written counts as never written.
+    #[test]
+    fn a_damaged_line_of_the_notes_is_no_torn_one() {
+        let cut = |job| CutDrive {
+            job: JobId(job),
+            kind: JobKind::Copy,
+            drive: WrittenTo {
+                name: Some(("ABCD".into(), 1)),
+                mount: Mount::unknown(),
+                attached: None,
+                at: VPath::local(UnixPathBuf::new("/stick/\u{e4}").unwrap()),
+            },
+            number: None,
+        };
+        let dir = TempDir::new().unwrap();
+        let at = dir.path().join(NAME);
+        note(dir.path(), &[cut(1)]).unwrap();
+        let first = std::fs::read(&at).unwrap();
+        let line = first.trim_ascii();
+        let jobs = || {
+            let notes = Notes::read(dir.path()).ok()?;
+            Some(notes.cut.iter().map(|cut| cut.job.0).collect::<Vec<_>>())
+        };
+        // Every length it can have been cut off at, and what comes after it.
+        for zeros in [0, 7] {
+            for len in 0..line.len() {
+                let tail = [&line[..len], &vec![0; zeros]].concat();
+                std::fs::write(&at, [&first, &b"\n"[..], &tail].concat()).unwrap();
+                assert_eq!(jobs(), Some(vec![1]), "{len}, {zeros}");
+                note(dir.path(), &[cut(2)]).unwrap();
+                note(dir.path(), &[cut(3)]).unwrap();
+                assert_eq!(jobs(), Some(vec![1, 2, 3]), "{len}, {zeros}");
+                shorten(dir.path()).unwrap();
+                assert_eq!(jobs(), Some(vec![1, 2, 3]), "{len}, {zeros}");
+            }
+        }
+        let mut wrong = line.to_vec();
+        wrong[6] = b';';
+        let half = &line[..line.len() / 2];
+        let middle = |what: &[u8]| [&first, what, b"\n", &first].concat();
+        for text in [
+            middle(half),
+            middle(&wrong),
+            middle(&[0; 9]),
+            middle(&[&[0; 9], line].concat()),
+            [&first, &wrong[..]].concat(),
+            [&first, half, b"\n"].concat(),
+            vec![0xff; 40],
+        ] {
+            std::fs::write(&at, &text).unwrap();
+            assert_eq!(jobs(), None, "{}", String::from_utf8_lossy(&text));
+            // What comes after it is noted all the same.
+            note(dir.path(), &[cut(4)]).unwrap();
+            assert!(std::fs::read(&at).unwrap().len() > text.len());
+            assert_eq!(jobs(), None);
+        }
     }
 
     /// The flush took longer than the job waited, and succeeded.

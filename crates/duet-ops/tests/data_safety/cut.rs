@@ -568,6 +568,49 @@ fn a_job_waits_ten_seconds_for_a_slow_drive() {
     assert_eq!(asked(&moved, plugged_in_again(drive)), []);
 }
 
+/// Another job's flush of the drive takes long. A resume does not wait for it for ever:
+/// what it cannot be sure of it copies again.
+#[test]
+fn a_resume_waits_ten_seconds_for_the_flush_of_another_job() {
+    let drive = stick(63_500);
+    let interrupted = Moved::new();
+    let spec = interrupted.spec(drive);
+    let is_copy = |step: &duet_ops::Step| matches!(step, duet_ops::Step::CopyFile { .. });
+    let copy = spec.plan.steps.iter().position(is_copy).unwrap();
+    crash_at(
+        &interrupted.world,
+        &spec,
+        &format!("step.after_effect@{copy}"),
+    );
+    let report = interrupted.world.scan(JOB).unwrap();
+
+    let slow = Drive {
+        at_the_end: AtTheEnd::TakeLong(30),
+        ..drive
+    };
+    let other = Moved::new();
+    let (fs, state) = (Arc::new(DriveFs::new(slow)), &other.world.state);
+    run_job(fs, state, 900, JobKind::Move, other.plan(slow), 1);
+    // It has given up on its flush, which still runs for 20 seconds.
+    let begun = std::time::Instant::now();
+    let state = &interrupted.world.state;
+    let resume = block_on(duet_ops::prepare_resume(
+        &DriveFs::new(drive),
+        &report,
+        state,
+    ));
+    let took = begun.elapsed().as_secs();
+    assert!((9..16).contains(&took), "{took} s");
+    let resume = resume.unwrap();
+    assert!(resume.redo.contains(&(copy as u32)), "{resume:?}");
+
+    let before = interrupted.world.capture();
+    let fs = Arc::new(DriveFs::new(drive));
+    let report = run_job(fs, state, 901, JobKind::Move, resume.plan, 1);
+    assert!(report.errors.is_empty(), "{report:?}");
+    crate::model::check_no_content_lost(&before, &interrupted.world.capture(), &[]).unwrap();
+}
+
 /// It came to its end, although steps are missing.
 #[test]
 fn a_cancelled_job_raises_no_question() {

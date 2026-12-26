@@ -248,12 +248,21 @@ What stays so:
 - A held job goes on by itself once the drive was checked and mounted again. On a
   FAT or exFAT drive without a volume ID (rare) it fails then, and has to be started
   anew: nothing tells that drive from another one.
+- The rest of an interrupted job is worked out again first, which compares files and
+  can take long. It cannot be stopped: if the job is cancelled meanwhile, the
+  interrupted one counts as in use until that is done.
 - Only cuts during a job of Duet are known, not those of other programs.
 - Before Linux 6.8 the same mount cannot be recognised, so a Duet that was only
   killed counts as a cut too. So does every interrupted job of an earlier version
   whose folder is not certainly on a drive with a journal.
 - Of two drives with the same volume ID and size (a copy of a drive) one answer
-  counts for both.
+  counts for both. If a job is held and such a copy (made with `dd`, say) is then
+  mounted in the place of the drive, the job works on the copy: a move or delete
+  removes what is there under the same names, also if it was changed since. On FAT
+  and exFAT the same can happen if two folders swap their names within 10 ms.
+- If `cut-drives` in Duet's state folder is damaged, every job that writes to a drive
+  without a journal is held, and an interrupted one can be neither resumed nor
+  discarded. Check those drives, then move the file away.
 - If Duet was killed or crashed during a job and the drive then unmounted
   properly, Duet asks for a check without need: nothing tells the two apart.
 - At the end of a job Duet waits up to 10 seconds until the drive has everything,
@@ -266,7 +275,9 @@ What stays so:
   of them of a failed write. On a slow stick to which another program has just
   written much, that can take minutes. Nothing is wrong then, and the jobs can be
   cancelled at any time. Before a resume or a discard Duet waits up to 10 seconds in
-  the same way. (Not for drives that keep a journal.)
+  the same way. What a resume cannot be sure of by then it copies again. (Its own
+  flush of a file it found finished can take longer: as long as the drive needs. Not
+  for drives that keep a journal.)
 - If Duet is closed in those seconds, it cannot note that the drive has everything.
   The files are complete, but Duet asks for a check once the drive was unplugged or
   the computer restarted, also if the drive had finished writing.

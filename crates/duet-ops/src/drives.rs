@@ -68,7 +68,7 @@ mod place;
 mod running;
 mod watched;
 
-pub(crate) use running::others_done;
+pub(crate) use running::{Patience, others_done};
 pub(crate) use watched::{Tell, Watched, errno, is_refusal};
 
 /// One time a drive was mounted.
@@ -96,7 +96,8 @@ pub struct Drives {
     pub(crate) failed: Vec<Mount>,
     /// Those of them that a cut can harm ([`cut`]), and the ones it takes sources
     /// from or removes something on. `None`: not known, in a journal from before
-    /// the field, and in the plan of a job that has not begun.
+    /// the field, and in the plan of a job that has not begun. In that of the rest of
+    /// an interrupted one: as they were when it was made ([`cut::is_as_prepared`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) written: Option<Vec<cut::WrittenTo>>,
 }
@@ -291,7 +292,7 @@ pub(crate) const FAILED_MEANWHILE: &str =
 /// `Ok` if no write to the drive of `at` failed after `since` ([`failed_since`]),
 /// for whoever has flushed what it wrote there. Waits for the flushes beside that
 /// one, which can have been told instead ([`others_done`]); given up on, nothing is
-/// known.
+/// known. `None`: `patience` has ended, and nothing is known either.
 ///
 /// # Errors
 /// Otherwise.
@@ -299,10 +300,11 @@ pub(crate) async fn none_failed_since(
     fs: &dyn FileSystem,
     at: &VPath,
     since: Moment,
-) -> duet_types::Result<()> {
+    patience: &Patience,
+) -> Option<duet_types::Result<()>> {
     let folder = at.parent().unwrap_or_else(|| at.clone());
-    let none = none_failed_in(fs, &folder, since).await;
-    none.map_err(|e| Box::new((*e).with_path(at.clone())))
+    let none = none_failed_in(fs, &folder, since, patience).await?;
+    Some(none.map_err(|e| Box::new((*e).with_path(at.clone()))))
 }
 
 /// [`none_failed_since`] for the drive `folder` leads to.
@@ -313,18 +315,21 @@ pub(crate) async fn none_failed_in(
     fs: &dyn FileSystem,
     folder: &VPath,
     since: Moment,
-) -> duet_types::Result<()> {
+    patience: &Patience,
+) -> Option<duet_types::Result<()>> {
     let is_known = running::none() && now() == since;
     if is_known || fs.journal_is_certain(folder).await {
-        return Ok(());
+        return Some(Ok(()));
     }
     let dev = fs.device_of(folder).await.ok().and_then(|on| on.dev);
-    others_done(dev).await;
+    if !patience.others_done(dev).await {
+        return None;
+    }
     if failed_since(dev, since) {
         let e = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, FAILED_MEANWHILE);
-        return Err(Box::new(e.with_path(folder.clone())));
+        return Some(Err(Box::new(e.with_path(folder.clone()))));
     }
-    Ok(())
+    Some(Ok(()))
 }
 
 /// The turn to flush the drive `dev` (`None`: one that does not say), of all
