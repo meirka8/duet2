@@ -114,10 +114,93 @@ pub(crate) enum Reply {
         fraction: f32,
         complete: bool,
     },
+    /// What is shown may be the noise a wrong password makes. `None`: the
+    /// file was read to its end, and the password fits.
+    Unproven(Option<Unproven>),
     /// The file cannot be read without a password, or without another one.
     Locked(PasswordNeed),
     /// Human-readable; the viewer shows it in its status line.
     Error(String),
+}
+
+/// Why it is not known that the password of a file fits: its formats say so
+/// only at its end, further on than [`PROOF`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unproven {
+    /// The rest is being read.
+    Checking,
+    /// The quick view reads no more of a file under the cursor.
+    QuickView,
+    /// It is over [`MOST_CHECKED`].
+    TooBig,
+    /// The rest could not be read, for another reason than the password.
+    Unread,
+}
+
+/// The largest file that is read to its end only to see whether its password
+/// fits, which keeps a processor busy for as long. (Text is read anyway, to
+/// count its lines.)
+const MOST_CHECKED: u64 = 1 << 30;
+
+impl Unproven {
+    /// About a file of `len` bytes which `may_be_noise`. `quick_view`: it is
+    /// not read further than needed; `is_counted`: its lines are counted.
+    fn of(len: u64, quick_view: bool, is_counted: bool) -> Option<Self> {
+        match len {
+            0..=PROOF => None,
+            _ if quick_view => Some(Unproven::QuickView),
+            _ if is_counted || len <= MOST_CHECKED => Some(Unproven::Checking),
+            _ => Some(Unproven::TooBig),
+        }
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Unproven::Checking => {
+                "Password not confirmed yet: the rest of the file is being checked."
+            }
+            Unproven::QuickView => {
+                "Password not confirmed: the quick view reads only a part of the file."
+            }
+            Unproven::TooBig => "Password not confirmed: files over 1 GiB are not checked.",
+            Unproven::Unread => "Password not confirmed: the file can\u{2019}t be read to its end.",
+        }
+    }
+}
+
+/// Reads `file` to its end, which says whether its password fits. On a stream
+/// of its own: the view's would have to come back from there.
+fn check(file: &ViewFile, stopped: &StopSignal, stop: &AtomicBool) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let ViewFile::Archived { runtime, .. } = file {
+        runtime.block_on(crate::file_table::listing_gate::pass(&check_gate(
+            &file.name(),
+        )));
+    }
+    let mut src = FileSource::open(file, stopped)?;
+    let mut at = 0;
+    while at < src.len() && !stop.load(Ordering::Relaxed) {
+        match src.read(at, CHUNK as usize)? {
+            read if read.is_empty() => break,
+            read => at += read.len() as u64,
+        }
+    }
+    Ok(())
+}
+
+/// Held, the check of a file of this name doesn't begin.
+#[cfg(test)]
+pub(crate) fn check_gate(name: &str) -> std::path::PathBuf {
+    std::path::Path::new("\0check").join(name)
+}
+
+/// What a read to the end of `file` says about its password.
+fn verdict(file: &ViewFile, read: std::io::Result<()>) -> Reply {
+    match read {
+        Ok(()) => Reply::Unproven(None),
+        Err(e) if password_need(file, &e).is_some() => failed(file, &e),
+        Err(_) => Reply::Unproven(Some(Unproven::Unread)),
+    }
 }
 
 /// The entity's end: dropping it ends both blocking tasks.
@@ -322,7 +405,33 @@ fn serve(
 
     // The line index, for text that is worth counting.
     let is_image = mime.is_some_and(|m| m.starts_with("image/"));
-    let index = (build_index && !detected.binary && !is_image).then(|| {
+    let is_counted = build_index && !detected.binary && !is_image;
+    let unproven = file
+        .may_be_noise()
+        .then(|| Unproven::of(len, !build_index, is_counted))
+        .flatten();
+    if unproven.is_some() {
+        // Before whoever finds out more.
+        let _ = replies.send(Reply::Unproven(unproven));
+    }
+    if unproven == Some(Unproven::Checking) && !is_counted {
+        let (file, stopped) = (file.clone(), stopped.clone());
+        let (replies, stop) = (replies.clone(), stop.clone());
+        let unread = replies.clone();
+        let checker = std::thread::Builder::new()
+            .name("duet-viewer-check".to_string())
+            .spawn(move || {
+                let read = check(&file, &stopped, &stop);
+                if !stop.load(Ordering::Relaxed) {
+                    let _ = replies.send(verdict(&file, read));
+                }
+            });
+        if let Err(e) = checker {
+            tracing::error!(target: "duet_ui::viewer", error = %e, "check thread failed to start");
+            let _ = unread.send(Reply::Unproven(Some(Unproven::Unread)));
+        }
+    }
+    let index = is_counted.then(|| {
         let index = Arc::new(Mutex::new(LineIndex::new(detected.bom, len)));
         let builder_index = index.clone();
         let builder_file = file.clone();
@@ -333,11 +442,14 @@ fn serve(
         let builder = std::thread::Builder::new()
             .name("duet-viewer-index".to_string())
             .spawn(move || {
-                let Ok(mut src) = FileSource::open(&builder_file, &builder_stopped) else {
-                    return;
-                };
+                #[cfg(test)]
+                if let (Some(_), ViewFile::Archived { runtime, .. }) = (unproven, &builder_file) {
+                    runtime.block_on(crate::file_table::listing_gate::pass(&check_gate(
+                        &builder_file.name(),
+                    )));
+                }
                 let mut last_report = Instant::now();
-                let result = index::build(&mut src, enc, &builder_index, &builder_stop, || {
+                let report = || {
                     if last_report.elapsed() >= Duration::from_millis(100) {
                         last_report = Instant::now();
                         let fraction = builder_index
@@ -349,16 +461,29 @@ fn serve(
                             complete: false,
                         });
                     }
-                });
-                if result.is_ok() && !builder_stop.load(Ordering::Relaxed) {
+                };
+                let result =
+                    FileSource::open(&builder_file, &builder_stopped).and_then(|mut src| {
+                        index::build(&mut src, enc, &builder_index, &builder_stop, report)
+                    });
+                if builder_stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if result.is_ok() {
                     let _ = builder_replies.send(Reply::IndexProgress {
                         fraction: 1.0,
                         complete: true,
                     });
                 }
+                if unproven.is_some() {
+                    let _ = builder_replies.send(verdict(&builder_file, result));
+                }
             });
         if let Err(e) = builder {
             tracing::error!(target: "duet_ui::viewer", error = %e, "index thread failed to start");
+            if unproven.is_some() {
+                let _ = replies.send(Reply::Unproven(Some(Unproven::Unread)));
+            }
         }
         index
     });
@@ -739,6 +864,20 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
+    }
+
+    #[test]
+    fn how_far_a_password_is_checked() {
+        let of = Unproven::of;
+        for (quick_view, is_counted) in [(false, false), (false, true), (true, false)] {
+            assert_eq!(of(PROOF, quick_view, is_counted), None);
+        }
+        assert_eq!(of(PROOF + 1, false, false), Some(Unproven::Checking));
+        assert_eq!(of(PROOF + 1, true, false), Some(Unproven::QuickView));
+        assert_eq!(of(MOST_CHECKED, false, false), Some(Unproven::Checking));
+        assert_eq!(of(MOST_CHECKED + 1, false, false), Some(Unproven::TooBig));
+        // Read to its end in any case.
+        assert_eq!(of(u64::MAX, false, true), Some(Unproven::Checking));
     }
 
     #[test]

@@ -209,7 +209,7 @@ impl Render for ViewerState {
         let status: Option<SharedString> = match (&self.status, self.search_progress) {
             (Some(s), _) => Some(s.clone().into()),
             (None, Some(p)) => Some(format!("Searching… {:.0}%", p * 100.0).into()),
-            _ => None,
+            (None, None) => self.unproven.map(|why| why.message().into()),
         };
 
         let placeholder = self.placeholder.clone();
