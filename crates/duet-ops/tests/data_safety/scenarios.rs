@@ -249,6 +249,37 @@ pub fn symlink(world: &World) -> Scenario {
     )
 }
 
+/// What a link is to replace ([`replacing`]).
+pub fn replaced() -> Vec<u8> {
+    pattern(77, 1234)
+}
+
+/// `link` or `symlink` with "overwrite", where a file is in its place, below
+/// `into` (a folder of `dst`). Hard links are to a file in the same folder: it
+/// may be a drive of its own.
+pub fn replacing(world: &World, symbolic: bool, into: &str) -> Scenario {
+    let mut scenario = match symbolic {
+        true => symlink(world),
+        false => link(world),
+    };
+    let dest = world.root.join("dst").join(into).join("a.link");
+    write_file(&dest, &replaced());
+    set_mtime(&dest, T0 - 1000);
+    let linked = dest.with_file_name("a.bin");
+    write_file(&linked, &pattern(4, 9000));
+    let step = &mut scenario.plan.steps[0];
+    if let Step::Link { source, .. } = step {
+        *source = vp(&linked);
+    }
+    let (Step::Link { dest: at, .. } | Step::Symlink { link_path: at, .. }) = step else {
+        unreachable!()
+    };
+    *at = vp(&dest);
+    scenario.deletable.push(dest);
+    scenario.plan.options.default_conflict = ConflictPolicy::Overwrite;
+    scenario
+}
+
 pub const SET_META_OLD_MODE: u32 = 0o644;
 pub const SET_META_NEW_MODE: u32 = 0o600;
 pub const SET_META_NEW_MTIME: i64 = 1_500_000_000;
