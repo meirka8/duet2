@@ -5366,7 +5366,13 @@ impl FileTable {
         let inert = self.state.read(cx).delegate().left_rows.is_some();
         let geometry = self.brief_geometry(cx);
         let viewport_w = f32::from(self.viewport.width);
-        let offset_x = f32::from(self.brief_scroll.offset().x);
+        // GPUI would do this as it lays the columns out, after they were
+        // chosen here by the old offset.
+        let offset = f32::from(self.brief_scroll.offset().x);
+        let offset_x = geometry.offset_within(offset, viewport_w);
+        if offset_x != offset {
+            self.brief_scroll.set_offset(point(px(offset_x), px(0.0)));
+        }
         let columns = geometry.visible_columns(offset_x, viewport_w);
         let content_w = geometry.content_width().max(viewport_w);
         let this = cx.weak_entity();

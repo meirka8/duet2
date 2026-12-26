@@ -86,7 +86,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use duet_types::{ErrorKind, MountId, UnixPathBuf, VPath};
+use duet_types::{ErrorKind, UnixPathBuf, VPath};
 use duet_vfs::FileSystem;
 use duet_vfs::local::local_path;
 
@@ -363,7 +363,7 @@ pub fn write_protected_targets(
             target,
             mode: RemoveMode::File,
             ..
-        } if *target.mount() == MountId::local() => Some(target),
+        } => Some(target),
         _ => None,
     });
     for (i, target) in files.enumerate() {
@@ -648,7 +648,7 @@ mod tests {
         )
         .unwrap();
 
-        let plan = permanent_plan(
+        let mut plan = permanent_plan(
             &LocalFs,
             &[
                 vpath_for(&ro),
@@ -658,6 +658,15 @@ mod tests {
             ],
         )
         .await;
+        // Within an archive, where the path of that file is another file's.
+        let within: VPath = format!("zip:file:///a.zip!{}", ro.display())
+            .parse()
+            .unwrap();
+        plan.steps.push(Step::Remove {
+            target: within,
+            mode: RemoveMode::File,
+            depends_on: None,
+        });
 
         assert_eq!(
             write_protected_targets(&plan, &CancelToken::new()).unwrap(),

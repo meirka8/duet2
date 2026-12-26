@@ -1167,6 +1167,146 @@ fn a_lower_window_folds_the_form_before_a_double_click(cx: &mut TestAppContext) 
     });
 }
 
+/// A window made lower leaves the field with the focus in sight, at once:
+/// what is typed next is seen.
+#[gpui::test]
+fn a_lower_window_keeps_the_focused_field_in_sight(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = tree_with_archives();
+        vcx.simulate_resize(gpui::size(px(1000.), px(900.)));
+        let (_, dialog) = dialog_at(&workspace, vcx, &dir);
+        dialog.update_in(vcx, |d, window, cx| d.focus_name_field(window, cx));
+        for _ in 0..7 {
+            vcx.simulate_keystrokes("tab");
+        }
+        for (width, height) in [(640., 420.), (480., 480.), (1000., 900.), (480., 420.)] {
+            vcx.simulate_resize(gpui::size(px(width), px(height)));
+            vcx.run_until_parked();
+            let form = vcx.debug_bounds("search-form").expect("drawn");
+            let at = vcx.debug_bounds("Subfolder levels").expect("drawn");
+            let is_whole = at.top() >= form.top() - px(1.) && at.bottom() <= form.bottom() + px(1.);
+            assert!(is_whole, "{width}x{height}: {at:?} in {form:?}");
+        }
+        vcx.simulate_input("3");
+        let levels = dialog.read_with(vcx, |d, cx| d.memory(cx).fields.depth);
+        assert_eq!(levels, "3");
+    });
+}
+
+/// A click on a row leaves the form as it is, for a double click; the next
+/// key that moves the cursor folds it.
+#[gpui::test]
+fn a_key_after_a_click_on_a_row_folds_the_form(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        for ix in 0..30 {
+            std::fs::write(dir.path().join(format!("f{ix:02}.txt")), "needle").unwrap();
+        }
+        let dir = dir.path().canonicalize().unwrap();
+        vcx.simulate_resize(gpui::size(px(640.), px(420.)));
+        let (_, dialog) = dialog_at(&workspace, vcx, &dir);
+        search(vcx, &dialog, "*.txt", "");
+        wait_until(vcx, |vcx| list_has_focus(vcx, &dialog));
+        let folded = |vcx: &mut VisualTestContext| {
+            vcx.run_until_parked();
+            dialog.read_with(vcx, |d, _| d.is_folded())
+        };
+        for key in ["down", "up", "pagedown", "pageup", "home", "end"] {
+            assert!(folded(vcx), "{key}");
+            let line = vcx.debug_bounds("search-folded").expect("drawn").center();
+            vcx.simulate_click(line, gpui::Modifiers::none());
+            assert!(!folded(vcx), "{key}");
+            let list = vcx.debug_bounds("search-results").expect("drawn");
+            let row = list.origin + gpui::point(px(40.), px(12.));
+            vcx.simulate_click(row, gpui::Modifiers::none());
+            assert!(!folded(vcx), "{key}: a click");
+            assert!(list_has_focus(vcx, &dialog), "{key}");
+            vcx.simulate_keystrokes(key);
+            assert!(folded(vcx), "{key}");
+        }
+        // The row the cursor went to is in sight in the higher list, and still
+        // when the form takes room from the list again.
+        // (Not by the bounds of the row: those of one that is no longer drawn
+        // stay.)
+        let last = |vcx: &mut VisualTestContext| dialog.read_with(vcx, |d, _| d.cursor_in_sight());
+        assert_eq!(last(vcx), (true, 29));
+        for tab in [false, true] {
+            if tab {
+                vcx.simulate_keystrokes("tab");
+            } else {
+                let line = vcx.debug_bounds("search-folded").expect("drawn").center();
+                vcx.simulate_click(line, gpui::Modifiers::none());
+            }
+            assert!(!folded(vcx));
+            assert_eq!(last(vcx), (true, 29), "Tab: {tab}");
+            vcx.simulate_keystrokes("shift-tab end");
+            assert!(folded(vcx));
+        }
+    });
+}
+
+/// A search that ends while the next one is being typed leaves the keyboard
+/// in the field, also to an input method that is composing.
+#[gpui::test]
+fn a_search_that_ends_leaves_the_focus_where_one_types(cx: &mut TestAppContext) {
+    use crate::archives::search_gate;
+    use gpui::EntityInputHandler as _;
+    with_workspace(cx, |workspace, vcx| {
+        let (_dir, dir) = tree_with_archives();
+        std::fs::copy(dir.join("a.zip"), dir.join("typing.zip")).unwrap();
+        let (_, dialog) = dialog_at(&workspace, vcx, &dir);
+        let content = |vcx: &mut VisualTestContext| {
+            dialog.read_with(vcx, |d, cx| d.memory(cx).fields.content)
+        };
+        for case in ["typed", "deleted", "composed", "nothing"] {
+            dialog.update_in(vcx, |d, window, cx| {
+                d.options_mut().in_archives = true;
+                d.set_field(0, "*", window, cx);
+                d.set_field(2, "", window, cx);
+                d.focus_name_field(window, cx);
+            });
+            let held = search_gate::hold("typing.zip");
+            press_enter(vcx);
+            wait_until(vcx, |_| search_gate::waiting() == 1);
+            vcx.simulate_keystrokes("tab tab");
+            let left = match case {
+                "typed" => {
+                    vcx.simulate_input("x");
+                    "x"
+                }
+                "deleted" => {
+                    vcx.simulate_input("x");
+                    vcx.simulate_keystrokes("backspace");
+                    ""
+                }
+                "composed" => {
+                    dialog.update_in(vcx, |d, window, cx| {
+                        d.field(2).state().clone().update(cx, |state, cx| {
+                            state.replace_and_mark_text_in_range(None, "x", None, window, cx);
+                        });
+                    });
+                    "x"
+                }
+                _ => "",
+            };
+            drop(held);
+            wait_until(vcx, |vcx| status(vcx, &dialog).starts_with("Done"));
+            vcx.run_until_parked();
+            assert!(!dialog.read_with(vcx, |d, _| d.results().is_empty()));
+            assert_eq!(content(vcx), left, "{case}");
+            if case == "nothing" {
+                assert!(list_has_focus(vcx, &dialog));
+                continue;
+            }
+            assert!(!list_has_focus(vcx, &dialog), "{case}");
+            if case != "composed" {
+                vcx.simulate_input("y");
+                assert_eq!(content(vcx), format!("{left}y"), "{case}");
+            }
+        }
+    });
+}
+
 /// In a window made wide enough for all of it, the form is there again.
 #[gpui::test]
 fn a_wider_window_unfolds_the_form(cx: &mut TestAppContext) {

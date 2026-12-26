@@ -693,6 +693,15 @@ impl FileSystem for SwapFs {
     fn caps(&self) -> duet_types::Caps {
         self.inner.caps()
     }
+    fn caps_for(&self, p: &VPath) -> duet_types::Caps {
+        self.inner.caps_for(p)
+    }
+    fn content_traits(&self, p: &VPath) -> duet_vfs::ContentTraits {
+        self.inner.content_traits(p)
+    }
+    fn read_locality(&self, p: &VPath) -> Option<u64> {
+        self.inner.read_locality(p)
+    }
     /// The same swap, over the inner backend's confined view.
     fn confined(&self, roots: &[duet_vfs::ConfineRoot]) -> Option<Arc<dyn FileSystem>> {
         Some(Arc::new(SwapFs {

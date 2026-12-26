@@ -9,7 +9,7 @@ those packages from here instead of the registry.
 
 | Directory | Upstream | Patch |
 |---|---|---|
-| `gpui/` | `gpui 0.2.2` (crates.io) | `src/platform/blade/blade_renderer.rs`: `BladeRenderer::draw` recreates the swapchain and re-acquires when the acquired frame is out of date; plus the five patches described at the end of this file |
+| `gpui/` | `gpui 0.2.2` (crates.io) | `src/platform/blade/blade_renderer.rs`: `BladeRenderer::draw` recreates the swapchain and re-acquires when the acquired frame is out of date; plus the six patches described at the end of this file |
 | `blade-graphics/` | `blade-graphics 0.7.1` (crates.io) | `src/vulkan/mod.rs`: `Frame::is_out_of_date()` accessor (the field it reads is private upstream) |
 | `lzxd/` | `lzxd 0.2.7` (crates.io) | `src/lib.rs`: three mistakes in reading LZX, see the end of this file |
 
@@ -62,7 +62,7 @@ frame from `acquire_frame`.
    directory here and its `[patch.crates-io]` line; if not, copy the new
    source over the directory, re-apply the `DUET PATCH` hunks, and trim the
    same non-build files.
-   `gpui/` can only go when the five patches at the end of this file are
+   `gpui/` can only go when the six patches at the end of this file are
    upstream or no longer needed as well; until then drop just the
    `blade_renderer.rs` hunk.
 3. Rebuild, then run the verification recipe below against the real
@@ -241,3 +241,25 @@ after it run in different directions.
 Covered by `duet-ui`'s `workspace::tests::line_breaks` and
 `duet_widgets::input::tests::a_line_break_does_not_stop_the_drawing`. Not
 filed upstream yet.
+
+## Patch: a test that goes on while a job runs (`DUET PATCH (drains that end)` hunks)
+
+Only in what tests are built with: `platform/test/dispatcher.rs`,
+`TestDispatcher::run_until_parked`, with which `dispatch_action`,
+`simulate_keystrokes`, `advance_clock` and the like end. It ran until nothing
+was left to run. Duet's tests have a real Tokio runtime beside it, and a
+running job wakes the workspace every 100 ms, which draws the window. Where a
+draw takes longer than that (a busy machine, a debug build), there is always
+something left, and the call returned only when the job was over, or never if
+the job waited for the test's answer.
+
+- `run_until_parked`: after 250 ms, what *other threads* wake is held back,
+  and so is a main-thread task that yields (`yield_once` in the workspace's
+  loop over a job's events, which otherwise always finds another one). All else
+  that the test's own thread causes is still run to its end.
+- `tick`: what was held back is run next.
+
+Covered by `duet-ui`'s
+`workspace::tests::slow_draws_do_not_keep_a_key_until_the_job_is_over`. To
+look for tests that depend on fast draws, run them with
+`DUET_TEST_SLOW_DRAWS_MS=150`. Not filed upstream.

@@ -1841,9 +1841,10 @@ fn a_job_that_starts_while_archives_close_keeps_the_drive(cx: &mut TestAppContex
         let (queue, state_dir) = workspace.read_with(vcx, |ws, _| {
             (ws.queue.clone(), ws.state_dir.clone().unwrap())
         });
+        let _held = hold_file(&stick.join("big"));
         let slow: Arc<dyn FileSystem> = Arc::new(SlowLocalFs {
             inner: LocalFs,
-            delay: Duration::from_secs(5),
+            delay: Duration::ZERO,
         });
         let source = crate::file_table::local_vpath(&stick.join("big")).unwrap();
         let to = crate::file_table::local_vpath(&home).unwrap();
@@ -1952,11 +1953,12 @@ fn closing_waits_for_an_opening_in_progress() {
     };
     let limits = duet_archive::ArchiveLimits::DEFAULT;
     let archives = Archives::new(config, limits, runtime.handle().clone());
+    let held = hold_file(&dir.join("a.zip"));
     archives.table().register_root(
         duet_types::MountId::local(),
         Arc::new(SlowLocalFs {
             inner: LocalFs,
-            delay: Duration::from_millis(400),
+            delay: Duration::ZERO,
         }),
     );
     let id = duet_types::MountId::Nested {
@@ -1984,6 +1986,7 @@ fn closing_waits_for_an_opening_in_progress() {
         archives.wait_closed(&[dir.join("b.zip")], limit).await;
         assert!(!opening.is_finished(), "another file is not waited for");
         assert!(!closed.load(std::sync::atomic::Ordering::SeqCst));
+        drop(held);
         archives.wait_closed(&[dir.join("a.zip")], limit).await;
         assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
         assert!(archives.table().live().is_empty());

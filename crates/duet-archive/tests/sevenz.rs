@@ -1232,6 +1232,9 @@ fn nobody_waits_for_a_dear_key() {
                 let raw = encrypted_raw(&bytes, &counting(&long)).await;
                 let open = raw.try_open("f");
                 assert!(tokio::time::timeout(wait, open).await.is_err());
+                assert_eq!(raw.state.decoders_started(), 1);
+                let held = raw.state.decoder_memory().peak();
+                assert_eq!(held, 0, "memory held while the key is made");
             }
             Instant::now()
         });
