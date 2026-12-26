@@ -267,6 +267,8 @@ pub(crate) struct ViewerState {
     image: Option<(Arc<RenderImage>, u32, u32)>,
     index_progress: Option<f32>,
     status: Option<String>,
+    /// Why what is shown may be noise.
+    unproven: Option<worker::Unproven>,
     /// The password without which the file cannot be shown.
     locked: Option<PasswordNeed>,
     /// While it is asked for. Dropped, the question goes.
@@ -384,6 +386,7 @@ impl ViewerState {
             image: None,
             index_progress: None,
             status: None,
+            unproven: None,
             locked: None,
             asking: None,
             stepped: false,
@@ -467,6 +470,7 @@ impl ViewerState {
         self.place.archive = None;
         self.replies = None;
         self.locked = None;
+        self.unproven = None;
         self.asking = None;
         self.files.clear();
         self.file_ix = 0;
@@ -561,6 +565,7 @@ impl ViewerState {
         self.image = None;
         self.index_progress = None;
         self.status = None;
+        self.unproven = None;
         self.locked = None;
         self.asking = None;
         self.highlight = None;
@@ -668,7 +673,9 @@ impl ViewerState {
                 self.search_progress = None;
                 self.status = Some(message);
             }
+            Reply::Unproven(why) => self.unproven = why,
             Reply::Locked(need) => {
+                self.unproven = None;
                 let text = match (need.why, self.embedded) {
                     (Why::Missing | Why::Wrong, false) => {
                         "This file is password-protected. Enter asks for the password."
@@ -749,6 +756,11 @@ impl ViewerState {
         if self.locked.is_some() && self.asking.is_none() {
             self.open_current(cx);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unproven(&self) -> Option<worker::Unproven> {
+        self.unproven
     }
 
     #[cfg(test)]

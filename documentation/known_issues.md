@@ -2907,8 +2907,8 @@ listings add at planning; forward `confined` through the test wrappers.
   - Data read from the middle of a member is not checked yet; the verdict
     comes with its last bytes. A wrong ZipCrypto password passes the quick
     check 1 time in 256. The viewer therefore reads up to 16 MiB before it
-    shows anything; in a larger file garbage can be seen until the end is
-    read, then the viewer takes it away and asks for the password.
+    shows anything; in a larger file garbage can be seen while the viewer
+    reads on to the end, and it says so (more on that under 7z below).
 - **An archive inside an encrypted member is read in full first.** Every
   time it is opened, the whole member is read and checked before anything
   is shown, which takes time for a large one.
@@ -3085,8 +3085,11 @@ second half; writing 7z is B13.
   up to 16 MiB before it says that a password fits, and before the viewer
   shows an encrypted file, so F3 on one takes a moment longer each time. A wrong ZipCrypto one
   that passes the quick check (1 in 256), or a 7z one with no small file to
-  try it on, shows garbage until the end of such a file; the viewer then
-  takes it away, says so and asks again.
+  try it on, shows garbage at first. The viewer says in its bottom line that
+  the password is not confirmed yet, and reads on to the end of the file by
+  itself; a wrong one is then found out, the garbage goes, and it asks again.
+  A file over 1 GiB is read to its end only if it is text (whose lines are
+  counted), and the quick view reads no file further: the line stays there.
 - **Files compressed with Deflate, Deflate64, Brotli or LZ4 do not open.**
   They are listed, and opening one names the method. 7-Zip uses these in a
   7z only when told to (Brotli and LZ4 come from modified versions). The

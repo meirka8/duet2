@@ -219,7 +219,9 @@ impl PasswordNeed {
 
 /// `err`, but only its kind if it is about something in an archive: path and
 /// message can have names out of there, which can be encrypted, and what is
-/// logged is on the disk after a crash.
+/// logged is on the disk after a crash. That goes by the error's path: one
+/// with a name from an archive in its message must carry the path it is about
+/// (`VfsError::with_path`), or the name is logged.
 pub(crate) fn for_the_log(err: &VfsError) -> String {
     match err.path() {
         Some(at) if at.mount().parent().is_some() => format!("{}, in an archive", err.kind()),
