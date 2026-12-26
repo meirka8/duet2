@@ -22,7 +22,7 @@
 //! archive is, and a search has none ([`Archives::for_search`]).
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use duet_archive::zip::WrongPasswordOrDamaged;
@@ -74,12 +74,34 @@ pub(crate) struct Archives {
     vfs: Vfs,
     formats: Arc<Formats>,
     passwords: PasswordCache,
+    confirmed: Confirmed,
     /// What the settings allow, for a search too.
     config: MountTableConfig,
     limits: ArchiveLimits,
 }
 
 impl gpui::Global for Archives {}
+
+/// The files whose password is known to fit, for as long as their archive
+/// stays open.
+#[derive(Clone, Default)]
+struct Confirmed(Arc<Mutex<Vec<ConfirmedFile>>>);
+
+struct ConfirmedFile {
+    /// Which opening of the archive: it reads one version of its file. (Not
+    /// kept open by this.)
+    mount: Weak<dyn FileSystem>,
+    at: VPath,
+    serial: u64,
+}
+
+impl Confirmed {
+    const MOST: usize = 1000;
+
+    fn lock(&self) -> MutexGuard<'_, Vec<ConfirmedFile>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 /// Where to go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -552,9 +574,40 @@ impl Archives {
             vfs: Vfs::new(table),
             formats: Arc::new(formats),
             passwords,
+            confirmed: Confirmed::default(),
             config,
             limits,
         }
+    }
+
+    /// Which password there is for `mount`: another one has another number.
+    pub(crate) async fn password_serial(&self, mount: &MountId) -> Option<u64> {
+        Some(self.passwords.secret(mount, 0).await?.serial())
+    }
+
+    /// The file `at` was read to its end with the password `serial`, which
+    /// fits.
+    pub(crate) fn confirm(&self, lease: &MountLease, at: &VPath, serial: u64) {
+        let mut files = self.confirmed.lock();
+        files.retain(|file| file.mount.strong_count() > 0);
+        if files.len() >= Confirmed::MOST {
+            files.remove(0);
+        }
+        files.push(ConfirmedFile {
+            mount: Arc::downgrade(lease.fs()),
+            at: at.clone(),
+            serial,
+        });
+    }
+
+    /// Whether [`Self::confirm`] was told so, of the archive as it is open
+    /// now.
+    pub(crate) fn is_confirmed(&self, lease: &MountLease, at: &VPath, serial: u64) -> bool {
+        let mount = Arc::downgrade(lease.fs());
+        self.confirmed
+            .lock()
+            .iter()
+            .any(|file| file.serial == serial && file.at == *at && file.mount.ptr_eq(&mount))
     }
 
     /// What one search goes into archives with, under the panels' limits but

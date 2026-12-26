@@ -5,6 +5,7 @@
 //! scroll container and no whole-file height are involved (see the
 //! module doc comment in `mod.rs`).
 
+use duet_widgets::cut;
 use duet_widgets::input::{Escape, Input};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
@@ -182,6 +183,83 @@ impl ViewerState {
     }
 }
 
+/// The right part of the status line: `notice`, shortened if it has to be, and
+/// as many of the `hints` as there is room for beside it. That is known once
+/// their place is.
+fn notice_and_hints(
+    notice: Option<SharedString>,
+    warning: gpui::Hsla,
+    hints: &'static [&'static str],
+    #[cfg(test)] viewer: gpui::Entity<ViewerState>,
+) -> impl IntoElement {
+    div()
+        .relative()
+        .flex_1()
+        .min_w_0()
+        // As high as a line.
+        .child("\u{a0}")
+        .child(
+            gpui::canvas(
+                move |bounds, window, _cx| {
+                    let style = window.text_style();
+                    let size = style.font_size.to_pixels(window.rem_size());
+                    let font = style.font();
+                    let room = bounds.size.width;
+                    let width = |text: &SharedString| cut::width(text, &font, size, window);
+                    let notice = notice.map(|text| {
+                        cut::fit(&text, cut::Keep::Start, room, font.clone(), size, window)
+                            .map_or(text, |cut| cut.text)
+                    });
+                    let left = match &notice {
+                        Some(notice) => room - width(notice) - NOTICE_GAP,
+                        None => room,
+                    };
+                    let shown = (0..=hints.len())
+                        .rev()
+                        .map(|n| SharedString::from(hints[..n].join(" · ")))
+                        .find(|hints| width(hints) <= left)
+                        .unwrap_or_default();
+                    #[cfg(test)]
+                    viewer.update(_cx, |viewer, _| {
+                        let notice = notice.clone().unwrap_or_default();
+                        viewer.drawn_status = (notice.to_string(), shown.to_string());
+                    });
+                    let line = |text: SharedString, color| {
+                        let run = gpui::TextRun {
+                            color,
+                            ..style.to_run(text.len())
+                        };
+                        window.text_system().shape_line(text, size, &[run], None)
+                    };
+                    (
+                        notice.map(|text| line(text, warning)),
+                        line(shown, style.color),
+                    )
+                },
+                |bounds, (notice, hints), window, cx| {
+                    // Both at the right end, the hints last.
+                    let mut at = bounds.top_right();
+                    let height = bounds.size.height;
+                    at.x -= hints.width;
+                    let _ = hints.paint(at, height, window, cx);
+                    if let Some(notice) = notice {
+                        if hints.width > px(0.) {
+                            at.x -= NOTICE_GAP;
+                        }
+                        at.x -= notice.width;
+                        let _ = notice.paint(at, height, window, cx);
+                    }
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
+}
+
+const NOTICE_GAP: gpui::Pixels = px(12.);
+
 impl Render for ViewerState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.measure_glyph(window);
@@ -209,7 +287,7 @@ impl Render for ViewerState {
         let status: Option<SharedString> = match (&self.status, self.search_progress) {
             (Some(s), _) => Some(s.clone().into()),
             (None, Some(p)) => Some(format!("Searching… {:.0}%", p * 100.0).into()),
-            (None, None) => self.unproven.map(|why| why.message().into()),
+            (None, None) => None,
         };
 
         let placeholder = self.placeholder.clone();
@@ -339,13 +417,42 @@ impl Render for ViewerState {
             ),
         };
 
-        let hints: SharedString = match self.mode {
-            _ if self.embedded => "Esc / Ctrl+Q close · Tab back to the panel · Ctrl+2 hex · W wrap".into(),
-            Some(Mode::Image) => "Esc close · Ctrl+1 text · Ctrl+2 hex · Ctrl+PgDn/PgUp next/prev file".into(),
-            Some(Mode::Hex) | Some(Mode::Binary) => {
-                "Esc close · Ctrl+F find · Ctrl+G offset · Ctrl+1 text · Ctrl+4 image · Ctrl+PgDn/PgUp next/prev file".into()
-            }
-            _ => "Esc close · Ctrl+F find · Ctrl+G line · W wrap · Ctrl+E encoding · Ctrl+2 hex · Ctrl+PgDn/PgUp next/prev file".into(),
+        let hints: &'static [&'static str] = match self.mode {
+            _ if self.embedded => &[
+                "Esc / Ctrl+Q close",
+                "Tab back to the panel",
+                "Ctrl+2 hex",
+                "W wrap",
+            ],
+            Some(Mode::Image) => &[
+                "Esc close",
+                "Ctrl+1 text",
+                "Ctrl+2 hex",
+                "Ctrl+PgDn/PgUp next/prev file",
+            ],
+            Some(Mode::Hex) | Some(Mode::Binary) => &[
+                "Esc close",
+                "Ctrl+F find",
+                "Ctrl+G offset",
+                "Ctrl+1 text",
+                "Ctrl+4 image",
+                "Ctrl+PgDn/PgUp next/prev file",
+            ],
+            _ => &[
+                "Esc close",
+                "Ctrl+F find",
+                "Ctrl+G line",
+                "W wrap",
+                "Ctrl+E encoding",
+                "Ctrl+2 hex",
+                "Ctrl+PgDn/PgUp next/prev file",
+            ],
+        };
+        // What was just done comes instead of the keys; what stays true for
+        // as long as the file is shown, beside them.
+        let (notice, hints) = match (status, self.unproven) {
+            (Some(status), _) => (Some(status), &hints[..0]),
+            (None, why) => (why.map(|why| why.message().into()), hints),
         };
 
         let key_context = if self.embedded {
@@ -495,11 +602,14 @@ impl Render for ViewerState {
                     .bg(colors.statusbar_bg)
                     .text_color(colors.statusbar_fg)
                     .text_size(px(11.))
-                    .child(div().child(position))
-                    .child(match status {
-                        Some(s) => div().text_color(colors.warning).child(s),
-                        None => div().child(hints),
-                    }),
+                    .child(div().flex_none().whitespace_nowrap().child(position))
+                    .child(notice_and_hints(
+                        notice,
+                        colors.warning,
+                        hints,
+                        #[cfg(test)]
+                        cx.entity().clone(),
+                    )),
             )
     }
 }

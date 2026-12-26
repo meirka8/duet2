@@ -3075,13 +3075,22 @@ second half; writing 7z is B13.
   third one waits, and the dialog says that it is being checked.
 - **A password for a file over 16 MiB may turn out wrong later.** Duet reads
   up to 16 MiB before it says that a password fits, and before the viewer
-  shows an encrypted file, so F3 on one takes a moment longer each time. A wrong ZipCrypto one
+  shows an encrypted file, so the first F3 on one takes a moment longer. A wrong ZipCrypto one
   that passes the quick check (1 in 256), or a 7z one with no small file to
   try it on, shows garbage at first. The viewer says in its bottom line that
   the password is not confirmed yet, and reads on to the end of the file by
   itself; a wrong one is then found out, the garbage goes, and it asks again.
   A file over 1 GiB is read to its end only if it is text (whose lines are
-  counted), and the quick view reads no file further: the line stays there.
+  counted), and the quick view reads no file further: there the line stays,
+  beside the keys. A file read to its end is remembered for as long as its
+  archive stays open; opened again, the file is checked again. On a network
+  mount that reads up to 1 GiB over the network for one F3, until the viewer
+  is closed. If other work has the memory it takes to unpack the file, the
+  line says so and the file is not checked before the next F3. With a very
+  large dictionary (7-Zip's highest levels) there is memory for one reader at
+  a time: moving to another place in the file interrupts the check, which
+  begins again 2 seconds later at the earliest, and a jump in the file takes
+  a second longer meanwhile.
 - **Files compressed with Deflate, Deflate64, Brotli or LZ4 do not open.**
   They are listed, and opening one names the method. 7-Zip uses these in a
   7z only when told to (Brotli and LZ4 come from modified versions). The

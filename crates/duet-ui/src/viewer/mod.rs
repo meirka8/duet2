@@ -51,7 +51,7 @@ use gpui::{
     Pixels, RenderImage, Size, Subscription, Task, WeakEntity, Window, actions, px,
 };
 
-use crate::archives::{PasswordNeed, ToUnlock, Why};
+use crate::archives::{Archives, PasswordNeed, ToUnlock, Why};
 use crate::file_table::QuickSearchCancel;
 use crate::location::{PanelLocation, escape_for_display};
 use crate::password_dialog::Question;
@@ -289,6 +289,9 @@ pub(crate) struct ViewerState {
     fold_case: bool,
     highlight: Option<Range<u64>>,
     search_progress: Option<f32>,
+    /// The notice and the keys in the status line, as last drawn.
+    #[cfg(test)]
+    drawn_status: (String, String),
     _subscriptions: Vec<Subscription>,
 }
 
@@ -401,6 +404,8 @@ impl ViewerState {
             fold_case: true,
             highlight: None,
             search_progress: None,
+            #[cfg(test)]
+            drawn_status: Default::default(),
             _subscriptions,
         }
     }
@@ -571,8 +576,9 @@ impl ViewerState {
         self.highlight = None;
         self.search_progress = None;
 
+        let archives = cx.try_global::<Archives>().cloned();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Reply>();
-        let handle = worker::spawn(file, tx, !self.embedded);
+        let handle = worker::spawn(file, archives, tx, !self.embedded);
         self.worker = Some(handle);
         // Replacing the task also drops what the previous file's worker has
         // sent and nobody has seen yet.
@@ -756,6 +762,11 @@ impl ViewerState {
         if self.locked.is_some() && self.asking.is_none() {
             self.open_current(cx);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drawn_status(&self) -> (String, String) {
+        self.drawn_status.clone()
     }
 
     #[cfg(test)]
