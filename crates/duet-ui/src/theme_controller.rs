@@ -208,6 +208,7 @@ pub(crate) fn reason(path: &Path, err: &ConfigError) -> (String, String) {
         ConfigError::Read { source, .. }
         | ConfigError::Write { source, .. }
         | ConfigError::NotSynced { source, .. } => source.to_string(),
+        ConfigError::Kept { .. } => "another program changed it at the same moment".to_string(),
         ConfigError::NewerSchema { .. } => "a newer Duet wrote the file".to_string(),
         ConfigError::Parse {
             line,

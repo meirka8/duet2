@@ -371,6 +371,11 @@ impl FileSystem for TwoMounts {
         LocalFs.open_write(&self.at(p), o).await
     }
     async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> VfsResult<()> {
+        // No list shows a mark while a job works with it.
+        let name = p.inner().file_name().unwrap_or_default();
+        if name.ends_with("-duet-one-folder") {
+            assert!(duet_vfs::unfinished::is_in_use(name), "{name}");
+        }
         self.may_fail(p)?;
         let path = Path::new(p.inner().as_str());
         let hidden = self.hides(p);
