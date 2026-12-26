@@ -1093,6 +1093,14 @@ fn not_resumed(job: &RecoveryReport, error: &ResumeError) -> String {
                 how_to_finish(job),
             )
         }
+        ResumeError::UnknownDrive { error, .. } => {
+            let at = error.path().map(path_str).unwrap_or_default();
+            format!(
+                "Can't resume: an older version of Duet saved this job without noting which drive \
+                 {at} was on, so continuing isn't safe: it could take files from another drive. \
+                 Nothing was changed. Press D to discard this job."
+            )
+        }
         ResumeError::Away { role, error } => {
             let folder = folder_in(*role);
             let then = match job.kind.deletes_for_good() {
@@ -1218,6 +1226,23 @@ mod tests {
                 assert!(text.ends_with(end), "{text}");
             }
         }
+    }
+
+    #[test]
+    fn a_job_whose_drive_is_unknown_is_not_put_off_either() {
+        let error = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, "refused: why")
+            .with_path(vpath("/mnt/stick/a"));
+        let error = ResumeError::UnknownDrive {
+            role: AnchorRole::Source,
+            error: Box::new(error),
+        };
+        let job = report(JobKind::Delete { permanent: false }, vec![], vec![]);
+        assert_eq!(
+            not_resumed(&job, &error),
+            "Can't resume: an older version of Duet saved this job without noting which drive \
+             /mnt/stick/a was on, so continuing isn't safe: it could take files from another \
+             drive. Nothing was changed. Press D to discard this job."
+        );
     }
 
     #[test]

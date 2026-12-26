@@ -1639,6 +1639,10 @@ compares that.)
   `/run/media`, `/media` or `/mnt`, but its list is shown, and the job closed, if another
   drive is mounted at that place, if the drive was mounted elsewhere (`/data`, through a
   link or a bind mount) or at `/mnt` itself, or was mounted inside another drive.
+  An interrupted move to the trash is refused on every drive that can be taken out (below
+  those three folders, on USB, or removable as the kernel says), also with the right one
+  there, unless its folder was made at the very time the record has. The record is kept
+  until you discard it.
   Discarding and choosing the files again is always right.
 - **A copy or move that is resumed can take another drive for its own.** If Duet was
   interrupted, and another stick is plugged in at the same place, it usually has the

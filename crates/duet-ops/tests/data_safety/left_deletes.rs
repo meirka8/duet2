@@ -509,6 +509,48 @@ pub fn unplugged(_: &Path) {
         assert!(prepare(&report).is_ok(), "{what}, back");
     }
 
+    // A job of an older Duet, which did not note the drive.
+    let data = world.root.join("data");
+    let older = |kind, at: &PathBuf, has_birth: bool| {
+        let mut report = left_by(kind, std::slice::from_ref(at), &data);
+        for root in &mut report.plan.roots {
+            root.mount = None;
+            root.born = root.born.filter(|_| has_birth);
+        }
+        report
+    };
+    for target in [&top, &deep, &linked] {
+        // Its own folder, by the time that was made.
+        assert!(prepare(&older(TO_TRASH, target, true)).is_ok());
+        let unknown = older(TO_TRASH, target, false);
+        let is_unknown = |report: &RecoveryReport| {
+            let resumed = prepare(report);
+            let is_so = matches!(resumed, Err(duet_ops::ResumeError::UnknownDrive { .. }));
+            assert!(is_so, "{target:?}: {resumed:?}");
+        };
+        is_unknown(&unknown);
+        // (A list takes nothing.)
+        assert_eq!(named_only(&older(PERMANENT, target, false)).len(), 1);
+        let discard =
+            duet_ops::discard_orphaned_partials(&LocalFs, &unknown, crate::harness::no_journals());
+        assert!(block_on(discard).is_ok());
+
+        let mut report = older(TO_TRASH, target, true);
+        unmount(&stick);
+        bind(&other, &stick);
+        for root in &mut report.plan.roots {
+            let now = real(&root.path).metadata().unwrap();
+            root.identity = Some((now.dev(), now.ino()));
+        }
+        let before = crate::model::Tree::capture(std::slice::from_ref(&other));
+        is_unknown(&report);
+        let after = crate::model::Tree::capture(std::slice::from_ref(&other));
+        assert_eq!(after, before);
+        unmount(&stick);
+        plug();
+    }
+    assert!(prepare(&older(TO_TRASH, &elsewhere, false)).is_ok());
+
     // Only one of the two keeps times of birth.
     let mut blind = crate::harness::BufferedOnly::default();
     blind.no_births = true;

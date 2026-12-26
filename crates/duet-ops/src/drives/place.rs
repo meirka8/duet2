@@ -159,6 +159,51 @@ fn standing(table: &[MountEntry], on: &MountEntry, home: Option<&Path>) -> (bool
     (system, places.len() > 1)
 }
 
+/// Whether the drive `at` is on can be taken out, as far as the kernel says. (A disk
+/// in a USB case does not call itself removable.)
+pub(super) fn is_removable(at: &Path) -> bool {
+    let on = open(at).ok().and_then(|there| entry_of(&there));
+    let Some(on) = on else {
+        return false;
+    };
+    let sys = Path::new("/sys/dev/block");
+    let of = |major, minor| is_removable_in(sys.join(format!("{major}:{minor}")), 0);
+    // A btrfs has no device in that table but the one it was mounted from.
+    let source = std::fs::metadata(&on.source).map(|meta| {
+        use std::os::unix::fs::MetadataExt;
+        meta.rdev()
+    });
+    of(on.dev_major, on.dev_minor)
+        || source.is_ok_and(|dev| dev != 0 && of(libc::major(dev), libc::minor(dev)))
+}
+
+/// `device`: its folder in `/sys`, or a link to that. A partition is in its disk's; an
+/// encrypted one names what it is made of.
+fn is_removable_in(device: PathBuf, depth: u32) -> bool {
+    let Ok(device) = device.canonicalize() else {
+        return false;
+    };
+    let says_so = |folder: &Path| {
+        let said = std::fs::read_to_string(folder.join("removable"));
+        said.is_ok_and(|said| said.trim() == "1")
+    };
+    let is_on_usb = device.components().any(|part| {
+        let part = part.as_os_str().to_string_lossy();
+        let number = part.strip_prefix("usb");
+        number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    });
+    if is_on_usb || device.ancestors().take(2).any(says_so) {
+        return true;
+    }
+    let parts = std::fs::read_dir(device.join("slaves"));
+    depth < 8
+        && parts
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|part| is_removable_in(part.path(), depth + 1))
+}
+
 /// Filesystems of other computers. (Not told by the lack of a block device: ZFS and
 /// btrfs have none either.)
 const REMOTE: [&str; 17] = [
@@ -240,6 +285,37 @@ mod tests {
 
     fn path(p: &Path) -> VPath {
         VPath::local(UnixPathBuf::new(p.to_str().unwrap()).unwrap())
+    }
+
+    #[test]
+    fn a_stick_is_removable_also_if_it_is_encrypted() {
+        let sys = tempfile::tempdir().unwrap();
+        let device = |at: &str, removable: &str| {
+            let at = sys.path().join("devices").join(at);
+            std::fs::create_dir_all(at.join("slaves")).unwrap();
+            std::fs::create_dir_all(at.join("part1")).unwrap();
+            std::fs::write(at.join("removable"), removable).unwrap();
+            at
+        };
+        let inside = device("pci0/ata1/block/sda", "0\n");
+        let card = device("pci0/reader/block/sdb", "1\n");
+        let case = device("pci0/usb3/3-1/block/sdc", "0\n");
+        let [on_disk, on_card] = ["dm-0", "dm-1"].map(|n| device(&format!("virtual/{n}"), "0\n"));
+        for (from, to) in [(&on_disk, &inside), (&on_card, &card)] {
+            std::os::unix::fs::symlink(to.join("part1"), from.join("slaves/part1")).unwrap();
+        }
+        for (at, expected) in [
+            (&inside, false),
+            (&inside.join("part1"), false),
+            (&card, true),
+            (&card.join("part1"), true),
+            (&case.join("part1"), true),
+            (&on_disk, false),
+            (&on_card, true),
+            (&sys.path().join("none"), false),
+        ] {
+            assert_eq!(is_removable_in(at.clone(), 0), expected, "{at:?}");
+        }
     }
 
     #[test]

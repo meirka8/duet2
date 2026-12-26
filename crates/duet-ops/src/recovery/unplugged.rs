@@ -63,7 +63,14 @@ pub(super) async fn drive_of(
         return Drive::MadeAnew;
     }
     let Some((mount, top)) = mount.and_then(|mount| Some((mount, mount.top.as_ref()?))) else {
-        return match found != Found::ItsNumbers && is_missing_among_drives(fs, &root.path).await {
+        let is_away = match found {
+            Found::ItsNumbers => {
+                let in_memory = mount.is_some_and(|mount| mount.in_memory);
+                !in_memory && takes_files_from(report, root) && can_be_anothers(fs, root).await
+            }
+            _ => is_missing_among_drives(fs, &root.path).await,
+        };
+        return match is_away {
             true => Drive::Unplugged,
             false => Drive::There,
         };
@@ -126,8 +133,29 @@ fn takes_files_from(report: &RecoveryReport, root: &JobRoot) -> bool {
     report.plan.steps.iter().any(is_taken)
 }
 
-/// Whether `top` is in one of [`FOR_DRIVES`], links followed: `/mnt` can be one itself.
-/// Also if that cannot be found out.
+/// For a job of an older Duet: whether `root`, which has the numbers of its folder, can
+/// be on another drive in the place of the job's. Not if it was made at the same time.
+async fn can_be_anothers(fs: &dyn FileSystem, root: &JobRoot) -> bool {
+    let now = fs.stat(&root.path, true).await.ok();
+    let now = now.as_ref().and_then(birth_of);
+    if root.born.is_some() && root.born == now {
+        return false;
+    }
+    let system = UnixPathBuf::new("/").ok().map(VPath::local);
+    let system = match &system {
+        Some(system) => on(fs, system).await,
+        None => None,
+    };
+    if let (Some(its), Some(system)) = (on(fs, &root.path).await, system)
+        && !is_other_mount(its, system)
+    {
+        return false;
+    }
+    is_where_sticks_are(&root.path).await || crate::drives::is_removable(&root.path).await
+}
+
+/// Whether `top` is one of [`FOR_DRIVES`] or in it, links followed: `/mnt` can be one
+/// itself. Also if that cannot be found out.
 async fn is_where_sticks_are(top: &VPath) -> bool {
     if among_drives(top).is_some() {
         return true;
@@ -142,7 +170,7 @@ async fn is_where_sticks_are(top: &VPath) -> bool {
         let mut places = FOR_DRIVES
             .iter()
             .filter_map(|at| std::fs::canonicalize(at).ok());
-        places.any(|place| top != place && top.starts_with(&place))
+        places.any(|place| top.starts_with(&place))
     };
     tokio::task::spawn_blocking(ask).await.unwrap_or(true)
 }
