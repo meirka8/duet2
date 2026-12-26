@@ -12,7 +12,8 @@
 //!
 //! What is read back is what was written, or an error: a drive that says only at a
 //! close that it could not keep what it took (sshfs, NFS: a cache folder can be on
-//! one) is asked before the first read after a write ([`ScratchFile::kept`]).
+//! one) is asked before the first read after a write ([`ScratchFile::kept`]), and
+//! what comes back is compared with a checksum ([`super::sums`]).
 //!
 //! Every call here blocks: use them from the blocking pool.
 
@@ -29,6 +30,7 @@ use duet_types::Result;
 use tokio::runtime::Handle;
 
 use super::spill::SpillArea;
+use super::sums::{Checked, Sums};
 
 /// Where a provider may create scratch files: a handle on a mount table's
 /// spill area (handed to providers in `MountOptions::scratch`), or a
@@ -97,6 +99,7 @@ impl ScratchSpace {
                 writes: 0,
                 lost: false,
             }),
+            sums: Sums::default(),
         })
     }
 }
@@ -115,6 +118,7 @@ pub struct ScratchFile {
     /// How many writes ended.
     writes: AtomicU64,
     asked: Mutex<Asked>,
+    sums: Sums,
 }
 
 /// What the drive has said so far.
@@ -169,6 +173,7 @@ impl ScratchFile {
             ));
         }
         self.file.write_all_at(buf, offset)?;
+        self.sums.wrote(offset, buf);
         self.writes.fetch_add(1, Ordering::SeqCst);
         let before = self.written.fetch_max(end, Ordering::SeqCst);
         if end > before {
@@ -199,16 +204,27 @@ impl ScratchFile {
 
     /// The file opened once more, for reading only: for something that
     /// takes a file and not a `ScratchFile`. Its bytes stay reserved only as
-    /// long as this one is kept.
+    /// long as this one is kept. Nobody compares what is read through it.
     pub fn open_read(&self) -> io::Result<File> {
         self.kept()?;
         File::open(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
     }
 
     /// Reads exactly `buf.len()` bytes at `offset`.
+    ///
+    /// # Errors
+    /// Also if they are not what was written there; every read fails from then on.
     pub fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         self.kept()?;
-        self.file.read_exact_at(buf, offset)
+        self.sums
+            .read(&self.file, buf, offset, &mut Checked::default())
+            .inspect_err(|_| self.asked.lock().unwrap_or_else(|p| p.into_inner()).lost = true)
+    }
+
+    /// The first byte from `offset` on from which all that follows can be read, if
+    /// what is before it was overwritten in part (`None`: there is none).
+    pub fn readable_from(&self, offset: u64) -> Option<u64> {
+        self.sums.next_block(offset)
     }
 }
 

@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
+use duet_vfs::mount::{Waiting, set_out};
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
@@ -65,6 +66,8 @@ enum Slot {
     Some(Arc<MemberSpill>),
 }
 
+type Fetching<W> = JoinHandle<io::Result<Fetched<W>>>;
+
 struct Fetched<W> {
     worker: Option<W>,
     slot: Slot,
@@ -82,7 +85,8 @@ pub(crate) struct MemberStream<U: Unpack> {
     buf_start: u64,
     worker: Option<U::Worker>,
     slot: Slot,
-    task: Option<JoinHandle<io::Result<Fetched<U::Worker>>>>,
+    /// Counted once the stream is dropped, if its read does not end.
+    task: Option<(Fetching<U::Worker>, Waiting)>,
     cancel: Arc<AtomicBool>,
     /// A seek went back: the member is being read again (spill it).
     backward: bool,
@@ -107,7 +111,8 @@ impl<U: Unpack> MemberStream<U> {
         }
     }
 
-    fn start_fetch(&mut self) {
+    fn start_fetch(&mut self) -> io::Result<()> {
+        let (waiting, working) = set_out()?;
         let job = Job {
             member: self.member.clone(),
             worker: self.worker.take(),
@@ -119,7 +124,12 @@ impl<U: Unpack> MemberStream<U> {
             backward: self.backward,
             stepping_back: self.pos < self.buf_start,
         };
-        self.task = Some(self.member.handle().spawn_blocking(move || job.run()));
+        let task = self.member.handle().spawn_blocking(move || {
+            let _working = working;
+            job.run()
+        });
+        self.task = Some((task, waiting));
+        Ok(())
     }
 }
 
@@ -246,7 +256,7 @@ impl<U: Unpack> AsyncRead for MemberStream<U> {
                 this.pos += n as u64;
                 return Poll::Ready(Ok(()));
             }
-            if let Some(task) = this.task.as_mut() {
+            if let Some((task, _)) = this.task.as_mut() {
                 let joined = ready!(Pin::new(task).poll(cx));
                 this.task = None;
                 let fetched = joined
@@ -273,7 +283,7 @@ impl<U: Unpack> AsyncRead for MemberStream<U> {
                     "the archive is damaged: this file failed its check",
                 )));
             }
-            this.start_fetch();
+            this.start_fetch()?;
         }
     }
 }

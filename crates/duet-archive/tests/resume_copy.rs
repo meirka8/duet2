@@ -32,6 +32,8 @@ use tar_util::{Comp, TarW, compress, pattern};
 use zip_support::{M, zip};
 
 const CHILD: &str = "DUET_RESUME_CHILD";
+/// Set for one that goes on with job 1, as job 2.
+const RESUMING: &str = "DUET_RESUME_CHILD_RESUMES";
 
 fn local(path: &Path) -> VPath {
     VPath::local(UnixPathBuf::new(path.to_str().unwrap()).unwrap())
@@ -193,8 +195,23 @@ fn child_process_entry() {
     block_on(async {
         let world = World::plain();
         let vfs = router(&world, &sources, password);
-        let (pinned, plan) = plan(&vfs, &sources, &dir.join("out")).await;
-        run(pinned, JobId(1), plan, &dir.join("state")).await;
+        let state = dir.join("state");
+        let (id, pinned, plan) = match std::env::var_os(RESUMING) {
+            None => {
+                let (pinned, plan) = plan(&vfs, &sources, &dir.join("out")).await;
+                (1, pinned, plan)
+            }
+            Some(_) => {
+                let interrupted = Interrupted::take(JobId(1), &state).unwrap();
+                let pinned = interrupted.pin(&vfs, MountOptions::default()).await;
+                let pinned = pinned.unwrap();
+                let resume = interrupted.prepare_resume(&pinned).await.unwrap();
+                (2, pinned, resume.plan)
+            }
+        };
+        let report = run(pinned, JobId(id), plan, &state).await;
+        // (For the test that did not expect that.)
+        std::fs::write(dir.join("said"), format!("{report:?}")).unwrap();
     });
 }
 
@@ -240,19 +257,27 @@ impl Disk {
 
     /// Runs the job in a process of its own until it dies at `point`.
     fn crash(&self, point: &str) {
+        let ended = self.child(point, false);
+        let said = String::from_utf8_lossy(&ended.stderr);
+        assert_eq!(ended.status.signal(), Some(9), "{point} not met: {said}");
+    }
+
+    fn child(&self, point: &str, resuming: bool) -> std::process::Output {
         let mut job = vec![self.password.unwrap_or("").to_string()];
         job.extend(self.sources.iter().map(VPath::to_string));
         std::fs::write(self.dir.join("job"), job.join("\n")).unwrap();
-        let ended = Command::new(std::env::current_exe().unwrap())
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        if resuming {
+            child.env(RESUMING, "1");
+        }
+        child
             .args(["--exact", "child_process_entry", "--test-threads=1"])
             .env(CHILD, &self.dir)
             .env("DUET_FAILPOINT", point)
             .env("TMPDIR", self.dir.join("tmp"))
             .stdin(Stdio::null())
             .output()
-            .unwrap();
-        let said = String::from_utf8_lossy(&ended.stderr);
-        assert_eq!(ended.status.signal(), Some(9), "{point} not met: {said}");
+            .unwrap()
     }
 
     /// The archive's files, `at` in `out`, as they are to be.
@@ -280,12 +305,20 @@ impl Disk {
     }
 
     fn take(&self) -> Interrupted {
-        Interrupted::take(JobId(1), &self.state).unwrap()
+        self.take_job(1)
+    }
+
+    fn take_job(&self, id: u64) -> Interrupted {
+        Interrupted::take(JobId(id), &self.state).unwrap()
     }
 
     /// As the dialog does it: pinned, prepared, run, closed.
     fn resume(&self, password: Option<&str>) -> Result<Resumed, ResumeError> {
-        let interrupted = self.take();
+        self.go_on_with(1, password)
+    }
+
+    fn go_on_with(&self, id: u64, password: Option<&str>) -> Result<Resumed, ResumeError> {
+        let interrupted = self.take_job(id);
         block_on(async {
             let world = World::plain();
             let vfs = router(&world, &self.sources, password);
@@ -294,7 +327,7 @@ impl Disk {
             let plan = resume.plan;
             let report = match plan.steps.is_empty() {
                 true => None,
-                false => Some(run(pinned, JobId(2), plan.clone(), &self.state).await),
+                false => Some(run(pinned, JobId(id + 1), plan.clone(), &self.state).await),
             };
             interrupted.resolve("resumed").unwrap();
             Ok(Resumed { plan, report })
@@ -411,6 +444,88 @@ fn data_safety_a_killed_copy_is_finished_by_a_resume() {
             assert_same(&look(&whole.out), &finished, &what);
             assert!(whole.is_finished(), "{what}");
         }
+    }
+}
+
+/// The resume is killed as well.
+#[test]
+fn data_safety_a_killed_resume_is_finished_by_another() {
+    for (first, second) in [
+        ("copy.mid_write", "copy.before_publish"),
+        ("copy.awaiting_entry_sync", "copy.mid_write"),
+        ("copy.data_synced", "vfs.set_meta.phase_done"),
+        ("copy.before_publish#5", "step.after_effect#9"),
+    ] {
+        let what = format!("{first}, {second}");
+        let d = Disk::with("tar", &compress(Comp::Gz, &tar_of(&members())));
+        d.crash(first);
+        d.check_whole(&look(&d.out), &what);
+        let ended = d.child(second, true);
+        assert_eq!(
+            ended.status.signal(),
+            Some(9),
+            "{what}: {:?}",
+            std::fs::read_to_string(d.dir.join("said"))
+        );
+        d.check_whole(&look(&d.out), &what);
+        // (The queue has the new journal say which job it goes on with.)
+        d.take().resolve("resumed").unwrap();
+        d.go_on_with(2, None).expect(&what).assert_no_problem(&what);
+        let seen = look(&d.out);
+        assert_eq!((seen.len(), scratch(&seen)), (15, 0), "{what}");
+        d.check_whole(&seen, &what);
+        assert!(d.is_finished(), "{what}");
+    }
+}
+
+/// A journal that does not say all of the archive that this version writes: what is
+/// known has to do, or the resume is refused; never a file that is not whole.
+#[test]
+fn a_journal_that_says_less_of_the_archive_harms_nothing() {
+    for field in [
+        "containers",
+        "ino",
+        "dev",
+        "created",
+        "changed",
+        "modified",
+        "size",
+    ] {
+        let d = Disk::with("tar", &tar_of(&members()));
+        d.crash("copy.mid_write");
+        let journal = d.state.join("jobs/1.journal");
+        let text = std::fs::read_to_string(&journal).unwrap();
+        // (Only in the stamp of the archive: it is the last field with these.)
+        let (before, stamp) = text.split_once("\"containers\":").expect("a stamp");
+        let (key, unknown) = (format!("\"{field}\":"), format!("\"no_{field}\":"));
+        let text = match field {
+            "containers" => format!("{before}{unknown}{stamp}"),
+            _ => {
+                assert!(stamp.contains(&key), "{field}: {stamp:.400}");
+                format!(
+                    "{before}\"containers\":{}",
+                    stamp.replacen(&key, &unknown, 1)
+                )
+            }
+        };
+        std::fs::write(&journal, text).unwrap();
+        let before = look(&d.out);
+        let taken = Interrupted::take(JobId(1), &d.state);
+        let resumed = match taken {
+            Err(e) => Err(e.to_string()),
+            Ok(taken) => {
+                drop(taken);
+                d.resume(None).map_err(|e| e.to_string())
+            }
+        };
+        match resumed {
+            Ok(resumed) => {
+                resumed.assert_no_problem(field);
+                assert_eq!(look(&d.out).len(), 15, "{field}");
+            }
+            Err(e) => assert!(before == look(&d.out), "{field}: {e}"),
+        }
+        d.check_whole(&look(&d.out), field);
     }
 }
 
@@ -574,6 +689,79 @@ fn a_resume_without_the_password_leaves_its_files_out() {
         assert_eq!((seen.len(), scratch(&seen)), (15 - left_out, 0));
         d.check_whole(&seen, "resumed");
         assert!(d.is_finished());
+    }
+}
+
+/// A copy that has its name, but of which the job had not noted that yet: without
+/// the password it cannot be compared, but it gets its mode and time, and the user
+/// hears that it is there. What was there before the job is not touched.
+#[test]
+fn a_copy_that_cannot_be_checked_gets_its_mode_and_time() {
+    let old = FileTimes::new().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1 << 30));
+    for (point, is_there) in [
+        ("copy.awaiting_entry_sync", true),
+        ("copy.before_publish", false),
+    ] {
+        for mode in [0o600, 0o640] {
+            let what = format!("{point} {mode:o}");
+            let member = |(name, data): (String, Vec<u8>)| {
+                M::file(name, data).aes(2).with(|m| {
+                    m.made_by = 3 << 8 | 20;
+                    m.external_attr = (0o100000 | mode) << 16;
+                })
+            };
+            let files: Vec<M> = members().into_iter().map(member).collect();
+            let mut d = Disk::with("zip", &zip(&files));
+            for folder in ["d0", "d1", "d2"] {
+                std::fs::create_dir(d.out.join(folder)).unwrap();
+            }
+            // Of the same size, to be replaced.
+            for (name, data) in members() {
+                let at = d.out.join(name);
+                std::fs::write(&at, vec![b'o'; data.len()]).unwrap();
+                std::fs::set_permissions(&at, Permissions::from_mode(0o604)).unwrap();
+                let file = std::fs::File::options().write(true).open(&at).unwrap();
+                file.set_times(old).unwrap();
+            }
+            d.password = Some(zip_support::PASSWORD);
+            d.crash(point);
+            let all = d.expected();
+            let copied = |seen: &Seen| -> Vec<String> {
+                let its = seen.iter().filter(|(name, (content, ..))| {
+                    content.is_some() && content.as_ref() == all.get(*name)
+                });
+                its.map(|(name, _)| name.clone()).collect()
+            };
+            let before = copied(&look(&d.out));
+            assert_eq!(!before.is_empty(), is_there, "{what}");
+
+            let resumed = d.resume(None).unwrap();
+            assert_eq!(resumed.plan.password_protected(), 12, "{what}");
+            let report = resumed.report.unwrap();
+            assert_eq!(report.errors, [], "{what}");
+            assert_eq!(report.skipped.len(), 12, "{what}");
+            let seen = look(&d.out);
+            assert_eq!((copied(&seen), scratch(&seen)), (before.clone(), 0));
+            for skip in &report.skipped {
+                let name = skip.path.inner().as_str().trim_start_matches('/');
+                let (_, its_mode, its_time) = &seen[name];
+                let says_so = skip
+                    .reason
+                    .contains("is there, but it could not be checked");
+                if before.iter().any(|copy| copy == name) {
+                    assert!(says_so, "{what}: {skip:?}");
+                    assert_eq!(*its_mode, mode, "{what}: {name}");
+                    assert!(
+                        ![0, 1 << 30].contains(its_time),
+                        "{what}: {name}: {its_time}"
+                    );
+                } else {
+                    assert!(!says_so, "{what}: {skip:?}");
+                    assert_eq!((*its_mode, *its_time), (0o604, 1 << 30), "{what}: {name}");
+                }
+            }
+            assert!(d.is_finished());
+        }
     }
 }
 

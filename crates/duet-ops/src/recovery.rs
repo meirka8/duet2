@@ -72,7 +72,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(any(test, feature = "failpoints"))]
 use std::path::Path;
 
-use duet_types::{ErrorKind, Result, VPath, VfsError};
+use duet_types::{ErrorKind, Result, Timestamp, VPath, VfsError};
 use duet_vfs::local::NeverKnownAgain;
 use duet_vfs::{FileSystem, ListOpts, RemoveKind};
 use futures_util::StreamExt;
@@ -90,7 +90,7 @@ use crate::job::JobKind;
 use crate::journal::Journal;
 use crate::journal::{Interrupted, RecoveryReport};
 use crate::plan::Plan;
-use crate::planner::{Passwords, left_out};
+use crate::planner::{Passwords, left_out, unchecked};
 use crate::step::{Step, StepKind};
 
 mod archives;
@@ -611,13 +611,24 @@ async fn decide(
     // was put there or changed since, and the two cannot be told apart.
     let not_started: BTreeSet<u32> = report.not_started_steps.iter().copied().collect();
     let mut plan = report.plan.clone();
+    let mut still_to_set: BTreeMap<u32, VPath> = BTreeMap::new();
     for &index in &redo {
         let started = !(report.was_interrupted() && not_started.contains(&index));
         let Some(step) = plan.steps.get_mut(index as usize) else {
             continue;
         };
         if let (Some(why), Some(source)) = (locked.get(&index), step.reads()) {
-            *step = left_out(source, why);
+            let source = source.clone();
+            let its = where_it_landed(&report.plan, &landed, index).filter(|_| started);
+            match its {
+                Some(copy) if may_be_its_copy(fs, &copy, report.plan.began).await => {
+                    *step = unchecked(&source, why);
+                    if let Some(at) = copy.written_path() {
+                        still_to_set.insert(index, at.clone());
+                    }
+                }
+                _ => *step = left_out(&source, why),
+            }
             continue;
         }
         if started && !kept.contains_key(&index) {
@@ -667,6 +678,18 @@ async fn decide(
                 reason: kept.reason(report.kind),
                 path: kept.at,
             };
+        }
+    }
+
+    // Its mode and time need no password.
+    for step in &mut plan.steps {
+        if let Step::SetMeta {
+            target, depends_on, ..
+        } = step
+            && let Some(at) = depends_on.and_then(|copy| still_to_set.get(&copy))
+        {
+            *target = at.clone();
+            *depends_on = None;
         }
     }
 
@@ -939,6 +962,24 @@ fn conflict_of(step: &mut Step) -> Option<&mut Option<ConflictPolicy>> {
         | Step::Rename { conflict, .. } => Some(conflict),
         _ => None,
     }
+}
+
+/// Whether what is where `copy` writes can be what it made, of a source that
+/// cannot be read to compare them: a file of its size, written since the job
+/// began. (An older one is what the copy was to replace.)
+async fn may_be_its_copy(fs: &dyn FileSystem, copy: &Step, began: Option<Timestamp>) -> bool {
+    // FAT keeps every other second.
+    const ROUNDED: i64 = 2;
+    let (Some(at), Some(began)) = (copy.written_path(), began) else {
+        return false;
+    };
+    fs.stat(at, false).await.is_ok_and(|there| {
+        there.kind.is_file()
+            && there.size == copy.planned_bytes()
+            && there
+                .modified
+                .is_some_and(|time| time.secs + ROUNDED >= began.secs)
+    })
 }
 
 /// What is where a step writes.
@@ -1648,7 +1689,7 @@ pub fn orphaned_partial_path(
 
 #[cfg(test)]
 mod tests {
-    use duet_types::{MountId, Timestamp, UnixPathBuf};
+    use duet_types::{MountId, UnixPathBuf};
 
     use super::*;
     use crate::conflict::ConflictPolicy;

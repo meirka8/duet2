@@ -379,6 +379,17 @@ The same for a resume or discard that was given up on (`Interrupted` dropped).
 Not covered: a Duet from before the lock, which neither takes nor asks for it,
 and a filesystem without locks (`documentation/known_issues.md`).
 
+## Private files (not a step kind)
+
+A copy gets its mode, group and access list from its `SetMeta`, which runs after the
+last copy of the job. Until then, and for good if the job is killed and discarded, it
+must not be open to somebody who could not read the source: it is made with what both
+the group and everybody else will have, and nothing for a source with an access list
+(`Plan::private_until_the_end`, `Mode::until_it_is_set`). So is what the kernel copies,
+by the mode of the source
+(`private_files::data_safety_a_private_file_is_private_from_the_first_byte`,
+`private_files::data_safety_a_private_file_copied_in_place_of_a_link_is_private_too`).
+
 ## A source in an archive (not a step kind)
 
 A copy out of an archive is an ordinary `CopyFile` by the buffered path: every row
@@ -403,6 +414,22 @@ the source:
   after four tries without enough memory.
 - **A read that does not come is given up** on a cancel or pause within 20 ms, and
   what was staged for it removed (`run_copy::a_member_that_does_not_come_is_given_up`).
+  That holds for every format if the archive's drive hangs in the middle of a system
+  call: members are opened, read, looked after and closed on threads that can be left
+  behind (`duet_vfs::mount::errand`, at most 32 of them), and nothing they hold keeps
+  the archive or the program open
+  (`stuck_drive::data_safety_a_job_is_cancelled_while_the_archives_drive_hangs`,
+  `stuck_drive::data_safety_a_job_is_paused_while_the_archives_drive_hangs`,
+  `stuck_drive::a_program_can_end_while_the_archives_drive_hangs`). Not covered: a
+  drive that hangs while the job is planned or the archive opened for it, and a
+  destination that hangs.
+- **An archive that changes at any moment of a job** gives whole files of the old one
+  or none: it is changed at every single call a job makes to its drive
+  (`stuck_drive::data_safety_an_archive_changed_at_any_moment_gives_no_mixture`).
+- **What the cache folder does not keep is not taken for the archive's.** Unpacked
+  data and nested archives that are kept there are compared with checksums in memory
+  when they are read (`tar::data_safety_what_the_cache_lost_later_is_read_from_the_archive`,
+  `tar::data_safety_what_the_cache_lost_of_a_nested_archive_is_an_error`).
 - **A resume reads the archive the job was planned for, or nothing.** The plan has
   its size, times and number (`Plan::containers`). A resume that has something left to
   read compares them before it touches anything, on the version it holds open
@@ -416,7 +443,13 @@ the source:
   `pinned::a_new_number_is_no_new_archive_where_numbers_are_lent`).
 - **A password is never in the journal.** A resume that does not know it leaves those
   files out and counts them, as a new copy does
-  (`resume_copy::a_resume_without_the_password_leaves_its_files_out`).
+  (`resume_copy::a_resume_without_the_password_leaves_its_files_out`). One that has its
+  name already, of which the journal does not say so, cannot be compared: if it has the
+  planned size and was written since the job began it gets its time and mode, and the
+  report says that it is there but was not checked
+  (`resume_copy::a_copy_that_cannot_be_checked_gets_its_mode_and_time`).
+- **A resume that is killed can be resumed**
+  (`resume_copy::data_safety_a_killed_resume_is_finished_by_another`).
 
 ## Table coverage summary
 

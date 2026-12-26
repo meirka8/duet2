@@ -1585,7 +1585,9 @@ async fn the_spill_cache_serves_solid_streams() {
         let seek = raw.seek();
         assert_eq!(seek.index().unwrap().points.len(), 1, "{c:?}");
         let (lo, hi) = seek.ring().expect("a tail ring").range();
-        assert_eq!(hi - lo, 12 << 20, "{c:?}");
+        // (Less the rest of a block that was overwritten in part.)
+        let least = (12 << 20) - (64 << 10);
+        assert!((least..=12 << 20).contains(&(hi - lo)), "{c:?}");
         // The last members: from the ring, nothing decoded.
         for (name, data) in &members[20..] {
             assert!(&raw.read(name).await == data, "{c:?} {name}");
@@ -1778,6 +1780,108 @@ async fn data_safety_what_the_cache_did_not_keep_is_read_from_the_archive() {
             assert_eq!(raw.seek().decoded_bytes() > before, !kept, "{what}");
             let (last, data) = members.last().unwrap();
             assert!(&raw.read(last).await == data, "{what}");
+        }
+    }
+}
+
+/// What a drive does to the files without a name below `cache` that it took and did
+/// not write: `how` gets each. How many there were.
+fn spoil(cache: &std::path::Path, how: impl Fn(std::fs::File)) -> usize {
+    let fds = std::fs::read_dir("/proc/self/fd").unwrap();
+    let ours = fds.filter_map(|fd| {
+        let fd = fd.unwrap().path();
+        let to = std::fs::read_link(&fd).ok()?;
+        let is_copy = to.starts_with(cache) && to.to_str()?.contains(".bin");
+        is_copy.then(|| std::fs::File::options().write(true).open(fd).ok())?
+    });
+    ours.map(how).count()
+}
+
+/// Old content where the new was to be.
+fn stale(file: std::fs::File) {
+    use std::os::unix::fs::FileExt;
+    let len = file.metadata().unwrap().len();
+    file.write_all_at(&vec![b'x'; len as usize], 0).unwrap();
+}
+
+/// As if the drive were gone: every read fails.
+fn gone(file: std::fs::File) {
+    file.set_len(0).unwrap();
+}
+
+/// A drive can lose what it took and tell nobody who reads. Then the archive is read
+/// again, now and by whoever comes later; also if the drive goes away.
+#[tokio::test]
+async fn data_safety_what_the_cache_lost_later_is_read_from_the_archive() {
+    let (tar, members) = many(12, 4 << 20);
+    for (how, spoiled) in [("stale", stale as fn(_)), ("gone", gone)] {
+        for tail in [0, 8 << 20] {
+            let what = format!("{how} {tail}");
+            let tmp = tempfile::tempdir().unwrap();
+            let cache = tmp.path().canonicalize().unwrap();
+            let mem = MemFs::new();
+            mem.put("/t.tar", &zst(&tar));
+            let mut src = source(mem, "/t.tar", "tar");
+            src.options.scratch = Some(ScratchSpace::standalone(cache.join("mounts"), None));
+            let fmt = TarFormat {
+                spill: SpillConfig {
+                    tail,
+                    ..SpillConfig::DEFAULT
+                },
+                ..TarFormat::default()
+            };
+            let raw = Raw::over(src, Some(tmp), fmt, ArchiveLimits::DEFAULT).await;
+            // The one is in the ring, the other gets a file of its own.
+            let (member, data) = match tail {
+                0 => &members[3],
+                _ => members.last().unwrap(),
+            };
+            for _ in 0..3 {
+                assert!(&raw.read(member).await == data, "{what}");
+            }
+            let before = raw.seek().decoded_bytes();
+            assert!(&raw.read(member).await == data, "{what}");
+            assert_eq!(raw.seek().decoded_bytes(), before, "{what}: from the cache");
+            assert_eq!(spoil(&cache, spoiled), 1, "{what}");
+            for _ in 0..3 {
+                assert!(&raw.read(member).await == data, "{what}");
+            }
+            assert!(raw.seek().decoded_bytes() > before, "{what}");
+            if let Some(ring) = raw.seek().ring() {
+                assert!(!ring.covers(ring.range().0, 1), "{what}: not tried again");
+            }
+        }
+    }
+}
+
+/// The copy of an archive that is in another one is all there is to read: an error
+/// then, and nothing that is not in the archive.
+#[tokio::test]
+async fn data_safety_what_the_cache_lost_of_a_nested_archive_is_an_error() {
+    let (inner, members) = many(3, 1 << 20);
+    let mut outer = TarW::new();
+    outer.file("inner.tar", &inner);
+    let outer = zst(&outer.finish());
+    for (how, spoiled) in [("stale", stale as fn(_)), ("gone", gone)] {
+        let w = World::plain();
+        w.remote.put("/t.tar", &outer);
+        let inside = nested("tar", vp("sftp://host/t.tar")).join("inner.tar");
+        let root = nested("tar", inside.unwrap());
+        let read = async |name: &str| {
+            let mut file = w.vfs.open_read(&root.join(name).unwrap()).await.unwrap();
+            let mut all = Vec::new();
+            file.read_to_end(&mut all).await.map(|_| all)
+        };
+        for (name, data) in &members {
+            assert!(&read(name).await.unwrap() == data, "{how}");
+        }
+        // (Else it is closed, and copied again.)
+        let _open = w.vfs.open_read(&root.join("m0000").unwrap()).await.unwrap();
+        let cache = w.dir.path().canonicalize().unwrap();
+        assert!(spoil(&cache, spoiled) > 0, "{how}");
+        for (name, _) in &members {
+            let e = read(name).await.expect_err(how).to_string();
+            assert!(how == "gone" || e.contains("cache folder"), "{e}");
         }
     }
 }

@@ -411,7 +411,9 @@ fn accelerated_copy_with(
         dst.dirfd(),
         dst.name(),
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o644),
+        // Nobody may read the copy of a private file, now or if the caller never
+        // gets to set its mode.
+        Mode::from_raw_mode(crate::Mode::new(src_stat.st_mode).until_it_is_set().bits()),
     )
     .map_err(|e| rustix_err("openat(dst)", to, e))?;
 

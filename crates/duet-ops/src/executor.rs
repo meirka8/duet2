@@ -512,6 +512,8 @@ struct ExecutorContext {
     copies_at_once: usize,
     /// The bytes of the largest copy of the plan.
     largest_copy: u64,
+    /// [`Plan::private_until_the_end`].
+    staged_modes: Arc<HashMap<u32, Mode>>,
     /// How the sources looked when they were copied.
     sources: Arc<sources::Sources>,
     /// Set before the first step if it is not certain that a source folder
@@ -2832,6 +2834,7 @@ pub async fn execute(
             .map(Step::planned_bytes)
             .max()
             .unwrap_or(0),
+        staged_modes: Arc::new(plan.private_until_the_end()),
         sources: Arc::new(sources::Sources::of(kind, began_on)),
         doubt: Arc::default(),
         no_more: Arc::default(),
@@ -6164,7 +6167,9 @@ async fn copy_file_step(
             let flushed_later = !ctx.durable_publish
                 && (ctx.sync_window.is_none()
                     || lane.is_some_and(|lane| lane.participant.is_some()));
+            let mode = ctx.staged_modes.get(&step_index).copied();
             let write = WriteOpts::create_new()
+                .with_mode(mode.unwrap_or(Mode::DEFAULT_FILE))
                 .with_expected_size(expected_size)
                 .with_flushed_later(flushed_later);
             match naive_copy(ctx, step_index, source, &partial, write, &current, lane).await? {
@@ -10421,6 +10426,7 @@ mod tests {
             no_more: Arc::default(),
             copies_at_once: 1,
             largest_copy: 0,
+            staged_modes: Arc::default(),
             sources: Arc::default(),
         };
 
@@ -10976,6 +10982,7 @@ mod tests {
             no_more: Arc::default(),
             copies_at_once: 1,
             largest_copy: 0,
+            staged_modes: Arc::default(),
             sources: Arc::default(),
         };
 
@@ -11219,6 +11226,7 @@ mod tests {
             no_more: Arc::default(),
             copies_at_once: 1,
             largest_copy: 0,
+            staged_modes: Arc::default(),
             sources: Arc::default(),
         };
         let mut report = JobReport::default();
@@ -12955,6 +12963,7 @@ mod tests {
             no_more: Arc::default(),
             copies_at_once: 1,
             largest_copy: 0,
+            staged_modes: Arc::default(),
             sources: Arc::default(),
         };
         (ctx, counters)
