@@ -42,7 +42,9 @@
 
 use std::rc::Rc;
 
-use gpui::{App, Entity, InteractiveElement, MouseDownEvent, Window};
+use gpui::{
+    App, Entity, InteractiveElement, MouseDownEvent, ParentElement, Styled as _, Window, canvas,
+};
 use gpui_component::WindowExt as Upstream;
 
 use gpui_component::notification::Notification as Shown;
@@ -93,6 +95,20 @@ impl WindowExt for Window {
         toast::clear_drawn(self, cx);
     }
 }
+
+/// What notifications are never drawn over.
+pub trait ClearOfNotices: ParentElement + Sized {
+    /// Keeps this element, the card of a dialog, clear of them.
+    fn clear_of_notices(self) -> Self {
+        let here = canvas(
+            |bounds, window, cx| toast::note_dialog(bounds, window, cx),
+            |_, (), _, _| {},
+        );
+        self.child(here.absolute().inset_0())
+    }
+}
+
+impl<E: ParentElement> ClearOfNotices for E {}
 
 /// What a dialog closes on.
 pub trait ClickOutside: InteractiveElement {

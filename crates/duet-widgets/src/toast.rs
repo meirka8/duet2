@@ -14,7 +14,8 @@
 //! enough to leave the names in the panel readable. A click takes one down. An
 //! error stays until then (or until `WindowExt::clear_drawn_notifications`); the
 //! others go by themselves after they were there to be read for [`LASTS`]. One
-//! that waits for room keeps its time.
+//! that waits for room keeps its time. None is ever over a dialog
+//! ([`note_dialog`]).
 
 use std::any::TypeId;
 use std::collections::HashMap;
@@ -193,13 +194,45 @@ struct Drawn {
 struct Notices {
     pushed: HashMap<EntityId, Pushed>,
     drawn: HashMap<WindowId, Drawn>,
+    /// Where each has its dialogs, in the frame that is being made.
+    dialogs: HashMap<WindowId, Vec<Bounds<Pixels>>>,
 }
 
 impl Global for Notices {}
 
+/// Has nothing be kept of a window that was closed.
+pub(crate) fn forget_closed_windows(cx: &mut App) {
+    cx.on_window_closed(|cx| {
+        if cx.has_global::<Notices>() {
+            let there = cx.windows();
+            let is_there = |id: &WindowId| there.iter().any(|window| window.window_id() == *id);
+            let notices = cx.global_mut::<Notices>();
+            notices.drawn.retain(|id, _| is_there(id));
+            notices.dialogs.retain(|id, _| is_there(id));
+        }
+    })
+    .detach();
+}
+
 fn drawn<'a>(window: &Window, cx: &'a App) -> Option<&'a Drawn> {
     let id = window.window_handle().window_id();
     cx.try_global::<Notices>()?.drawn.get(&id)
+}
+
+/// For tests: where they are drawn in `window`, and the line about others.
+pub fn areas(window: &Window, cx: &App) -> (Vec<Bounds<Pixels>>, Option<Bounds<Pixels>>) {
+    drawn(window, cx).map_or((Vec::new(), None), |drawn| {
+        let notes = drawn.notes.iter().map(|(_, area)| *area);
+        (notes.collect(), drawn.line)
+    })
+}
+
+/// For tests: the dialogs they are kept off.
+pub fn dialogs(window: &Window, cx: &App) -> Vec<Bounds<Pixels>> {
+    let id = window.window_handle().window_id();
+    let notices = cx.try_global::<Notices>();
+    let dialogs = notices.and_then(|notices| notices.dialogs.get(&id).cloned());
+    dialogs.unwrap_or_default()
 }
 
 /// Whether a notification is drawn at `position`, or that there are more.
@@ -252,9 +285,13 @@ pub(crate) fn clear_drawn(window: &mut Window, cx: &mut App) {
 /// has room for from top to bottom, and how many more there are.
 pub fn layer(window: &mut Window, cx: &mut App) -> Option<impl IntoElement + use<>> {
     let all = window.notifications(cx);
+    let id = window.window_handle().window_id();
+    if cx.has_global::<Notices>() {
+        // They are drawn after this, and before the list below has its place.
+        cx.global_mut::<Notices>().dialogs.remove(&id);
+    }
     if all.is_empty() {
         if cx.has_global::<Notices>() {
-            let id = window.window_handle().window_id();
             cx.global_mut::<Notices>().drawn.remove(&id);
         }
         return None;
@@ -276,6 +313,13 @@ pub fn layer(window: &mut Window, cx: &mut App) -> Option<impl IntoElement + use
     Some(deferred(list.absolute().inset_0()).with_priority(1000))
 }
 
+/// There is a dialog in `area`, in this frame.
+pub(crate) fn note_dialog(area: Bounds<Pixels>, window: &Window, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    let dialogs = &mut cx.default_global::<Notices>().dialogs;
+    dialogs.entry(id).or_default().push(area);
+}
+
 /// Swallows the mouse: it is not for what is under a notification, and the
 /// keyboard stays where it is.
 fn over_all() -> Div {
@@ -287,18 +331,14 @@ fn over_all() -> Div {
         })
 }
 
-/// Says that `count` are not drawn.
-fn more(count: usize, cx: &App) -> AnyElement {
-    let text = match count {
-        1 => "1 more notice".to_string(),
-        n => format!("{n} more notices"),
-    };
+/// The line that says there are some that are not drawn.
+fn line(text: String, selector: &'static str, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let border = cx
         .try_global::<TokenPalette>()
         .map_or(theme.border, |tokens| tokens.color.panel_fg_inactive);
     over_all()
-        .debug_selector(|| "more-notices".to_string())
+        .debug_selector(move || selector.to_string())
         .px_3()
         .py_1()
         .text_sm()
@@ -312,14 +352,36 @@ fn more(count: usize, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// Says that `count` are not drawn.
+fn more(count: usize, cx: &App) -> AnyElement {
+    let text = match count {
+        1 => "1 more notice".to_string(),
+        n => format!("{n} more notices"),
+    };
+    line(text, "more-notices", cx)
+}
+
+/// Says that there are `count`, none of which is drawn.
+fn folded(count: usize, cx: &App) -> AnyElement {
+    let text = match count {
+        1 => "1 notice".to_string(),
+        n => format!("{n} notices"),
+    };
+    line(text, "folded-notices", cx)
+}
+
 /// The elements in their places in `bounds`, the newest lowest. That one is drawn
-/// however little room there is, from its beginning, and nothing over it.
+/// however little room there is, from its beginning, and nothing over it. If one
+/// would be over a dialog, a line at the edge of the window says how many there
+/// are, and they come back when there is room again.
 fn placed(
     all: &[Entity<Upstream>],
     bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
 ) -> (Vec<AnyElement>, Drawn) {
+    let dialogs = dialogs(window, cx);
+    let is_free = |area: &Bounds<Pixels>| !dialogs.iter().any(|dialog| dialog.intersects(area));
     let width = WIDTH.min(bounds.size.width);
     let left_of = |width: Pixels| (bounds.right() - RIGHT - width).max(bounds.left());
     let of_note = size(AvailableSpace::Definite(width), AvailableSpace::MinContent);
@@ -339,9 +401,8 @@ fn placed(
         }
         let top = (bottom - size.height).max(bounds.top());
         let origin = point(left_of(size.width), top);
-        element.prepaint_at(origin, window, cx);
-        elements.push(element);
         let area = Bounds { origin, size };
+        elements.push((element, origin));
         drawn.notes.push((note.downgrade(), area));
         bottom = top - GAP;
     }
@@ -351,12 +412,38 @@ fn placed(
         let size = line.layout_as_root(of_line, window, cx);
         let origin = point(left_of(size.width), bottom - size.height);
         if origin.y >= bounds.top() {
-            line.prepaint_at(origin, window, cx);
-            elements.push(line);
+            elements.push((line, origin));
             drawn.line = Some(Bounds { origin, size });
         }
     }
-    (elements, drawn)
+    let notes = drawn.notes.iter().map(|(_, area)| area);
+    if !notes.chain(&drawn.line).all(is_free) {
+        (elements, drawn) = (Vec::new(), Drawn::default());
+        let mut line = folded(all.len(), cx);
+        let size = line.layout_as_root(of_line, window, cx);
+        let (right, left) = (left_of(size.width), bounds.left() + GAP);
+        let low = bounds.bottom() - ABOVE_FOOTER - size.height;
+        // Dialogs leave a stripe free above them.
+        let places = [
+            (right, low),
+            (right, bounds.top()),
+            (right, GAP),
+            (left, GAP),
+        ];
+        let areas = places.map(|(x, y)| Bounds {
+            origin: point(x, y),
+            size,
+        });
+        if let Some(area) = areas.into_iter().find(is_free) {
+            elements.push((line, area.origin));
+            drawn.line = Some(area);
+        }
+    }
+    let elements = elements.into_iter().map(|(mut element, origin)| {
+        element.prepaint_at(origin, window, cx);
+        element
+    });
+    (elements.collect(), drawn)
 }
 
 #[cfg(test)]
@@ -391,9 +478,21 @@ mod tests {
             let notes = window.notifications(cx);
             notes.iter().map(Entity::downgrade).collect::<Vec<_>>()
         });
+        let other = cx.add_window(|window, cx| Root::new(cx.new(|_| Panels), window, cx));
+        VisualTestContext::from_window(other.into(), cx).update(|window, cx| {
+            // One that stays open.
+            cx.default_global::<Notices>()
+                .drawn
+                .insert(window.window_handle().window_id(), Drawn::default());
+        });
         window_cx.update(|window, _| window.remove_window());
         window_cx.run_until_parked();
         assert!(notes.iter().all(|note| note.upgrade().is_none()));
-        assert!(cx.update(|cx| cx.global::<Notices>().pushed.is_empty()));
+        cx.update(|cx| {
+            let notices = cx.global::<Notices>();
+            assert!(notices.pushed.is_empty());
+            // The other one is still open.
+            assert_eq!(notices.drawn.len(), 1);
+        });
     }
 }

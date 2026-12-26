@@ -1204,6 +1204,45 @@ pub(crate) mod tests {
         }
     }
 
+    /// Some clock is wrong then, and says nothing of the file.
+    #[test]
+    fn a_temp_file_of_the_future_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let future = dir.path().join("settings.toml.tmp-4294967294-0");
+        std::fs::write(&future, "x").unwrap();
+        let file = std::fs::File::options().write(true).open(&future).unwrap();
+        file.set_modified(std::time::SystemTime::now() + LEFT_AFTER * 24)
+            .unwrap();
+        atomic_write(&path, "new\n").unwrap();
+        assert!(future.exists());
+    }
+
+    /// Somebody takes the temp file of a save for one that was left: the save
+    /// fails, and the file is as it was.
+    #[test]
+    fn a_save_whose_temp_file_is_removed_fails() {
+        for expected in [Expect::Text("old\n"), Expect::Anything] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.toml");
+            std::fs::write(&path, "old\n").unwrap();
+            let folder = dir.path().to_path_buf();
+            before::set(before::Point::Look, move || {
+                let left = beside(&folder);
+                assert_eq!(left.len(), 1, "{left:?}");
+                std::fs::remove_file(folder.join(&left[0])).unwrap();
+            });
+            let failed = atomic_write_over(&path, "new\n", expected);
+            before::clear();
+            assert!(
+                matches!(failed, Err(ConfigError::Write { .. })),
+                "{failed:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
+            assert_eq!(beside(dir.path()), Vec::<String>::new());
+        }
+    }
+
     #[test]
     fn no_two_temp_files_have_one_name() {
         const EACH: usize = 20_000;

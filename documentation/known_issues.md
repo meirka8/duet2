@@ -2019,7 +2019,8 @@ PR #101 (both merged 2026-12-18).
   Duet runs takes effect at the next start.
 - **A setting changed in Duet while `settings.toml` has a mistake in it is
   not saved, also not later.** The file is left as it is and a notice says so,
-  again with the next such change if it was dismissed;
+  again with the next such change if it was dismissed (so for a file that a
+  newer Duet wrote);
   once it is fixed, the next change is saved. If the mistake was there when Duet
   started, Duet runs with its default settings (also for the question before a
   delete) until it is restarted, and says so when the file is fixed.

@@ -224,11 +224,15 @@ impl ConfigError {
     }
 
     /// Whether the file is there but can't be used as it is: its text has a
-    /// mistake, or it can't be read. (Not one that is missing.)
+    /// mistake, it can't be read, or it is not to be written, as a newer Duet
+    /// made it. (Not one that is missing.)
     pub fn is_a_broken_file(&self) -> bool {
         match self {
             Self::Read { .. } => !self.is_missing(),
-            Self::Parse { .. } | Self::Deserialize { .. } | Self::NoMigrationPath { .. } => true,
+            Self::Parse { .. }
+            | Self::Deserialize { .. }
+            | Self::NoMigrationPath { .. }
+            | Self::NewerSchema { .. } => true,
             _ => false,
         }
     }

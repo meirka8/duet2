@@ -231,6 +231,78 @@ fn notices_without_room_wait_for_it(cx: &mut TestAppContext) {
     });
 }
 
+/// Three errors in the smallest window leave the whole of an open dialog in
+/// sight: they fold into a line beside it, and come back when it closes.
+#[gpui::test]
+fn no_notice_is_over_a_dialog(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "").unwrap();
+        focus_left_panel_at(&workspace, vcx, dir.path());
+        vcx.simulate_keystrokes("down");
+        let small = gpui::size(px(640.), px(420.));
+        vcx.simulate_resize(small);
+        vcx.update(|window, cx| {
+            for name in ["one", "two", "three"] {
+                window.push_notification(toast::error(name), cx);
+            }
+            window.push_notification(toast::warning("goes by itself"), cx);
+        });
+        let shown = |vcx: &mut VisualTestContext| {
+            draw(vcx);
+            vcx.update(|window, cx| duet_widgets::toast::areas(window, cx))
+        };
+        for open in ["f5", "f7", "conflict"] {
+            // Before: as many as there is room for.
+            let (notes, _) = shown(vcx);
+            assert!(!notes.is_empty(), "{open}");
+            let all = vcx.update(|window, cx| window.notifications(cx).len());
+            match open {
+                "conflict" => super::keyboard_stays::ask_about_a_conflict(&workspace, vcx),
+                key => vcx.simulate_keystrokes(key),
+            }
+            wait_until(vcx, |vcx| {
+                draw(vcx);
+                vcx.update(|window, cx| !duet_widgets::toast::dialogs(window, cx).is_empty())
+            });
+            let (notes, line) = shown(vcx);
+            assert_eq!(notes, [], "{open}");
+            let line = line.expect("there is room for a line");
+            let cards = vcx.update(|window, cx| duet_widgets::toast::dialogs(window, cx));
+            assert_eq!(cards.len(), 1, "{open}");
+            assert!(!cards[0].intersects(&line), "{open}: {cards:?} {line:?}");
+            let window = gpui::Bounds::new(gpui::Point::default(), small);
+            assert_eq!(window.intersect(&line), line, "{open}");
+            assert_eq!(window.intersect(&cards[0]), cards[0], "{open}: whole");
+            // Nor does one go meanwhile, and a click on the line is for nothing else.
+            vcx.executor().advance_clock(toast::LASTS * 2);
+            vcx.simulate_click(line.center(), gpui::Modifiers::default());
+            draw(vcx);
+            let there = vcx.update(|window, cx| window.notifications(cx).len());
+            assert_eq!(there, all, "{open}");
+            assert_eq!(shown(vcx), (Vec::new(), Some(line)), "{open}");
+            // Beside a dialog there is room in a large window.
+            vcx.simulate_resize(gpui::size(px(1600.), px(1200.)));
+            assert!(!shown(vcx).0.is_empty(), "{open}");
+            vcx.simulate_resize(small);
+            draw(vcx);
+            if open == "conflict" {
+                // The field for a new name is in sight as well.
+                vcx.simulate_keystrokes("alt-r");
+                draw(vcx);
+                draw(vcx);
+                let field = vcx.debug_bounds("conflict-new-name").expect("drawn");
+                let cards = vcx.update(|window, cx| duet_widgets::toast::dialogs(window, cx));
+                assert_eq!(cards[0].intersect(&field), field, "{cards:?}");
+                continue;
+            }
+            vcx.simulate_keystrokes("escape");
+            draw(vcx);
+            assert!(!shown(vcx).0.is_empty(), "{open}: they are back");
+        }
+    });
+}
+
 /// What worked shows in the panel; a notice would only say so again.
 #[gpui::test]
 fn an_operation_that_worked_shows_no_notice(cx: &mut TestAppContext) {

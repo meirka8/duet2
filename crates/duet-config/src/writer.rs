@@ -923,14 +923,14 @@ mod tests {
         let text = "schema_version = 99\n[panels]\nshow_hidden = true\n";
         std::fs::write(&path, text).unwrap();
         let (writer, errors) = writer(&path);
-        writer.send(SettingsPatch::new(&["panels", "orientation"], "stacked"));
-        writer.flush();
+        for orientation in ["stacked", "side_by_side"] {
+            writer.send(SettingsPatch::new(&["panels", "orientation"], orientation));
+            writer.flush();
+        }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-        assert!(
-            errors.lock().unwrap()[0].contains("newer"),
-            "{:?}",
-            errors.lock().unwrap()
-        );
+        let errors = errors.lock().unwrap();
+        assert_eq!(errors.len(), 2, "each dropped change");
+        assert!(errors.iter().all(|e| e.contains("newer")), "{errors:?}");
     }
 
     #[test]
