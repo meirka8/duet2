@@ -27,13 +27,15 @@ const PATIENCE: Duration = Duration::from_millis(20);
 /// 7-Zip's highest work factor; the decoder refuses more.
 const MAX_POWER: u8 = 24;
 
-/// Up to this one the decoder may as well do it itself: a few milliseconds.
+/// Up to this one nobody has to wait for it: a few milliseconds.
 const QUICK_POWER: u8 = 12;
 
 /// Each of them has a processor to itself, for up to a minute.
 const MOST_AT_ONCE: usize = 2;
 
-/// As many as a [`Password`] keeps.
+/// As many as a [`Password`] keeps, the oldest going first. So every key it
+/// makes has to be entered here, or this one would think it still has those
+/// that are gone: they would be made anew by the decoder, which nothing stops.
 const KEYS_KEPT: usize = 16;
 
 /// The keys being made, of all archives.
@@ -139,7 +141,14 @@ impl KeyRecipe {
         password: &KeyedPassword,
         cancelled: &dyn Fn() -> bool,
     ) -> bool {
-        if password.is_empty() || !(QUICK_POWER + 1..=MAX_POWER).contains(&self.power) {
+        // More is refused, and nothing is hashed for a raw key.
+        if password.is_empty() || self.power > MAX_POWER {
+            return true;
+        }
+        if self.power <= QUICK_POWER {
+            if !password.holds(self) {
+                password.make(self);
+            }
             return true;
         }
         let place = loop {
@@ -155,17 +164,18 @@ impl KeyRecipe {
             }
         };
         let (done, wait) = channel::<()>();
-        let (recipe, password) = (self.clone(), password.clone());
+        let (recipe, keeper) = (self.clone(), password.clone());
         let started = std::thread::Builder::new()
             .name("duet-7z-key".into())
             .spawn(move || {
                 // The place is free before anyone hears that it is done.
                 let _done = done;
                 let _place = place;
-                password.make(&recipe);
+                keeper.make(&recipe);
             });
         if started.is_err() {
-            // The decoder makes it itself, then.
+            // No thread to be had: it is waited for, then.
+            password.make(self);
             return true;
         }
         loop {
@@ -271,6 +281,36 @@ mod tests {
             start.elapsed() < Duration::from_secs(5),
             "none was waited for"
         );
+    }
+
+    /// The password keeps so many keys: those made in no time push out one
+    /// that takes long, which is then known to be gone, and not left to the
+    /// decoder.
+    #[test]
+    fn quick_keys_push_out_a_dear_one_knowingly() {
+        let password = KeyedPassword::from(Password::new("a password"));
+        // As the decoder does after it.
+        let used = |recipe: &KeyRecipe| {
+            assert!(recipe.prepare(&password, &|| false));
+            let start = Instant::now();
+            recipe.derive(&password);
+            start.elapsed()
+        };
+        let dear = recipe(20, b"");
+        let start = Instant::now();
+        used(&dear);
+        let making = start.elapsed();
+        for salt in 0..KEYS_KEPT as u8 {
+            assert!(password.holds(&dear), "{salt}");
+            used(&recipe(4, &[salt]));
+        }
+        assert!(!password.holds(&dear));
+        let decoder = used(&dear);
+        assert!(decoder * 5 < making, "{decoder:?} of {making:?}");
+        // One that is still there does not count as another.
+        used(&recipe(4, &[9]));
+        used(&recipe(4, &[9]));
+        assert!(password.holds(&dear) && password.holds(&recipe(4, &[1])));
     }
 
     /// One who waits for a place gets it once there is one.

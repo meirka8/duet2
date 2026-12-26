@@ -43,7 +43,7 @@ use tokio::sync::{oneshot, watch};
 use crate::archives::{Archives, OpenError, OpenTicket, PasswordNeed, ToUnlock, Unlocked, Why};
 use crate::delete_dialog::whole_name_line;
 use crate::dialog_job::SAID_AFTER;
-use crate::location::{PanelLocation, escape_for_display};
+use crate::location::{PanelLocation, escape_for_display, name_for_title};
 use crate::workspace::Workspace;
 
 actions!(
@@ -305,11 +305,12 @@ impl PasswordDialogState {
         cx.notify();
     }
 
-    /// The archive's own name.
+    /// The archive's own name, short enough for a sentence: all of it is in
+    /// the path below the title.
     fn name(&self) -> String {
         let archive = self.need.at.mount().parent();
         let name = archive.and_then(|file| file.inner().file_name());
-        escape_for_display(name.unwrap_or_default()).into_owned()
+        name_for_title(name.unwrap_or_default()).0
     }
 
     /// One whole message per case (T-9.1.14).
@@ -379,12 +380,21 @@ impl Render for PasswordDialogState {
         div()
             .id("password-dialog")
             .key_context("PasswordDialog")
+            .min_h(px(0.))
             .flex()
             .flex_col()
             .gap_2()
             .p_3()
             .child(div().font_weight(FontWeight::BOLD).child(self.title()))
-            .child(whole_name_line(path_of(&self.need.at)))
+            // The only one to give way where the window is low: it scrolls.
+            .child(
+                div()
+                    .debug_selector(|| "password-path".to_string())
+                    .min_h(px(18.))
+                    .flex()
+                    .flex_col()
+                    .child(whole_name_line(path_of(&self.need.at))),
+            )
             .when_some(self.right_so_far(), |this, message| {
                 this.child(div().text_size(px(11.)).child(message))
             })
@@ -433,6 +443,7 @@ impl Render for PasswordDialogState {
             )
             .child(
                 div()
+                    .debug_selector(|| "password-hint".to_string())
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
                     .child(self.hint()),

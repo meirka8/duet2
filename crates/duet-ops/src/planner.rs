@@ -103,6 +103,11 @@
 //!   policy (`crate::executor`, "A job never overwrites its own output"):
 //!   that covers what a plan cannot see, such as `README.md` and
 //!   `readme.md` meeting on a filesystem that ignores case.
+//! - **Files out of an archive** are copied in another order, without what is
+//!   protected by an unknown password, without links that lead out of the copy,
+//!   and with a mode under the umask: see `foreign`.
+
+mod foreign;
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -200,7 +205,15 @@ pub enum PlannerError {
         now: Option<Box<ShownFolder>>,
         other_drive: Option<OtherDrive>,
     },
+    /// Something is to be copied out of `archive` to `dest`, which is that
+    /// archive, or one around it, under this or another name.
+    OverItsArchive {
+        archive: Box<VPath>,
+        dest: Box<VPath>,
+    },
 }
+
+pub(crate) use foreign::{PASSWORD_PROTECTED, refuse_move_out};
 
 /// Refuses to plan `source` onto `dest` when both name the same inode --
 /// see [`PlannerError::SameFile`]. Only a top-level source is checked:
@@ -547,6 +560,8 @@ async fn free_numbered_name(
 struct PendingDir {
     source: VPath,
     dest: VPath,
+    /// See [`DeferredMeta::foreign`].
+    foreign: bool,
 }
 
 /// A `CreateDir`/`CopyFile` step's index, destination, and source metadata,
@@ -574,6 +589,8 @@ struct DeferredMeta {
     step_index: u32,
     dest: VPath,
     meta: Metadata,
+    /// Its metadata is somebody else's (`ContentTraits::foreign_metadata`).
+    foreign: bool,
 }
 
 /// The well-known xattr names POSIX ACLs and the SELinux label live under
@@ -764,6 +781,14 @@ impl HardlinkGraph {
     }
 }
 
+/// The mode a `CreateDir` for the folder `meta` is to have.
+fn made_with(foreign: bool, umask: u32, meta: &Metadata) -> Option<u32> {
+    match foreign {
+        true => Some(foreign::folder_mode(umask, meta)),
+        false => meta.mode,
+    }
+}
+
 /// Walks `sources` (each copied as a child of `dest`, or the only one to the
 /// new name it is ([`Target`]); else keeping its own
 /// basename -- exactly what F5 does with a panel's current selection) and
@@ -813,6 +838,9 @@ pub async fn plan_copy(
     // a directory nor a regular file, in discovery order -- deferred for
     // the same batching reason (see the module doc comment).
     let mut deferred_non_regular: Vec<Step> = Vec::new();
+    // Those of an archive among them, and where they are in it.
+    let mut foreign_links: Vec<(usize, VPath)> = Vec::new();
+    let umask = duet_vfs::local::umask();
     // The folders this job works in and their devices, so the executor
     // can stop it if one is unmounted underneath it (`crate::anchor`).
     let mut anchors = AnchorBuilder::default();
@@ -822,6 +850,7 @@ pub async fn plan_copy(
     // renamed apart (module doc comment, "Items with the same name").
     let (top_level, renamed) =
         top_level_destinations(fs, sources, &destination, JobKind::Copy, cancel).await?;
+    let top_level_dests: Vec<VPath> = top_level.iter().map(|item| item.dest.clone()).collect();
     for TopLevel {
         source,
         dest,
@@ -834,20 +863,23 @@ pub async fn plan_copy(
             return Err(PlannerError::Cancelled);
         }
         anchors.source(fs, source, &meta).await;
+        let foreign = fs.content_traits(source).foreign_metadata;
         match meta.kind {
             EntryKind::Directory => {
                 steps.push(Step::CreateDir {
                     dest: dest.clone(),
-                    mode: meta.mode,
+                    mode: made_with(foreign, umask, &meta),
                 });
                 deferred_meta.push(DeferredMeta {
                     step_index: (steps.len() - 1) as u32,
                     dest: dest.clone(),
                     meta,
+                    foreign,
                 });
                 queue.push_back(PendingDir {
                     source: source.clone(),
                     dest,
+                    foreign,
                 });
             }
             EntryKind::File => {
@@ -874,10 +906,16 @@ pub async fn plan_copy(
                         step_index: copy_step,
                         dest,
                         meta,
+                        foreign,
                     });
                 }
             }
-            _ => deferred_non_regular.push(non_regular_step(source, dest, &meta, Carry::Copy)),
+            _ => {
+                if foreign {
+                    foreign_links.push((deferred_non_regular.len(), source.clone()));
+                }
+                deferred_non_regular.push(non_regular_step(source, dest, &meta, Carry::Copy));
+            }
         }
     }
 
@@ -894,6 +932,7 @@ pub async fn plan_copy(
         if cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
         }
+        let foreign = dir.foreign;
         let mut chunks = fs.read_dir(&dir.source, list_opts);
         while let Some(chunk) = chunks.next().await {
             if cancel.is_cancelled() {
@@ -913,14 +952,19 @@ pub async fn plan_copy(
                     EntryKind::Directory => {
                         steps.push(Step::CreateDir {
                             dest: dest.clone(),
-                            mode: entry.metadata.mode,
+                            mode: made_with(foreign, umask, &entry.metadata),
                         });
                         deferred_meta.push(DeferredMeta {
                             step_index: (steps.len() - 1) as u32,
                             dest: dest.clone(),
                             meta: entry.metadata,
+                            foreign,
                         });
-                        queue.push_back(PendingDir { source, dest });
+                        queue.push_back(PendingDir {
+                            source,
+                            dest,
+                            foreign,
+                        });
                     }
                     EntryKind::File => {
                         if let Some((link_source, link_depends_on)) =
@@ -948,19 +992,55 @@ pub async fn plan_copy(
                                 step_index: copy_step,
                                 dest,
                                 meta: entry.metadata,
+                                foreign,
                             });
                         }
                     }
-                    _ => deferred_non_regular.push(non_regular_step(
-                        &source,
-                        dest,
-                        &entry.metadata,
-                        Carry::Copy,
-                    )),
+                    _ => {
+                        let step = non_regular_step(&source, dest, &entry.metadata, Carry::Copy);
+                        if foreign {
+                            foreign_links.push((deferred_non_regular.len(), source));
+                        }
+                        deferred_non_regular.push(step);
+                    }
                 }
             }
         }
     }
+
+    let mut arranged = foreign::arrange(fs, steps, cancel).await?;
+    let mut steps = std::mem::take(&mut arranged.steps);
+    let mut skipped = std::mem::take(&mut arranged.skipped);
+    let now_at = |step: u32| arranged.now_at(step);
+
+    if !foreign_links.is_empty() {
+        let links = foreign::Links::new(&destination.dir, top_level_dests.iter());
+        let mut lead_outside = Vec::new();
+        for (checked, (at, source)) in foreign_links.into_iter().enumerate() {
+            if checked % 64 == 0 {
+                if cancel.is_cancelled() {
+                    return Err(PlannerError::Cancelled);
+                }
+                tokio::task::yield_now().await;
+            }
+            if let Step::Symlink {
+                target, link_path, ..
+            } = &deferred_non_regular[at]
+                && !links.stays_inside(link_path, target)
+            {
+                lead_outside.push((at, source));
+            }
+        }
+        for (at, path) in lead_outside {
+            deferred_non_regular[at] = Step::Skip {
+                path,
+                reason: "symbolic link that leads out of what is copied, or could: not made, \
+                         since it would lead to something else here; left out of the copy"
+                    .to_string(),
+            };
+        }
+    }
+    steps.append(&mut skipped);
 
     // FR-OPS-01: every symlink to recreate and every special file to
     // report, after all the directories they sit in have been planned.
@@ -971,18 +1051,31 @@ pub async fn plan_copy(
     // `CopyFile` run unbroken for `execute`'s batching; a `Link` step is
     // just as much a barrier as `SetMeta` is).
     for link in deferred_links {
+        let Some(depends_on) = now_at(link.depends_on) else {
+            steps.push(Step::Skip {
+                path: link.entry_source,
+                reason: format!("hard link to {}, which is left out as well", link.source),
+            });
+            continue;
+        };
         steps.push(Step::Link {
             source: link.source,
             dest: link.dest,
             original: Some(link.entry_source),
-            depends_on: Some(link.depends_on),
+            depends_on: Some(depends_on),
         });
     }
 
     // T-5.1.12: ditto for every deferred `Verify` (FR-OPS-08, when
     // `options.verify` is set) -- same barrier/batching reasoning as
-    // `SetMeta`/`Link` above.
-    for (source, dest, depends_on) in deferred_verify {
+    // `SetMeta`/`Link` above. In the order of the copies: that of the data.
+    if !arranged.is_as_it_was() {
+        deferred_verify.sort_by_key(|&(_, _, copy_step)| now_at(copy_step));
+    }
+    for (source, dest, copy_step) in deferred_verify {
+        let Some(depends_on) = now_at(copy_step) else {
+            continue;
+        };
         steps.push(Step::Verify {
             source,
             dest,
@@ -995,12 +1088,20 @@ pub async fn plan_copy(
     // -- see `DeferredMeta`'s own doc comment for why (directory mtimes,
     // and keeping every `CopyFile` run unbroken for `execute`'s batching).
     for entry in deferred_meta {
+        let Some(depends_on) = now_at(entry.step_index) else {
+            continue;
+        };
         steps.push(Step::SetMeta {
             target: entry.dest,
-            patch: metadata_to_patch(&entry.meta),
-            depends_on: Some(entry.step_index),
+            patch: match entry.foreign {
+                true => foreign::patch(umask, &entry.meta),
+                false => metadata_to_patch(&entry.meta),
+            },
+            depends_on: Some(depends_on),
         });
     }
+
+    foreign::refuse_over_containers(fs, sources, &destination.dir, &steps, cancel).await?;
 
     let plan = Plan::new(steps, options)
         .with_anchors(anchors.finish())
