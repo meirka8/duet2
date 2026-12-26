@@ -285,8 +285,8 @@ fn a_branch_view_keeps_the_cursor_and_the_marks_on_the_file(cx: &mut TestAppCont
     });
 }
 
-/// Ctrl+B again leaves the cursor on the file. (A folder with such a name, or
-/// one that looks like it, is not in a branch view.)
+/// Ctrl+B again leaves the cursor on the file. (A folder with such a name is
+/// not in a branch view.)
 #[gpui::test]
 fn leaving_a_branch_view_keeps_the_cursor_on_the_file(cx: &mut TestAppContext) {
     with_no_confirmation(cx, |workspace, vcx| {
@@ -315,5 +315,44 @@ fn the_session_remembers_which_of_them_the_cursor_was_on(cx: &mut TestAppContext
             let tab = left.read_with(vcx, |panel, cx| panel.snapshot(cx).tabs.remove(0));
             assert_eq!(tab.cursor_name, Some(key(broken)));
         });
+    });
+}
+
+/// Two that look the same are one name to a reread, but never the valid one.
+#[gpui::test]
+fn a_mark_on_one_of_two_broken_names_never_goes_to_the_valid_one(cx: &mut TestAppContext) {
+    with_no_confirmation(cx, |workspace, vcx| {
+        let names: [&[u8]; 3] = [b"a\xffb", b"a\xfeb", "a\u{FFFD}b".as_bytes()];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            for make in [file, folder] {
+                for row in 0..3 {
+                    let dir = tempfile::tempdir().unwrap();
+                    for ix in order {
+                        make(&dir.path().join(OsStr::from_bytes(names[ix])));
+                    }
+                    let table = left_at(&workspace, vcx, dir.path());
+                    vcx.simulate_keystrokes("home down");
+                    for _ in 0..row {
+                        vcx.simulate_keystrokes("down");
+                    }
+                    let chosen = table.read_with(vcx, |t, cx| t.cursor_key(cx)).unwrap();
+                    vcx.simulate_keystrokes("insert");
+                    std::fs::write(dir.path().join("new"), "").unwrap();
+                    vcx.simulate_keystrokes("f2");
+                    wait_until(vcx, |vcx| {
+                        table_names(vcx, &table).contains(&"new".to_string())
+                    });
+                    // Their keys: both broken ones have the same.
+                    assert_eq!(selected_names_of(vcx, &table), [chosen], "{order:?}");
+                }
+            }
+        }
     });
 }

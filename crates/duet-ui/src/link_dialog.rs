@@ -69,7 +69,10 @@ use gpui::{
     Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 
-use crate::dialog_job::{focus_at_end, report_job_outcome, spawn_plan_and_enqueue};
+use crate::dialog_job::{
+    Handover, JobStart, Planning, Plans, focus_at_end, hint_or_preparing, planning_cover, prepare,
+    start_job,
+};
 use crate::file_table::local_vpath;
 use crate::flat_source::FlatSource;
 use crate::workspace::{NoticeLevel, Workspace};
@@ -117,7 +120,8 @@ pub(crate) struct LinkDialogState {
     /// the *other* panel's current directory plus `source_name`, matching
     /// F5/F6's own "destination defaults to the other panel" convention.
     link_path: NameField,
-    planning_in_progress: bool,
+    /// Whether the job is being prepared.
+    planning: Planning,
     workspace: WeakEntity<Workspace>,
     tokio_handle: tokio::runtime::Handle,
     queue: Arc<QueueManager>,
@@ -127,6 +131,12 @@ pub(crate) struct LinkDialogState {
     /// folders are checked before planning (`crate::flat_source`).
     flat: Option<FlatSource>,
     _subscriptions: Vec<Subscription>,
+}
+
+impl Plans for LinkDialogState {
+    fn planning(&mut self) -> &mut Planning {
+        &mut self.planning
+    }
 }
 
 impl LinkDialogState {
@@ -161,7 +171,7 @@ impl LinkDialogState {
             source,
             source_name,
             link_path,
-            planning_in_progress: false,
+            planning: Planning::default(),
             workspace,
             tokio_handle,
             queue,
@@ -214,15 +224,16 @@ impl LinkDialogState {
         &mut self,
         _emitter: &Entity<InputState>,
         event: &InputEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let InputEvent::PressEnter { .. } = event {
-            self.confirm(cx);
+            self.confirm(window, cx);
         }
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.planning.end();
         let workspace = self.workspace.clone();
         let _ = workspace.update(cx, |workspace, cx| {
             workspace.close_link_dialog(window, cx);
@@ -235,8 +246,8 @@ impl LinkDialogState {
     /// nothing to validate), while `plan_hardlink` `stat`s the source so it
     /// can reject a directory before a doomed job ever reaches the
     /// executor.
-    fn confirm(&mut self, cx: &mut Context<Self>) {
-        if self.planning_in_progress {
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.planning.takes_enter(cx) {
             return;
         }
 
@@ -264,14 +275,10 @@ impl LinkDialogState {
             return;
         };
 
-        self.planning_in_progress = true;
-
         let kind = self.kind;
         let source = self.source.clone();
-        let rx = spawn_plan_and_enqueue(
-            &self.tokio_handle,
+        let work = prepare(
             kind.job_kind(),
-            self.queue.clone(),
             state_dir,
             self.conflict_resolver.clone(),
             self.flat.clone().map(|flat| (flat, vec![source.clone()])),
@@ -284,21 +291,16 @@ impl LinkDialogState {
                 }
             },
         );
-        let workspace = self.workspace.clone();
-        let this_entity = cx.entity();
-        cx.spawn(async move |_this, cx| {
-            let outcome = rx.await;
-            let _ = this_entity.update(cx, |this, cx| {
-                this.planning_in_progress = false;
-                cx.notify();
-            });
-            if report_job_outcome(outcome, &workspace, cx) {
-                let _ = workspace.update(cx, |workspace, cx| {
-                    workspace.close_link_dialog_deferred(cx);
-                });
-            }
-        })
-        .detach();
+        let start = JobStart {
+            tokio_handle: self.tokio_handle.clone(),
+            queue: self.queue.clone(),
+            workspace: self.workspace.clone(),
+            handover: Handover::new(),
+        };
+        let started = |workspace: &mut Workspace, _, cx: &mut Context<Workspace>| {
+            workspace.close_link_dialog_deferred(cx)
+        };
+        start_job(self, start, work, started, window, cx);
     }
 }
 
@@ -327,6 +329,7 @@ impl Render for LinkDialogState {
 
         div()
             .id("link-dialog")
+            .relative()
             .key_context("LinkDialog")
             .flex()
             .flex_col()
@@ -345,12 +348,16 @@ impl Render for LinkDialogState {
                     .text_color(tokens.color.statusbar_fg)
                     .child(detail),
             )
-            .child(
+            .child(hint_or_preparing(
                 div()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
                     .child("Enter to confirm, Esc to cancel"),
-            )
+                &self.planning,
+                "Preparing the link\u{2026} (Esc cancels)",
+                tokens,
+            ))
+            .children(planning_cover(&self.planning))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.cancel(window, cx)))
     }
 }

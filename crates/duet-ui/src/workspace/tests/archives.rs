@@ -670,6 +670,9 @@ fn the_session_saves_the_archives_folder(cx: &mut TestAppContext) {
             assert_eq!(tab.dir, decoy.root);
             assert_eq!(tab.cursor_name.as_deref(), Some("box.zip"));
             assert_eq!(tab.lock_dir_change, locked);
+            // F8 is not to take the whole archive for the file in it.
+            let inside = tab.cursor_moved_from.unwrap();
+            assert!(inside.starts_with("box.zip/") && inside.ends_with("/a.txt"));
         }
     });
 }

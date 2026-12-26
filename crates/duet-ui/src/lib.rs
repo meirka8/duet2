@@ -18,6 +18,7 @@
 //! `themes/*.toml` loading with hot reload (`theme_controller`).
 
 mod archives;
+mod as_shown;
 mod attributes_dialog;
 mod clipboard;
 mod columns;
@@ -54,6 +55,8 @@ pub mod svg_helper;
 mod theme_controller;
 mod trash_dialog;
 mod tree_view;
+#[cfg(test)]
+mod user_texts;
 mod view_mode;
 mod viewer;
 mod workspace;

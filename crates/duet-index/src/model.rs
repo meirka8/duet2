@@ -650,7 +650,7 @@ impl DirectoryModel {
     /// same sort-key machinery as `sort_by` (an inserted entry's `order`
     /// position depends on the active sort), which is Phase 3 scope.
     pub fn apply_diff(&mut self, _batch: &DirDiffBatch) {
-        todo!("T-3.2.7: apply a computed diff batch to entries/order/generation")
+        todo!("apply a computed diff batch to entries/order/generation")
     }
 
     /// Computes the minimal `DirDiffBatch` needed to bring an observer
@@ -661,7 +661,7 @@ impl DirectoryModel {
     /// which owes the `DirEntryDiff`/`DirDiffBatch` shapes this will
     /// eventually return.
     pub fn mutate_and_diff(&mut self, _mutate: impl FnOnce(&mut EntryStore)) -> DirDiffBatch {
-        todo!("T-3.2.7: minimal-diff computation over an arbitrary mutation")
+        todo!("minimal-diff computation over an arbitrary mutation")
     }
 }
 

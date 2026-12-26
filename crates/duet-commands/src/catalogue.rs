@@ -188,8 +188,8 @@ struct HandlerNotWired;
 impl fmt::Display for HandlerNotWired {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(
-            "handler not yet wired to duet-ops/duet-index (T-3.3.2 registers \
-             the catalogue only; command bodies are later work)",
+            "handler not yet wired to duet-ops/duet-index (the catalogue only \
+             registers commands; command bodies are later work)",
         )
     }
 }
