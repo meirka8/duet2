@@ -836,6 +836,21 @@ mod tests {
         }
         let full = VfsError::from_io(std::io::Error::from_raw_os_error(libc::ENOSPC));
         assert!(!lost_a_write(as_failed_by(&full), &full));
+
+        // The same through what watches the drive. (`EINTR` alone says nothing of a
+        // call that only makes something.)
+        let tell: Tell = Box::new(|_| Box::pin(async { true }));
+        let fs = Watched::new(
+            Arc::new(duet_vfs::LocalFs) as Arc<dyn FileSystem>,
+            tell,
+            Vec::new(),
+        );
+        let dev = Mount::of(&fs, &from).await.unwrap().dev;
+        let before = super::super::now();
+        let to = path(&below.join("lost-EINTR"));
+        let copied = fs.server_side_copy(&from, &to, &|_| false).await;
+        copied.unwrap_err();
+        assert!(super::super::failed_since(dev, before));
     }
 
     /// The writer may only be dropped after it, and another copy asks at once.

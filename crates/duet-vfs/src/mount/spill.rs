@@ -61,7 +61,6 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -78,6 +77,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, ReadBuf};
 use tokio::runtime::Handle;
 
 use super::provider::{CancelToken, OpenPhase, OpenProgress};
+use super::sums::{Checked, Sums};
 use crate::local::assert_not_ui_thread;
 use crate::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
@@ -205,7 +205,7 @@ where
         Some(h) => h.spawn_blocking(f).await.map_err(|e| {
             Box::new(VfsError::new(
                 ErrorKind::Fatal,
-                format!("blocking task failed: {e}"),
+                super::errand::why_not_read(&e),
             ))
         })?,
         None => {
@@ -654,6 +654,7 @@ impl SpillArea {
             Ok(Arc::new(SpillFile {
                 display,
                 file: Arc::new(file),
+                sums: Arc::default(),
                 bytes: used,
                 acct,
             }))
@@ -682,7 +683,9 @@ impl SpillArea {
                 ));
             }
             let g = guard.clone();
+            let at = total - n as u64;
             blocking(self.handle.as_ref(), move || {
+                g.sums.wrote(at, &buf[..n]);
                 (&*g.file)
                     .write_all(&buf[..n])
                     .map_err(|e| io_err(e, "cannot write", &g.display))
@@ -701,6 +704,13 @@ impl SpillArea {
                 .with_path(path.clone()),
             ));
         }
+        // Nobody may notice wrong bytes later: a tar has no checksums.
+        let g = guard.clone();
+        blocking(self.handle.as_ref(), move || {
+            crate::local::kept_so_far(&g.file, &g.display)
+                .map_err(|e| io_err(e, "cannot write", &g.display))
+        })
+        .await?;
         drop(reservation); // the copy is on disk: no longer in flight
         Ok(guard)
     }
@@ -784,6 +794,7 @@ impl SpillArea {
 pub(crate) struct SpillFile {
     display: PathBuf,
     file: Arc<File>,
+    sums: Arc<Sums>,
     bytes: u64,
     acct: Arc<Accounting>,
 }
@@ -797,6 +808,8 @@ impl SpillFile {
         (
             Arc::new(SpillFs {
                 file: self.file.clone(),
+                sums: self.sums.clone(),
+                len: self.bytes,
             }),
             VPath::local(path),
         )
@@ -813,6 +826,10 @@ impl Drop for SpillFile {
 /// path it is asked for. Reads are `pread`s at a per-reader position.
 struct SpillFs {
     file: Arc<File>,
+    sums: Arc<Sums>,
+    /// What was written. The file itself may have been cut short since, which a
+    /// read is to find out and not take for the end.
+    len: u64,
 }
 
 impl SpillFs {
@@ -842,12 +859,9 @@ impl FileSystem for SpillFs {
         Box::pin(futures_util::stream::iter([Err(err)]))
     }
 
-    async fn stat(&self, p: &VPath, _follow: bool) -> Result<Metadata> {
-        assert_not_ui_thread();
-        let st = rustix::fs::fstat(&*self.file)
-            .map_err(|e| Box::new(VfsError::from_io(e.into()).with_path(p.clone())))?;
+    async fn stat(&self, _p: &VPath, _follow: bool) -> Result<Metadata> {
         let mut m = Metadata::minimal(EntryKind::File);
-        m.size = st.st_size as u64;
+        m.size = self.len;
         Ok(m)
     }
 
@@ -857,7 +871,10 @@ impl FileSystem for SpillFs {
 
     async fn open_read(&self, _p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
         Ok(Box::new(PreadReader {
+            len: self.len,
             file: self.file.clone(),
+            sums: self.sums.clone(),
+            last: Checked::default(),
             pos: 0,
             pending: None,
         }))
@@ -910,6 +927,9 @@ impl FileSystem for SpillFs {
 /// `LocalFs`'s do (guarded against the UI thread).
 struct PreadReader {
     file: Arc<File>,
+    len: u64,
+    sums: Arc<Sums>,
+    last: Checked,
     pos: u64,
     pending: Option<io::Result<u64>>,
 }
@@ -921,17 +941,20 @@ impl AsyncRead for PreadReader {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         assert_not_ui_thread();
-        let pos = self.pos;
-        let n = self.file.read_at(buf.initialize_unfilled(), pos)?;
+        let me = &mut *self;
+        let left = me.len.saturating_sub(me.pos);
+        let n = left.min(buf.remaining() as u64) as usize;
+        let into = buf.initialize_unfilled_to(n);
+        me.sums.read(&me.file, into, me.pos, &mut me.last)?;
         buf.advance(n);
-        self.pos += n as u64;
+        me.pos += n as u64;
         Poll::Ready(Ok(()))
     }
 }
 
 impl AsyncSeek for PreadReader {
     fn start_seek(mut self: Pin<&mut Self>, position: io::SeekFrom) -> io::Result<()> {
-        let len = self.file.metadata()?.len() as i128;
+        let len = i128::from(self.len);
         let target = match position {
             io::SeekFrom::Start(n) => n as i128,
             io::SeekFrom::End(d) => len + d as i128,
@@ -1154,6 +1177,28 @@ mod tests {
         assert_eq!(taken(&panels, 100), 50);
     }
 
+    /// The cache folder can be on a drive that says only at a close that it could
+    /// not keep what it took.
+    #[tokio::test]
+    async fn data_safety_a_copy_the_drive_did_not_keep_is_not_served() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, kept) in [("lost-EIO", false), ("fine", true)] {
+            let cache = tmp.path().join(crate::failpoint::LATE_ERRORS).join(name);
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let a = area(cache.join("mounts"));
+            let mem = crate::memfs::MemFs::new();
+            mem.put("/c", b"0123456789");
+            let p = VPath::local(UnixPathBuf::new("/c").unwrap());
+            let r = a.reserve(10).await.unwrap().unwrap();
+            let from = mem.open_read(&p).await.unwrap();
+            let copied = a.spill(r, from, &p, 10, &CancelToken::new(), None).await;
+            assert_eq!(copied.is_ok(), kept, "{name}");
+            drop(copied);
+            assert_eq!(a.bytes_in_use(), 0);
+        }
+    }
+
     #[tokio::test]
     async fn spill_file_is_served_from_its_descriptor_and_has_no_name() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1191,6 +1236,12 @@ mod tests {
         let mut s = String::new();
         rd.read_to_string(&mut s).await.unwrap();
         assert_eq!(s, "456789");
+        // A file that lost its end is not a shorter archive.
+        f.file.set_len(4).unwrap();
+        assert_eq!(fs.stat(&path, true).await.unwrap().size, 10);
+        let mut rd = fs.open_read(&path).await.unwrap();
+        assert!(rd.read_to_string(&mut s).await.is_err());
+        drop((rd, fs));
         drop(f);
         assert_eq!(a.bytes_in_use(), 0);
     }

@@ -34,7 +34,7 @@ use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
 
 use super::beneath::Loc;
 use super::guard;
-use super::pathutil::{io_err, partial_sibling_name, rustix_err};
+use super::pathutil::{partial_sibling_name, rustix_err};
 use crate::{AsyncWriteCommit, CommitOutcome, Mode, WriteOpts};
 
 /// The read handle `LocalFs::open_read` returns.
@@ -261,6 +261,8 @@ pub struct LocalWriteHandle {
     /// `RENAME_NOREPLACE` so the exclusivity check is atomic against the
     /// final publish, not a separate (racy) check-then-write.
     no_replace: bool,
+    /// `WriteOpts::flushed_later`.
+    flushed_later: bool,
     bytes_written: u64,
 }
 
@@ -301,19 +303,19 @@ impl AsyncWriteCommit for LocalWriteHandle {
     async fn commit(self: Box<Self>) -> Result<CommitOutcome> {
         guard::assert_not_ui_thread();
         let this = *self;
-        let flushed = this.file.sync_all();
-        let closed = super::close::close_staged(this.file, &this.dest_vpath);
-        // (A flush can say that all is well, and the close that it is not.)
-        let kept = flushed
-            .map_err(|e| io_err("fsync(temp)", &this.dest_vpath, e))
-            .and(closed);
-        if let Err(e) = kept {
+        // Later, by somebody else, only where that tells the same.
+        let flush = match this.flushed_later {
+            true => super::close::Flush::IfOnlyToldHere,
+            false => super::close::Flush::Always,
+        };
+        if let Err(e) = super::close::close_staged(this.file, &this.dest_vpath, flush) {
             // As below: nothing names it.
             let _ = fs::unlinkat(&*this.dir, &this.temp_name, AtFlags::empty());
             return Err(e);
         }
         // T-10.2.1 crash point: the staged sibling is complete and durable
-        // but not yet published under the destination name.
+        // (unless `flushed_later`) but not yet published under the
+        // destination name.
         crate::failpoint::hit("vfs.write.before_publish", 0);
 
         let published = if this.no_replace {
@@ -410,6 +412,7 @@ pub fn open_write(at: &Loc, p: &VPath, o: WriteOpts) -> Result<LocalWriteHandle>
         dir: parent_fd,
         dest_vpath: p.clone(),
         no_replace: o.fail_if_exists,
+        flushed_later: o.flushed_later,
         bytes_written: 0,
     })
 }
@@ -458,6 +461,53 @@ mod tests {
         handle.file = std::fs::File::open("/dev/null").unwrap();
         expect_err(Box::new(handle).commit().await);
         assert_eq!(staged(), 0);
+    }
+
+    /// The caller does it, for many files at once.
+    #[tokio::test]
+    async fn a_commit_that_is_flushed_later_does_not_flush() {
+        let dir = TempDir::new().unwrap();
+        let p = vp(&dir, "out.txt");
+        let opts = WriteOpts::create_new().with_flushed_later(true);
+        let mut handle = open_write(&Loc::by_path(&p).unwrap(), &p, opts).unwrap();
+        handle.write_all(b"content").await.unwrap();
+        // (What cannot be flushed.)
+        handle.file = std::fs::File::open("/dev/null").unwrap();
+        Box::new(handle).commit().await.unwrap();
+        let written = std::fs::read(dir.path().join("out.txt")).unwrap();
+        assert_eq!(written, b"content");
+    }
+
+    /// But where nobody else may be told of an error, at the close or only at a
+    /// flush, this asks.
+    #[tokio::test]
+    async fn a_commit_that_is_flushed_later_hears_what_only_it_is_told() {
+        let dir = TempDir::new().unwrap();
+        for told in [
+            crate::failpoint::LATE_ERRORS,
+            crate::failpoint::LATE_AT_FSYNC,
+        ] {
+            let drive = dir.path().join(told);
+            std::fs::create_dir(&drive).unwrap();
+            for (name, is_lost) in [("lost-EIO", true), ("lost-EINTR", true), ("kept", false)] {
+                let p =
+                    VPath::local(UnixPathBuf::from_os_lossy(drive.join(name).as_os_str()).unwrap());
+                let opts = WriteOpts::overwrite().with_flushed_later(true);
+                std::fs::write(drive.join(name), b"old").unwrap();
+                let mut handle = open_write(&Loc::by_path(&p).unwrap(), &p, opts).unwrap();
+                handle.write_all(b"new").await.unwrap();
+                let done = Box::new(handle).commit().await;
+                let what = format!("{told}, {name}");
+                match done {
+                    Ok(_) => assert!(!is_lost, "{what}"),
+                    Err(e) => assert!(is_lost && crate::local::was_not_kept(&e), "{what}: {e}"),
+                }
+                let expected: &[u8] = if is_lost { b"old" } else { b"new" };
+                assert_eq!(std::fs::read(drive.join(name)).unwrap(), expected, "{what}");
+            }
+            let left = std::fs::read_dir(&drive).unwrap().count();
+            assert_eq!(left, 3, "{told}: a scratch file is left");
+        }
     }
 
     #[tokio::test]

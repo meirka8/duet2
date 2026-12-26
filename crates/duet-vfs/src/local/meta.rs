@@ -15,29 +15,26 @@
 //! selinux_label` are populated without every caller having to know the
 //! xattr name by heart.
 //!
-//! # Apply order (corrected by T-5.1.6)
+//! # Apply order
 //!
-//! Per design.md §9.3, verbatim: mode, then xattrs (ACL/SELinux included),
-//! then timestamps, then ownership *last*. Two independent reasons drive
-//! this order, not just one:
-//! - Timestamps come after xattrs because setting xattrs perturbs `ctime`,
-//!   and (within timestamps vs. xattrs) applying whatever the caller
-//!   explicitly asked for last means it's the value that actually sticks,
-//!   not something the kernel bumped back up afterward.
-//! - Ownership comes after *everything*, including timestamps, because
-//!   `chown(2)` clears a file's setuid/setgid mode bits as a security
-//!   measure when the caller lacks `CAP_FSETID` — applying it any earlier
-//!   (this module's own behaviour before T-5.1.6) would silently lose a
-//!   setuid/setgid bit `chmod` had just set, for any caller in that
-//!   position. See [`set_meta`]'s own doc comment for the full
-//!   explanation.
+//! At no moment, whenever the process is killed, may the entry be open to
+//! somebody who is not let in by the whole patch. So if there is more than a
+//! mode and times to apply:
 //!
-//! Two refinements keep a read-only source copyable (the kernel refuses
-//! `user.` xattrs on a file its owner cannot write): when the patch
-//! carries xattrs, the mode is applied with the owner-write bit first and
-//! exactly as asked once the xattrs are in, and the POSIX ACL xattrs are
-//! applied after the others, because setting an ACL rewrites the mode's
-//! permission bits too.
+//! 1. The mode is closed to what both the group and everybody else will have
+//!    ([`closed`]): until the next step the group is not the right one. The
+//!    owner can write, which the kernel asks for to set `user.` attributes.
+//! 2. Owner and group; the group alone if the owner is refused (only root
+//!    gives files away). `chown(2)` also clears setuid, setgid and
+//!    `security.capability`, so everything of that kind comes after it.
+//! 3. Extended attributes, the access list last: it rewrites the mode's bits.
+//! 4. The mode as asked.
+//! 5. Times.
+//!
+//! What was granted to the *right* group is not granted to the one the entry
+//! has if that could not be changed, nor what an access list qualified if the
+//! list could not be set ([`AccessList`]). Nor does a program stay setuid or
+//! setgid that has another owner or group.
 //!
 //! # Degrade, don't fail (T-3.1.5's AC)
 //!
@@ -74,9 +71,6 @@ const SELINUX_XATTR: &str = "security.selinux";
 fn is_posix_acl(name: &str) -> bool {
     name.starts_with("system.posix_acl_")
 }
-
-/// `S_IWUSR`: see step 1 of [`set_meta`].
-const OWNER_WRITE: u32 = 0o200;
 
 const XATTR_INITIAL_BUF: usize = 4096;
 const XATTR_MAX_BUF: usize = 1 << 20;
@@ -154,6 +148,28 @@ pub fn enrich(md: &mut Metadata, path: &Path, fields: ListFields) {
     }
 }
 
+/// The access list of `name` in the open folder, for a listing that asks for it:
+/// without it a mode says too much, as its bits for the group are then those for
+/// everybody the list names. (The other attributes a listing leaves out.)
+pub(super) fn access_list_in(
+    folder: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    kind: duet_types::EntryKind,
+) -> Option<Vec<u8>> {
+    use std::os::fd::AsRawFd;
+    if !matches!(
+        kind,
+        duet_types::EntryKind::File | duet_types::EntryKind::Directory
+    ) {
+        return None;
+    }
+    // (There is no `getxattrat` before Linux 6.13.)
+    let folder = format!("/proc/self/fd/{}", folder.as_raw_fd());
+    get_xattr_raw(&Path::new(&folder).join(name), ACL_ACCESS_XATTR)
+        .ok()
+        .flatten()
+}
+
 fn to_timespec(t: Timestamp) -> Timespec {
     Timespec {
         tv_sec: t.secs,
@@ -168,25 +184,6 @@ fn omit_timespec() -> Timespec {
     }
 }
 
-/// `FileSystem::set_meta`'s implementation. See module doc comment for the
-/// apply order and the "degrade on unsupported field" contract.
-///
-/// # Apply order (fixed by T-5.1.6)
-///
-/// design.md §9.3, verbatim: "mode, then xattrs..., POSIX ACLs, SELinux
-/// label, then timestamps *last*..., then ownership if privileged."
-/// Ownership genuinely has to be the very last step, not merely "somewhere
-/// after mode" -- `chown(2)` on Linux clears a file's setuid/setgid bits as
-/// a security measure whenever the caller lacks `CAP_FSETID` (a
-/// non-privileged process always lacks it, so its `chown` clears these
-/// bits unconditionally -- confirmed directly while building this fix's
-/// test coverage; a privileged process normally holds it, so its `chown`
-/// leaves them alone). Applying `chown` *before* `chmod` (this function's
-/// behaviour before T-5.1.6) would silently lose a setuid/setgid bit
-/// `chmod` had just set, for any caller in the "lacks `CAP_FSETID`"
-/// position -- exactly the kind of "tricky file" T-5.1.6's own AC
-/// (byte-identical `stat` comparison for a corpus of tricky files) exists
-/// to catch.
 /// `chmod` of the entry `at` names. Linux has no `lchmod`, so by path a
 /// symlink there is followed. Beneath a root (a job's change, which never
 /// aims a mode at a link) the entry is opened `O_PATH | O_NOFOLLOW` first,
@@ -221,56 +218,207 @@ pub fn set_meta(p: &VPath, m: &duet_types::MetaPatch) -> Result<()> {
     set_meta_at(&super::beneath::Loc::by_path(p)?, p, m)
 }
 
+/// The mode of an entry that is not yet what a patch makes of it: at most what
+/// both the group and everybody else will have, and with an access list, which can
+/// keep some of them out, only the owner's. For files and folders alike.
+fn closed(mode: u32, has_list: bool) -> u32 {
+    let shared = match has_list {
+        true => 0,
+        false => (mode >> 3) & mode & 0o5,
+    };
+    mode & 0o700 | 0o600 | shared << 3 | shared
+}
+
+/// An access list as the kernel gives it out (`linux/posix_acl_xattr.h`): the
+/// version, then `{tag, rights, id}` for each entry.
+struct AccessList(Vec<(u16, u16, u32)>);
+
+impl AccessList {
+    const VERSION: u32 = 2;
+    const USER: u16 = 0x02;
+    const GROUP_OBJ: u16 = 0x04;
+    const GROUP: u16 = 0x08;
+    const MASK: u16 = 0x10;
+    const OTHER: u16 = 0x20;
+
+    fn parse(raw: &[u8]) -> Option<Self> {
+        let (version, entries) = raw.split_first_chunk::<4>()?;
+        if u32::from_le_bytes(*version) != Self::VERSION || entries.len() % 8 != 0 {
+            return None;
+        }
+        let entry = |e: &[u8]| {
+            (
+                u16::from_le_bytes([e[0], e[1]]),
+                u16::from_le_bytes([e[2], e[3]]),
+                u32::from_le_bytes([e[4], e[5], e[6], e[7]]),
+            )
+        };
+        Some(Self(entries.chunks_exact(8).map(entry).collect()))
+    }
+
+    fn raw(&self) -> Vec<u8> {
+        let mut raw = Self::VERSION.to_le_bytes().to_vec();
+        for (tag, rights, id) in &self.0 {
+            raw.extend_from_slice(&tag.to_le_bytes());
+            raw.extend_from_slice(&rights.to_le_bytes());
+            raw.extend_from_slice(&id.to_le_bytes());
+        }
+        raw
+    }
+
+    fn of(&self, tag: u16) -> Option<u32> {
+        let mut entries = self.0.iter();
+        entries.find(|e| e.0 == tag).map(|e| u32::from(e.1 & 0o7))
+    }
+
+    fn mask(&self) -> u32 {
+        self.of(Self::MASK).unwrap_or(0o7)
+    }
+
+    /// What the group and everybody else have of `mode`, which this list goes
+    /// with. (The bits a mode has for the group are the mask.)
+    fn rights(&self) -> (u32, u32) {
+        let group = self.of(Self::GROUP_OBJ).unwrap_or(0) & self.mask();
+        (group, self.of(Self::OTHER).unwrap_or(0))
+    }
+
+    /// For an entry of another group: neither it nor everybody else, who the
+    /// right group's members now are, has more than both were to have.
+    fn of_another_group(mut self) -> Self {
+        let (group, others) = self.rights();
+        for (tag, rights, _) in &mut self.0 {
+            if matches!(*tag, Self::GROUP_OBJ | Self::OTHER) {
+                *rights = (group & others) as u16;
+            }
+        }
+        self
+    }
+
+    /// `mode` for an entry that cannot have this list: whom it names, for less than
+    /// they would have otherwise, may be in the group or anybody.
+    fn without(&self, mode: u32) -> u32 {
+        let named = |e: &&(u16, u16, u32)| matches!(e.0, Self::USER | Self::GROUP);
+        let least = self.0.iter().filter(named);
+        let least = least.fold(0o7, |least, e| least & u32::from(e.1) & self.mask());
+        let (group, others) = self.rights();
+        mode & !0o77 | (group & least) << 3 | (group & others & least)
+    }
+
+    /// The bits of a mode for the group and everybody else that has this list.
+    fn bits(&self) -> u32 {
+        let (group, others) = self.rights();
+        self.of(Self::MASK).unwrap_or(group) << 3 | others
+    }
+}
+
+/// What [`give`] could not.
+#[derive(Default, Clone, Copy)]
+struct Refused {
+    owner: bool,
+    group: bool,
+}
+
+/// Makes `uid` and `gid` the owner and the group: the group alone if the owner is
+/// refused, as it is to everybody but root.
+fn give(
+    at: &super::beneath::Loc,
+    p: &VPath,
+    uid: Option<u32>,
+    gid: Option<u32>,
+) -> Result<Refused> {
+    let chown = |uid: Option<u32>| {
+        fs::chownat(
+            at.dirfd(),
+            at.name(),
+            uid.map(Uid::from_raw),
+            gid.map(Gid::from_raw),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+    };
+    let mut done = chown(uid);
+    if done == Err(Errno::PERM) && uid.is_some() && gid.is_some() {
+        done = chown(None);
+    } else if done.is_ok() {
+        return Ok(Refused::default());
+    }
+    match done {
+        // Not ours to give, or a filesystem without owners.
+        Ok(()) | Err(Errno::PERM | Errno::ROFS | Errno::NOTSUP | Errno::NOSYS) => {}
+        Err(e) => return Err(rustix_err("chownat", p, e)),
+    }
+    let now = fs::statat(at.dirfd(), at.name(), AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| rustix_err("fstatat", p, e))?;
+    Ok(Refused {
+        owner: uid.is_some_and(|uid| uid != now.st_uid),
+        group: gid.is_some_and(|gid| gid != now.st_gid),
+    })
+}
+
 /// [`set_meta`] of `p` acted on where `at` says (by path, or beneath a
 /// job's root: `local::beneath`). The extended attributes, which the
 /// kernel only sets by path, go through [`super::beneath::Loc::path`].
+/// The order and why: the module's documentation.
 pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatch) -> Result<()> {
     guard::assert_not_ui_thread();
     let path = at.path();
     let mut warnings: Vec<String> = Vec::new();
+    let list = m.set_xattrs.get(ACL_ACCESS_XATTR);
 
-    // 1. Mode. Linux has no `lchmod`; `chmodat` always follows a symlink
-    // in the last component (AtFlags::SYMLINK_NOFOLLOW is rejected with
-    // ENOTSUP for chmod specifically -- there is no such thing as
-    // permission bits on a symlink itself on Linux).
-    //
-    // When the patch also carries xattrs, the mode is applied with the
-    // owner-write bit added and then again exactly as asked once the
-    // xattrs are in (step 2b). The kernel refuses `setxattr`/`removexattr`
-    // in the `user.` namespace on a file its owner cannot write (`EACCES`),
-    // so a read-only mode applied first made step 2 fail for every
-    // read-only source carrying a user xattr; and setting a POSIX ACL
-    // rewrites the mode's permission bits (and can drop setgid), so the
-    // mode asked for is only certain if it goes on after the ACL. A crash
-    // in between leaves the owner able to write a file the source did not
-    // let it write -- one of the mixed states the `SetMeta` crash row
-    // allows, put right when the patch is applied again.
-    let has_xattr_work = !m.set_xattrs.is_empty() || !m.remove_xattrs.is_empty();
-    let reapplied_mode = m.mode.filter(|_| has_xattr_work);
-    if let Some(mode_bits) = m.mode {
-        let first = if reapplied_mode.is_some() {
-            mode_bits | OWNER_WRITE
-        } else {
-            mode_bits
-        };
+    // 1. Closed, if anything comes between this and the mode as asked. Linux has
+    // no `lchmod`; `chmodat` always follows a symlink in the last component.
+    let has_more = m.uid.is_some()
+        || m.gid.is_some()
+        || !m.set_xattrs.is_empty()
+        || !m.remove_xattrs.is_empty();
+    // (A copied one says what kind of entry it is of, too.)
+    let asked = m.mode.map(|mode| mode & 0o7777);
+    let first = asked.map(|mode| match has_more {
+        true => closed(mode, list.is_some()),
+        false => mode,
+    });
+    if let Some(first) = first {
         chmod_entry(at, p, first)?;
     }
-    // T-10.2.1 crash point: mode applied, nothing after it yet.
+    // T-10.2.1 crash point: closed, and nothing else yet.
     crate::failpoint::hit("vfs.set_meta.phase_done", 1);
 
-    // 2. Xattrs -- ACL/SELinux included, via whatever name the caller put
-    // in `set_xattrs`/`remove_xattrs` (see module doc comment). POSIX ACLs
-    // go last: setting one rewrites the mode's owner bits from its owner
-    // entry, which can take away the owner-write step 1 kept for the
-    // `user.` xattrs.
+    // 2. Owner and group.
+    let refused = match (m.uid, m.gid) {
+        (None, None) => Refused::default(),
+        (uid, gid) => give(at, p, uid, gid)?,
+    };
+    if refused.owner || refused.group {
+        warnings.push("the owner or group could not be kept".to_string());
+    }
+
+    // 3. Extended attributes, the access lists last: setting one rewrites the
+    // owner's bits, and can take away the right to write that `user.` ones need.
+    let (mut mode, mut has_list) = (asked, list.is_some());
     for acl_pass in [false, true] {
         for (name, value) in m
             .set_xattrs
             .iter()
             .filter(|(n, _)| is_posix_acl(n) == acl_pass)
         {
+            let access = (name == ACL_ACCESS_XATTR).then(|| AccessList::parse(value));
+            let mut cut = None;
+            if let Some(Some(list)) = access.as_ref().filter(|_| refused.group) {
+                let list = AccessList(list.0.clone()).of_another_group();
+                mode = mode.map(|mode| mode & !0o77 | list.bits());
+                cut = Some(list.raw());
+            }
+            let value = cut.as_ref().unwrap_or(value);
             if let Err(e) = fs::lsetxattr(&path, name.as_str(), value, XattrFlags::empty()) {
                 if e == Errno::NOTSUP || e == Errno::PERM {
+                    if let Some(list) = access {
+                        // (One that was there is not to stand in for it.)
+                        let _ = fs::lremovexattr(&path, name.as_str());
+                        has_list = false;
+                        mode = asked.map(|mode| match list {
+                            Some(list) => list.without(mode),
+                            None => mode & !0o77,
+                        });
+                    }
                     warnings.push(format!(
                         "xattr {name:?} could not be set (unsupported or denied on this \
                          filesystem): {e}"
@@ -285,31 +433,34 @@ pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatc
             .iter()
             .filter(|n| is_posix_acl(n) == acl_pass)
         {
-            if let Err(e) = fs::lremovexattr(&path, name.as_str()) {
-                if e == Errno::NODATA {
-                    continue; // Already absent -- removal is a no-op, not an error.
-                }
-                if e == Errno::NOTSUP {
-                    warnings.push(format!(
-                        "xattr {name:?} removal unsupported on this filesystem: {e}"
-                    ));
-                    continue;
-                }
-                return Err(rustix_err("lremovexattr", p, e));
+            match fs::lremovexattr(&path, name.as_str()) {
+                // Not there, or a filesystem that has none.
+                Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => {}
+                Err(e) => return Err(rustix_err("lremovexattr", p, e)),
             }
         }
     }
 
-    // 2b. The mode exactly as asked (see step 1).
-    if let Some(mode_bits) = reapplied_mode {
-        chmod_entry(at, p, mode_bits)?;
+    // 4. The mode as asked, or what is left of it.
+    if let Some(mut mode) = mode {
+        if refused.owner {
+            mode &= !0o4000;
+        }
+        if refused.group {
+            mode &= !0o2000;
+            if !has_list {
+                let both = (mode >> 3) & mode & 0o7;
+                mode = mode & !0o77 | both << 3 | both;
+            }
+        }
+        if first != Some(mode) || list.is_some() {
+            chmod_entry(at, p, mode)?;
+        }
     }
-
-    // T-10.2.1 crash point: mode and xattrs applied, timestamps not yet.
+    // T-10.2.1 crash point: everything but the times.
     crate::failpoint::hit("vfs.set_meta.phase_done", 2);
 
-    // 3. Timestamps (see module doc comment for why these come before
-    // ownership but after everything else above).
+    // 5. Times.
     if m.modified.is_some() || m.accessed.is_some() {
         let times = Timestamps {
             last_access: m.accessed.map(to_timespec).unwrap_or_else(omit_timespec),
@@ -318,31 +469,8 @@ pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatc
         fs::utimensat(at.dirfd(), at.name(), &times, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|e| rustix_err("utimensat", p, e))?;
     }
-
-    // T-10.2.1 crash point: everything but ownership applied.
+    // T-10.2.1 crash point: everything applied.
     crate::failpoint::hit("vfs.set_meta.phase_done", 3);
-
-    // 4. Ownership, genuinely last (see this function's own doc comment).
-    // Degrades on `EPERM`/`ROFS` rather than hard-failing the whole call --
-    // an unprivileged process attempting to `chown` to an arbitrary uid/gid
-    // (e.g. a plain copy preserving the source's original owner) is the
-    // common case now that T-5.1.6 wires this into every copy/move, not an
-    // exceptional one; design.md's own "ownership if privileged" already
-    // frames this as attempt-and-degrade, not attempt-and-fail.
-    if m.uid.is_some() || m.gid.is_some() {
-        let uid = m.uid.map(Uid::from_raw);
-        let gid = m.gid.map(Gid::from_raw);
-        if let Err(e) = fs::chownat(at.dirfd(), at.name(), uid, gid, AtFlags::SYMLINK_NOFOLLOW) {
-            if e == Errno::PERM || e == Errno::ROFS {
-                warnings.push(format!(
-                    "ownership could not be set (not privileged, or a read-only \
-                     filesystem): {e}"
-                ));
-            } else {
-                return Err(rustix_err("chownat", p, e));
-            }
-        }
-    }
 
     for w in &warnings {
         // See module doc comment: no logging dependency yet, this is the
@@ -351,6 +479,15 @@ pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatc
         eprintln!("duet-vfs local::meta::set_meta: {w}");
     }
     Ok(())
+}
+
+/// Whether the open file has an access list. In doubt it has.
+pub(super) fn has_access_list(file: impl std::os::fd::AsFd) -> bool {
+    let mut nowhere = [0u8; 0];
+    !matches!(
+        fs::fgetxattr(file, ACL_ACCESS_XATTR, &mut nowhere),
+        Err(Errno::NODATA | Errno::NOTSUP)
+    )
 }
 
 #[cfg(test)]
@@ -654,6 +791,159 @@ mod tests {
             out.extend_from_slice(&id.to_le_bytes());
         }
         out
+    }
+
+    const NO_ID: u32 = u32::MAX;
+
+    /// Rights for the owner, `named` users, the group, the mask and others.
+    fn list(named: &[(u32, u16)], group: u16, mask: u16, others: u16) -> AccessList {
+        let mut entries = vec![(0x01, 6, NO_ID)];
+        entries.extend(named.iter().map(|(id, rights)| (0x02, *rights, *id)));
+        entries.extend([(0x04, group, NO_ID), (0x10, mask, NO_ID)]);
+        entries.push((0x20, others, NO_ID));
+        AccessList(entries)
+    }
+
+    fn mode_and_group(path: &Path) -> (u32, u32) {
+        let st = fs::stat(path).unwrap();
+        (st.st_mode & 0o7777, st.st_gid)
+    }
+
+    /// (Only root gives a file to root's group.)
+    #[test]
+    fn a_group_that_cannot_be_kept_leaves_its_rights_to_nobody() {
+        if rustix::process::getuid().is_root() {
+            eprintln!("skipping: root may give files to any group");
+            return;
+        }
+        for (mode, left) in [
+            (0o640, 0o600),
+            (0o660, 0o600),
+            (0o664, 0o644),
+            (0o604, 0o600),
+            (0o644, 0o644),
+            (0o444, 0o444),
+            (0o440, 0o400),
+            (0o750, 0o700),
+            (0o2755, 0o755),
+        ] {
+            for folder in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let path = dir.path().join("it");
+                match folder {
+                    true => std::fs::create_dir(&path).unwrap(),
+                    false => std::fs::write(&path, b"x").unwrap(),
+                }
+                let patch = MetaPatch {
+                    gid: Some(0),
+                    ..MetaPatch::default().with_mode(mode)
+                };
+                set_meta(&vp(&dir, "it"), &patch).unwrap();
+                assert_eq!(mode_and_group(&path).0, left, "{mode:o} {folder}");
+            }
+        }
+    }
+
+    /// Without root the owner is refused, and the group may be any of one's own.
+    #[test]
+    fn the_group_is_kept_where_the_owner_is_not() {
+        let mine = rustix::process::getegid();
+        let others = rustix::process::getgroups().unwrap();
+        let other = others.into_iter().find(|gid| *gid != mine);
+        let (Some(other), false) = (other, rustix::process::getuid().is_root()) else {
+            eprintln!("skipping: root, or a user of one group only");
+            return;
+        };
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("it");
+        std::fs::write(&path, b"x").unwrap();
+        let patch = MetaPatch {
+            uid: Some(0),
+            gid: Some(other.as_raw()),
+            ..MetaPatch::default().with_mode(0o4640)
+        };
+        set_meta(&vp(&dir, "it"), &patch).unwrap();
+        // (And no program of root's is one of mine.)
+        assert_eq!(mode_and_group(&path), (0o640, other.as_raw()));
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_kept_lets_in_nobody_it_kept_out() {
+        for (list, mode, left) in [
+            // (The mode's bits for the group are the mask.)
+            (list(&[(1, 4)], 0, 4, 0), 0o640, 0o600),
+            (list(&[(1, 4)], 4, 4, 0), 0o640, 0o640),
+            (list(&[(1, 0)], 4, 4, 4), 0o644, 0o600),
+            (list(&[(1, 7)], 6, 4, 4), 0o644, 0o644),
+            (list(&[(1, 7)], 0, 7, 4), 0o674, 0o600),
+        ] {
+            assert_eq!(list.without(mode), left, "{mode:o}");
+        }
+        let cut = list(&[(1, 4)], 4, 4, 0).of_another_group();
+        assert_eq!(cut.0, list(&[(1, 4)], 0, 4, 0).0);
+        assert_eq!(cut.bits(), 0o40);
+        let raw = cut.raw();
+        assert_eq!(AccessList::parse(&raw).unwrap().0, cut.0);
+        assert!(AccessList::parse(&raw[..raw.len() - 1]).is_none());
+        assert!(AccessList::parse(b"").is_none());
+    }
+
+    /// `false`, and a word about it, where access lists cannot be stored.
+    fn stores_lists(dir: &Path) -> bool {
+        let probe = dir.join(".acl-probe");
+        std::fs::write(&probe, b"").unwrap();
+        let raw = list(&[(1, 4)], 4, 4, 0).raw();
+        let set = fs::lsetxattr(&probe, ACL_ACCESS_XATTR, &raw, XattrFlags::empty());
+        std::fs::remove_file(&probe).unwrap();
+        assert!(set.is_ok() || !xattrs_required(), "{set:?}");
+        if set.is_err() {
+            eprintln!("skipping: no access lists in {}", dir.display());
+        }
+        set.is_ok()
+    }
+
+    #[test]
+    fn a_list_goes_on_without_the_rights_of_a_group_that_cannot_be_kept() {
+        let dir = tmpfs_tempdir().unwrap_or_else(|| TempDir::new().unwrap());
+        if !stores_lists(dir.path()) || rustix::process::getuid().is_root() {
+            return;
+        }
+        let path = dir.path().join("it");
+        std::fs::write(&path, b"x").unwrap();
+        let patch = MetaPatch {
+            gid: Some(0),
+            set_xattrs: BTreeMap::from([(
+                ACL_ACCESS_XATTR.to_string(),
+                list(&[(1, 4)], 4, 4, 0).raw(),
+            )]),
+            ..MetaPatch::default().with_mode(0o640)
+        };
+        set_meta(&vp(&dir, "it"), &patch).unwrap();
+        let now = get_xattr_raw(&path, ACL_ACCESS_XATTR).unwrap().unwrap();
+        assert_eq!(now, list(&[(1, 4)], 0, 4, 0).raw());
+        assert_eq!(mode_and_group(&path).0, 0o640);
+    }
+
+    /// A folder can give what is made in it a list that lets somebody in.
+    #[test]
+    fn a_list_got_from_the_folder_is_taken_away_if_asked() {
+        let dir = tmpfs_tempdir().unwrap_or_else(|| TempDir::new().unwrap());
+        if !stores_lists(dir.path()) {
+            return;
+        }
+        let default = list(&[(1, 5)], 5, 5, 0).raw();
+        let of_folder = "system.posix_acl_default";
+        fs::lsetxattr(dir.path(), of_folder, &default, XattrFlags::empty()).unwrap();
+        let path = dir.path().join("it");
+        std::fs::write(&path, b"x").unwrap();
+        assert!(get_xattr_raw(&path, ACL_ACCESS_XATTR).unwrap().is_some());
+        let mut patch = MetaPatch::default().with_mode(0o640);
+        set_meta(&vp(&dir, "it"), &patch).unwrap();
+        assert!(get_xattr_raw(&path, ACL_ACCESS_XATTR).unwrap().is_some());
+        patch.remove_xattrs.push(ACL_ACCESS_XATTR.to_string());
+        set_meta(&vp(&dir, "it"), &patch).unwrap();
+        assert_eq!(get_xattr_raw(&path, ACL_ACCESS_XATTR).unwrap(), None);
+        assert_eq!(mode_and_group(&path).0, 0o640);
     }
 
     /// The read-only case again, with an ACL whose owner entry is `r--`

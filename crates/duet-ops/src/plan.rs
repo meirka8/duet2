@@ -11,14 +11,17 @@
 //! `JournalRecord::JobStarted` record and a resume-after-crash reader
 //! persist and reload (see [`crate::journal`]).
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
-use duet_types::{ContainerStamp, EntryKind, Metadata, Timestamp, VPath};
-use duet_vfs::{ConfineRoot, DeviceIdentity, EntryIdentity, FileSystem};
+use duet_types::{ContainerStamp, EntryKind, MetaPatch, Metadata, Timestamp, VPath};
+use duet_vfs::{ConfineRoot, DeviceIdentity, EntryIdentity, FileSystem, Mode};
 
 use crate::anchor::{AnchorRole, DeviceAnchor};
 use crate::conflict::ConflictPolicy;
 use crate::drives::boot_id;
+use crate::planner::ACL_ACCESS_XATTR;
 use crate::step::Step;
 
 /// Options in effect when a [`Plan`] was produced, carried alongside the
@@ -67,8 +70,11 @@ impl Default for PlanOptions {
 pub enum Durability {
     /// `cp` semantics: published by rename with no flush. After a power cut
     /// a file can exist under its final name with less than its content
-    /// while the journal says it was copied. Kept for a user who chooses
-    /// speed over that guarantee, explicitly.
+    /// while the journal says it was copied. The same without one: nobody
+    /// asks whether the drive took what was written after the copy was
+    /// reported done, so a write that fails later (a stick pulled out, a bad
+    /// block) goes unnoticed. Kept for a user who chooses speed over that
+    /// guarantee, explicitly.
     None,
     /// Group commit (the default). Staged copies are collected into a
     /// window -- up to 4096 files, 64 MiB or 400 ms, or until every copy in
@@ -216,6 +222,21 @@ pub struct Plan {
     /// compares again.
     #[serde(skip)]
     pub(crate) looks: crate::executor::sources::Looks,
+    /// When the job began whose journal this plan was read from.
+    #[serde(skip)]
+    pub(crate) began: Option<Timestamp>,
+}
+
+/// The mode to make a copy with that gets `patch` once it is complete: at no time
+/// may it be read by somebody who will not be allowed to in the end. The group is not
+/// the right one until then either ([`Mode::until_it_is_set`]), and an access list,
+/// which can name some who may not, is not there.
+pub(crate) fn made_with(patch: &MetaPatch) -> Mode {
+    match patch.mode {
+        _ if patch.set_xattrs.contains_key(ACL_ACCESS_XATTR) => Mode::PRIVATE_FILE,
+        Some(mode) => Mode::new(mode).until_it_is_set(),
+        None => Mode::DEFAULT_FILE,
+    }
 }
 
 /// When `meta`'s entry was made, if that says anything.
@@ -480,6 +501,7 @@ impl Plan {
             containers: Vec::new(),
             goes_on_with: None,
             looks: Default::default(),
+            began: None,
         }
     }
 
@@ -496,16 +518,47 @@ impl Plan {
         self
     }
 
+    /// The mode each copy (by its number) is made with until its [`Step::SetMeta`],
+    /// which runs after the last copy, or never if the job is killed. Only
+    /// those that are not [`Mode::DEFAULT_FILE`].
+    pub(crate) fn private_until_the_end(&self) -> HashMap<u32, Mode> {
+        let mut modes = HashMap::new();
+        for step in &self.steps {
+            if let Step::SetMeta {
+                patch,
+                depends_on: Some(copy),
+                ..
+            } = step
+                && matches!(
+                    self.steps.get(*copy as usize),
+                    Some(Step::CopyFile { .. } | Step::Reflink { .. })
+                )
+                && let mode = made_with(patch)
+                && mode != Mode::DEFAULT_FILE
+            {
+                modes.insert(*copy, mode);
+            }
+        }
+        modes
+    }
+
     /// How many files the planner left out because they are protected by a
-    /// password that is not known: each is a [`Step::Skip`].
+    /// password that is not known.
     pub fn password_protected(&self) -> usize {
-        self.steps
-            .iter()
-            .filter(|step| {
-                matches!(step, Step::Skip { reason, .. }
-                    if reason.starts_with(crate::planner::PASSWORD_PROTECTED))
-            })
-            .count()
+        self.password_protected_files().count()
+    }
+
+    /// Which files those are: each is a [`Step::Skip`]. Whoever asks for the
+    /// password can try it on the first one.
+    pub fn password_protected_files(&self) -> impl Iterator<Item = &VPath> {
+        self.steps.iter().filter_map(|step| match step {
+            Step::Skip { path, reason }
+                if reason.starts_with(crate::planner::PASSWORD_PROTECTED) =>
+            {
+                Some(path)
+            }
+            _ => None,
+        })
     }
 
     pub(crate) fn with_first_made(mut self, destination: Option<VPath>) -> Self {

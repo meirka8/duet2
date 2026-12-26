@@ -109,9 +109,9 @@ sevenz-rust2 = { version = "=0.30.0", default-features = false, features = ["com
 # Captures log output: no password in it.
 tracing-subscriber.workspace = true
 rustix.workspace = true
-duet-vfs = { path = "../duet-vfs", features = ["test-backends", "conformance"] }
+duet-vfs = { path = "../duet-vfs", features = ["test-backends", "conformance", "failpoints"] }
 # `tests/plan_copy.rs`: a copy out of real archives, planned and run.
-duet-ops = { path = "../duet-ops" }
+duet-ops = { path = "../duet-ops", features = ["failpoints"] }
 serde_json = "1"
 
 
@@ -125,6 +125,10 @@ required-features = ["tar-gz", "tar-bz2", "tar-xz", "tar-zstd"]
 
 [[test]]
 name = "plan_copy"
+required-features = ["tar-gz", "tar-bz2", "tar-xz", "tar-zstd", "sevenz"]
+
+[[test]]
+name = "resume_copy"
 required-features = ["tar-gz", "tar-bz2", "tar-xz", "tar-zstd", "sevenz"]
 
 [[test]]

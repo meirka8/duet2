@@ -578,12 +578,14 @@ pub trait FileSystem: Send + Sync {
     /// (see [`MetaPatch`]'s own doc comment); an empty patch
     /// (`MetaPatch::is_empty()`) is a valid no-op call, not an error.
     ///
-    /// Implementations should apply fields in the order design.md §9.3
-    /// specifies for the ops engine's own metadata-copy step (mode, then
-    /// xattrs/ACL/SELinux label, then timestamps last, since writing
-    /// xattrs perturbs ctime) whenever `m` sets more than one category, so
-    /// backend behavior matches what the engine assumes when it calls this
-    /// as one of several `SetMeta` steps.
+    /// Whenever this is cut short, nobody may be let in whom the whole patch
+    /// would not let in: a mode wider than what both the group and everybody
+    /// else will have ([`Mode::until_it_is_set`]) comes after the owner, the
+    /// group and the access list; times come last. If the owner or group cannot
+    /// be changed that is no error, but what was meant for the right group is
+    /// not given to the one `p` has. The caller can see it by a `stat`.
+    /// Removing an attribute that is not there, or that the backend cannot have,
+    /// does nothing.
     ///
     /// # Errors
     /// - `NotFound` — `p` does not exist.
@@ -652,6 +654,10 @@ pub trait FileSystem: Send + Sync {
     /// size and ignore its return value (there is nothing left to
     /// interrupt by the time an atomic syscall has already completed) —
     /// see `LocalFs`'s `FICLONE` rung for exactly that case.
+    ///
+    /// The mode of `to` is not that of `from`: the caller sets it. Until then
+    /// nobody can read `to` who could not read `from`
+    /// ([`Mode::until_it_is_set`]).
     ///
     /// # Errors
     /// Only for genuine failures, never for "can't accelerate":

@@ -36,7 +36,7 @@ Between the write and the `Completion` sits the step's durability (FR-OPS-07 und
 | 2 | After `Intent` fsync'd, before the partial file is created | `Intent` present, no `Completion` | `dest` unchanged from before the job; no partial file yet. Recovery re-attempts the step from position zero. | `copyfile_sigkill_after_intent_before_partial_created_dest_untouched` |
 | 3 | Mid-write (partial file created, partially written) | `Intent` present (with `partial_name`), no `Completion` | The pre-existing `dest` (if any) is byte-for-byte identical to before the job — it was never touched. `.duet-partial-<rand>` exists, is non-empty, and is shorter than or equal to the planned size; it is never mistaken for a valid destination (wrong name, and `Intent.partial_name` confirms it's this step's orphan). | `copyfile_sigkill_mid_write_leaves_source_intact_and_partial_marked` |
 | 4 | After the write completes, before it is handed to the sync window or `rename(2)` is issued | `Intent` present, no `Completion` | Same as #3: `dest` untouched, `.duet-partial-<rand>` now holds the *complete* copied content (this is the one state where the partial file is actually valid data, just not yet named correctly). Recovery can offer "resume" as a rename-only step, not a re-copy. | `copyfile_sigkill_after_write_before_rename_partial_is_complete_and_resumable` |
-| 4a | Staged and waiting in the sync window, the window's flush not yet returned (`Batched`, accelerated path; the buffered path `fsync`s as it commits and never waits here) | `Intent` present, no `Completion` | Same as #4. Nothing under `dest`'s name depends on the flush: the rename is not issued until it returns. After a power cut here the partial may be short or absent, which is harmless for the same reason -- it carries the marked name and recovery removes it. | `copyfile_sigkill_staged_waiting_in_the_sync_window_partial_is_complete_dest_untouched` |
+| 4a | Staged and waiting in the sync window, the window's flush not yet returned (`Batched`; the buffered path too, which copies out of archives and between mounts and leaves its flush to the window: `WriteOpts::flushed_later`) | `Intent` present, no `Completion` | Same as #4. Nothing under `dest`'s name depends on the flush: the rename is not issued until it returns. After a power cut here the partial may be short or absent, which is harmless for the same reason -- it carries the marked name and recovery removes it. | `copyfile_sigkill_staged_waiting_in_the_sync_window_partial_is_complete_dest_untouched` |
 | 4b | The window has made the staged content durable, before `rename(2)` is issued | `Intent` present, no `Completion` | Same as #4, and the partial's content is now on stable storage: a power cut here leaves it complete. | `copyfile_sigkill_after_data_sync_before_rename_partial_is_durable_and_resumable` |
 | 5 | Mid-`rename(2)` (kernel-atomic; see method point 4) | `Intent` present, no `Completion` (recovery cannot yet tell, from the journal alone, which side of the rename it landed on) | `dest` is in **exactly one** of two states: the pre-job file (rename didn't happen) or the fully-copied content under the final name (rename happened) — never a truncated or mixed-content file, and never both a `.duet-partial-*` orphan *and* a renamed `dest` simultaneously. Recovery's job here is to `stat()` both paths and infer which; the *filesystem's* job (already discharged by atomicity) is to guarantee there is a clean answer to find. | `copyfile_sigkill_mid_rename_dest_is_old_or_new_never_mixed` |
 | 5a | On a filesystem that refuses `renameat2`'s flags, where a copy is published by `linkat` and `unlinkat`: between the two | `Intent` present, no `Completion` | `dest` holds the complete copy; its partial name is a second link to it. Recovery removes the partial name, as any orphaned partial, and finds the copy done by its content. | `copyfile_sigkill_between_link_and_unlink_dest_is_whole_and_partial_is_cleaned_up` |
@@ -129,14 +129,14 @@ the swap `CopyFile` rows 5b to 5d apply.
 
 ## `SetMeta`
 
-Applies a `MetaPatch` to `target`, in the order design.md §9.3 specifies: mode → xattrs/ACL/SELinux label → timestamps last. Two refinements keep a read-only file's xattrs applicable (the kernel refuses a `user.` xattr on a file its owner cannot write): when the patch carries xattrs, its mode is applied with the owner-write bit first and exactly as asked after the xattrs, and the POSIX ACLs go after the other xattrs. A crash between those leaves the owner able to write the file (row 3b); re-applying the patch removes it. Unlike the previous kinds, this step is **not** a single syscall — it is genuinely multi-phase, so "mid-apply" is a real, not merely notional, state.
+Applies a `MetaPatch` to `target`. A patch of a mode and times sets them in that order. With an owner, a group or extended attributes in it, `target` is at no moment open to somebody whom the whole patch would not let in: first its mode is closed to what both the group and everybody else will have (nothing with an access list) and its owner can write, which the kernel asks for to set a `user.` attribute; then owner and group (the group alone if the owner is refused); extended attributes, the access list last; the mode as asked; times. If the group or the access list cannot be kept, the rights that depended on it are given to nobody but the owner and the job's report names the copy (`meta::a_group_that_cannot_be_kept_leaves_its_rights_to_nobody`, `meta::a_list_that_cannot_be_kept_lets_in_nobody_it_kept_out`). Unlike the previous kinds, this step is **not** a single syscall — it is genuinely multi-phase, so "mid-apply" is a real, not merely notional, state.
 
 | # | Interruption point | Journal state observed | Invariant | Verifying test (T-10.2.1) |
 |---|---|---|---|---|
 | 1 | Before `Intent` fsync'd | No record | `target`'s metadata is completely unchanged from before the step. | `setmeta_sigkill_before_intent_leaves_no_trace` |
 | 2 | After `Intent` fsync'd, before any field is applied | `Intent`, no `Completion` | Same as #1. | `setmeta_sigkill_after_intent_before_any_field_applied_target_untouched` |
-| 3 | Mid-apply (e.g. mode already set, xattrs/ACL/timestamps not yet) | `Intent`, no `Completion` | **Content is never touched by `SetMeta`** — a crash here can leave `target`'s metadata in a state that is neither "old" nor "new" (some fields from each), but never touches file data. Each *individual* field-set syscall (`chmod`, `setxattr`, `utimensat`, ...) is itself atomic, so no xattr or timestamp is ever half-written; the mode is the one field that can show a value that is in neither the old state nor the patch: when the patch carries xattrs, the mode first goes on with the owner-write bit added (row 3b). Recovery's job is to re-apply the *whole* patch idempotently — every field in `MetaPatch` is a "set to exactly this value" operation, not a delta, so re-running it from `Intent.step` is always correct regardless of which prefix of fields had already landed. | `setmeta_sigkill_mid_apply_content_untouched_and_reapply_is_idempotent` |
-| 3b | Mid-apply of a patch with a read-only mode and a `user.` xattr: mode on, xattr not yet | `Intent`, no `Completion` | The file shows the patch's mode plus owner-write (`0o444` shows as `0o644`) and no xattr: the owner can write a file the patch makes read-only, until the step is resumed. Content untouched. A resume ends at exactly the patch's mode with the xattr set; a discard leaves the transient mode (metadata is not rolled back, as for any `SetMeta` discard). | `setmeta_sigkill_mid_apply_read_only_with_xattr_owner_write_is_transient` |
+| 3 | Mid-apply (e.g. mode already set, xattrs/ACL/timestamps not yet) | `Intent`, no `Completion` | **Content is never touched by `SetMeta`** — a crash here can leave `target`'s metadata in a state that is neither "old" nor "new" (some fields from each), but never touches file data. Each *individual* field-set syscall (`chmod`, `setxattr`, `utimensat`, ...) is itself atomic, so no xattr or timestamp is ever half-written; the mode is the one field that can show a value that is in neither the old state nor the patch: narrower for the group and others, wider for the owner (row 3b). Recovery's job is to re-apply the *whole* patch idempotently — every field in `MetaPatch` is a "set to exactly this value" operation, not a delta, so re-running it from `Intent.step` is always correct regardless of which prefix of fields had already landed. | `setmeta_sigkill_mid_apply_content_untouched_and_reapply_is_idempotent` |
+| 3b | Mid-apply of a patch with a read-only mode and a `user.` xattr: closed, xattr not yet | `Intent`, no `Completion` | The file shows the mode it is closed with (`0o444` shows as `0o644`) and no xattr: the owner can write a file the patch makes read-only, until the step is resumed. Content untouched. A resume ends at exactly the patch's mode with the xattr set; a discard leaves the transient mode (metadata is not rolled back, as for any `SetMeta` discard). | `setmeta_sigkill_mid_apply_read_only_with_xattr_owner_write_is_transient` |
 | 4 | After every field is applied, before `Completion` fsync'd | `Intent`, no `Completion`, `target`'s metadata already fully matches the patch | Recovery re-applies the patch anyway (idempotent, per #3) rather than needing to detect completion precisely — cheaper to guarantee correctness this way than to diff current-vs-patched state. | `setmeta_sigkill_after_all_fields_applied_before_completion_record_reapply_is_harmless` |
 | 5 | After `Completion` fsync'd | `Intent` + `Completion { Succeeded }` | Fully durable; recovery skips this step entirely. | `setmeta_sigkill_after_completion_record_step_is_stable` |
 
@@ -378,6 +378,117 @@ The same for a resume or discard that was given up on (`Interrupted` dropped).
 
 Not covered: a Duet from before the lock, which neither takes nor asks for it,
 and a filesystem without locks (`documentation/known_issues.md`).
+
+## Private files (not a step kind)
+
+A copy gets its mode, group and access list from its `SetMeta`, which runs after the
+last copy of the job. Until then, and for good if the job is killed and discarded, it
+must not be open to somebody who could not read the source: it is made with what both
+the group and everybody else will have, and nothing for a source with an access list
+(`Plan::private_until_the_end`, `Mode::until_it_is_set`). So is what the kernel copies,
+by the mode and access list of the source, and a new folder
+(`planner::folder_made_with`), which its owner can fill from the start
+(`private_files::data_safety_a_private_file_is_private_from_the_first_byte`,
+`private_files::data_safety_a_private_file_copied_in_place_of_a_link_is_private_too`,
+`private_files::data_safety_a_private_folder_is_private_from_the_start`,
+`private_files::data_safety_an_access_list_is_never_wider_than_the_sources`).
+
+A job that is cancelled still runs the `SetMeta` of what it finished, if that is not as
+open yet as it is to be or its source was removed by the move already
+(`executor::finished`). They are journaled as always: killed in the middle of it, the
+job is offered for a resume. A folder that was there before is left alone
+(`private_files::data_safety_a_cancelled_job_leaves_no_finished_copy_closed`,
+`private_files::data_safety_what_a_cancelled_move_removed_has_its_times`).
+
+## A source in an archive (not a step kind)
+
+A copy out of an archive is an ordinary `CopyFile` by the buffered path: every row
+of its table holds. The kills of the table use that path on local files;
+`duet-archive`'s `resume_copy` kills jobs that read a `tar.gz`, a solid `7z` and a
+`tar` inside a `zip` at 13 points of a copy, and resumes and discards them
+(`resume_copy::data_safety_a_killed_copy_is_finished_by_a_resume`,
+`resume_copy::data_safety_a_discard_leaves_whole_files_only`). What is different is
+the source:
+
+- **A member is published only after the reader said "end".** Until then nothing
+  vouches for the bytes: only at the end are a checksum compared and the archive
+  looked at again (`ContentTraits::checked_at_end`, `mount::ArchiveChanged`). A
+  damaged member, or one of an archive that changed, leaves nothing, and what was at
+  the destination stays (`run_copy::data_safety_a_damaged_member_leaves_nothing`,
+  `run_copy::data_safety_nothing_is_published_before_the_end_was_read`).
+- **Once the archive is another one, nothing more is read.** The step that finds out
+  fails, the others that would read a file are reported as not attempted. Those read
+  to their end before are whole: they are published and get their time and mode
+  (`run_copy::data_safety_a_changed_archive_ends_the_job_once`: replaced, written in
+  place, deleted, `chmod`; between two members and in the middle of one). The same
+  after four tries without enough memory.
+- **A read that does not come is given up** on a cancel or pause within 20 ms, and
+  what was staged for it removed (`run_copy::a_member_that_does_not_come_is_given_up`).
+  That holds for every format if the archive's drive hangs in the middle of a system
+  call: members are opened, read, looked after and closed on threads that can be left
+  behind (`duet_vfs::mount::errand`, at most 32 of them), and nothing they hold keeps
+  the archive or the program open
+  (`stuck_drive::data_safety_a_job_is_cancelled_while_the_archives_drive_hangs`,
+  `stuck_drive::data_safety_a_job_is_paused_while_the_archives_drive_hangs`,
+  `stuck_drive::a_program_can_end_while_the_archives_drive_hangs`). Not covered: a
+  drive that hangs while the job is planned or the archive opened for it, and a
+  destination that hangs.
+- **An archive that changes at any moment of a job** gives whole files of the old one
+  or none: it is changed at every single call a job makes to its drive
+  (`stuck_drive::data_safety_an_archive_changed_at_any_moment_gives_no_mixture`).
+- **What the cache folder does not keep is not taken for the archive's.** Unpacked
+  data and nested archives that are kept there are compared with checksums in memory
+  when they are read (`tar::data_safety_what_the_cache_lost_later_is_read_from_the_archive`,
+  `tar::data_safety_what_the_cache_lost_of_a_nested_archive_is_an_error`).
+- **A resume reads the archive the job was planned for, or nothing.** The plan has
+  its size, times and number (`Plan::containers`). A resume that has something left to
+  read compares them before it touches anything, on the version it holds open
+  (`Interrupted::pin`), and is refused if the archive is another one or gone
+  (`ResumeError::Archive`): the journal and the partial files stay, and the job can
+  be discarded, which needs no archive. Where only the change time or the device's
+  number is another one, or the drive lends its files their numbers, each file still
+  to be read must have the size and time that were planned
+  (`resume_copy::data_safety_a_resume_reads_no_other_archive`,
+  `resume_copy::data_safety_an_archive_changed_during_the_resume_is_noticed`,
+  `pinned::a_new_number_is_no_new_archive_where_numbers_are_lent`).
+- **A password is never in the journal.** A resume that does not know it leaves those
+  files out and counts them, as a new copy does
+  (`resume_copy::a_resume_without_the_password_leaves_its_files_out`). One that has its
+  name already, of which the journal does not say so, cannot be compared: if it has the
+  planned size and was written since the job began it gets its time and mode, and the
+  report says that it is there but was not checked
+  (`resume_copy::a_copy_that_cannot_be_checked_gets_its_mode_and_time`).
+- **A resume that is killed can be resumed**
+  (`resume_copy::data_safety_a_killed_resume_is_finished_by_another`).
+
+## A step that panics (not a step kind)
+
+(Not what reads an archive: members are opened and read on threads of their own, and a
+panic there is an error of that file like one of the drive. The copy is not published,
+and the job goes on:
+`stuck_drive::data_safety_a_reader_that_panics_is_an_error_of_its_file`.)
+
+A panic is a mistake in the code of a step, of a backend, or of whoever answers a
+conflict, and ends neither the process nor, by itself, the job. `run_step` catches
+it (`crates/duet-ops/src/executor/panicked.rs`). The step fails, by name, and the
+job stops as for a drive that is gone: copies being made stop and take their scratch files away,
+and the rest is reported as not attempted. Nothing gated on the step runs, so no
+source goes whose copy did not succeed. Turns, slots, the place in a window or a
+group are given back as the step is taken down.
+
+What the step left on disk is not known, as after a crash, and is treated as after
+one: its `Intent` stays without a `Completion`, its scratch file where it is, and no
+`JobFinished` is written. The lock of the journal is given back. So each row above
+for a kill at the same point holds for a panic there, and the next start offers the
+job. (If the user cancelled the job meanwhile, `JobFinished` is written, and only
+steps without a `Completion` are offered.)
+
+| Interruption point | Journal state | On-disk state / invariant satisfied | Verifying test |
+|---|---|---|---|
+| In a step, before, in or after its effect | `Intent` without `Completion`, no `JobFinished`; steps that were not begun have none or a `Completion { Failed }` | As after a kill there. A resume finishes the job, and nothing is copied that is there already. | `panics::data_safety_a_copy_that_panics_ends_its_job_and_can_be_gone_on_with`, `panics::data_safety_a_copy_that_panics_while_it_replaces_a_file_loses_neither`, `panics::data_safety_whatever_step_of_a_move_panics_no_source_goes_without_its_copy`, `panics::data_safety_other_steps_that_panic_leave_what_a_crash_there_leaves`, `panics::data_safety_a_question_nobody_can_answer_ends_the_job_and_the_next_one_runs` |
+| In the flush of a window | The same for every copy that waited for it | Each of them gets an error for an answer. Copies are under their scratch or their final name; none counts as on disk. | `panics::data_safety_a_flush_that_panics_ends_the_job` |
+| Between two steps, or while the job begins or ends | No `JobFinished` | What the finished steps did; the report has what was done so far. | `panics::data_safety_a_panic_that_is_no_steps_ends_the_job_too` |
+| On the thread that writes the journal | Ends there | Every later step that needs a record fails before it does anything. | `panics::data_safety_a_journal_that_panics_ends_the_job` |
 
 ## Table coverage summary
 
@@ -626,10 +737,11 @@ was first run, and each is now pinned by the test named:
 | 79 | A copy somebody made of a journal (`1 (copy).journal`) was read as a job of its own. | Job 1 was offered twice, and could be resumed or discarded again after it was closed. | `journal::tests::a_copy_of_a_journal_is_no_journal` |
 | 80 | A plain copy replaced up to a whole window of files (4096) before the flush of their names answered; so did the links of a copy, a move's symbolic links, and folders in the place of files. | **Data loss** on the drives of 78: one failed flush of the folder cost every older file of that window. (The sources stayed.) | `drives::after_a_failed_flush_nothing_more_is_replaced`, `drives::new_files_between_those_that_replace_one_change_nothing`, `drives::a_failed_flush_costs_one_file_that_a_folder_replaced`, `drives::a_cancel_or_pause_does_not_wait_for_everything_that_is_staged`, `drives::a_job_killed_while_a_group_is_flushed_is_gone_on_with`, `groups::tests` |
 | 81 | Two flushes of one drive at the same time (the window of a job's groups beside its own, those of two jobs, or two files of a move) hid a failed write from each other: the kernel tells only one of them. | **Data loss when the originals are deleted by hand**: on `ntfs3`, up to 28 new files of a copy whose drive failed were reported as done and were empty or missing after it was mounted again (9 of 72 rounds in one run, 20 of 72 in another). Now one window flushes such a drive at a time in the whole process (`drives::flush_turn`), and nothing on it is called durable if a write to it was noted as failed since its copy began (`drives::failed_since`), whatever its own flush said. Drives with a journal that is certain are as before. No new journal record: such a copy fails like one whose own flush did. | `durability::tests::windows_on_one_drive_do_not_hide_a_failed_write_from_each_other`, `drives::a_failed_write_another_job_was_told_of_counts_for_a_copy_under_way`, `drives::a_link_that_replaced_a_file_is_not_believed_after_a_failed_write_either`; `ntfs3` and exFAT on a device that fails in a virtual machine, by hand |
-| 82 | A copy out of an archive into the folder the archive is in could replace the archive by one of its own members, or one of the archives around it. (Found while the planner for it was written; nothing calls that yet.) | **Data loss** with "overwrite": everything that was not copied yet would be gone. The plan is refused (`PlannerError::OverItsArchive`), also where the destination is another hard link of the archive, written in other case, or below a symlink. Known by its number, or by name and folder where the drive has no numbers. What is moved there after planning is the executor's to refuse (T-6.1.10, step 4). | `duet-archive` `plan_copy::data_safety_an_archive_is_never_replaced_by_its_own_member`, `plan_copy::data_safety_an_archive_around_it_is_not_replaced_either`, `plan_copy::data_safety_on_a_drive_that_ignores_case_the_archive_is_known_all_the_same` |
-| 83 | A symlink out of an archive was made although it led out of the copy: the planner followed the links on its way as the archive has them, but another entry had that name in other case, or the destination had a folder there. (Found by the audit of the planner; nothing calls that yet.) | A hostile archive could have a program write to, or read, a file beside the copy through a link that looks like part of it. No link is followed any more: one is made only if its text alone keeps it within what is copied. | `duet-archive` `plan_copy::data_safety_what_a_link_goes_through_is_not_relied_on`, `plan_copy::data_safety_no_link_that_is_made_leads_out` |
-| 84 | A drive that takes what is written and says only when that same open file is closed that it could not keep it (sshfs, NFS, other FUSE drivers) was not heard: the copy's descriptor was dropped, and every flush went through another one, which said that all is well. | **Data loss**: a copy, also one over a file, was reported as done and was wrong, with every durability setting; a move to such a drive removed its source. Now every written file is closed by `duet_vfs::local::close_written`, before it is published, and an error there is one of a flush: the staged file is removed, nothing is published, no source removed, the drive counts as failed. `EINTR` too: the descriptor is gone then and the answer is not known. (Not covered: a mount that has a write cache of its own and uploads later, `known_issues.md`.) | `late_errors::data_safety_what_fails_only_at_the_close_is_not_published` with the answer simulated, `late_errors::on_the_given_drive` on a libfuse driver (`scripts/data-safety-fuse.sh late late-close late-range`), `duet-vfs` `local::close::tests::what_was_not_kept_is_not_published`, `drives::watched::tests::a_copy_the_drive_did_not_keep_is_a_lost_write` |
+| 82 | A copy out of an archive into the folder the archive is in could replace the archive by one of its own members, or one of the archives around it. (Found while the planner for it was written; nothing calls that yet.) | **Data loss** with "overwrite": everything that was not copied yet would be gone. The plan is refused (`PlannerError::OverItsArchive`), also where the destination is another hard link of the archive, written in other case, or below a symlink. Known by its number, or by name and folder where the drive has no numbers. What is moved there after planning the executor refuses to replace (`executor/its_archive.rs`), asked under the replace's turn, by the number the plan has of it; where that cannot be told nothing is replaced. | `duet-archive` `run_copy::data_safety_the_archive_itself_is_never_replaced`, `plan_copy::data_safety_an_archive_is_never_replaced_by_its_own_member`, `plan_copy::data_safety_an_archive_around_it_is_not_replaced_either`, `plan_copy::data_safety_on_a_drive_that_ignores_case_the_archive_is_known_all_the_same` |
+| 83 | A symlink out of an archive was made although it led out of the copy: the planner followed the links on its way as the archive has them, but another entry had that name in other case, or the destination had a folder there. (Found by the audit of the planner; nothing calls that yet.) | A hostile archive could have a program write to, or read, a file beside the copy through a link that looks like part of it. No link is followed any more: one is made only if its text alone keeps it within what is copied. (A link the *user* has at the destination is not looked at: one of the archive's can lead to its name, and so on to wherever that leads. Nothing is written through either.) | `duet-archive` `plan_copy::data_safety_what_a_link_goes_through_is_not_relied_on`, `plan_copy::data_safety_no_link_that_is_made_leads_out`, `plan_copy::data_safety_a_folder_of_the_archive_does_not_go_through_a_link` |
+| 84 | A drive that takes what is written and says only when that same open file is closed that it could not keep it (sshfs, NFS, other FUSE drivers) was not heard: the copy's descriptor was dropped, and every flush went through another one, which said that all is well. | **Data loss**: a copy, also one over a file, was reported as done and was wrong, with every durability setting; a move to such a drive removed its source. Now every written file is closed by `duet_vfs::local::close_written`, before it is published, and an error there is one of a flush: the staged file is removed, nothing is published, no source removed, the drive counts as failed. So are the files Duet keeps in its cache folder while an archive is open and reads back: they are asked about before they are read (`ScratchFile::kept`, `SpillArea::spill`), since a `tar` has no checksums. `EINTR` too: the descriptor is gone then and the answer is not known. The flush of that same descriptor is asked once (`flush_written`; `File::sync_all` asks again after `EINTR`, and a driver that tells once then says that all is well), and on FUSE and network drives also after a copy the kernel made and for a buffered copy that is flushed later, since a driver may tell only there. (Not covered: a mount that has a write cache of its own and uploads later, and a driver that tells once, while a program is started, `late_errors::a_program_started_meanwhile_is_told_instead`: `known_issues.md`.) | `late_errors::data_safety_what_fails_only_at_the_close_is_not_published` with the answer simulated, `late_errors::on_the_given_drive` on a libfuse driver (`scripts/data-safety-fuse.sh late late-close late-range late-fsync late-once`), `duet-vfs` `local::close::tests::what_was_not_kept_is_not_published`, `local::rw::tests::a_commit_that_is_flushed_later_hears_what_only_it_is_told`, `drives::watched::tests::a_copy_the_drive_did_not_keep_is_a_lost_write`, `duet-vfs` `mount::spill::tests::data_safety_a_copy_the_drive_did_not_keep_is_not_served`, `mount::scratch::tests::data_safety_what_the_drive_did_not_keep_is_not_read_back`, `duet-archive` `tar::data_safety_what_the_cache_did_not_keep_is_read_from_the_archive`, `run_copy::data_safety_a_copy_the_drive_did_not_keep_is_not_published` |
 | 86 | A permanent delete of a folder went on into whatever was mounted inside it. So did deleting such a folder from the trash, and a move to another drive took everything off the mounted one. | **Data loss, no crash needed:** the mounted drive was empty, and then the folder could not be removed ("Device or resource busy"). The same for a bind mount, whose device number does not differ. Now the planner refuses the whole selection and names the drive (`PlannerError::MountedInside`); the walk looks once more before its first removal, and compares the mount id of every folder it opened with its first one's, so that a drive mounted meanwhile, or before a resume, is not touched (`CrossMount`, for that item). If the kernel cannot be asked what is mounted, nothing is removed at all: a move to another drive has no second check. A folder on its way to the trash is looked at again just before its rename, also after a resume: the rename would take the drive along. | `mounted_inside::*`, `privileged::loop_a_drive_mounted_inside_a_folder_is_not_emptied_with_it`, `privileged::dm_flakey_btrfs_subvolumes_are_deleted_as_before` |
+| 87 | A step that panicked took the task of its job with it: `execute` never said `Finished`. | No loss: the other copies went on on their own, nothing gated on them ran. But the queue said "running" until Duet was closed, its slot was taken for good, and the job could be neither cancelled nor gone on with. Found with a conflict resolver that panics. See "A step that panics". | `panics::data_safety_a_question_nobody_can_answer_ends_the_job_and_the_next_one_runs` |
 
 ### What recovery does with a row's journal state
 

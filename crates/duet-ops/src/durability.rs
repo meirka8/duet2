@@ -119,7 +119,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -249,6 +249,7 @@ pub(crate) struct SyncWindow {
     next_id: Arc<AtomicU64>,
     flushing: Arc<AtomicU64>,
     disk: Arc<DiskProgress>,
+    panicked: Arc<OnceLock<String>>,
 }
 
 impl SyncWindow {
@@ -269,13 +270,15 @@ impl SyncWindow {
         begins: Begins,
     ) -> Option<SyncWindow> {
         let (flushing, disk) = (Arc::clone(&self.flushing), Arc::default());
-        SyncWindow::start(fs, limits, flushing, disk, Some(begins))
+        let panicked = Arc::clone(&self.panicked);
+        SyncWindow::start(fs, limits, flushing, disk, panicked, Some(begins))
     }
 
     pub(crate) fn spawn_with(fs: Arc<dyn FileSystem>, limits: Limits) -> Option<SyncWindow> {
         let disk = Arc::new(DiskProgress::default());
         DiskProgress::spawn_sampler(&disk, Arc::clone(&fs));
-        SyncWindow::start(fs, limits, Arc::default(), disk, None)
+        let (flushing, panicked) = Default::default();
+        SyncWindow::start(fs, limits, flushing, disk, panicked, None)
     }
 
     fn start(
@@ -283,6 +286,7 @@ impl SyncWindow {
         limits: Limits,
         flushing: Arc<AtomicU64>,
         disk: Arc<DiskProgress>,
+        panicked: Arc<OnceLock<String>>,
         begins: Option<Begins>,
     ) -> Option<SyncWindow> {
         let handle = tokio::runtime::Handle::current();
@@ -313,6 +317,7 @@ impl SyncWindow {
             starved: false,
             devices: HashMap::new(),
             flushing: Arc::clone(&flushing),
+            panicked: Arc::clone(&panicked),
             disk: Arc::clone(&disk),
             next_track: 0,
         };
@@ -326,7 +331,14 @@ impl SyncWindow {
             next_id: Arc::new(AtomicU64::new(0)),
             flushing,
             disk,
+            panicked,
         })
+    }
+
+    /// What the first flush that panicked said, of this window or of one beside
+    /// it. Known before what waited for it has its answer.
+    pub(crate) fn panicked(&self) -> Option<&str> {
+        self.panicked.get().map(String::as_str)
     }
 
     /// How much of the staged content handed to this window the kernel
@@ -541,6 +553,8 @@ struct Coordinator {
     /// Nonzero while a window is being made durable; read by the progress
     /// sampler only (see [`SyncWindow::flush_gauge`]).
     flushing: Arc<AtomicU64>,
+    /// See [`SyncWindow::panicked`].
+    panicked: Arc<OnceLock<String>>,
     /// Staged files handed to the window, for the on-disk display only
     /// (see [`crate::disk_progress`]).
     disk: Arc<DiskProgress>,
@@ -692,14 +706,25 @@ impl Coordinator {
         self.opened = None;
         // T-10.2.1 point: a window is about to be made durable, keyed by
         // its number in the job (0 for the first).
-        match &self.begins {
-            Some(begins) => begins(),
-            None => duet_vfs::failpoint::hit("sync_window.before_flush", self.flushes),
-        }
+        let number = self.flushes;
         self.flushes += 1;
         self.flushing.fetch_add(1, Ordering::Relaxed);
-        let results = self.make_durable(&waiters);
+        // A panic answers those that wait, with an error, and not with silence.
+        let flushed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match &self.begins {
+                Some(begins) => begins(),
+                None => duet_vfs::failpoint::hit("sync_window.before_flush", number),
+            }
+            self.make_durable(&waiters)
+        }));
         self.flushing.fetch_sub(1, Ordering::Relaxed);
+        let results = flushed.unwrap_or_else(|panic| {
+            let what = crate::executor::what_panicked(&*panic);
+            let _ = self.panicked.set(what.clone());
+            let e = VfsError::new(ErrorKind::Fatal, format!("the flush failed: {what}"));
+            let each = waiters.iter().map(|w| Err(failed(&w.target, &e)));
+            each.collect()
+        });
         for (waiter, result) in waiters.into_iter().zip(results) {
             if let Some(parked) = self.members.get_mut(&waiter.id)
                 && *parked
@@ -834,7 +859,7 @@ impl Coordinator {
             }
             Ok(Err(e)) => WholeFlush::Failed(e),
             Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                left_running(self.fs.scheme(), group, &running);
+                left_running(group, &running);
                 WholeFlush::Skipped
             }
             // The helper thread died without answering.
@@ -1057,25 +1082,28 @@ fn in_parallel<T: Sync>(items: &[T], work: impl Fn(&T) -> Result<()> + Sync) -> 
 /// as long as writing all of that data back.
 static OVERRUN_SYNCFS: Mutex<Option<OverrunMap>> = Mutex::new(None);
 
-/// `(backend scheme, filesystem)` -> "still running".
-type OverrunMap = HashMap<(&'static str, Group), Arc<AtomicBool>>;
+/// Filesystem -> "still running". (A device number of a backend that counts its own
+/// can be that of a drive here: then each file is flushed by itself, for nothing.
+/// The other way round, a job on the router and one on the local backend have to see
+/// each other's.)
+type OverrunMap = HashMap<Group, Arc<AtomicBool>>;
 
 /// Nobody waits any longer for the `syncfs` that `running` stands for.
-fn left_running(scheme: &'static str, on: &Group, running: &Arc<AtomicBool>) {
+fn left_running(on: &Group, running: &Arc<AtomicBool>) {
     OVERRUN_SYNCFS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
-        .insert((scheme, on.clone()), Arc::clone(running));
+        .insert(on.clone(), Arc::clone(running));
 }
 
 /// Whether an overrunning `syncfs` of `on` is still running, forgetting
 /// those that have returned.
-fn overrun(scheme: &'static str, on: &Group) -> bool {
+fn overrun(on: &Group) -> bool {
     let mut map = OVERRUN_SYNCFS.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     map.retain(|_, running| running.load(Ordering::Acquire));
-    map.contains_key(&(scheme, on.clone()))
+    map.contains_key(on)
 }
 
 /// Whether a `syncfs` of `on` is worth starting now, and how long it may be
@@ -1092,7 +1120,7 @@ fn whole_flush_budget(
     let busy = fs
         .pending_writeback_bytes()
         .is_some_and(|pending| pending > worth.max(limits.busy_floor));
-    (!busy && !overrun(fs.scheme(), on)).then(|| without.max(limits.budget_floor))
+    (!busy && !overrun(on)).then(|| without.max(limits.budget_floor))
 }
 
 /// The error one waiter gets for a failed flush: the flush's kind (so
@@ -1648,7 +1676,7 @@ async fn flush_drive(
                 () = tokio::time::sleep(CANCEL_POLL) => {
                     let stop = cancelled();
                     if stop || started.elapsed() >= budget {
-                        left_running(shared.scheme(), &drive, &running);
+                        left_running(&drive, &running);
                         return (!stop).then_some(WholeDrive::Skipped);
                     }
                 }
@@ -2950,9 +2978,9 @@ mod tests {
         assert_eq!(budget(Some(much + 1), much, secs(9)), None);
 
         let running = Arc::new(AtomicBool::new(true));
-        left_running("file", &on, &running);
+        left_running(&on, &running);
         assert_eq!(budget(None, 0, secs(0)), None);
-        assert!(!overrun("file", &Group::Device(78)));
+        assert!(!overrun(&Group::Device(78)));
         running.store(false, Ordering::SeqCst);
         assert!(budget(None, 0, secs(0)).is_some());
     }
