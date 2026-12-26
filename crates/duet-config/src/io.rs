@@ -437,7 +437,7 @@ fn write(path: &Path, contents: &str, private: bool, expected: Expect<'_>) -> Re
             rustix::fs::fchmod(&file, mode)?;
         }
         file.sync_all()?;
-        drop(file);
+        close_written(file)?;
         #[cfg(test)]
         before::run(before::Point::Look);
         if expected != Expect::Anything {
@@ -652,7 +652,8 @@ pub fn write_backup(backup_path: &Path, contents: &str, original: &Path) -> Resu
     let done = file
         .write_all(contents.as_bytes())
         .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(mode)))
-        .and_then(|()| file.sync_all());
+        .and_then(|()| file.sync_all())
+        .and_then(|()| close_written(file));
     match done {
         Ok(()) => Ok(at),
         Err(err) => {
@@ -660,6 +661,20 @@ pub fn write_backup(backup_path: &Path, contents: &str, original: &Path) -> Resu
             Err(failed(&at, err))
         }
     }
+}
+
+/// Closes a file that was written to, and asks how that went: some drives (sshfs)
+/// say only now that they could not keep it. As `duet_vfs::local::close_written`,
+/// which this crate cannot use.
+///
+/// # Errors
+/// If what was written may be lost. The file is closed then as well: this is not
+/// to be tried again, not after `EINTR` either.
+fn close_written(file: std::fs::File) -> std::io::Result<()> {
+    let fd = std::os::fd::IntoRawFd::into_raw_fd(file);
+    // SAFETY: `fd` was just given up by its only owner, and is not used again,
+    // whatever the answer.
+    unsafe { rustix::io::try_close(fd) }.map_err(std::io::Error::from)
 }
 
 /// Builds `<original>.v<schema_version>.bak-<unix_ts>` next to `path`, per
@@ -1342,5 +1357,23 @@ pub(crate) mod tests {
             p,
             PathBuf::from("/home/x/.config/duet/settings.toml.v0.bak-1700000000")
         );
+    }
+
+    /// On the drive mounted at `DUET_TEST_DRIVE`, whose files are in
+    /// `DUET_TEST_STORE` (`scripts/data-safety-fuse.sh`).
+    #[test]
+    #[ignore = "needs a FUSE driver: scripts/data-safety-fuse.sh"]
+    fn a_file_the_drive_did_not_keep_replaces_nothing() {
+        let at = |name: &str| std::env::var_os(name).map(PathBuf::from);
+        let Some((drive, store)) = at("DUET_TEST_DRIVE").zip(at("DUET_TEST_STORE")) else {
+            eprintln!("skipped: DUET_TEST_DRIVE is not set");
+            return;
+        };
+        std::fs::write(store.join("lost-EIO.toml"), "old").unwrap();
+        atomic_write(&drive.join("lost-EIO.toml"), "new").unwrap_err();
+        assert_eq!(std::fs::read(store.join("lost-EIO.toml")).unwrap(), b"old");
+        let bak = drive.join("lost-EIO.bak");
+        write_backup(&bak, "new", &store.join("lost-EIO.toml")).unwrap_err();
+        eprintln!("the settings were run on the given drive");
     }
 }

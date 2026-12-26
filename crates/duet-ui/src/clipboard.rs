@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 use duet_platform::clipboard::{CutMarkerConvention, FileClipboard, parse_plain_paths};
 use duet_types::VPath;
-use gpui::{App, ClipboardItem, Global};
+use gpui::{App, ClipboardItem, EntityId, Global};
 
 use crate::delete_dialog::Listed;
 
@@ -48,6 +48,8 @@ pub(crate) struct CutMarks {
     convention: CutMarkerConvention,
     /// Which files they were, as far as the panel knew.
     listed: Arc<HashMap<VPath, Listed>>,
+    /// The table of the panel they were cut in.
+    panel: Option<EntityId>,
 }
 
 impl Global for CutMarks {}
@@ -59,6 +61,7 @@ impl CutMarks {
             generation: 0,
             convention,
             listed: Arc::default(),
+            panel: None,
         });
     }
 
@@ -81,8 +84,17 @@ impl CutMarks {
     }
 
     /// Which files those are that were just cut ([`write_files`]).
-    pub(crate) fn set_listed(cx: &mut App, listed: HashMap<VPath, Listed>) {
-        Self::ensure(cx).listed = Arc::new(listed);
+    pub(crate) fn set_listed(cx: &mut App, listed: HashMap<VPath, Listed>, panel: EntityId) {
+        let marks = Self::ensure(cx);
+        marks.listed = Arc::new(listed);
+        marks.panel = Some(panel);
+    }
+
+    /// The panel `files` were cut in, if they were cut in one.
+    pub(crate) fn panel_of(cx: &App, files: &[VPath]) -> Option<EntityId> {
+        let marks = cx.try_global::<Self>()?;
+        let cut_here = files.iter().all(|file| marks.listed.contains_key(file));
+        marks.panel.filter(|_| cut_here)
     }
 
     pub(crate) fn listed(cx: &App) -> Arc<HashMap<VPath, Listed>> {
@@ -118,6 +130,7 @@ impl CutMarks {
     pub(crate) fn set(cx: &mut App, paths: &[PathBuf], cut: bool) {
         let marks = Self::ensure(cx);
         marks.listed = Arc::default();
+        marks.panel = None;
         let mut by_dir: HashMap<PathBuf, HashSet<String>> = HashMap::new();
         if cut {
             for path in paths {
@@ -139,6 +152,7 @@ impl CutMarks {
     pub(crate) fn clear(cx: &mut App) {
         let marks = Self::ensure(cx);
         marks.listed = Arc::default();
+        marks.panel = None;
         if !marks.by_dir.is_empty() {
             marks.by_dir.clear();
             marks.generation += 1;

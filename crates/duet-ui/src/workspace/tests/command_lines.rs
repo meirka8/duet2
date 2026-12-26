@@ -116,6 +116,14 @@ impl Lines<'_, '_> {
         assert_eq!(self.log(), expected);
     }
 
+    /// The command that wrote the last line of the log has ended, and the
+    /// command line has heard of it.
+    #[track_caller]
+    fn wait_over(&mut self) {
+        let cl = self.cl.clone();
+        wait_until_no_draw(self.vcx, |vcx| cl.read_with(vcx, |cl, _| !cl.is_running()));
+    }
+
     /// Whatever would still run has run.
     fn settle(&mut self) {
         let until = std::time::Instant::now() + Duration::from_millis(400);
@@ -357,6 +365,7 @@ fn esc_leaves_a_cd_alone_that_nothing_waits_for(cx: &mut TestAppContext) {
         assert_eq!(t.waiting(), ["./say A"]);
         drop(slow);
         t.wait_log(&["A@sub"]);
+        t.wait_over();
 
         let slow = t.slow("sub/deep");
         t.enter("cd deep");
@@ -894,6 +903,7 @@ fn an_enter_before_the_prompt_is_heard_of_runs_no_password(cx: &mut TestAppConte
                 assert!(t.log().is_empty(), "{:?}", t.log());
             } else {
                 t.wait_log(&[log]);
+                t.wait_over();
             }
             assert!(t.waiting().is_empty());
             assert!(t.not_run().starts_with("1 line was not run: "));

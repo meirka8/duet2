@@ -122,6 +122,33 @@ pub fn refused_calls(p: &duet_types::VPath) -> Refused {
     }
 }
 
+/// Below a folder of this name [`late_error`] answers as a drive that says only at
+/// the close that it could not keep what was written.
+#[cfg(any(test, feature = "failpoints"))]
+pub const LATE_ERRORS: &str = "duet-late-errors";
+
+/// For a file below [`LATE_ERRORS`] with `lost-<errno>` in its name: that error.
+///
+/// # Errors
+/// That one.
+#[cfg(any(test, feature = "failpoints"))]
+pub fn late_error(p: &duet_types::VPath) -> std::io::Result<()> {
+    let Ok(path) = crate::local::local_path(p) else {
+        return Ok(());
+    };
+    if !path.iter().any(|name| name == LATE_ERRORS) {
+        return Ok(());
+    }
+    let errno = match path.to_str().and_then(|path| path.split_once("lost-")) {
+        Some((_, why)) if why.starts_with("EIO") => libc::EIO,
+        Some((_, why)) if why.starts_with("ENOSPC") => libc::ENOSPC,
+        Some((_, why)) if why.starts_with("EDQUOT") => libc::EDQUOT,
+        Some((_, why)) if why.starts_with("EINTR") => libc::EINTR,
+        _ => return Ok(()),
+    };
+    Err(std::io::Error::from_raw_os_error(errno))
+}
+
 /// Marks a crash point. A no-op unless the crate was built with the
 /// `failpoints` feature *and* `DUET_FAILPOINT` selects this `name`/`key`;
 /// in that case the process `SIGKILL`s itself and this never returns.

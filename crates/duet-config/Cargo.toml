@@ -35,7 +35,7 @@ notify = "8.2"
 # directory fd -- matching the project's data-safety posture (NFR-08) even
 # though this crate's blast radius (a settings file, not user data) is much
 # smaller than the ops engine's.
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["fs", "process", "try_close"] }
 # `session.json` (design.md §10) is app state, not user-editable config --
 # unlike every other file this crate handles, it has no round-trip-
 # preservation requirement (`toml_edit`'s whole reason for existing here),
