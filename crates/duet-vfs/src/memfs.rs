@@ -693,9 +693,7 @@ impl FileSystem for MemFs {
 
     async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> Result<()> {
         let key = Self::key(p)?;
-        if (!m.set_xattrs.is_empty() || !m.remove_xattrs.is_empty())
-            && !self.caps.contains(Caps::XATTR)
-        {
+        if !m.set_xattrs.is_empty() && !self.caps.contains(Caps::XATTR) {
             return Err(err(ErrorKind::Fatal, "xattrs are not supported", p));
         }
         let mut tree = self.tree();

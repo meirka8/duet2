@@ -41,7 +41,8 @@ mod umask;
 mod writers;
 
 pub use beneath::NeverKnownAgain;
-pub use close::{close_written, was_not_kept};
+pub(crate) use close::kept_so_far;
+pub use close::{close_written, flush_written, was_not_kept};
 pub use fs::{LocalFs, raise_open_file_limit};
 pub use guard::{assert_not_ui_thread, is_ui_thread, mark_ui_thread, unmark_ui_thread};
 pub use norepl::{SCRATCH as LINK_NUMBERS_SCRATCH, set_aside_for};

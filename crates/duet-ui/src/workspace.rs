@@ -651,7 +651,7 @@ pub fn run() {
         .expect("failed to start the core's Tokio runtime");
     let tokio_handle = tokio_rt.handle().clone();
     // Declared after the runtime, so dropped before it.
-    let _quit_icons = crate::svg_helper::QuitIcons(&crate::svg_helper::ICONS);
+    let quit_icons = crate::svg_helper::QuitIcons(&crate::svg_helper::ICONS);
 
     // T-6.1.1: the mount table archives are opened through. What a crashed
     // instance left of its temporary copies is removed now, this one's when
@@ -782,7 +782,15 @@ pub fn run() {
     if let Ok(tidying) = tidying {
         let _ = tidying.join();
     }
+    // A read from a drive that has gone away never ends, and dropping the
+    // runtime waits for all that it runs on its blocking threads.
+    drop(quit_icons);
+    tokio_rt.shutdown_timeout(QUIT_WITHIN);
 }
+
+/// How long Duet, whose windows are gone, waits for its last reads and
+/// writes when it ends. What a job had not finished by then is in its journal.
+const QUIT_WITHIN: Duration = Duration::from_secs(10);
 
 /// Diagnostics-only hook for the Wayland out-of-date swapchain freeze
 /// (ADR-007, `vendor/README.md`'s verification recipe): when
@@ -9130,7 +9138,7 @@ fn summarize_job_finished(
             let first = report
                 .errors
                 .first()
-                .map(|e| crate::plain_errors::in_plain_words(&e.message, e.path.as_ref()))
+                .map(crate::plain_errors::why_it_failed)
                 .unwrap_or_else(|| "unknown error".to_string());
             let suffix = if report.errors.len() > 1 {
                 format!(" ({} errors total)", report.errors.len())

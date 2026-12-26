@@ -654,11 +654,22 @@ impl Allowed {
                 // "mode applied, times not yet" is a legal crash state.
                 // Metadata lives on the inode: every name of it shows the
                 // change.
-                // A patch carrying xattrs has its mode applied with the
-                // owner-write bit first and exactly after the xattrs, so a
-                // crash in between shows that transient mode.
-                let has_xattrs = !patch.set_xattrs.is_empty() || !patch.remove_xattrs.is_empty();
-                let transient_mode = patch.mode.filter(|_| has_xattrs).map(|m| m | 0o200);
+                // One with an owner, group or xattrs is first closed to
+                // whoever may not be let in in the end, and gets its mode
+                // after them: a crash in between shows that transient mode.
+                let has_more = patch.uid.is_some()
+                    || patch.gid.is_some()
+                    || !patch.set_xattrs.is_empty()
+                    || !patch.remove_xattrs.is_empty();
+                let transient_mode = patch.mode.filter(|_| has_more).map(|mode| {
+                    let has_list = patch.set_xattrs.contains_key("system.posix_acl_access");
+                    let shared = if has_list {
+                        0
+                    } else {
+                        (mode >> 3) & mode & 0o5
+                    };
+                    mode & 0o700 | 0o600 | shared << 3 | shared
+                });
                 for name in self.names_of(&real(target)) {
                     for option in self.options(&name).into_iter().flatten() {
                         self.allow(&name, Some(patched(&option, patch.mode, None)));

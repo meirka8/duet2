@@ -77,16 +77,53 @@ although something can be missing, if
 After a failed write the safe way is to unplug the drive, or to restart the
 computer.
 
+**Copies of files and folders that not everybody may read** are for your eyes only
+until the job ends, or for good if Duet is killed and the job not resumed: the mode,
+group and access list are set after the last file. Cancelling a job sets them on what
+is finished, which can take a moment on a slow network drive; the other finished
+copies then keep the time they were made at.
+
+**The group or access list of a copy cannot always be kept:** only a member of a group,
+or root, can give it a file, and many network drives take neither. The copy then allows to nobody but its owner what only that group was allowed, and the
+job's report names it among what was skipped, although it was copied. A copy does not
+get the access list its new folder has for new files either, if the source has none:
+who shares a folder that way has to give the others access to what is copied into it.
+
+**Extended attributes and SELinux labels of what is inside a copied folder** are not
+copied, only those of the files and folders that were selected themselves. Nothing says
+so. (Access lists are.)
+
 **A mount that uploads later.** With a write cache of its own (`rclone mount
 --vfs-cache-mode writes` or `full`) a mount says that a file was written, flushed
 and closed before any of it was sent. If the upload then fails, or the computer is
 switched off before it, Duet cannot know: a copy is reported as done, and a move
 has removed its source. rclone tries again and says so in its log only. Before
 deleting originals, look in that log or at the remote itself, or use a mount
-without that cache. A driver that says it only to a flush of the same open file,
-and neither when that is closed nor to a later flush of the file, is not heard
-either; none is known. What a driver says when the file is closed (sshfs, NFS) is
-heard: that file is not published and no source removed.
+without that cache. What a driver says when the file is flushed or closed (sshfs,
+NFS) is heard: that file is not published and no source removed. For that, Duet
+flushes each copy on FUSE and network drives before it closes it, also with
+`operations.copy_durability = "none"`: one more round trip for a file on FUSE (3 ms
+a file at 20 ms each, as several are copied at once), none measured on NFS. A FUSE
+driver that passes on to a local disk (mergerfs, bindfs) flushes that disk for each
+file, which makes many small files slow there, also with `none`. Not on a
+disk read through FUSE (`ntfs-3g`), whose flush is one for the whole drive: with
+`none` nobody asks there, and a copy to such a disk that fails can be reported as done
+although it is lost.
+
+**A program started during a copy can take the error.** Some FUSE drivers say only
+once that a write was lost, to the first who closes or flushes the file. A program
+that Duet starts at that moment (an editor, a command, a tool for an archive) has
+copies of all of Duet's open files until it runs, and the driver is asked when those
+are closed: it answers there, where nobody listens, and then tells Duet that all is
+well. The copy is then reported as done, and a move has removed its source. Seen with
+a test driver every time. sshfs should be one of these drivers (not tried). So don't
+start programs from Duet while it moves files to such a drive.
+
+Duet's own journal of a job stays open while the job runs, and is flushed at every
+entry. With the state folder (`~/.local/state/duet`) on a drive that says nothing
+to a flush and tells a failed write only at the close, an entry can be missing
+although Duet believes it is written; a recovery after a crash then knows less than
+happened.
 
 **Filesystems that cannot answer.** On FUSE (so NTFS through `ntfs-3g`)
 and network filesystems a read past the page cache is answered by the
@@ -2113,7 +2150,8 @@ PR #101 (both merged 2026-12-18).
   behaviour was taken from TC's change log, not checked against a
   running TC 11 (design.md Appendix A, A.4).
 - **Open: FR-OPS-05, metadata that could not be applied to a copy**
-  (xattrs, ACL, ownership) is written to stderr, not to the job report.
+  (xattrs, the owner) is written to stderr, not to the job report. A group or an
+  access list is in the report if the copy is closed to somebody for it.
 - **Open: a job killed just after it finished does not show its report
   again** (found 2026-12-17). Once `JobFinished` is durable, startup
   recovery has nothing to offer for the job: it lists only jobs with
@@ -2806,9 +2844,43 @@ that does not do yet is the next section.
   destination. So a link in `bin` to `../lib` is left out if only `bin` is
   copied. One that goes down and up again (`a/../b`) is left out too, also where
   it is harmless: where it leads depends on whether `a` is a link then.
-- **Files whose password is not known** are left out and counted. After 16 files
-  in a row that the given password does not open, the rest of that archive counts
+- **A link can still lead out through one you already have there.** If the
+  destination has a link `A` that leads elsewhere, the archive's link `l` to `A/x`
+  leads there too. Nothing is written through it.
+- **With "skip" or "rename", a link can lead to a file of yours.** If `x` is there
+  already and is kept, the archive's link `l` to `x` leads to yours, not to the
+  archive's.
+- **Files whose password is not known** are left out and counted. If a password
+  opens none of the first 16 files it is tried on, the rest of that archive counts
   as not to be opened with it.
+- **A copy resumed after a restart does not know the password any more.** The files
+  that need it are left out and counted. One that was copied, but not finished
+  when Duet ended, gets its time and mode, and the report says that it is there but
+  could not be checked.
+- **A copy is only resumed out of the same archive.** If it was changed, replaced,
+  moved or deleted since, or another drive mounted in its place, the resume is
+  refused; the job can be discarded. An
+  archive that was rewritten with the same size and got its old times back is
+  taken for the old one if the files still to be read have the same names, sizes
+  and times: one copy can then hold files of two versions.
+- **If the drive with an archive stops answering, a copy can still be cancelled,**
+  paused or left at once, but the read it waited for goes on in the background
+  until the drive answers or is taken away. After 32 of those, copies out of
+  archives fail with "timed out" until one ends, and so does looking into archives,
+  also those on other drives: the 32 are counted for all of Duet. Quitting Duet waits up to 10
+  seconds for them. Opening the archive when a job starts or is resumed, and a
+  destination drive that stops answering, are not covered.
+- **On a drive that cannot exchange two files** (FAT, exFAT, NTFS, some network
+  drives), an archive that another program moves onto the very file Duet is
+  replacing with a copy, in that same moment, is lost: 11 of 4,206 times in a test
+  that tries to. The archive is looked for just before the file is replaced, and
+  there the two cannot be one step.
+- **An archive inside another one can fail to open, or to be read, if the drive
+  with the cache folder** (`~/.cache/duet`) **does not keep the copy that is made
+  of it there.** There is no second way, as there is for files of a compressed tar
+  or a 7z, which are unpacked again. What is read there is compared with checksums,
+  so that nothing else is taken for the archive's content. Not compared by Duet is
+  a RAR archive's own copy there: the checksums in it have to do.
 - **If files in a read-only folder could not be copied,** "re-run failed" ends
   with "permission denied" for them: the folder is read-only by then. Make it
   writable first.
@@ -2821,6 +2893,14 @@ that does not do yet is the next section.
 - **Hard links in a tar or rpm** become files of their own, each with the full
   size.
 - **Nothing is moved out of an archive.** Copy instead.
+- **An archive that is written over with the same size, and gets its old times
+  back, is not noticed** where the drive keeps no change time (FAT, exFAT, some
+  network drives). Elsewhere it is. The other way round, a `chmod`, a rename or a
+  new hard link of the archive ends a copy that is running, since it looks like
+  that. The files copied until then stay.
+- **Files of one archive are read one at a time,** in the order they lie in it. A
+  copy of many small ones is limited by that on a very fast drive
+  (`docs/perf-baseline.md`).
 
 ## FR-NAV-10 / T-6.1.13: what the branch view does not do yet
 
@@ -3508,6 +3588,27 @@ When the shown folder is deleted, the panel moves to the nearest folder that
 exists, with the cursor on `..`. If that folder has an entry with the deleted
 folder's name (for example a file replaced it), the cursor goes onto that
 entry, so a file key pressed at that moment acts on it.
+
+## A `.trashinfo` without a file after a crash and a mounted drive
+
+Duet was killed between writing the `.trashinfo` of a folder and moving that folder to the
+trash, and a drive was mounted in the folder before the job is gone on with: the folder stays,
+with an error that says so, and its `.trashinfo` stays in `Trash/info`. No file is lost; other
+trash programs can clear it away, and a later delete of the folder takes another
+name. (Without the crash the `.trashinfo` is removed again.) The resumed job
+doesn't know that it was the first one's own, and one it can't vouch for is kept, since
+another job could rely on it. To fix it, `prepare_resume` would have to hand over
+which ones the first job wrote.
+
+## A job stopped by a mistake in Duet is offered again even if it was run again
+
+If the code of a step panics, the job ends with an error that names the file, and
+the next start offers to go on with it (`docs/crash-safety.md`, "A step that
+panics"). "Re-run failed" works at once, but doesn't close the first job's record,
+so the job is offered at the next start all the same. Going on with it then changes
+no file that is there already; a move reports the sources that are gone. Discard it
+instead. To fix it, a re-run would have to take the first job over, as a resume does
+(`QueueManager::enqueue_resumed`).
 
 ## Names with a line break in them
 

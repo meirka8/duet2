@@ -148,7 +148,12 @@ pub fn births_change(dir: &Path) -> bool {
 pub fn changes_may_bypass_inotify(dir: &Path) -> std::io::Result<bool> {
     guard::assert_not_ui_thread();
     let statfs = fs::statfs(dir).map_err(std::io::Error::from)?;
-    Ok(CHANGES_BYPASS_INOTIFY.contains(&statfs.f_type))
+    Ok(is_fuse_or_network(statfs.f_type))
+}
+
+/// Whether that `statfs` magic number is one of FUSE or a network filesystem.
+pub(super) fn is_fuse_or_network(f_type: i64) -> bool {
+    CHANGES_BYPASS_INOTIFY.contains(&f_type)
 }
 
 /// Probes (or returns the cached result for) the filesystem containing
@@ -370,7 +375,8 @@ fn accelerated_copy_with(
     // The end of every rung: a drive may only now say that it did not keep what
     // it took (`local::close`), and later there is nobody left to be told.
     let finish = |dst_fd: OwnedFd, copied: crate::CopyOutcome| {
-        super::close::close_staged(dst_fd, to).inspect_err(|_| unlink_dst())?;
+        super::close::close_staged(dst_fd, to, super::close::Flush::IfOnlyToldHere)
+            .inspect_err(|_| unlink_dst())?;
         Ok(copied)
     };
 
@@ -407,11 +413,18 @@ fn accelerated_copy_with(
     let src_stat = fs::fstat(&src_fd).map_err(|e| rustix_err("fstat(src)", from, e))?;
     let size = u64::try_from(src_stat.st_size).unwrap_or(0);
 
+    // Nobody may read the copy of a private file, now or if the caller never
+    // gets to set its mode. An access list can keep out some of those that the
+    // mode lets in.
+    let mut made_with = crate::Mode::new(src_stat.st_mode).until_it_is_set();
+    if made_with != crate::Mode::PRIVATE_FILE && super::meta::has_access_list(&src_fd) {
+        made_with = crate::Mode::PRIVATE_FILE;
+    }
     let dst_fd = fs::openat(
         dst.dirfd(),
         dst.name(),
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o644),
+        Mode::from_raw_mode(made_with.bits()),
     )
     .map_err(|e| rustix_err("openat(dst)", to, e))?;
 

@@ -354,22 +354,12 @@ fn error_path(failure: &StepFailure) -> String {
 /// any single row actionable. What the system said is put in plain words,
 /// which say both.
 fn error_detail(failure: &StepFailure) -> String {
-    let plain = crate::plain_errors::in_plain_words(&failure.message, failure.path.as_ref());
-    if plain != failure.message {
-        return plain;
+    let why = crate::plain_errors::why_it_failed(failure);
+    let says_it_all = failure.kind == duet_types::ErrorKind::CrossMount;
+    if says_it_all || why != failure.message {
+        return why;
     }
-    if failure.kind != duet_types::ErrorKind::CrossMount {
-        return format!("{} \u{2014} {}", failure.kind, failure.message);
-    }
-    // A sentence that says it all, between the kind and the path.
-    let said = failure.message.as_str();
-    let said = said
-        .strip_prefix(&format!("{}: ", failure.kind))
-        .unwrap_or(said);
-    let path = failure.path.as_ref().map(|path| format!(" ({path})"));
-    path.and_then(|path| said.strip_suffix(&path))
-        .unwrap_or(said)
-        .to_string()
+    format!("{} \u{2014} {why}", failure.kind)
 }
 
 /// A skip row's first line -- a `SkipEntry`'s path is non-optional, unlike
@@ -628,6 +618,10 @@ mod tests {
         let e = duet_types::VfsError::new(ErrorKind::CrossMount, why);
         f.message = e.with_path(f.path.clone().unwrap()).to_string();
         assert!(f.message.contains("file:///"), "{}", f.message);
+        assert_eq!(error_detail(&f), why);
+        // The notice that the job failed says the same.
+        assert_eq!(crate::plain_errors::why_it_failed(&f), why);
+        f.message = why.to_string();
         assert_eq!(error_detail(&f), why);
     }
 

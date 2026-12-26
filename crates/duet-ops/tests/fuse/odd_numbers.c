@@ -19,6 +19,8 @@
 // late        when it is closed or flushed
 // late-close  only when it is closed: a flush says that all is well
 // late-range  as "late-close", also for what the driver was asked to copy itself
+// late-fsync  only when it is flushed: closing it says that all is well
+// late-once   as "late", but only to the first who asks
 #define FUSE_USE_VERSION 31
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -86,9 +88,13 @@ static int loses(const char *p, struct fuse_file_info *fi) {
                                                                  : EIO);
     return 1;
 }
+static int told(struct fuse_file_info *fi) {
+    if (fi->fh >= sizeof lost / sizeof *lost) return 0;
+    return is("late-once") ? -atomic_exchange(&lost[fi->fh], 0) : -atomic_load(&lost[fi->fh]);
+}
 static int o_flush(const char *p, struct fuse_file_info *fi) { // At each close.
     (void)p;
-    return fi->fh < sizeof lost / sizeof *lost ? -atomic_load(&lost[fi->fh]) : 0;
+    return is("late-fsync") ? 0 : told(fi);
 }
 static ssize_t o_copy_range(const char *from, struct fuse_file_info *in, off_t in_at,
                             const char *to, struct fuse_file_info *out, off_t out_at, size_t n,
@@ -131,10 +137,9 @@ static int o_write(const char *p, const char *b, size_t n, off_t at, struct fuse
     return r < 0 ? -errno : (int)r;
 }
 static int o_fsync(const char *p, int data, struct fuse_file_info *fi) {
-    (void)data;
-    // (Not EINTR, which Rust's `sync_all` asks again for ever.)
-    int r = is("late") ? o_flush(p, fi) : 0;
-    if (r && r != -EINTR) return r;
+    (void)p, (void)data;
+    int r = is("late") || is("late-fsync") || is("late-once") ? told(fi) : 0;
+    if (r) return r;
     return ret(fsync(fi->fh));
 }
 static int o_truncate(const char *p, off_t n, struct fuse_file_info *fi) {

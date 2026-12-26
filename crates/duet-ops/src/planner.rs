@@ -114,7 +114,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use duet_types::{EntryKind, ErrorKind, MetaPatch, Metadata, VPath, VfsError};
-use duet_vfs::{FileSystem, ListFields, ListOpts};
+use duet_vfs::{FileSystem, ListFields, ListOpts, Mode};
 use futures_util::StreamExt;
 
 use crate::anchor::AnchorBuilder;
@@ -221,7 +221,7 @@ pub enum PlannerError {
     },
 }
 
-pub(crate) use foreign::{PASSWORD_PROTECTED, refuse_move_out};
+pub(crate) use foreign::{PASSWORD_PROTECTED, Passwords, left_out, refuse_move_out, unchecked};
 
 /// Refuses to remove `folders` with all in them if anything is mounted there,
 /// see [`PlannerError::MountedInside`]: nobody means to empty a drive by
@@ -640,7 +640,7 @@ struct DeferredMeta {
 /// duplicating small, load-bearing naming primitives per-crate rather than
 /// exporting a backend implementation detail across the VFS abstraction
 /// boundary (see e.g. `executor::partial_file_name`'s own precedent).
-const ACL_ACCESS_XATTR: &str = "system.posix_acl_access";
+pub(crate) const ACL_ACCESS_XATTR: &str = "system.posix_acl_access";
 const SELINUX_XATTR: &str = "security.selinux";
 
 /// Builds the `MetaPatch` a follow-up [`Step::SetMeta`] step uses to bring
@@ -654,13 +654,10 @@ const SELINUX_XATTR: &str = "security.selinux";
 /// gracefully (T-5.1.6's own fix there), which is exactly design.md's
 /// "then ownership if privileged" framing: attempt, don't pre-check.
 ///
-/// Disclosed scope cut: only adds `source_meta`'s own xattrs/ACL/SELinux
-/// label to the destination's, never removes one already present on the
-/// destination that source doesn't have (e.g. a POSIX default ACL a
-/// freshly-created child inherited from its parent directory). Diffing
-/// against the destination's own xattr set would need an extra `listxattr`
-/// per entry on top of everything else this walk already does -- a real,
-/// rare-in-practice gap, not silently assumed away.
+/// If the source has no access list, the copy is not to have one either: it may
+/// have got one from its folder, which lets in somebody the source does not. (Any
+/// other attribute that the source does not have is left: finding it would need a
+/// `listxattr` for each entry. So is a folder's own list for what is made in it.)
 pub(crate) fn metadata_to_patch(source_meta: &Metadata) -> MetaPatch {
     let mut set_xattrs = source_meta.xattrs.clone().unwrap_or_default();
     if let Some(acl) = &source_meta.acl {
@@ -676,7 +673,10 @@ pub(crate) fn metadata_to_patch(source_meta: &Metadata) -> MetaPatch {
         modified: source_meta.modified,
         accessed: source_meta.accessed,
         set_xattrs,
-        remove_xattrs: Vec::new(),
+        remove_xattrs: match source_meta.acl {
+            Some(_) => Vec::new(),
+            None => vec![ACL_ACCESS_XATTR.to_string()],
+        },
     }
 }
 
@@ -822,12 +822,22 @@ impl HardlinkGraph {
     }
 }
 
-/// The mode a `CreateDir` for the folder `meta` is to have.
+/// The mode a `CreateDir` for the folder `meta` is to have, until the `SetMeta`
+/// after the last file. (A foreign one is in the right group from the start.)
 fn made_with(foreign: bool, umask: u32, meta: &Metadata) -> Option<u32> {
     match foreign {
         true => Some(foreign::folder_mode(umask, meta)),
-        false => meta.mode,
+        false => folder_made_with(meta),
     }
+}
+
+/// Like [`crate::plan::made_with`]: nobody is to look into the copy of a folder who
+/// may not in the end, also if the job is killed. Its owner fills it.
+pub(crate) fn folder_made_with(meta: &Metadata) -> Option<u32> {
+    meta.mode.map(|mode| match meta.acl {
+        Some(_) => 0o700,
+        None => Mode::new(mode).folder_until_it_is_set().bits(),
+    })
 }
 
 /// Walks `sources` (each copied as a child of `dest`, or the only one to the
