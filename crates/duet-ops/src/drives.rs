@@ -619,6 +619,15 @@ impl Mend {
     }
 }
 
+/// Whether the drive `folder` is on can be taken out ([`place::is_removable`]).
+pub(crate) async fn is_removable(folder: &VPath) -> bool {
+    let Ok(folder) = duet_vfs::local::local_path(folder) else {
+        return false;
+    };
+    let ask = move || place::is_removable(&folder);
+    tokio::task::spawn_blocking(ask).await.unwrap_or(false)
+}
+
 /// Whether the files in `folder` are on another computer, as far as its kind of
 /// filesystem says so. Blocking.
 pub(crate) fn is_remote(folder: &Path) -> bool {

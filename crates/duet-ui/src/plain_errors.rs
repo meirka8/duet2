@@ -4,7 +4,7 @@
 //! (file:///home/me/a.txt)"), which is right for the log and says little to
 //! the user.
 
-use duet_types::{ErrorKind, VPath};
+use duet_types::{ErrorKind, VPath, VfsError};
 
 use crate::location::escape_for_display;
 
@@ -38,6 +38,45 @@ pub(crate) fn in_plain_words(message: &str, path: Option<&VPath>) -> String {
         format!("{plain}{after}")
     } else {
         format!("{before}: {plain}{after}")
+    }
+}
+
+/// Why a step of a job failed: [`in_plain_words`], and if that is a sentence that
+/// says it all, without the engine's kind before it and the path after it.
+pub(crate) fn why_it_failed(failure: &duet_ops::StepFailure) -> String {
+    let said = failure.message.as_str();
+    let plain = in_plain_words(said, failure.path.as_ref());
+    if plain != said || failure.kind != ErrorKind::CrossMount {
+        return plain;
+    }
+    let said = said
+        .strip_prefix(&format!("{}: ", failure.kind))
+        .unwrap_or(said);
+    let path = failure.path.as_ref().map(|path| format!(" ({path})"));
+    path.and_then(|path| said.strip_suffix(&path))
+        .unwrap_or(said)
+        .to_string()
+}
+
+/// Why nothing was begun. What the engine says itself has no kind before it, and
+/// the item's name, not its path, before that.
+pub(crate) fn why_not_begun(e: &VfsError) -> String {
+    let whole = e.to_string();
+    let plain = in_plain_words(&whole, None);
+    if plain != whole {
+        return plain;
+    }
+    // (Some of it names the item itself.)
+    let path = e
+        .path()
+        .filter(|path| !e.message().contains(&path.to_string()));
+    match path.and_then(|path| path.inner().file_name()) {
+        Some(name) => format!(
+            "\u{201c}{}\u{201d}: {}",
+            escape_for_display(name),
+            e.message()
+        ),
+        None => e.message().to_string(),
     }
 }
 
@@ -218,6 +257,24 @@ mod tests {
             in_plain_words(&bare, Some(&at("/x"))),
             format!("Duet isn\u{2019}t allowed to use \u{201c}/x\u{201d} {end}")
         );
+    }
+
+    #[test]
+    fn what_the_engine_says_itself_has_no_engine_words() {
+        let why = "another file is mounted on this one. Unmount it first; nothing was changed";
+        let e = VfsError::new(ErrorKind::Conflict, why).with_path(at("/a b/c"));
+        assert_eq!(why_not_begun(&e), format!("\u{201c}c\u{201d}: {why}"));
+        // It names the item itself.
+        let why = format!("{} is a file, not a folder", at("/a b/c"));
+        let e = VfsError::new(ErrorKind::Conflict, why.clone()).with_path(at("/a b/c"));
+        assert_eq!(why_not_begun(&e), why);
+        let why = "it can't be told whether a drive is mounted inside what is to go, so it stays";
+        assert_eq!(why_not_begun(&VfsError::new(ErrorKind::Fatal, why)), why);
+        // What the system said is as everywhere.
+        let system = "openat: Permission denied (os error 13)";
+        let e = VfsError::new(ErrorKind::Permission, system).with_path(at("/x"));
+        assert_eq!(why_not_begun(&e), in_plain_words(&e.to_string(), None));
+        assert!(why_not_begun(&e).contains("isn\u{2019}t allowed"));
     }
 
     #[test]

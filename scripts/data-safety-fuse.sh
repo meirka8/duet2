@@ -335,7 +335,11 @@ for mode in "$@"; do
             limited "${on_it[@]}" cargo test -p duet-config --lib -- --ignored --nocapture \
                 --exact io::tests::a_file_the_drive_did_not_keep_replaces_nothing \
                 >"$dir/log" 2>&1 &&
-            grep -qF 'the settings were run on the given drive' "$dir/log"; then
+            grep -qF 'the settings were run on the given drive' "$dir/log" &&
+            limited "${on_it[@]}" cargo test -p duet-vfs --lib -- --ignored --nocapture \
+                --exact local::close::tests::a_drive_is_asked_about_a_file_that_stays_open \
+                >"$dir/log" 2>&1 &&
+            grep -qF 'open files were asked about on the given drive' "$dir/log"; then
             echo "$mode: as expected"
         else
             cat "$dir/log"; bad+=("$mode")

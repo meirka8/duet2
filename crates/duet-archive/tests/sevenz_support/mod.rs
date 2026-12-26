@@ -382,9 +382,14 @@ impl Raw {
         Raw::of(raw_source(bytes, secrets), fmt).await
     }
 
-    pub async fn of(mut src: MountSource, fmt: SevenZFormat) -> Raw {
+    pub async fn of(src: MountSource, fmt: SevenZFormat) -> Raw {
+        Raw::caching_in(src, fmt, "mounts").await
+    }
+
+    /// `cache`: below the temporary folder.
+    pub async fn caching_in(mut src: MountSource, fmt: SevenZFormat, cache: &str) -> Raw {
         let tmp = tempfile::tempdir().unwrap();
-        src.options.scratch = Some(ScratchSpace::standalone(tmp.path().join("mounts"), None));
+        src.options.scratch = Some(ScratchSpace::standalone(tmp.path().join(cache), None));
         let index = index(&src, ArchiveLimits::DEFAULT).await.unwrap();
         let state = fmt.mount_state(&src, &index).unwrap();
         Raw {

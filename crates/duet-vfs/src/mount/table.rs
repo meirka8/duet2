@@ -383,13 +383,20 @@ impl Inner {
 
     /// `fs` is the lease's own reference. While the entry is live or retired
     /// it holds another one, so dropping `fs` under the lock closes nothing.
-    fn release(&self, id: &MountId, serial: u64, lease_id: u64, fs: Option<Arc<dyn FileSystem>>) {
+    /// What is left is to be dropped: closing a file can take its time.
+    fn release(
+        &self,
+        id: &MountId,
+        serial: u64,
+        lease_id: u64,
+        fs: Option<Arc<dyn FileSystem>>,
+    ) -> Remains {
         let mut remains = Remains::default();
         {
             let mut st = self.lock();
             let Some(entry) = st.entry_mut(id, serial) else {
                 debug_assert!(false, "lease released on a mount that is not live: {id:?}");
-                return;
+                return remains;
             };
             entry.refs -= 1;
             #[cfg(debug_assertions)]
@@ -398,7 +405,7 @@ impl Inner {
             let _ = lease_id;
             if entry.refs > 0 {
                 drop(fs);
-                return;
+                return remains;
             }
             remains.fs = fs;
             // A retired entry goes for good: its index is of a container
@@ -437,9 +444,7 @@ impl Inner {
             }
             remains.entries.push(entry);
         }
-        // Outside the lock: dropping the entry drops its parent lease,
-        // which re-enters `release` for the parent.
-        self.dispose(remains);
+        remains
     }
 
     /// A root lease is not counted, but once its root was replaced it may be
@@ -1613,6 +1618,23 @@ pub struct MountLease {
     counted: bool,
 }
 
+/// See [`MountLease::look`]. It keeps no mount open.
+pub(super) struct Look {
+    /// The drive's, not an archive's.
+    fs: Arc<dyn FileSystem>,
+    pub(super) path: VPath,
+    was: Fingerprint,
+    id: MountId,
+    busy: Arc<Busy>,
+}
+
+impl Look {
+    pub(super) async fn is_the_same(&self) -> Result<bool> {
+        let _busy = self.busy.begin(&self.id, Work::Check);
+        Ok(self.was.matches(&self.fs.stat_fresh(&self.path).await?))
+    }
+}
+
 impl MountLease {
     /// The mount this lease keeps open (canonical).
     pub fn id(&self) -> &MountId {
@@ -1734,19 +1756,59 @@ impl MountLease {
     /// # Errors
     /// Those of the `stat`.
     pub(super) async fn still_reads_what_was_opened(&self) -> Result<bool> {
-        let (fs, path, was) = {
-            let st = self.inner.lock();
-            if self.levels(&st).any(|(_, e)| e.spill.is_some()) {
-                return Ok(true);
-            }
-            let Some((id, entry)) = self.levels(&st).last() else {
-                return Ok(true);
+        match self.look() {
+            Some(look) => look.is_the_same().await,
+            None => Ok(true),
+        }
+    }
+
+    /// Marks the archive as not closed yet ([`MountTable::busy`]), also
+    /// without this lease.
+    pub(super) fn busy(&self) -> super::BusyGuard {
+        self.inner.busy.begin(&self.id, Work::Check)
+    }
+
+    /// The same for later, without this lease; `None` if there is nothing to
+    /// look at. No I/O.
+    pub(super) fn look(&self) -> Option<Look> {
+        let st = self.inner.lock();
+        if self.levels(&st).any(|(_, e)| e.spill.is_some()) {
+            return None;
+        }
+        let (id, entry) = self.levels(&st).last()?;
+        Some(Look {
+            fs: entry.parent.fs().clone(),
+            path: id.parent()?.clone(),
+            was: entry.fingerprint,
+            id: self.id.clone(),
+            busy: self.inner.busy.clone(),
+        })
+    }
+
+    /// Lets go of the mount. No I/O if what is returned goes elsewhere.
+    fn let_go(&mut self) -> Remains {
+        self.counted = false;
+        let fs = self.fs.take();
+        self.inner.release(&self.id, self.serial, self.lease_id, fs)
+    }
+
+    /// Lets go of the mount, and with the last lease of those around it, at
+    /// once and without I/O. What is returned closes their files when it is
+    /// dropped.
+    pub(super) fn close(self) -> impl Send + 'static {
+        let mut left = Vec::new();
+        let mut lease = self;
+        while lease.counted {
+            let mut remains = lease.let_go();
+            let around = match remains.entries.first_mut() {
+                // (This lease is an empty shell by now.)
+                Some(entry) => std::mem::replace(&mut entry.parent, lease),
+                None => break,
             };
-            let path = id.parent().expect("a nested mount has a container");
-            (entry.parent.fs().clone(), path.clone(), entry.fingerprint)
-        };
-        let _busy = self.inner.busy.begin(&self.id, Work::Check);
-        Ok(was.matches(&fs.stat_fresh(&path).await?))
+            left.push(remains);
+            lease = around;
+        }
+        left
     }
 
     /// The label this lease was taken with.
@@ -1784,8 +1846,10 @@ impl Clone for MountLease {
 impl Drop for MountLease {
     fn drop(&mut self) {
         if self.counted {
-            let fs = self.fs.take();
-            self.inner.release(&self.id, self.serial, self.lease_id, fs);
+            let remains = self.let_go();
+            // Dropping the entry drops its parent lease, which comes here for
+            // the parent.
+            self.inner.dispose(remains);
         } else if let Some(fs) = self.fs.take() {
             self.inner.release_root(&self.id, fs);
         }
