@@ -60,6 +60,7 @@ crates/duet-ui/src/job_report_dialog.rs | skip_path | 1 | shown
 crates/duet-ui/src/link_dialog.rs | render | 2 | shown
 crates/duet-ui/src/location.rs | virtual_text | 3 | shown, or text for the path bar
 crates/duet-ui/src/own_removals.rs | below | 1 | compared with names in a local panel; the mount is checked first
+crates/duet-ui/src/plain_errors.rs | plain | 1 | shown in the message
 crates/duet-ui/src/recovery_dialog.rs | path_str | 1 | shown
 crates/duet-vfs/src/local/beneath.rs | new | 1 | of local roots only (filtered on the mount)
 crates/duet-vfs/src/local/beneath.rs | resolve | 2 | after check_local, compared

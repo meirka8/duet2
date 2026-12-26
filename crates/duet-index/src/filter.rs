@@ -147,9 +147,12 @@ impl FilterSpec {
         if hidden && !self.show_hidden {
             return false;
         }
-        if kind.is_dir() {
-            return true;
-        }
+        kind.is_dir() || self.is_about(name)
+    }
+
+    /// Whether the quick filter and the mask themselves are met by `name`,
+    /// and not only because a folder is always shown.
+    pub fn is_about(&self, name: &str) -> bool {
         if let Some(q) = &self.quick_filter
             && !ascii_icontains(name, q)
         {
