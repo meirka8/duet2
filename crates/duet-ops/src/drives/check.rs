@@ -11,7 +11,8 @@
 //! is no doubt that it is the one the path is on, and never without the advice to
 //! look again: names change when a drive is mounted again. `fsck.vfat` also runs
 //! on a drive that is mounted, and destroys healthy files there (the ones for
-//! exFAT and ext refuse): with a device its line does nothing while that is so.
+//! exFAT and ext refuse): its line does nothing while that is so, and the name of
+//! the device is in it only once, so that no half of it is filled in.
 
 use std::path::{Component, Path};
 
@@ -47,6 +48,8 @@ enum Kind {
     /// With a journal, and not where drives are plugged in; and the path is there
     /// and leads nowhere else.
     Own,
+    /// The same in memory (`tmpfs`): there nothing outlives a power cut.
+    Memory,
     /// Any other, or not there now: what the path leads to can then be the
     /// folder the drive was mounted in.
     Unknown,
@@ -71,8 +74,12 @@ const PLUGGED_IN: [&str; 3] = ["/media", "/run/media", "/mnt"];
 /// In every text that asks for a check ([`DriveCheck::is_asked_for_in`]).
 const ASKED_FOR: &str = "for errors";
 
-/// Of the computer's own drives.
-const NOTHING_TO_RUN: &str = "This disk repairs itself after a power cut; there is nothing to run.";
+/// Of the computer's own drives. (Where a drive was mounted that is away, they
+/// have a folder of the same name.)
+const NOTHING_TO_RUN: &str = "This disk (the one there now) repairs itself after a power cut; there is nothing to run. If the job wrote to another drive, check that one.";
+
+/// Of a folder in memory.
+const NOTHING_LEFT: &str = "This folder is in memory, so after a power cut nothing in it is left and there is nothing to run. If the job wrote to another drive, check that one.";
 
 impl DriveCheck {
     /// Of the drive `at` is on now. Reads only what the kernel knows of mounts
@@ -123,7 +130,7 @@ impl DriveCheck {
     #[must_use]
     pub fn of_one_not_seen(self) -> DriveCheck {
         match self.kind {
-            Kind::Own => DriveCheck::UNKNOWN,
+            Kind::Own | Kind::Memory => DriveCheck::UNKNOWN,
             kind => DriveCheck {
                 kind,
                 device: None,
@@ -137,7 +144,7 @@ impl DriveCheck {
     #[must_use]
     pub fn of_a_failed_one(self) -> DriveCheck {
         match self.kind {
-            Kind::Own => DriveCheck::UNKNOWN,
+            Kind::Own | Kind::Memory => DriveCheck::UNKNOWN,
             _ => self,
         }
     }
@@ -148,13 +155,14 @@ impl DriveCheck {
         // drive a mount point is a folder of the computer, in which the rest of
         // the path is missing. Only the computer's own drives are asked, and from
         // the top: nothing behind a link or another mount.
-        let is_own = |part: &Path| DriveCheck::by_mount(part, table, ask).kind == Kind::Own;
+        let is_own = |kind| matches!(kind, Kind::Own | Kind::Memory);
+        let on_own = |part: &Path| is_own(DriveCheck::by_mount(part, table, ask).kind);
         let mut parts: Vec<&Path> = at.ancestors().collect();
         parts.reverse();
         let leads_elsewhere =
-            || (parts.iter()).any(|part| !is_own(part) || (ask.is_link)(part) != Some(false));
+            || (parts.iter()).any(|part| !on_own(part) || (ask.is_link)(part) != Some(false));
         match check.kind {
-            Kind::Own if leads_elsewhere() => DriveCheck::UNKNOWN,
+            kind if is_own(kind) && leads_elsewhere() => DriveCheck::UNKNOWN,
             _ => check,
         }
     }
@@ -165,15 +173,16 @@ impl DriveCheck {
             return DriveCheck::UNKNOWN;
         };
         let (major, minor) = (mount.dev_major, mount.dev_minor);
-        let own = match PLUGGED_IN.iter().any(|folder| at.starts_with(folder)) {
-            true => Kind::Unknown,
-            false => Kind::Own,
+        let (own, memory) = match PLUGGED_IN.iter().any(|folder| at.starts_with(folder)) {
+            true => (Kind::Unknown, Kind::Unknown),
+            false => (Kind::Own, Kind::Memory),
         };
         let kind = match mount.fs_type.as_str() {
             "vfat" | "msdos" => Kind::Fat,
             "exfat" => Kind::Exfat,
             "ntfs" | "ntfs3" => Kind::Ntfs,
-            "btrfs" | "xfs" | "f2fs" | "tmpfs" => own,
+            "btrfs" | "xfs" | "f2fs" => own,
+            "tmpfs" => memory,
             // (What the system runs from cannot be unmounted, but is checked
             // when it starts.)
             "ext2" | "ext3" | "ext4"
@@ -216,79 +225,102 @@ impl DriveCheck {
     /// shows the devices is not among them, but in [`how`](Self::how): pasted
     /// together they would run without a look in between.
     pub fn commands(&self) -> Vec<String> {
-        const FAT: &str = "fsck.vfat -a -w";
-        const EXFAT: &str = "fsck.exfat -y";
-        let checks: &[&str] = match self.kind {
-            Kind::Fat => &[FAT],
-            Kind::Exfat => &[EXFAT],
-            Kind::FatOrExfat | Kind::Unknown | Kind::Shown => &[FAT, EXFAT],
-            Kind::Ext => &["e2fsck -f"],
-            Kind::Ntfs | Kind::Remote | Kind::Own => return Vec::new(),
-        };
-        let line = |check: &&str| match self.device.as_deref() {
-            // (`findmnt` fails if it is not mounted.)
-            Some(device) if *check == FAT => {
-                format!("findmnt {device} || sudo {check} {device}")
-            }
-            device => format!("sudo {check} {}", device.unwrap_or("/dev/…")),
-        };
-        checks.iter().map(line).collect()
+        let device = self.device.as_deref().unwrap_or("/dev/…");
+        // For bash, zsh and fish alike. Only the 1 with which `findmnt` says that
+        // nothing has the device mounted starts the check: not that it failed or
+        // is not installed.
+        let fat = format!(
+            "d={device} sh -c 'findmnt -no TARGET \"$d\"; case $? in \
+             0) echo Still mounted: unmount it first;; \
+             1) sudo fsck.vfat -a -w \"$d\";; esac'"
+        );
+        let exfat = format!("sudo fsck.exfat -y {device}");
+        match self.kind {
+            Kind::Fat => vec![fat],
+            Kind::Exfat => vec![exfat],
+            Kind::FatOrExfat | Kind::Unknown | Kind::Shown => vec![fat, exfat],
+            Kind::Ext => vec![format!("sudo e2fsck -f {device}")],
+            Kind::Ntfs | Kind::Remote | Kind::Own | Kind::Memory => Vec::new(),
+        }
     }
 
-    /// What to do, to go on a sentence that asks to check a drive "for errors".
-    /// "Below" are the [`commands`](Self::commands).
-    pub fn how(&self) -> String {
+    /// What to do, one step each. "Below" are the [`commands`](Self::commands), and
+    /// the step that has them run is the one before the last.
+    pub fn steps(&self) -> Vec<String> {
         // Everywhere: the check writes to the device, also while it is still
         // mounted in a second place. Not ejected: then it has no name any more.
-        const UNMOUNT: &str = "unmount the drive everywhere (don't eject it)";
-        const UNMOUNT_FAT: &str = "unmount the drive everywhere (don't eject it; fsck.vfat doesn't notice a mounted drive)";
-        const NAME_AND_KIND: &str = "find its name (like sdb1) and its kind with “lsblk -f”";
-        const REPLACED: &str = "with that name in place of “…”";
-        const OTHERS: &str = "(for NTFS “chkdsk X: /f” in Windows, for others their own fsck)";
-        let unmount = match self.kind {
-            Kind::Fat => UNMOUNT_FAT,
-            _ => UNMOUNT,
+        const UNMOUNT: &str = "Unmount the drive everywhere (don't eject it).";
+        const MOUNT: &str = "Mount it again.";
+        const FAT_KINDS: &str = "vfat or exfat";
+        let guard = " If it says “Still mounted”, unmount the drive and run the line again.";
+        // The name is on the line with the label: that of the computer's own FAT
+        // partition is another, and that of the whole disk (sdb) has no label.
+        let pick = |kinds: &str, which: &str, guard: &str| {
+            format!(
+                "In a terminal, run “lsblk -f”. Find your drive's line by its label. It shows \
+                 {kinds} and a name like sdb1, and its MOUNTPOINTS column must be empty. Run the \
+                 line below{which}, with that name in place of “…”.{guard}"
+            )
         };
-        if let Some(device) = &self.device {
-            let still = match &self.marks {
-                Some(marks) => format!("{device} still has {marks}"),
-                None => format!("{device} is still this drive"),
-            };
-            let guarded = match self.kind {
-                Kind::Fat => " (if it only lists a mount, unmount that first)",
-                _ => "",
-            };
-            return format!(
-                "{unmount}, make sure with “lsblk -f” that {still}, run the check below{guarded}, \
-                 and mount it again"
-            );
+        let pick = match (self.kind, &self.device) {
+            (Kind::Fat | Kind::Exfat, Some(device)) => {
+                let still = match &self.marks {
+                    Some(marks) => format!("{device} still has {marks}"),
+                    None => format!("{device} is still this drive"),
+                };
+                let guard = if self.kind == Kind::Fat { guard } else { "" };
+                format!(
+                    "In a terminal, make sure with “lsblk -f” that {still} and that its \
+                     MOUNTPOINTS column is empty. Run the line below.{guard}"
+                )
+            }
+            (Kind::Fat, None) => pick("vfat", "", guard),
+            (Kind::Exfat, None) => pick("exfat", "", ""),
+            (Kind::Ext, _) => pick("ext2, ext3 or ext4", "", ""),
+            (Kind::FatOrExfat | Kind::Unknown | Kind::Shown, _) => {
+                pick(FAT_KINDS, " for vfat or exfat", guard)
+            }
+            (Kind::Ntfs, _) => {
+                "Run “chkdsk X: /f” in Windows (X: is its letter there).".to_string()
+            }
+            (Kind::Remote, _) => {
+                return vec!["Do that on the computer the drive is connected to.".to_string()];
+            }
+            (Kind::Own, _) => return vec![NOTHING_TO_RUN.to_string()],
+            (Kind::Memory, _) => return vec![NOTHING_LEFT.to_string()],
+        };
+        let mut steps = vec![UNMOUNT.to_string(), pick, MOUNT.to_string()];
+        if self.kind == Kind::Shown {
+            let shown = "A program only shows this folder, and its files are kept on another \
+                         drive or computer. Close that program, then check that drive there.";
+            steps.insert(0, shown.to_string());
         }
-        match self.kind {
-            Kind::Fat | Kind::Exfat | Kind::Ext => format!(
-                "{unmount}, find its name (like sdb1) with “lsblk -f”, run the check below \
-                 {REPLACED}, and mount it again"
-            ),
-            Kind::FatOrExfat => format!(
-                "{UNMOUNT_FAT}, {NAME_AND_KIND}, run the check below for that kind, {REPLACED}, \
-                 and mount it again"
-            ),
-            Kind::Ntfs => format!(
-                "{UNMOUNT}, run “chkdsk X: /f” in Windows (X: is its letter there), and mount it \
-                 again here"
-            ),
-            Kind::Remote => "that is done on the computer the drive is connected to".to_string(),
-            Kind::Shown => format!(
-                "a program only shows this folder, and its files are kept on another drive or \
-                 computer. Close that program, then check that drive there: {UNMOUNT_FAT}, \
-                 {NAME_AND_KIND}, run the check below for that kind {OTHERS}, {REPLACED}, and \
-                 mount it again"
-            ),
-            Kind::Own => NOTHING_TO_RUN.trim_end_matches('.').to_string(),
-            Kind::Unknown => format!(
-                "{UNMOUNT_FAT}, {NAME_AND_KIND}, run the check below for that kind {OTHERS}, \
-                 {REPLACED}, and mount it again"
-            ),
+        steps
+    }
+
+    /// What to do instead of the commands if the drive is of no kind they are for;
+    /// nothing if it cannot be.
+    pub fn otherwise(&self) -> Option<&'static str> {
+        matches!(self.kind, Kind::Unknown | Kind::Shown)
+            .then_some("NTFS: run “chkdsk X: /f” in Windows instead. Other kinds: their own fsck.")
+    }
+
+    /// The [`steps`](Self::steps) to go on a sentence that asks to check a drive
+    /// "for errors", without the last full stop.
+    pub fn how(&self) -> String {
+        let mut steps = self.steps();
+        if let Some(otherwise) = self.otherwise() {
+            steps.insert(steps.len() - 1, otherwise.to_string());
         }
+        if steps.len() > 1
+            && let Some(last) = steps.last_mut()
+        {
+            *last = "Then mount it again.".to_string();
+        }
+        let how = steps.join(" ");
+        let how = how.trim_end_matches('.');
+        let first = how.chars().next().map(|c| c.to_ascii_lowercase());
+        first.into_iter().chain(how.chars().skip(1)).collect()
     }
 
     /// The sentence that asks for the check: `request`, which has "for errors" in
@@ -297,6 +329,7 @@ impl DriveCheck {
     pub fn asked_for(&self, request: &str) -> String {
         match self.kind {
             Kind::Own => NOTHING_TO_RUN.to_string(),
+            Kind::Memory => NOTHING_LEFT.to_string(),
             _ => format!("{request}: {}.", self.how()),
         }
     }
@@ -394,6 +427,14 @@ mod tests {
         asked(at, lines, &ANY)
     }
 
+    /// The line for FAT, for `device`.
+    fn fat(device: &str) -> String {
+        format!(
+            "d={device} sh -c 'findmnt -no TARGET \"$d\"; case $? in 0) echo Still mounted: \
+             unmount it first;; 1) sudo fsck.vfat -a -w \"$d\";; esac'"
+        )
+    }
+
     fn device(at: &str, lines: &[String]) -> Option<String> {
         check(at, lines).device
     }
@@ -407,12 +448,8 @@ mod tests {
             )
         };
         for (kind, source, commands) in [
-            (
-                "vfat",
-                "/dev/sdb1",
-                &["findmnt /dev/sdb1 || sudo fsck.vfat -a -w /dev/sdb1"][..],
-            ),
-            ("vfat", "/dev/a;b", &["sudo fsck.vfat -a -w /dev/…"]),
+            ("vfat", "/dev/sdb1", &[&*fat("/dev/sdb1")][..]),
+            ("vfat", "/dev/a;b", &[&*fat("/dev/…")]),
             (
                 "exfat",
                 "/dev/mapper/luks-1.2",
@@ -432,13 +469,14 @@ mod tests {
         }
         assert_eq!(
             there("vfat", "/dev/sdb1").how(),
-            "unmount the drive everywhere (don't eject it; fsck.vfat doesn't notice a mounted \
-             drive), make sure with “lsblk -f” that /dev/sdb1 is still this drive, run the check \
-             below (if it only lists a mount, unmount that first), and mount it again"
+            "unmount the drive everywhere (don't eject it). In a terminal, make sure with “lsblk \
+             -f” that /dev/sdb1 is still this drive and that its MOUNTPOINTS column is empty. Run \
+             the line below. If it says “Still mounted”, unmount the drive and run the line again. \
+             Then mount it again"
         );
         assert_eq!(
             there("vfat", "/dev/sdb1").below(),
-            "\nfindmnt /dev/sdb1 || sudo fsck.vfat -a -w /dev/sdb1\n"
+            format!("\n{}\n", fat("/dev/sdb1"))
         );
         assert!(there("ntfs3", "/dev/sdb1").how().contains("chkdsk X: /f"));
         assert_eq!(there("ntfs3", "/dev/sdb1").below(), "");
@@ -468,16 +506,23 @@ mod tests {
                     marks: None,
                 };
                 let how = check.how();
-                let unmount = how.find("unmount the drive everywhere (don't eject it");
+                let unmount = how.find("nmount the drive everywhere (don't eject it)");
                 assert!(unmount < how.find("mount it again"), "{how}");
                 assert!(unmount.is_some(), "{how}");
                 // The one that does not refuse a mounted drive.
                 let lines = check.commands().concat();
-                let warned = how.contains("fsck.vfat doesn't notice a mounted drive");
+                let warned = how.contains("If it says “Still mounted”, unmount the drive");
                 assert_eq!(lines.contains("fsck.vfat"), warned, "{how}");
                 // What is to be replaced is said.
                 let replaced = how.contains("with that name in place of “…”");
                 assert_eq!(lines.contains('…'), replaced, "{how}");
+                // And how to find it: not that of another FAT partition.
+                let picked = how.contains("Find your drive's line by its label.");
+                assert_eq!(replaced, picked, "{how}");
+                // Once in every line: no half of one is filled in.
+                for line in check.commands() {
+                    assert_eq!(line.matches("/dev/").count(), 1, "{line}");
+                }
             }
         }
     }
@@ -500,7 +545,7 @@ mod tests {
             assert_eq!(check, DriveCheck::UNKNOWN);
             assert_eq!(
                 check.commands(),
-                ["sudo fsck.vfat -a -w /dev/…", "sudo fsck.exfat -y /dev/…"]
+                [fat("/dev/…"), "sudo fsck.exfat -y /dev/…".to_string()]
             );
             assert!(check.how().contains("chkdsk X: /f"), "{}", check.how());
         }
@@ -516,12 +561,18 @@ mod tests {
         ];
         for at in ["/home/me/a", "/tmp/a", "/var/a"] {
             let check = check(at, &lines);
-            assert_eq!(check.kind, Kind::Own, "{at}");
+            let (kind, says) = match at {
+                "/tmp/a" => (Kind::Memory, NOTHING_LEFT),
+                _ => (Kind::Own, NOTHING_TO_RUN),
+            };
+            assert_eq!(check.kind, kind, "{at}");
             assert_eq!(check.below(), "");
             // It does not ask for what it then says is not needed, so nothing
             // waits for a check (`is_asked_for_in`).
             let said = check.asked_for("Check it for errors first");
-            assert_eq!(said, NOTHING_TO_RUN);
+            assert_eq!(said, says);
+            // Its drive can be away, and this one be there in its place.
+            assert!(said.contains("another drive, check that one"), "{said}");
             assert!(!DriveCheck::is_asked_for_in(&said));
             assert_eq!(check.clone().of_a_failed_one(), DriveCheck::UNKNOWN);
             assert_eq!(check.of_one_not_seen(), DriveCheck::UNKNOWN);
@@ -576,7 +627,7 @@ mod tests {
             let at = duet_types::UnixPathBuf::new(dir.join(name).to_str().unwrap()).unwrap();
             DriveCheck::of(&VPath::local(at)).kind
         };
-        if of("real/x") == Kind::Own {
+        if matches!(of("real/x"), Kind::Own | Kind::Memory) {
             assert_eq!(of("link/x"), Kind::Unknown);
             assert_eq!(of("real/gone"), Kind::Unknown);
         }
@@ -612,9 +663,9 @@ mod tests {
             let stick = [line(30, 20, "/mnt/a", "exfat", "/dev/sdb1")];
             let check = asked("/mnt/a/x", &stick, &ask);
             let how = check.how();
-            assert!(!check.of_one_not_seen().how().contains("label"));
-            let still = how.split("that ").nth(1).unwrap();
-            still.split(", run").next().unwrap().to_string()
+            assert!(!check.of_one_not_seen().how().contains("still has"));
+            let still = how.split_once("that ").unwrap().1;
+            still.split_once(" and that its").unwrap().0.to_string()
         };
         assert_eq!(
             told(Some("MY STICK"), Some("12AB-34CD")),
@@ -627,36 +678,59 @@ mod tests {
         assert_eq!(told(None, None), "/dev/sdb1 is still this drive");
     }
 
-    /// The line as it is copied, on an image nothing has mounted (only the name
-    /// of the device is another, and it needs no `sudo`): it does check that.
-    /// While it is mounted: `data_safety::privileged`.
+    /// The line as it is copied, with its name filled in once, in a shell each: only
+    /// the answer of `findmnt` that nothing is mounted starts the check. Stand-ins
+    /// here, for every answer; real ones and real drives: `data_safety::privileged`.
     #[test]
-    fn the_line_for_fat_checks_a_drive_that_is_not_mounted() {
+    fn the_line_for_fat_starts_the_check_only_if_nothing_is_mounted() {
+        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
-        let image = dir.path().join("image");
-        std::fs::File::create(&image)
-            .and_then(|file| file.set_len(4 << 20))
-            .unwrap();
-        let tool = |name: &str| {
-            let path = std::env::var("PATH").unwrap_or_default();
-            let mut tool = std::process::Command::new("env");
-            tool.arg(format!("PATH={path}:/usr/sbin:/sbin")).arg(name);
-            tool
+        let tool = |name: &str, script: &str| {
+            let tool = dir.path().join(name);
+            std::fs::write(&tool, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
-        let made = tool("mkfs.vfat").arg(&image).output().unwrap();
-        if made.status.code() == Some(127) {
-            return eprintln!("skipped: mkfs.vfat is not installed");
+        let shell = ["/bin/sh", "/usr/bin/sh"].map(Path::new);
+        let shell = shell.into_iter().find(|sh| sh.exists()).unwrap();
+        std::os::unix::fs::symlink(shell, dir.path().join("sh")).unwrap();
+        tool("sudo", "echo \"ran $*\"");
+        let lines = [DriveCheck::UNKNOWN, DriveCheck::for_tests("/dev/sdb1")];
+        let lines = lines.map(|check| check.commands().swap_remove(0).replace('…', "sdb1"));
+        assert_eq!(lines[0], lines[1]);
+        let mut shells = 0;
+        for name in ["sh", "bash", "zsh", "fish"] {
+            let there = ["/bin", "/usr/bin"].map(|bin| Path::new(bin).join(name));
+            let Some(shell) = there.into_iter().find(|shell| shell.exists()) else {
+                continue;
+            };
+            shells += 1;
+            for (answer, says) in [
+                (
+                    Some("echo /mnt/a"),
+                    "/mnt/a\nStill mounted: unmount it first\n",
+                ),
+                (Some("exit 1"), "ran fsck.vfat -a -w /dev/sdb1\n"),
+                (Some("exit 2"), ""),
+                (None, ""),
+            ] {
+                match answer {
+                    Some(answer) => tool("findmnt", answer),
+                    None => std::fs::remove_file(dir.path().join("findmnt")).unwrap(),
+                }
+                let ran = std::process::Command::new(&shell)
+                    .args(["-c", &lines[0]])
+                    .env("PATH", dir.path())
+                    .env("HOME", dir.path())
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&ran.stdout),
+                    says,
+                    "{name} {answer:?}"
+                );
+            }
         }
-        assert!(made.status.success(), "{made:?}");
-        let [line] = &DriveCheck::for_tests("/dev/sdb1").commands()[..] else {
-            panic!("one line");
-        };
-        let line = line
-            .replace("/dev/sdb1", image.to_str().unwrap())
-            .replace("sudo ", "");
-        let ran = tool("sh").args(["-c", &line]).output().unwrap();
-        let said = String::from_utf8_lossy(&ran.stdout);
-        assert!(ran.status.success() && said.contains("fsck.fat"), "{ran:?}");
+        assert!(shells > 0);
     }
 
     #[test]
@@ -793,13 +867,13 @@ mod tests {
         };
         let check = asked("/mnt/a/x", &stick, &gone);
         assert_eq!(check.kind, Kind::Fat);
-        assert_eq!(check.commands()[0], "sudo fsck.vfat -a -w /dev/…");
+        assert_eq!(check.commands()[0], fat("/dev/…"));
     }
 
     #[test]
     fn a_drive_that_was_not_seen_is_not_named() {
         let stick = [line(30, 20, "/mnt/a", "vfat", "/dev/sdb1")];
         let check = check("/mnt/a/x", &stick).of_one_not_seen();
-        assert_eq!(check.commands()[0], "sudo fsck.vfat -a -w /dev/…");
+        assert_eq!(check.commands()[0], fat("/dev/…"));
     }
 }

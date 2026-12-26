@@ -175,6 +175,16 @@ fn deletes_unchecked(text: &str) -> bool {
     })
 }
 
+/// Whether `text` advises to mount a drive again, and names no check before that:
+/// mounted again it takes writes as if nothing had been.
+fn mounts_unchecked(text: &str) -> bool {
+    let text = text.to_lowercase();
+    text.find("mount it again").is_some_and(|at| {
+        let mut words = text[..at].split(|c: char| !c.is_alphanumeric());
+        !words.any(|word| word == "check" || word == "checked")
+    })
+}
+
 /// On a drive that lost its power or was pulled out, deleting what a job left
 /// can destroy a finished file, and so can a new copy
 /// (`duet_ops::DriveCheck`): what a job or its recovery says has to name the
@@ -197,6 +207,16 @@ fn no_text_of_a_job_says_to_delete_leftovers_without_a_check() {
     ] {
         assert!(!deletes_unchecked(good), "{good}");
     }
+    for (text, is_bad) in [
+        ("Unmount the drive and mount it again, then try again", true),
+        ("Mount it again and check it", true),
+        (
+            "Check it for errors: {}. Unplug it before you mount it again",
+            false,
+        ),
+    ] {
+        assert_eq!(mounts_unchecked(text), is_bad, "{text}");
+    }
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = vec![crates.join("duet-ui/src/recovery_dialog.rs")];
     rust_files(&crates.join("duet-ops/src"), &mut files);
@@ -207,6 +227,10 @@ fn no_text_of_a_job_says_to_delete_leftovers_without_a_check() {
             // (As it is shown: without the breaks of its lines in the source.)
             let lines = text.split("\\\n").map(str::trim_start);
             let text = lines.collect::<String>();
+            // (The steps of the check itself are there.)
+            if mounts_unchecked(&text) && !file.ends_with("drives/check.rs") {
+                bad.push(format!("{}:{line}: {text}", file.display()));
+            }
             if !deletes_unchecked(&text) {
                 continue;
             }

@@ -625,10 +625,10 @@ fn fat_trash_works_more_than_once() {
     }
 }
 
-/// The line a text gives for a FAT drive, typed while the drive is still mounted:
-/// `fsck.vfat` doesn't notice that and destroys healthy files, so the line must not
-/// get to it. (That it does check a drive that is not mounted:
-/// `duet_ops::drives::check`.)
+/// The line a text gives for a FAT drive, in the shells that are here, typed while
+/// the drive is still mounted: `fsck.vfat` doesn't notice that and destroys healthy
+/// files, so the line must not get to it. Then with its name not filled in, and
+/// once the drive is unmounted.
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn fat_the_check_does_nothing_while_the_drive_is_mounted() {
@@ -647,16 +647,41 @@ fn fat_the_check_does_nothing_while_the_drive_is_mounted() {
     assert!(!by_link.commands().is_empty(), "{by_link:?}");
 
     let commands = duet_ops::DriveCheck::of(&vp(&good)).commands();
-    let [line] = &commands[..] else {
+    let [named] = &commands[..] else {
         panic!("{commands:?}");
     };
-    assert!(line.starts_with("findmnt /dev/loop"), "{line}");
-    let ran = Command::new("sh").args(["-c", line]).output().unwrap();
-    let said = String::from_utf8_lossy(&ran.stdout);
-    assert!(ran.status.success(), "{ran:?}");
-    assert!(said.contains(fs.mnt.to_str().unwrap()), "{said}");
-    assert!(!said.contains("fsck"), "{said}");
+    assert!(named.starts_with("d=/dev/loop"), "{named}");
+    let name = named[2..].split(' ').next().unwrap();
+    // The one of a text that names no device, with the name filled in once.
+    let unfilled = by_link.commands().swap_remove(0);
+    let filled = unfilled.replacen("/dev/…", name, 1);
+    assert_eq!(&filled, named);
+    let shells = || {
+        let all = ["sh", "bash", "zsh", "fish"].into_iter();
+        all.filter(|shell| Path::new("/usr/bin").join(shell).exists())
+    };
+    let run = |shell: &str, line: &str| {
+        let ran = Command::new(shell).args(["-c", line]).output().unwrap();
+        let out = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out(&ran.stdout), out(&ran.stderr))
+    };
+    for shell in shells() {
+        let (said, _) = run(shell, named);
+        let mounted = format!("{}\nStill mounted: unmount it first\n", fs.mnt.display());
+        assert_eq!(said, mounted, "{shell}");
+        let (said, why) = run(shell, &unfilled);
+        assert!(!said.contains("Still mounted"), "{shell}: {said}");
+        assert!(why.contains("No such file"), "{shell}: {said}{why}");
+    }
     assert!(std::fs::read(&good).unwrap() == content);
+    // (With its device gone too, the image has to do.)
+    device(&["loop-down", fs.mnt.to_str().unwrap()]);
+    let image = fs.mnt.with_file_name("fs.img");
+    let line = unfilled.replacen("/dev/…", image.to_str().unwrap(), 1);
+    for shell in shells() {
+        let (said, why) = run(shell, &line);
+        assert!(said.contains("fsck.fat"), "{shell}: {said}{why}");
+    }
 }
 
 /// Writes everything on `drive` out: the kernel keeps what it still has to

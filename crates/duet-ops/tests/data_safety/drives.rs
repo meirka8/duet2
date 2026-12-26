@@ -1673,6 +1673,15 @@ fn refused(report: &JobReport) -> usize {
         .filter(|e| e.message.starts_with(NOT_REPLACED));
     let words: Vec<&str> = refused.map(|e| e.message.as_str()).collect();
     assert!(words.windows(2).all(|two| two[0] == two[1]), "{words:?}");
+    // A drive that failed a write is not mounted again and used as if nothing had
+    // been; and here it is this computer's own, which does not repair that itself.
+    for said in &words {
+        let check = said.find("check it for errors: unmount the drive");
+        assert!(
+            check.is_some() && check < said.find("Then try again"),
+            "{said}"
+        );
+    }
     words.len()
 }
 
@@ -2346,7 +2355,11 @@ fn a_quota_that_a_flush_reports_is_waited_for_on_a_broken_drive_too() {
                 let fs = Arc::new(DriveFs::new(quota));
                 let (report, waited) = wait_or_fail(fs, state, JOB, plan, kind, true);
                 let what = format!("{kind:?}, {whole_flush}, flush {failing}: {report:?}");
-                let blamed = |e: &duet_ops::StepFailure| e.message.contains("check it for errors");
+                // (What is not replaced is so for the failure before.)
+                let blamed = |e: &duet_ops::StepFailure| {
+                    e.message.contains("check it for errors")
+                        && !e.message.starts_with(NOT_REPLACED)
+                };
                 assert!(!report.errors.iter().any(blamed), "{what}");
                 match waited.first() {
                     Some(first) => {

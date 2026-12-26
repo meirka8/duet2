@@ -168,7 +168,7 @@ fn draw_until_settled(vcx: &mut VisualTestContext) {
 }
 
 /// Its commands are needed somewhere else first: Esc, for whatever else it is
-/// pressed, leaves it. Its x takes it down.
+/// pressed, leaves it. Its x takes it down, which is there without the mouse.
 #[gpui::test]
 fn esc_leaves_a_notice_with_commands(cx: &mut TestAppContext) {
     with_workspace(cx, |workspace, vcx| {
@@ -188,12 +188,78 @@ fn esc_leaves_a_notice_with_commands(cx: &mut TestAppContext) {
         assert_eq!(count(vcx), 1);
         draw_until_settled(vcx);
         assert!(vcx.debug_bounds("notice-commands").is_some());
-        // (What the click on the x does.)
-        vcx.update(|window, cx| {
-            let notes = window.notifications(cx);
-            notes[0].update(cx, |_, cx| cx.emit(gpui::DismissEvent));
-        });
+        let close = vcx.debug_bounds("notice-close").unwrap().center();
+        vcx.simulate_click(close, gpui::Modifiers::default());
+        // (It fades first.)
+        wait_until(vcx, |vcx| count(vcx) == 0);
+    });
+}
+
+/// Shift+Esc takes down all, and so does the command. With a dialog open only its
+/// own keys act: the notices stay, and so does the dialog.
+#[gpui::test]
+fn shift_esc_closes_every_notice(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        focus_left_panel_at(&workspace, vcx, dir.path());
+        let count =
+            |vcx: &mut VisualTestContext| vcx.update(|window, cx| window.notifications(cx).len());
+        push_check(&workspace, vcx, "Check the drive.".to_string());
+        push_notice(vcx);
+        draw_until_settled(vcx);
+        assert_eq!(count(vcx), 2);
+        vcx.simulate_keystrokes("shift-escape");
         assert_eq!(count(vcx), 0);
+
+        push_check(&workspace, vcx, "Check the drive.".to_string());
+        vcx.simulate_keystrokes("f7");
+        draw_until_settled(vcx);
+        vcx.simulate_keystrokes("shift-escape");
+        assert!(workspace.read_with(vcx, |ws, _| ws.mkdir_dialog.is_some()));
+        assert_eq!(count(vcx), 1);
+        vcx.simulate_keystrokes("escape");
+        draw(vcx);
+        vcx.simulate_keystrokes("shift-escape");
+        assert_eq!(count(vcx), 0);
+
+        push_check(&workspace, vcx, "Check the drive.".to_string());
+        run_palette_entry(&workspace, vcx, "app.close_notices");
+        assert_eq!(count(vcx), 0);
+    });
+}
+
+/// The line that says there is more is not there for its own sake: after a smaller
+/// window it goes where it would not be without one.
+#[gpui::test]
+fn the_line_about_scrolling_is_only_there_with_more_to_see(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let resize = |vcx: &mut VisualTestContext, height: f32| {
+            vcx.simulate_resize(gpui::size(px(640.), px(height)));
+            draw_until_settled(vcx);
+        };
+        // The height of a text, and whether the line is below it. (`debug_bounds`
+        // keeps what an earlier frame drew, so the place says that.)
+        let seen = |vcx: &mut VisualTestContext| {
+            let text = vcx.debug_bounds("notice-text").unwrap();
+            let commands = vcx.debug_bounds("notice-commands").unwrap();
+            let has_line = commands.top() > text.bottom() + px(1.);
+            (text.size.height, has_line)
+        };
+        let mut lines = [0, 0];
+        for height in (340..440).step_by(6).map(|height| height as f32) {
+            vcx.update(|window, cx| window.clear_notifications(cx));
+            resize(vcx, height);
+            push_check(&workspace, vcx, "Check it. ".repeat(17));
+            draw_until_settled(vcx);
+            let at_first = seen(vcx);
+            resize(vcx, 200.);
+            resize(vcx, height);
+            let after = seen(vcx);
+            let is_same = after.1 == at_first.1 && (after.0 - at_first.0).abs() < px(2.);
+            assert!(is_same, "{height}: {after:?}, at first {at_first:?}");
+            lines[usize::from(at_first.1)] += 1;
+        }
+        assert!(lines[0] > 2 && lines[1] > 2, "{lines:?}");
     });
 }
 

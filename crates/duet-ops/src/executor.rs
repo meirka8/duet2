@@ -1018,9 +1018,21 @@ async fn not_given_up(ctx: &ExecutorContext, step_index: u32, dest: &VPath) -> O
             step_index,
             path: Some(dest.clone()),
             kind: ErrorKind::Fatal,
-            message: NOT_GIVEN_UP.to_string(),
+            message: why_not_given_up(dest),
         })
     })
+}
+
+/// Mounted again a drive takes writes as if nothing had been, so it is checked first.
+fn why_not_given_up(dest: &VPath) -> String {
+    let check = drives::DriveCheck::of(dest).of_a_failed_one();
+    format!(
+        "not replaced, and what was there is still there: a write to this drive failed before, so \
+         the new one could be lost. Before you copy or delete anything there, check it for errors: \
+         {}. Unplug a USB drive before you mount it again. Then try again.{}",
+        check.how(),
+        check.below()
+    )
 }
 
 /// Whether `step_index`, about to replace what is at `dest`, has to
@@ -1081,10 +1093,6 @@ async fn enter_group(
     }
     Ok(None)
 }
-
-const NOT_GIVEN_UP: &str = "not replaced, and what was there is still there: a write to this \
-     drive failed before, so the new one could be lost. Unmount the drive and mount it again \
-     (unplug a USB drive), then try again";
 
 /// The turn a replace of `dest` holds ([`replace_turn`]).
 enum Turn<'a> {
@@ -3450,7 +3458,7 @@ async fn run_step_with_retry(
                             "{e}. But the drive shows {free} free, and a write to it failed \
                              before: it can no longer tell what is free. Before you copy or \
                              delete anything there, check it for errors: {}. Unplug a USB drive \
-                             before you mount it again. Then try again{}",
+                             before you mount it again. Then try again.{}",
                             check.how(),
                             check.below()
                         );
@@ -3635,7 +3643,8 @@ async fn say_if_still_staged(ctx: &ExecutorContext, step: &Step, name: &str) -> 
     };
     match ctx.fs.remove(&path, RemoveKind::File).await {
         Err(e) if e.kind() != ErrorKind::NotFound && ctx.fs.stat(&path, false).await.is_ok() => {
-            let drive = drives::DriveCheck::of(&path);
+            // (Its removal failed just now, twice.)
+            let drive = drives::DriveCheck::of(&path).of_a_failed_one();
             let check = drive.asked_for("Check its drive for errors before you delete it");
             format!(
                 ". An unfinished copy is still there: {path} ({e}). {check}{}",
@@ -5301,7 +5310,7 @@ where
     // free, and what has it now is somebody else's.)
     match ctx.fs.remove(&partial, RemoveKind::File).await {
         Err(e) if e.kind() != ErrorKind::NotFound && ctx.fs.stat(&partial, false).await.is_ok() => {
-            let drive = drives::DriveCheck::of(&partial);
+            let drive = drives::DriveCheck::of(&partial).of_a_failed_one();
             let check = drive.asked_for("Check its drive for errors before you delete it");
             Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {
                 step_index,
@@ -13263,6 +13272,30 @@ mod tests {
         assert_eq!(std::fs::read(dst.path().join("big.bin")).unwrap(), b"old");
     }
 
+    /// On a drive that failed a write nothing is tried again without a check, also on
+    /// one of the computer's own (as here): none repairs that by itself.
+    #[test]
+    fn a_replace_after_a_failed_write_asks_for_a_check_first() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a"), b"old").unwrap();
+        let said = why_not_given_up(&vpath_for(&dir.path().join("a")));
+        let check = said.find("check it for errors: unmount the drive");
+        assert!(
+            check.is_some() && check < said.find("Then try again.\n"),
+            "{said}"
+        );
+        assert!(said.contains("sudo fsck.vfat -a -w"), "{said}");
+    }
+
+    /// The drive just failed a removal: that is not said to repair itself, though
+    /// here it is one of the computer's own.
+    fn asks_for_a_check(message: &str) {
+        let asked = "Check its drive for errors before you delete it: unmount";
+        assert!(message.contains(asked), "{message}");
+        assert!(!message.contains("repairs itself"), "{message}");
+        assert!(!message.contains("in memory"), "{message}");
+    }
+
     /// What an earlier attempt staged is named as well if the step fails in the
     /// end and it cannot be removed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13288,6 +13321,7 @@ mod tests {
             let named = format!("is still there: {} (", vpath_for(&dst.path().join(name)));
             assert_eq!(failure.message.matches(&named).count(), 1, "{failure:?}");
         }
+        asks_for_a_check(&failure.message);
     }
 
     /// The name to be replaced leads to the linked file already. Where files
@@ -13330,6 +13364,9 @@ mod tests {
                             .filter(|name| name.starts_with(".duet"))
                             .all(|name| failure.message.contains(&**name));
                         assert!(named, "{what}");
+                        if left == 3 {
+                            asks_for_a_check(&failure.message);
+                        }
                     }
                     _ => panic!("{what}"),
                 }

@@ -197,13 +197,17 @@ checked first.
 the originals, unmount the drive everywhere it is mounted (don't eject it: the
 check needs its device), check it, and mount it again. `lsblk -f` shows its kind and
 its device; look each time, as the name changes when a drive is plugged in again.
+Find it by the label: the partition the computer starts from is often `vfat` too.
 **`fsck.vfat` doesn't notice that a drive is mounted** and then destroys healthy
-files on it; the line below does nothing while it is (`fsck.exfat` and `e2fsck`
-refuse by themselves).
+files on it; the line below only says "Still mounted" then (`fsck.exfat` and
+`e2fsck` refuse by themselves). It can't see three cases, so unmount the drive the
+plain way: after `umount -l` with a program still using the drive (close that
+program first), in a container or another mount namespace that still has it, and
+mounted under a second device file made by hand.
 
 | Drive | Check |
 |---|---|
-| FAT, FAT32 | `findmnt /dev/… \|\| sudo fsck.vfat -a -w /dev/…` (the same name twice) |
+| FAT, FAT32 | `d=/dev/… sh -c 'findmnt -no TARGET "$d"; case $? in 0) echo Still mounted: unmount it first;; 1) sudo fsck.vfat -a -w "$d";; esac'` |
 | exFAT | `sudo fsck.exfat -y /dev/…` |
 | `ext2`, `ext4` made without a journal | `sudo e2fsck -f /dev/…` |
 | NTFS | in Windows: `chkdsk X: /f` |
@@ -221,10 +225,10 @@ unfinished files by itself, without a check (it keeps the sources of a move). A
 network drive has to be checked on the computer it is connected to. The command in
 a text names the device only if there is no doubt which one it is, and never when a
 resume is refused, or for unfinished files whose folder a discard could not find.
-Only with a name does the line for FAT look first whether the drive is mounted. A
-path that leads through a symlink, or is not there any more, gets the general
+A path that leads through a symlink, or is not there any more, gets the general
 advice, also if it is on one of the computer's own disks: Duet doesn't follow it to
-find the drive.
+find the drive. If the link is on a network drive, the text speaks of that drive's
+computer, though the link can lead to a stick in this one: check the stick here.
 
 **To close this out:** remember the cut, also after a discard, and ask before the
 next job writes to that drive; touch nothing there in a resume or discard before

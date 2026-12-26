@@ -12,9 +12,10 @@
 //! The look and place are Duet's: at the bottom right of the panels
 //! ([`layer`]), at most [`MOST_SHOWN`], narrow enough to leave the names in
 //! the panel readable. A click takes one down, and Esc in a panel all
-//! (`WindowExt::dismiss_notifications`); one with commands only its x
-//! ([`with_commands`]). An error stays until then; the others go by themselves
-//! after five seconds. A text too long for the window scrolls.
+//! (`WindowExt::dismiss_notifications`); one with commands only its x or
+//! Shift+Esc (`WindowExt::clear_notifications`; [`with_commands`]). An error
+//! stays until then; the others go by themselves after five seconds. A text too
+//! long for the window scrolls.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -22,10 +23,11 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, EntityId, Global, MouseButton, Pixels, Point, ScrollHandle,
+    AnyElement, App, Bounds, Context, EntityId, Global, MouseButton, Pixels, Point, ScrollHandle,
     SharedString, Window, WindowId, deferred, div, px,
 };
 use gpui_component::notification::{Notification as Upstream, NotificationType};
+use gpui_component::{Icon, IconName};
 
 use crate::layout::WindowExt as _;
 use crate::theme::TokenPalette;
@@ -110,25 +112,21 @@ struct Drawn {
     scroll: ScrollHandle,
     /// The height of its commands.
     commands: Rc<Cell<Pixels>>,
+    /// That of all of it, but for the line that says that it scrolls: that line
+    /// alone is no reason for itself.
+    needed: Rc<Cell<Pixels>>,
 }
 
-impl Drawn {
-    /// Whether not all of the text is seen.
-    fn scrolls(&self) -> bool {
-        self.scroll.max_offset().height > px(0.5)
-    }
-}
-
-/// What the notice `note` says, for the space there is: a text that scrolls,
-/// with a line that says so, and `commands` below it, always in sight.
+/// What a notice says, for the space there is: a text that scrolls, with a line
+/// that says so, `commands` below it, always in sight, and an x beside it.
 fn told(
-    note: EntityId,
     drawn: &Drawn,
     message: SharedString,
     commands: Option<AnyElement>,
     window: &Window,
-    cx: &App,
+    cx: &mut Context<Upstream>,
 ) -> AnyElement {
+    let note = cx.entity_id();
     let height = most_height(window, cx);
     let has_commands = commands.is_some();
     let apart = height >= drawn.commands.get() + TEXT_ABOVE_COMMANDS;
@@ -137,7 +135,7 @@ fn told(
     } else {
         (commands, None)
     };
-    let scrolls = drawn.scrolls();
+    let scrolls = drawn.needed.get() > height + px(0.5);
     let is_at_end = drawn.scroll.offset().y <= px(1.) - drawn.scroll.max_offset().height;
     let cue = (scrolls && height >= px(60.)).then(|| {
         div()
@@ -150,9 +148,11 @@ fn told(
             })
     });
     let (drawn, drawn_scroll) = (drawn.clone(), drawn.scroll.clone());
-    div()
+    let told = div()
         .flex()
         .flex_col()
+        .flex_1()
+        .min_w(px(0.))
         .max_h(height)
         .on_children_prepainted(move |areas, window, cx| {
             let text = drawn.scroll.bounds().size.height + drawn.scroll.max_offset().height;
@@ -164,11 +164,12 @@ fn told(
             }
             let id = window.window_handle().window_id();
             let room = cx.default_global::<Rooms>().0.get_mut(&id);
+            drawn.needed.set(needed);
             let is_new = room.is_some_and(|room| {
                 let before = room.needed.insert(note, needed);
                 before.is_none_or(|before| (before - needed).abs() > px(0.5))
             });
-            if is_new || drawn.scrolls() != scrolls {
+            if is_new {
                 window.on_next_frame(|window, _| window.refresh());
             }
         })
@@ -184,16 +185,34 @@ fn told(
                 .children(inside),
         )
         .children(cue)
-        .children(pinned)
+        .children(pinned);
+    // Upstream's own is drawn only under the mouse, and there exactly on top of
+    // this one.
+    let close = div()
+        .id("notice-close")
+        .debug_selector(|| "notice-close".to_string())
+        .flex_none()
+        .w_4()
+        .h_5()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_click(cx.listener(|note, _, window, cx| note.dismiss(window, cx)))
+        .child(Icon::new(IconName::Close).size_3());
+    div()
+        .flex()
+        .items_start()
+        .gap_1()
+        .child(told)
+        .child(close)
         .into_any_element()
 }
 
 fn made(kind: NotificationType, message: impl Into<SharedString>) -> Notification {
     let message = message.into();
     let (note, drawn) = (Upstream::new().with_type(kind), Drawn::default());
-    note.content(move |_, window, cx| {
-        told(cx.entity_id(), &drawn, message.clone(), None, window, cx)
-    })
+    note.content(move |_, window, cx| told(&drawn, message.clone(), None, window, cx))
 }
 
 fn dismissed_by_click(note: Notification) -> Notification {
@@ -234,7 +253,7 @@ pub fn error(message: impl Into<SharedString>) -> Notification {
 /// An [`error`], or else a [`warning`], with `commands` to type somewhere else
 /// below it, each on a line of its own. A click on them calls `copy` with all of
 /// them, without an end of line after the last. No other click takes it down than
-/// one on its x, nor does Esc if it is shown with
+/// one on its x, nor does Esc alone if it is shown with
 /// `WindowExt::push_notification_to_keep`.
 pub fn with_commands(
     is_error: bool,
@@ -258,8 +277,8 @@ pub fn with_commands(
             true => "notice-copied",
         };
         let hint = match was_copied.get() {
-            false => "Click to copy. The \u{d7} closes this.",
-            true => "Copied. The \u{d7} closes this.",
+            false => "Click to copy. The \u{d7} closes this, Shift+Esc all notices.",
+            true => "Copied. The \u{d7} closes this, Shift+Esc all notices.",
         };
         let lines = div()
             .id("notice-commands")
@@ -280,8 +299,8 @@ pub fn with_commands(
                     .text_xs()
                     .child(hint),
             );
-        let (note, lines) = (cx.entity_id(), Some(lines.into_any_element()));
-        told(note, &drawn, message.clone(), lines, window, cx)
+        let lines = Some(lines.into_any_element());
+        told(&drawn, message.clone(), lines, window, cx)
     })
 }
 
@@ -294,7 +313,7 @@ pub(crate) fn styled(note: Notification, cx: &App) -> Notification {
     }
 }
 
-/// Those that only their x takes down.
+/// Those that a click or Esc alone does not take down.
 #[derive(Default)]
 struct Kept(HashSet<EntityId>);
 

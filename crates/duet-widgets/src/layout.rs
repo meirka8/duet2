@@ -53,8 +53,8 @@ pub use gpui_component::{Root, TitleBar, h_flex, v_flex};
 pub trait WindowExt {
     /// Shows `note`, in place of one with the same id.
     fn push_notification(&mut self, note: Notification, cx: &mut App);
-    /// Shows `note`, which only its x takes down
-    /// ([`dismiss_notifications`](Self::dismiss_notifications) does not).
+    /// Shows `note`, which its x takes down and Shift+Esc, but not
+    /// [`dismiss_notifications`](Self::dismiss_notifications).
     fn push_notification_to_keep(&mut self, note: Notification, cx: &mut App);
     /// All there are, oldest first, shown or not.
     fn notifications(&mut self, cx: &mut App) -> Rc<Vec<Entity<Notification>>>;
@@ -62,7 +62,7 @@ pub trait WindowExt {
     fn remove_notification<T: 'static>(&mut self, cx: &mut App);
     /// Takes down all but those to keep: what Esc does.
     fn dismiss_notifications(&mut self, cx: &mut App);
-    /// Takes all of them down.
+    /// Takes all of them down: what Shift+Esc does.
     fn clear_notifications(&mut self, cx: &mut App);
 }
 

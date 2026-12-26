@@ -357,6 +357,10 @@ actions!(duet_workspace, [OpenSearchDialog]);
 // Appendix A.4). The menu's own keys are in `crate::drive_menu`.
 actions!(duet_workspace, [DriveChangeLeft, DriveChangeRight]);
 
+// Shift+Esc closes all notices (`app.close_notices`, design.md Appendix A.4),
+// also those Esc alone leaves.
+actions!(duet_workspace, [CloseNotices]);
+
 /// The default keymap.
 fn bind_all_keys(cx: &mut App) {
     bind_workspace_keys(cx);
@@ -457,6 +461,12 @@ fn bind_workspace_keys(cx: &mut App) {
             Some("Workspace && !PopupMenu && !Input"),
         ),
         KeyBinding::new("f7", MkdirDialog, Some("Workspace && !PopupMenu")),
+        // Not with a dialog open, like the rest here: only its own keys act then.
+        KeyBinding::new(
+            "shift-escape",
+            CloseNotices,
+            Some("Workspace && !PopupMenu"),
+        ),
         KeyBinding::new("shift-f6", RenameDialog, Some("Workspace && !PopupMenu")),
         KeyBinding::new(
             "ctrl-shift-s",
@@ -1973,6 +1983,7 @@ impl Workspace {
             for (id, key) in [
                 ("drive.change_left", "alt-shift-f1"),
                 ("drive.change_right", "alt-shift-f2"),
+                ("app.close_notices", "shift-escape"),
             ] {
                 if let (Ok(id), Ok(key)) = (CommandId::new(id), keymap::KeyChord::parse(key)) {
                     index.add_binding(&id, key);
@@ -2727,6 +2738,10 @@ impl Workspace {
             }
             "tab.new" => {
                 panel.update(cx, |panel, cx| panel.new_tab(window, cx));
+                true
+            }
+            "app.close_notices" => {
+                window.clear_notifications(cx);
                 true
             }
             "ops.queue.resume_all" => {
@@ -4004,8 +4019,8 @@ impl Workspace {
         open.is_some_and(|open| open.entity_id() == id)
     }
 
-    /// The same with `commands` below it that can be copied; only its x takes it
-    /// down ([`toast::with_commands`]).
+    /// The same with `commands` below it that can be copied; only its x
+    /// or Shift+Esc takes it down ([`toast::with_commands`]).
     pub(crate) fn push_notice_with_commands(
         &mut self,
         level: NoticeLevel,
@@ -7034,6 +7049,9 @@ impl Render for Workspace {
                     }
                 }),
             )
+            .on_action(cx.listener(|_, _: &CloseNotices, window, cx| {
+                window.clear_notifications(cx);
+            }))
             // The command line has an Esc of its own.
             .capture_action(
                 cx.listener(|this, _: &duet_widgets::input::Escape, window, cx| {
@@ -18662,7 +18680,7 @@ mod tests {
                 let copied = vcx.update(|_, cx| cx.read_from_clipboard()).unwrap();
                 let copied = copied.text().unwrap();
                 // Pasted, the last one waits for Enter.
-                let checks = "sudo fsck.vfat -a -w /dev/…\nsudo fsck.exfat -y /dev/…";
+                let checks = duet_ops::DriveCheck::UNKNOWN.commands().join("\n");
                 assert_eq!(copied, checks);
                 state.read_with(vcx, |state, _| assert_eq!(state.scrolled(), px(0.)));
                 vcx.simulate_keystrokes("pagedown");
@@ -18790,7 +18808,7 @@ mod tests {
                 });
                 draw(vcx);
                 let told = workspace.read_with(vcx, |ws, _| ws.told.concat());
-                assert!(told.contains("Check the drive first"), "{told}");
+                assert!(told.contains("Check it first:\n1. "), "{told}");
                 focus_left_panel(&workspace, vcx);
                 vcx.simulate_keystrokes("escape escape");
                 draw(vcx);

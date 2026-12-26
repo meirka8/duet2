@@ -210,17 +210,51 @@ pub(crate) struct Refusal {
     /// To type in a terminal, one line each.
     commands: Vec<String>,
     after: String,
+    /// The job is still there at the next start.
+    is_offered_again: bool,
+}
+
+/// How [`how_to_finish`] begins.
+const THEN_DISCARD: &str = "Then press D";
+
+/// Once in a refusal with commands.
+const IN_THE_TERMINAL: &str =
+    "The terminal asks for your password and shows nothing as you type. Paste with Ctrl+Shift+V.";
+
+/// The steps of `check` for a drive that can be away, numbered; the last one, after
+/// its commands, apart.
+fn numbered(check: &DriveCheck) -> (String, String) {
+    let mut steps: Vec<String> = (1..)
+        .zip(check.steps())
+        .map(|(number, step)| match step.starts_with("Unmount") {
+            true => format!("{number}. Plug the drive in if it isn't. {step}"),
+            false => format!("{number}. {step}"),
+        })
+        .collect();
+    let last = steps.pop().unwrap_or_default();
+    (steps.join("\n"), last)
 }
 
 impl Refusal {
+    /// Of a job nothing was done with.
+    fn of_one_kept(before: String) -> Refusal {
+        Refusal {
+            is_offered_again: true,
+            ..before.into()
+        }
+    }
+
     /// For when the dialog that would show it was closed.
     fn without_the_dialog(&self) -> Notice {
         let mut text = self.before.clone();
         if !self.after.is_empty() {
-            text = format!("{text}\n\n{}", self.after);
+            // Its `D` is not here.
+            let there = "Then start Duet again, and in its list of interrupted operations press D";
+            let after = self.after.replacen(THEN_DISCARD, there, 1);
+            text = format!("{text}\n{after}");
         }
-        if !self.commands.is_empty() {
-            text.push_str("\n\nThe job is offered again the next time Duet starts.");
+        if self.is_offered_again {
+            text = format!("The job is offered again the next time Duet starts.\n\n{text}");
         }
         Notice {
             level: NoticeLevel::Error,
@@ -456,7 +490,7 @@ impl RecoveryDialogState {
             let interrupted = match take(job_id, &state_dir).await {
                 Ok(interrupted) => interrupted,
                 Err(e) => {
-                    let _ = tx.send(not_taken(&e).map_err(Refusal::from));
+                    let _ = tx.send(not_taken(&e).map_err(Refusal::of_one_kept));
                     return;
                 }
             };
@@ -535,7 +569,7 @@ impl RecoveryDialogState {
             let interrupted = match take(job_id, &state_dir).await {
                 Ok(interrupted) => interrupted,
                 Err(e) => {
-                    let _ = tx.send(not_taken(&e).map_err(Refusal::from));
+                    let _ = tx.send(not_taken(&e).map_err(Refusal::of_one_kept));
                     return;
                 }
             };
@@ -1016,11 +1050,14 @@ fn left_behind(discarded: &Discarded, check: impl Fn(&VPath) -> DriveCheck) -> O
     let before = not_cleared.then(|| {
         let one = discarded.partials.len() == 1 && discarded.unseen.is_empty();
         let it = if one { "it" } else { "them" };
+        let (steps, last) = numbered(&check_unclear);
+        let steps = [steps, last].into_iter().filter(|step| !step.is_empty());
+        let otherwise = check_unclear.otherwise();
+        let otherwise = otherwise.map(|told| format!("\n{told}")).unwrap_or_default();
         format!(
-            "Don't delete {it} or copy to that drive yet, or other files may be damaged. Check the \
-             drive first: {}. Keep your originals until you have compared the copies, even after \
-             the check: the check itself can empty a finished copy.",
-            check_unclear.how()
+            "Don't delete {it} or copy to that drive yet. Check it first:\n{}\nKeep your originals: \
+             the check can empty a finished copy.{otherwise}",
+            Vec::from_iter(steps).join("\n")
         )
     });
     let mut commands = match not_cleared {
@@ -1040,13 +1077,12 @@ fn left_behind(discarded: &Discarded, check: impl Fn(&VPath) -> DriveCheck) -> O
         NoticeLevel::WarningThatStays
     };
     let done = not_cleared.then(|| "Job discarded.".to_string());
-    let told: Vec<String> = [done, partials, unseen, before, left]
-        .into_iter()
-        .flatten()
-        .collect();
+    let first = Vec::from_iter([done, partials, unseen, before].into_iter().flatten());
+    let told = [first.join(" "), left.unwrap_or_default()];
+    let told = Vec::from_iter(told.into_iter().filter(|part| !part.is_empty()));
     (!told.is_empty()).then(|| Notice {
         level,
-        text: told.join(" "),
+        text: told.join("\n\n"),
         commands,
     })
 }
@@ -1160,34 +1196,39 @@ fn not_resumed(
 ) -> Refusal {
     let checked = |before: String, check: DriveCheck| {
         let check = check.of_one_not_seen();
+        let commands = check.commands();
+        let typed = match commands.is_empty() {
+            true => String::new(),
+            false => format!(" {IN_THE_TERMINAL}"),
+        };
         Refusal {
             before: format!(
                 "{before} If the drive was unplugged or lost power, check it for errors before \
-                 that: {}.",
+                 that: {}.{typed}",
                 check.how()
             ),
-            commands: check.commands(),
+            commands,
             after: String::new(),
+            is_offered_again: true,
         }
     };
     let there = |at: Option<&VPath>| at.map_or(DriveCheck::UNKNOWN, &check);
     match error {
         ResumeError::NeverAgain { role, error } => {
             let at = error.path().map(path_str).unwrap_or_default();
+            let (steps, last) = numbered(&DriveCheck::FAT_OR_EXFAT);
             Refusal {
                 before: format!(
                     "Can't resume: Duet can't recognise the FAT or exFAT drive of {} ({at}) \
                      again. Nothing was changed.\n\nCheck the drive before you copy to it or \
                      delete from it. After a power cut or unplugging, two files can share the \
-                     same space, and deleting one damages the other.\n\n1. Plug the drive in if \
-                     it isn't. Unmount it everywhere (don't eject it; fsck.vfat doesn't notice a \
-                     mounted drive).\n2. In a terminal, run “lsblk -f” to find its name (like \
-                     sdb1) and kind. Run the check below for that kind, with that name in place \
-                     of “…”.",
+                     same space, and deleting one damages the other.\n\n{steps} \
+                     {IN_THE_TERMINAL}",
                     folder_in(*role).to_lowercase(),
                 ),
                 commands: DriveCheck::FAT_OR_EXFAT.commands(),
-                after: format!("3. Mount it again.\n\n{}", how_to_finish(job)),
+                after: format!("{last}\n\n{}", how_to_finish(job)),
+                is_offered_again: true,
             }
         }
         ResumeError::Away { role, error } => checked(
@@ -1320,9 +1361,14 @@ mod tests {
              (/mnt/stick/dst) again. Nothing was changed.\n\nCheck the drive before you copy to it \
              or delete from it. After a power cut or unplugging, two files can share the same \
              space, and deleting one damages the other.\n\n1. Plug the drive in if it isn't. \
-             Unmount it everywhere (don't eject it; fsck.vfat doesn't notice a mounted drive).\n2. \
-             In a terminal, run “lsblk -f” to find its name (like sdb1) and kind. Run the check \
-             below for that kind, with that name in place of “…”.\nsudo fsck.vfat -a -w /dev/…\nsudo fsck.exfat \
+             Unmount the drive everywhere (don't eject it).\n2. In a terminal, run “lsblk -f”. \
+             Find your drive's line by its label. It shows vfat or exfat and a name like sdb1, \
+             and its MOUNTPOINTS column must be empty. Run the line below for vfat or exfat, with \
+             that name in place of “…”. If it says “Still mounted”, unmount the drive and run the \
+             line again. The terminal asks for your password and shows nothing as you type. Paste \
+             with Ctrl+Shift+V.\nd=/dev/… sh -c 'findmnt -no TARGET \"$d\"; case $? in 0) echo \
+             Still mounted: unmount it first;; 1) sudo fsck.vfat -a -w \"$d\";; esac'\nsudo \
+             fsck.exfat \
              -y /dev/…\n3. Mount it again.\n\nThen press D, and F5 again with “Overwrite”. Keep \
              your originals until you have compared the copies, even after the check: the check \
              itself can empty a finished copy."
@@ -1393,13 +1439,14 @@ mod tests {
         assert_eq!(
             one.text,
             "Job discarded. An unfinished file may be left: /mnt/stick/.duet-partial-1-a. Don't \
-             delete it or copy to that drive yet, or other files may be damaged. Check the drive \
-             first: unmount the drive everywhere (don't eject it; fsck.vfat doesn't notice a \
-             mounted drive), find its name (like sdb1) and its kind with “lsblk -f”, run the check \
-             below for that kind (for NTFS “chkdsk X: /f” in Windows, for others their own fsck), \
-             with that name in place of “…”, and mount it again. Keep your originals until you \
-             have compared the copies, even after the check: the check itself can empty a finished \
-             copy."
+             delete it or copy to that drive yet. Check it first:\n1. Plug the drive in if it \
+             isn't. Unmount the drive everywhere (don't eject it).\n2. In a terminal, run “lsblk \
+             -f”. Find your drive's line by its label. It shows vfat or exfat and a name like \
+             sdb1, and its MOUNTPOINTS column must be empty. Run the line below for vfat or \
+             exfat, with that name in place of “…”. If it says “Still mounted”, unmount the drive \
+             and run the line again.\n3. Mount it again.\nKeep your originals: the check can \
+             empty a finished copy.\nNTFS: run “chkdsk X: /f” in Windows instead. Other kinds: \
+             their own fsck."
         );
         assert_eq!(one.commands, DriveCheck::UNKNOWN.commands());
         discarded.unseen = vec![vpath("/mnt/stick"), vpath("/mnt/other")];
@@ -1413,7 +1460,7 @@ mod tests {
             "{text}"
         );
         assert_eq!(text.matches("discarded").count(), 1, "{text}");
-        assert_eq!(text.matches("Check the drive first").count(), 1, "{text}");
+        assert_eq!(text.matches("Check it first").count(), 1, "{text}");
         assert!(
             text.contains("Duet couldn't look into /mnt/stick, /mnt/other."),
             "{text}"
@@ -1450,7 +1497,7 @@ mod tests {
             DriveCheck::for_tests("/dev/sdz9")
         };
         let named = mounted(&vpath("/x")).commands();
-        assert!(named[0].ends_with(" /dev/sdz9"), "{named:?}");
+        assert!(named[0].starts_with("d=/dev/sdz9 "), "{named:?}");
         let error = || {
             let error = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, "why");
             Box::new(error.with_path(vpath("/mnt/stick/a")))
@@ -1474,7 +1521,7 @@ mod tests {
             let refusal = not_resumed(&report(JobKind::Copy, vec![], vec![]), &refused, mounted);
             let text = whole(&refusal);
             assert!(!text.contains("sdz9"), "{text}");
-            assert!(refusal.commands[0].ends_with(" /dev/…"), "{text}");
+            assert!(refusal.commands[0].starts_with("d=/dev/… "), "{text}");
             assert!(text.contains("ount it again"), "{text}");
         }
         assert_eq!(table.get(), 3, "one of each of the last two, and the first");
@@ -1498,7 +1545,7 @@ mod tests {
             ..Discarded::default()
         };
         let notice = left_behind(&discarded, check).unwrap();
-        assert!(notice.commands[0].ends_with("/dev/sdy1"), "{notice:?}");
+        assert!(notice.commands[0].starts_with("d=/dev/sdy1 "), "{notice:?}");
         discarded.left.push(vpath("/b/x"));
         let notice = left_behind(&discarded, check).unwrap();
         assert_eq!(notice.commands, DriveCheck::UNKNOWN.commands());
@@ -1507,13 +1554,13 @@ mod tests {
     /// The check can empty the finished file and leave the unfinished one.
     #[test]
     fn the_originals_are_kept_beyond_the_check() {
-        let needed = "until you have compared the copies, even after the check";
         let discarded = Discarded {
             unseen: vec![vpath("/mnt/stick")],
             ..Discarded::default()
         };
         let text = left_behind(&discarded, away).unwrap().text;
-        assert!(text.contains(needed), "{text}");
+        assert!(text.contains("Keep your originals: the check can empty a"));
+        let needed = "until you have compared the copies, even after the check";
         let mut job = report(JobKind::Copy, vec![], vec![]);
         for policy in [
             duet_ops::ConflictPolicy::Skip,
@@ -1522,6 +1569,34 @@ mod tests {
             job.plan.options.default_conflict = policy;
             assert!(how_to_finish(&job).contains(needed));
         }
+    }
+
+    /// Its keys are the dialog's. Said first, and also where the check has no command
+    /// (a network drive).
+    #[test]
+    fn a_refusal_without_its_dialog_says_where_the_job_is() {
+        let offered = "The job is offered again the next time Duet starts.\n\n";
+        let error = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, "why");
+        let never = ResumeError::NeverAgain {
+            role: AnchorRole::Destination,
+            error: Box::new(error.with_path(vpath("/mnt/stick/a"))),
+        };
+        let job = report(JobKind::Copy, vec![], vec![]);
+        let refusal = not_resumed(&job, &never, away);
+        assert!(refusal.after.contains(THEN_DISCARD), "{refusal:?}");
+        let Notice { text, commands, .. } = refusal.without_the_dialog();
+        assert!(text.starts_with(offered), "{text}");
+        assert!(!text.contains(THEN_DISCARD), "{text}");
+        assert!(
+            text.contains("again.\n\nThen start Duet again, and in its list of interrupted"),
+            "{text}"
+        );
+        assert_eq!(commands, refusal.commands);
+        let busy = Refusal::of_one_kept(not_taken(&NotTaken::InUse).unwrap_err());
+        let Notice { text, commands, .. } = busy.without_the_dialog();
+        assert!(text.starts_with(offered) && commands.is_empty(), "{text}");
+        let done = Refusal::from("The operation ran".to_string());
+        assert_eq!(done.without_the_dialog().text, "The operation ran");
     }
 
     fn create_dir(path: &str) -> Step {
