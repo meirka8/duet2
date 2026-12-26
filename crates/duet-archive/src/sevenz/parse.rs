@@ -324,6 +324,10 @@ impl<R: Read + Seek> Opening<'_, R> {
         password: &KeyedPassword,
         mut each: impl FnMut(&mut dyn Read) -> Result<bool, Stop>,
     ) -> Result<(), Stop> {
+        // Before the memory is taken: it can last, and wait for others.
+        if !block.prepare_key(password, self.cancelled) {
+            return Err(Stop::Open(BlockingSource::cancelled_error()));
+        }
         let charge = self.budget.charge(block.memory, Some(self.cancelled));
         let _charge = charge.map_err(|e| {
             Stop::Open(if (self.cancelled)() {
@@ -332,9 +336,6 @@ impl<R: Read + Seek> Opening<'_, R> {
                 Box::new(VfsError::from_io(e))
             })
         })?;
-        if !block.prepare_key(password, self.cancelled) {
-            return Err(Stop::Open(BlockingSource::cancelled_error()));
-        }
         let mut stop = None;
         let done = BlockDecoder::new_with_memory_limit(
             1,
@@ -845,6 +846,61 @@ mod tests {
         assert!(asked >= 20 * MIB / CANCEL_GRAIN);
         let (r, _) = open_cancelled(&chain(MIB, true), usize::MAX);
         assert!(r.unwrap_err().message().contains("damaged"));
+    }
+
+    /// A key can take a minute, and wait for others before: the memory for
+    /// the decoder is charged only once it is there.
+    #[test]
+    fn no_memory_is_held_while_a_key_is_made() {
+        use sevenz_rust2::encoder_options::AesEncoderOptions;
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter, Password};
+        let mut w = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        let mut aes = AesEncoderOptions::new(Password::new("right"));
+        aes.num_cycles_power = 24;
+        w.set_content_methods(vec![aes.into()]);
+        w.set_encrypt_header(false);
+        let data = Cursor::new(vec![1; 100]);
+        w.push_archive_entry(ArchiveEntry::new_file("f"), Some(data))
+            .unwrap();
+        let bytes = w.finish().unwrap().into_inner();
+
+        let src = MountSource {
+            id: MountId::local(),
+            fs: Arc::new(MemFs::new()),
+            path: VPath::local(UnixPathBuf::root()),
+            size: bytes.len() as u64,
+            spilled: false,
+            confidential: false,
+            options: MountOptions::default(),
+        };
+        let failed = ContainerError::default();
+        let mut input = Windowed::new(Cursor::new(&bytes[..]), src.size, failed.clone());
+        let contents = locate(&mut input, &src).unwrap();
+        let budget = MemBudget::new(1 << 30);
+        let (armed, asked) = (Cell::new(false), Cell::new(0));
+        let mut open = Opening {
+            src: &src,
+            input: &mut input,
+            failed: &failed,
+            limits: ArchiveLimits::DEFAULT,
+            budget: budget.clone(),
+            cancelled: &|| {
+                if armed.get() {
+                    assert_eq!(budget.used(), 0);
+                    asked.set(asked.get() + 1);
+                }
+                asked.get() > 5
+            },
+        };
+        let mut out: IndexBuilder<()> =
+            IndexBuilder::new(ArchiveLimits::DEFAULT, NameOptions::UNIX, src.size);
+        let (mut a, _) = read_archive(&mut open, &contents, &mut out).unwrap();
+        let info = lay_out(&mut a, false, contents.at, &ArchiveLimits::DEFAULT).unwrap();
+        armed.set(true);
+        let password = Password::new(&"w".repeat(512)).into();
+        let unpacked = open.unpack(&info.archive, 0, &info.blocks[0], &password, |_| Ok(false));
+        assert!(matches!(unpacked, Err(Stop::Open(_))));
+        assert_eq!(asked.get(), 6);
     }
 
     /// 40 MiB through eight coders are more than the 256 allowed.

@@ -3,6 +3,7 @@
 //! keyboard goes back to where it was.
 
 use super::*;
+use crate::viewer::worker::{Unproven, check_gate};
 
 fn line(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> (String, usize) {
     workspace.read_with(vcx, |ws, cx| {
@@ -388,8 +389,9 @@ fn a_remembered_password_shows_no_noise(cx: &mut TestAppContext) {
     });
 }
 
-/// Too large to be read through beforehand: once its end says that the
-/// password was wrong, the noise goes and the right one is asked for.
+/// Too large to be read through beforehand: once its end is looked at and
+/// says that the password was wrong, the noise goes and the right one is asked
+/// for.
 #[gpui::test]
 fn noise_found_out_late_goes_and_the_password_is_asked_for(cx: &mut TestAppContext) {
     with_workspace(cx, |workspace, vcx| {
@@ -397,13 +399,14 @@ fn noise_found_out_late_goes_and_the_password_is_asked_for(cx: &mut TestAppConte
         let big = LINE.repeat((17 << 20) / LINE.len());
         let archive = weak_zip(&[
             ("a.txt", b"first file\n", "one", None),
-            ("b.txt", &big, "two", Some("one")),
+            ("late.txt", &big, "two", Some("one")),
         ]);
         let (_dir, dir) = folder(&[("m.zip", archive)]);
+        let _unchecked = listing_gate::hold(&check_gate("late.txt"));
         let table = left_at(&workspace, vcx, &dir);
         press_on(vcx, &table, "m.zip", "enter");
         wait_at(vcx, &table, &dir.join("m.zip"));
-        press_on(vcx, &table, "b.txt", "f3");
+        press_on(vcx, &table, "late.txt", "f3");
         wait_asked(&workspace, vcx);
         give(vcx, "one");
         let viewer = |vcx: &mut VisualTestContext| {
@@ -422,6 +425,115 @@ fn noise_found_out_late_goes_and_the_password_is_asked_for(cx: &mut TestAppConte
         give(vcx, "two");
         wait_until(vcx, |vcx| !viewed(&workspace, vcx).is_empty());
         assert!(viewed(&workspace, vcx)[0].starts_with("The quick brown fox"));
+    });
+}
+
+/// Until the end of a large file was read, the viewer says that its password
+/// isn't confirmed. It reads on by itself: a wrong one is found out with no
+/// key pressed, and with the right one the line goes. The quick view, which
+/// reads no more than it needs, leaves the line there.
+#[gpui::test]
+fn a_password_not_confirmed_yet_is_said_and_checked(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        // Bytes, which nothing else reads to the end; more than a chunk over
+        // what is read before anything is shown.
+        let big = [0u8, 0, 0, 1, 0xff, 0xff, 0x80].repeat((24 << 20) / 7);
+        let archive = weak_zip(&[
+            ("a.txt", b"first file\n", "one", None),
+            ("big.bin", &big, "two", Some("one")),
+        ]);
+        let (_dir, dir) = folder(&[("m.zip", archive)]);
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "m.zip", "enter");
+        wait_at(vcx, &table, &dir.join("m.zip"));
+        press_on(vcx, &table, "a.txt", "f3");
+        wait_asked(&workspace, vcx);
+        give(vcx, "one");
+        wait_until(vcx, |vcx| viewed(&workspace, vcx) == ["first file"]);
+        let unproven = |vcx: &mut VisualTestContext| {
+            workspace.read_with(vcx, |ws, cx| ws.viewer.as_ref()?.read(cx).unproven())
+        };
+        assert_eq!(unproven(vcx), None, "all of it was read");
+        vcx.simulate_keystrokes("escape");
+
+        let held = listing_gate::hold(&check_gate("big.bin"));
+        press_on(vcx, &table, "big.bin", "f3");
+        wait_until(vcx, |vcx| !viewed(&workspace, vcx).is_empty());
+        assert_eq!(unproven(vcx), Some(Unproven::Checking));
+        assert!(!is_asked(&workspace, vcx));
+        drop(held);
+        wait_asked(&workspace, vcx);
+        assert!(viewed(&workspace, vcx).is_empty(), "noise");
+        assert_eq!(unproven(vcx), None);
+
+        let held = listing_gate::hold(&check_gate("big.bin"));
+        give(vcx, "two");
+        wait_until(vcx, |vcx| !viewed(&workspace, vcx).is_empty());
+        let row = viewed(&workspace, vcx).swap_remove(0);
+        assert!(row.contains("00 00 00 01 FF FF 80"), "{row}");
+        assert_eq!(unproven(vcx), Some(Unproven::Checking));
+        drop(held);
+        wait_until(vcx, |vcx| unproven(vcx).is_none());
+        assert!(!viewed(&workspace, vcx).is_empty());
+        vcx.simulate_keystrokes("escape");
+
+        press_on(vcx, &table, "big.bin", "ctrl-q");
+        wait_until_live(vcx, |vcx| {
+            workspace.read_with(vcx, |ws, cx| {
+                let quick = ws.quick_view.as_ref().map(|q| q.viewer.read(cx).unproven());
+                quick.flatten() == Some(Unproven::QuickView)
+            })
+        });
+    });
+}
+
+/// With all it can say and a long path, the dialog is whole in the smallest
+/// window; the path gives way, and scrolls.
+#[gpui::test]
+fn the_dialog_is_whole_in_the_smallest_window(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let _cache = use_cache(&workspace, vcx);
+        let long = |letter: &str, end: &str| format!("{}{end}", format!("{letter} ").repeat(100));
+        let inner = sevenz("two", &[("deep.txt", b"deep")]);
+        let name = long("i", "n.7z");
+        let outer = long("o", "t.7z");
+        let (_dir, top) = folder(&[]);
+        let dir = top.join(long("d", "r")).join(long("e", "r"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(&outer), sevenz("one", &[(&name, &inner)])).unwrap();
+        left_at(&workspace, vcx, &dir);
+        workspace.update_in(vcx, |ws, window, cx| {
+            let to = dir.join(&outer).join(&name);
+            ws.go_to_typed_path(PanelSide::Left, to, |_, _, _| {}, window, cx);
+        });
+        wait_asked(&workspace, vcx);
+        let whole = |vcx: &mut VisualTestContext, what: &str| {
+            draw(vcx);
+            let at = |vcx: &mut VisualTestContext, what| vcx.debug_bounds(what).expect("drawn");
+            let card = at(vcx, "password-dialog-card");
+            let hint = at(vcx, "password-hint");
+            let path = at(vcx, "password-path");
+            assert!(card.bottom() <= px(420.), "{what}: {card:?}");
+            assert!(hint.bottom() < card.bottom(), "{what}: {hint:?} {card:?}");
+            assert!(path.size.height >= px(18.), "{what}: {path:?}");
+            let cancel = at(vcx, "cancel-password");
+            assert!(cancel.top() > path.bottom() && cancel.bottom() <= hint.top());
+        };
+        vcx.simulate_resize(gpui::size(px(640.), px(420.)));
+        whole(vcx, "asked");
+        give(vcx, "one");
+        let told = |vcx: &mut VisualTestContext| {
+            workspace.read_with(vcx, |ws, cx| {
+                let dialog = ws.password_dialog.as_ref().unwrap().read(cx);
+                (dialog.told().is_some(), dialog.refused().is_some())
+            })
+        };
+        wait_until(vcx, |vcx| told(vcx) == (true, false));
+        vcx.simulate_capslock_change(true);
+        give(vcx, "no");
+        wait_until(vcx, |vcx| told(vcx) == (true, true));
+        whole(vcx, "refused");
+        assert!(vcx.debug_bounds("caps-lock-on").is_some());
     });
 }
 
@@ -640,9 +752,10 @@ fn a_locked_file_shows_nothing_whatever_is_pressed(cx: &mut TestAppContext) {
         let big = LINE.repeat((32 << 20) / LINE.len());
         let archive = weak_zip(&[
             ("a.txt", b"first file\n", "one", None),
-            ("b.txt", &big, "two", Some("one")),
+            ("locked.txt", &big, "two", Some("one")),
         ]);
         let (_dir, dir) = folder(&[("m.zip", archive)]);
+        let _unchecked = listing_gate::hold(&check_gate("locked.txt"));
         let table = left_at(&workspace, vcx, &dir);
         press_on(vcx, &table, "m.zip", "enter");
         wait_at(vcx, &table, &dir.join("m.zip"));

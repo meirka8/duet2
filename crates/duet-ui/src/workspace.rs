@@ -7098,7 +7098,11 @@ impl Render for Workspace {
                 this.child(Layer::Mkdir.over_all(mkdir_dialog_overlay(&state, cx)))
             })
             .when_some(self.password_dialog.clone(), |this, state| {
-                this.child(Layer::Password.over_all(password_dialog_overlay(&state, cx)))
+                this.child(Layer::Password.over_all(password_dialog_overlay(
+                    &state,
+                    window.viewport_size().height,
+                    cx,
+                )))
             })
             .when_some(self.mask_dialog.clone(), |this, state| {
                 this.child(Layer::Mask.over_all(mask_dialog_overlay(&state, cx)))
@@ -7506,6 +7510,7 @@ fn mkdir_dialog_overlay(
 /// what was typed on would go to the panel, and be on the screen.
 fn password_dialog_overlay(
     state: &Entity<PasswordDialogState>,
+    viewport_height: Pixels,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
     let tokens = TokenPalette::current(cx);
@@ -7522,8 +7527,13 @@ fn password_dialog_overlay(
         .child(
             gpui::div()
                 .id("password-dialog-card")
+                .debug_selector(|| "password-dialog-card".into())
                 .occlude()
                 .w(px(480.))
+                // Whole in the lowest window.
+                .max_h(viewport_height - px(96. + 8.))
+                .flex()
+                .flex_col()
                 .bg(tokens.color.panel_bg_active)
                 .border_1()
                 .border_color(tokens.color.border_focus)

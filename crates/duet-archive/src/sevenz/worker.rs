@@ -262,14 +262,15 @@ impl Run {
             });
         };
         self.caller.set(&first.cancel);
+        // Before the memory is taken: it can last, and wait for others.
+        if !block.prepare_key(&self.password, &|| cancelled(&first)) {
+            return refuse(Failure::Cancelled);
+        }
         let _charge = match self.budget.charge(self.memory, Some(&|| cancelled(&first))) {
             Ok(c) => c,
             Err(_) if first.cancel.load(Ordering::Relaxed) => return refuse(Failure::Cancelled),
             Err(e) => return refuse(io_failure(e)),
         };
-        if !block.prepare_key(&self.password, &|| cancelled(&first)) {
-            return refuse(Failure::Cancelled);
-        }
         let container = match SyncSource::open(handle, &self.src) {
             Ok(c) => c,
             Err(e) => return refuse(io_failure(e)),
