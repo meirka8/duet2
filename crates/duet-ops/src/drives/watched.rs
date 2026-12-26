@@ -415,6 +415,7 @@ where
                 mount,
                 notes: Arc::clone(&self.notes),
                 failed: false,
+                panicked: None,
             }),
         })
     }
@@ -466,7 +467,9 @@ where
         on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
     ) -> Result<CopyOutcome> {
         let on = self.drive_of(around(to)).await;
-        let copied = self.fs.server_side_copy(from, to, on_progress).await;
+        // As a flush that panics: nobody knows what it had been told.
+        let copied = self.fs.server_side_copy(from, to, on_progress);
+        let copied = self.flushed(&[&on], to, None, copied).await;
         if matches!(&copied, Err(e) if e.path() == Some(from)) {
             // It could not be read.
             return copied;
@@ -592,17 +595,53 @@ struct WatchedWriter {
     notes: Arc<Notes>,
     /// A write failed: noted by the call that ends the writer.
     failed: bool,
+    /// One panicked, which goes on once that is noted: no call may end the writer
+    /// then.
+    panicked: Option<Mutex<Panicked>>,
 }
 
+/// The note, and the panic.
+type Panicked = (BoxFuture<'static, ()>, Box<dyn Any + Send>);
+
 impl WatchedWriter {
+    /// What `write` answers. One that panics counts as failed.
+    fn asked<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        write: impl FnOnce(Pin<&mut dyn AsyncWriteCommit>, &mut Context<'_>) -> Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        if self.panicked.is_none() {
+            let inner = Pin::new(&mut *self.inner);
+            match catch_unwind(AssertUnwindSafe(|| write(inner, cx))) {
+                Ok(answer) => return self.saw(answer),
+                Err(panic) => {
+                    self.lost();
+                    let (notes, mount) = (Arc::clone(&self.notes), self.mount.clone());
+                    let noted = async move { notes.mount_failed(mount, Because::Broken).await };
+                    self.panicked = Some(Mutex::new((Box::pin(noted), panic)));
+                }
+            }
+        }
+        if let Some(panicked) = &mut self.panicked {
+            let (noted, _) = panicked.get_mut().unwrap();
+            std::task::ready!(noted.as_mut().poll(cx));
+        }
+        let panicked = self.panicked.take().expect("it panicked");
+        resume_unwind(panicked.into_inner().unwrap().1)
+    }
+
+    /// At once: it may only be dropped.
+    fn lost(&mut self) {
+        failed_now(self.mount.dev);
+        remember_because(std::slice::from_ref(&self.mount), Because::Broken);
+        self.failed = true;
+    }
+
     fn saw<T>(&mut self, answer: Poll<std::io::Result<T>>) -> Poll<std::io::Result<T>> {
         if let Poll::Ready(Err(e)) = &answer {
             let kind = ErrorKind::from_io_error(e);
             if means_a_lost_write(Call::Change, kind, e.raw_os_error()) {
-                // At once, too: it may only be dropped.
-                failed_now(self.mount.dev);
-                remember_because(std::slice::from_ref(&self.mount), Because::Broken);
-                self.failed = true;
+                self.lost();
             }
         }
         answer
@@ -616,18 +655,15 @@ impl AsyncWrite for WatchedWriter {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let answer = Pin::new(&mut self.inner).poll_write(cx, buf);
-        self.saw(answer)
+        self.asked(cx, |inner, cx| inner.poll_write(cx, buf))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let answer = Pin::new(&mut self.inner).poll_flush(cx);
-        self.saw(answer)
+        self.asked(cx, |inner, cx| inner.poll_flush(cx))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let answer = Pin::new(&mut self.inner).poll_shutdown(cx);
-        self.saw(answer)
+        self.asked(cx, |inner, cx| inner.poll_shutdown(cx))
     }
 
     fn poll_write_vectored(
@@ -635,8 +671,7 @@ impl AsyncWrite for WatchedWriter {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        let answer = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
-        self.saw(answer)
+        self.asked(cx, |inner, cx| inner.poll_write_vectored(cx, bufs))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -912,6 +947,7 @@ mod tests {
                 told: Mutex::default(),
             }),
             failed: false,
+            panicked: None,
         };
         let _ = writer.saw(Poll::Ready(Err::<(), _>(
             std::io::Error::from_raw_os_error(libc::EIO),

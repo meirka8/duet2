@@ -456,12 +456,15 @@ fn a_re_run_goes_on_with_a_job_that_was_left_open(cx: &mut TestAppContext) {
 
         drop(journal);
         open(vcx);
-        wait_until(vcx, |_| files.iter().all(|file| !file.exists()));
         let is_closed = || {
             let taken = Interrupted::take(first, &state_dir);
             matches!(taken, Err(NotTaken::Closed))
         };
         wait_until(vcx, |_| is_closed());
+        // A delete that was cut short only names what is left.
+        let second = duet_ops::JobId(id.0 + 1);
+        wait_for_terminal(vcx, &queue, second);
+        assert!(files.iter().all(|file| file.exists()));
         assert_eq!(jobs(&workspace, vcx), 2);
 
         open(vcx);

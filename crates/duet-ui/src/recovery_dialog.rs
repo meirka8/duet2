@@ -634,6 +634,15 @@ fn report_summary(report: &RecoveryReport) -> String {
     } else {
         parts.join(", ")
     };
+    // Such a job only names what is left once it is resumed.
+    let deletes_for_good = matches!(
+        report.kind,
+        JobKind::Delete { permanent: true } | JobKind::PurgeTrash
+    );
+    let detail = match deletes_for_good {
+        true => format!("{detail} (nothing more will be deleted)"),
+        false => detail,
+    };
     format!(
         "{} (job #{}) \u{2014} {detail}",
         describe_kind(report.kind),
@@ -1298,6 +1307,20 @@ mod tests {
             report_summary(&r),
             "Create directory (job #1) \u{2014} 1 step interrupted"
         );
+    }
+
+    #[test]
+    fn report_summary_says_that_a_delete_goes_no_further() {
+        for (kind, goes_no_further) in [
+            (JobKind::Delete { permanent: true }, true),
+            (JobKind::PurgeTrash, true),
+            (JobKind::Delete { permanent: false }, false),
+            (JobKind::Move, false),
+        ] {
+            let text = report_summary(&report(kind, vec![0], Vec::new()));
+            let said = text.ends_with("1 step interrupted (nothing more will be deleted)");
+            assert_eq!(said, goes_no_further, "{text}");
+        }
     }
 
     // -- describe_incomplete_step ---------------------------------------------

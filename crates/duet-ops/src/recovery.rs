@@ -92,6 +92,9 @@ use crate::journal::{Interrupted, RecoveryReport};
 use crate::plan::Plan;
 use crate::step::{Step, StepKind};
 
+mod deletes;
+pub(crate) use deletes::is_left_by_a_delete;
+
 /// Builds the "finish what was interrupted" plan for a `RecoveryReport`:
 /// every step named by `report.incomplete_steps`, cloned out of
 /// `report.plan` in ascending order, with `depends_on` remapped exactly as
@@ -296,6 +299,9 @@ async fn decide(
         plan: report.plan.clone().with_roots_as_numbered_now(fs).await,
         ..report.clone()
     };
+    if deletes::deletes_for_good(report.kind) {
+        return Ok(deletes::decide(fs, report, only).await);
+    }
     roots_are_there(fs, report).await?;
     let mut cleared = clear_up(fs, report).await.map_err(ResumeError::Partial)?;
     if let Some(partial) = cleared.left_alone.pop() {
@@ -1949,7 +1955,7 @@ mod tests {
             }
         };
         let (dst, src) = (AnchorRole::Destination, AnchorRole::Source);
-        let delete = JobKind::Delete { permanent: true };
+        let delete = JobKind::Delete { permanent: false };
         for (lent, dev, boot, given_up) in [
             (true, NONE, &*is.boot, true),
             (true, dev, "another boot", true),
@@ -2077,7 +2083,7 @@ mod tests {
     async fn a_resumed_delete_needs_its_folder_only_if_another_one_is_there() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut report = interrupted_copy(dir.path()).await;
-        report.kind = JobKind::Delete { permanent: true };
+        report.kind = JobKind::Delete { permanent: false };
         report.orphaned_partials.clear();
         report.plan.roots.remove(0);
         report.plan.steps = vec![Step::Remove {

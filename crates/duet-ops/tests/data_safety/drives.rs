@@ -49,6 +49,8 @@ pub enum Fails {
     Flush,
     /// To an open file, so that no copy is left to the kernel.
     Write,
+    /// The end of such a file.
+    Commit,
     Rename,
     CreateDir,
 }
@@ -305,6 +307,8 @@ impl AsyncWrite for Writer {
 #[async_trait]
 impl AsyncWriteCommit for Writer {
     async fn commit(self: Box<Self>) -> VfsResult<CommitOutcome> {
+        let ended = self.faults.next(Fails::Commit);
+        ended.map_err(|e| Box::new(VfsError::from_io(e)))?;
         self.inner.commit().await
     }
     async fn abort(self: Box<Self>) -> VfsResult<()> {
@@ -429,7 +433,7 @@ impl FileSystem for DriveFs {
         if let Some(happens) = copying {
             happens();
         }
-        if self.drive.fails == Fails::Write
+        if matches!(self.drive.fails, Fails::Write | Fails::Commit)
             || self.drive.full.is_some_and(|full| full.to == To::Write)
         {
             return Ok(CopyOutcome::Unsupported);
@@ -2207,6 +2211,54 @@ fn a_flush_that_panics_counts_as_one_that_failed() {
         assert_eq!(left(), before, "{failing}: {report:?}");
     }
     assert!(on_files > 3);
+}
+
+/// The same where a file is written: in a write, at its end, and where the backend
+/// makes the copy. The drive is on record, also for the next start.
+#[test]
+fn a_write_that_panics_counts_as_one_that_failed() {
+    let cases = [
+        (Fails::Write, 1),
+        (Fails::Write, 20),
+        (Fails::Commit, 1),
+        (Fails::Commit, 20),
+        // (No fault of the drive's: the copy itself panics.)
+        (Fails::Rename, 0),
+    ];
+    for (nth, (fails, failing)) in cases.into_iter().enumerate() {
+        let what = format!("{fails:?} {failing}");
+        let world = World::with_second_device();
+        let mounted = 797_000 + nth as u64;
+        let options = PlanOptions {
+            default_conflict: ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let plan = forty_replaced(&world, "move", mounted, options);
+        let fs = DriveFs::new(Drive {
+            fails,
+            failing: Some(failing),
+            panics: true,
+            ..Drive::sound(mounted)
+        });
+        if failing == 0 {
+            *fs.copying.lock().unwrap() = Some(Box::new(|| panic!("a mistake in a copy")));
+        }
+        let fs = Arc::new(fs);
+        let kind = JobKind::Move;
+        let report = run_job(fs.clone(), &world.state, JOB, kind, plan.clone(), 4);
+        assert!(report.left_open.is_some(), "{what}: {report:?}");
+        let on_record = serde_json::to_string(&world.scan(JOB).unwrap().plan.drives).unwrap();
+        assert!(on_record.contains("\"failed\""), "{what}: {on_record}");
+        let left = || {
+            let at = |i: &u64| world.root.join(format!("src/n{i:02}")).exists();
+            (0..40).filter(at).count()
+        };
+        let before = left();
+        assert!(before > 0, "{what}");
+        let again = block_on(duet_ops::run_again(&*fs, &plan, &report, &world.state)).unwrap();
+        run_job(fs, &world.state, RESUME_JOB, kind, again.plan, 4);
+        assert_eq!(left(), before, "{what}: {report:?}");
+    }
 }
 
 /// The same in a window, which flushes what it holds open: the drive is on record.

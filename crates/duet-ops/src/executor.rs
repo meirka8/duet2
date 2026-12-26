@@ -1510,6 +1510,7 @@ fn made_but_not_on_disk(ctx: &ExecutorContext, step_index: u32, at: VPath, e: &V
     // Made durable, like every other one, by the records after it.
     ctx.journal.append_nowait(JournalRecord::Completion {
         step_index,
+        not_tried: false,
         outcome,
     });
     let _ = ctx.events.send(JobEvent::StepFailed {
@@ -3428,11 +3429,13 @@ async fn run_step_with_retry(
             // follows a skipped prerequisite is recorded, not reported.
             let follows_skip = ctx.own.no_destination.load(Ordering::Relaxed)
                 || dependency_block_reason(ctx, step).is_some_and(|blocked| blocked.follows_skip);
+            let was_tried = intent_durable && journaled_intent.is_none();
+            let not_tried = !was_tried && !follows_skip;
             let outcome = if follows_skip {
                 StepOutcome::Skipped {
                     reason: format!("not attempted: {reason}"),
                 }
-            } else if intent_durable && journaled_intent.is_none() {
+            } else if was_tried {
                 not_done(step_index, step, format!("stopped: {reason}"))
             } else {
                 not_attempted(step_index, step, &reason)
@@ -3444,6 +3447,7 @@ async fn run_step_with_retry(
             if intent_durable {
                 let completion = JournalRecord::Completion {
                     step_index,
+                    not_tried,
                     outcome: outcome.clone(),
                 };
                 if redo_safe(step) {
@@ -3661,6 +3665,7 @@ async fn run_step_with_retry(
 
         let completion = JournalRecord::Completion {
             step_index,
+            not_tried: false,
             outcome: outcome.clone(),
         };
         // The window panicked, perhaps with the copy at its final name already:
@@ -3801,13 +3806,8 @@ async fn remove_abandoned_partials(ctx: &ExecutorContext, step: &Step, names: &m
 /// The outcome of a step the device guard kept from running: failed, with
 /// the reason the job was stopped.
 fn not_attempted(step_index: u32, step: &Step, reason: &str) -> StepOutcome {
-    not_done(step_index, step, format!("{NOT_ATTEMPTED}{reason}"))
+    not_done(step_index, step, format!("not attempted: {reason}"))
 }
-
-/// What the message of a step begins with for which nothing at all was done: a
-/// resume treats it as one that was never reached
-/// ([`crate::RecoveryReport::not_started_steps`]).
-pub(crate) const NOT_ATTEMPTED: &str = "not attempted: ";
 
 fn not_done(step_index: u32, step: &Step, message: String) -> StepOutcome {
     StepOutcome::Failed(StepFailure {
@@ -6978,7 +6978,18 @@ impl JournalHandle {
     async fn let_go(&self) {
         let (done, when_done) = oneshot::channel();
         if self.tx.send(JournalMessage::LetGo(done)).is_ok() {
-            let _ = when_done.await;
+            self.answer(when_done).await;
+        }
+    }
+
+    /// The writer's answer to a message, or `None` if it panicked. One sent just
+    /// then can stay in the channel, with its reply's sender, for as long as this
+    /// handle is there: `reply` alone would wait for ever.
+    async fn answer<T>(&self, reply: oneshot::Receiver<T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            answer = reply => answer.ok(),
+            () = self.tx.closed() => None,
         }
     }
 
@@ -7019,12 +7030,12 @@ impl JournalHandle {
         self.tx
             .send(JournalMessage::Write((last, Some(reply_tx))))
             .map_err(|_| writer_gone())?;
-        reply_rx.await.map_err(|_| {
-            Box::new(VfsError::new(
+        self.answer(reply_rx).await.unwrap_or_else(|| {
+            Err(Box::new(VfsError::new(
                 ErrorKind::Fatal,
                 "journal writer task dropped its reply channel",
-            ))
-        })?
+            )))
+        })
     }
 
     /// Queues `record` without waiting for it: it rides in the next batch
@@ -7781,6 +7792,39 @@ mod tests {
         async fn journal_is_certain(&self, p: &VPath) -> bool {
             LocalFs.journal_is_certain(p).await
         }
+    }
+
+    /// Found by the review: a record sent while the writer panics stays in the channel,
+    /// and the job waited for its answer for ever.
+    #[tokio::test]
+    async fn a_message_the_journal_never_reads_is_not_waited_for() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let journal = JournalHandle { tx };
+        let append = tokio::spawn({
+            let journal = journal.clone();
+            async move {
+                journal
+                    .append(JournalRecord::Withdrawing { step_index: 0 })
+                    .await
+            }
+        });
+        let let_go = tokio::spawn({
+            let journal = journal.clone();
+            async move { journal.let_go().await }
+        });
+        while rx.len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        // It takes no more, and what is in it stays there.
+        rx.close();
+        let soon = Duration::from_secs(20);
+        let appended = tokio::time::timeout(soon, append).await.expect("it waits");
+        assert_eq!(appended.unwrap().unwrap_err().kind(), ErrorKind::Fatal);
+        tokio::time::timeout(soon, let_go)
+            .await
+            .expect("it waits")
+            .unwrap();
+        assert_eq!(rx.len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12158,6 +12202,7 @@ mod tests {
             let JournalRecord::Completion {
                 step_index,
                 outcome: StepOutcome::Succeeded,
+                ..
             } = record
             else {
                 continue;
@@ -12316,6 +12361,7 @@ mod tests {
             if let JournalRecord::Completion {
                 step_index,
                 outcome: StepOutcome::Succeeded,
+                ..
             } = record
             {
                 // Only the `CreateDir` may have succeeded.
@@ -14401,6 +14447,7 @@ mod tests {
             if let JournalRecord::Completion {
                 step_index,
                 outcome: StepOutcome::Succeeded,
+                ..
             } = record
             {
                 assert!(

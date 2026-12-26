@@ -95,7 +95,6 @@ use std::time::Duration;
 use duet_types::{ErrorKind, Result, Timestamp, VPath, VfsError};
 use serde::{Deserialize, Serialize};
 
-use crate::executor::NOT_ATTEMPTED;
 use crate::job::{JobId, JobKind, JobOutcome, StepFailure};
 use crate::plan::Plan;
 use crate::step::Step;
@@ -151,6 +150,13 @@ pub enum JournalRecord {
     /// retire an `Intent` — see [`StepOutcome`].
     Completion {
         step_index: u32,
+        /// The job was stopped before it did anything at all for the step, in any
+        /// attempt: a resume treats it as one that was never reached
+        /// ([`RecoveryReport::not_started_steps`]). Only this says so, no message
+        /// does: an older Duet wrote “not attempted” of a step it had tried, too. It
+        /// ignores the field, and takes the step for one that failed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        not_tried: bool,
         outcome: StepOutcome,
     },
     /// `step_index` is about to publish its output under `dest` instead of
@@ -815,6 +821,7 @@ impl Journal {
         for &step_index in &report.incomplete_steps {
             self.append(&JournalRecord::Completion {
                 step_index,
+                not_tried: false,
                 outcome: StepOutcome::Skipped {
                     reason: reason.to_string(),
                 },
@@ -1192,13 +1199,15 @@ impl JournalReader {
                 JournalRecord::Withdrawing { step_index } => withdrawn.push(*step_index),
                 JournalRecord::Completion {
                     step_index,
-                    outcome: StepOutcome::Failed(StepFailure { message, .. }),
-                } if message.starts_with(NOT_ATTEMPTED) => {
+                    not_tried: true,
+                    ..
+                } => {
                     intents.remove(step_index);
                 }
                 JournalRecord::Completion {
                     step_index,
                     outcome,
+                    ..
                 } => {
                     completed.insert(*step_index);
                     succeeded.insert(*step_index, matches!(outcome, StepOutcome::Succeeded));
@@ -1411,6 +1420,7 @@ mod tests {
         };
         let intact = serde_json::to_string(&JournalRecord::Completion {
             step_index: 0,
+            not_tried: false,
             outcome: StepOutcome::Succeeded,
         })
         .unwrap();
@@ -1526,6 +1536,7 @@ mod tests {
         journal
             .append(&JournalRecord::Completion {
                 step_index: 0,
+                not_tried: false,
                 outcome: StepOutcome::Succeeded,
             })
             .unwrap();
@@ -1591,6 +1602,7 @@ mod tests {
         journal
             .append(&JournalRecord::Completion {
                 step_index: 0,
+                not_tried: false,
                 outcome: StepOutcome::Succeeded,
             })
             .unwrap();
@@ -1654,6 +1666,7 @@ mod tests {
         journal
             .append(&JournalRecord::Completion {
                 step_index: 0,
+                not_tried: false,
                 outcome: StepOutcome::Skipped {
                     reason: "special file".to_string(),
                 },
@@ -1797,6 +1810,7 @@ mod tests {
         journal
             .append(&JournalRecord::Completion {
                 step_index: 0,
+                not_tried: false,
                 outcome: StepOutcome::Succeeded,
             })
             .unwrap();
@@ -1855,6 +1869,7 @@ mod tests {
         let completions: Vec<JournalRecord> = (0..197u32)
             .map(|i| JournalRecord::Completion {
                 step_index: i,
+                not_tried: false,
                 outcome: StepOutcome::Succeeded,
             })
             .collect();
@@ -1939,6 +1954,7 @@ mod tests {
         journal
             .append(&JournalRecord::Completion {
                 step_index: 0,
+                not_tried: false,
                 outcome: StepOutcome::Succeeded,
             })
             .unwrap();
@@ -2401,6 +2417,7 @@ mod tests {
         // why a torn record can only ever be the last one).
         let completion = JournalRecord::Completion {
             step_index: 0,
+            not_tried: false,
             outcome: StepOutcome::Succeeded,
         };
         let full_line = serde_json::to_string(&completion).unwrap();

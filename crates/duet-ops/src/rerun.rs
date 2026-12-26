@@ -128,7 +128,8 @@ pub fn plan_from_report(original: &Plan, report: &JobReport) -> Plan {
 }
 
 /// The steps `report` names as failed or skipped, but for what the user chose to
-/// skip.
+/// skip, and what an interrupted delete left: only another choice of theirs can take
+/// that away.
 fn steps_that_failed(original: &Plan, report: &JobReport) -> BTreeSet<u32> {
     // A `BTreeSet` does two jobs at once: it dedups an index that shows up
     // in *both* lists (an executor could plausibly record a step as
@@ -151,6 +152,7 @@ fn steps_that_failed(original: &Plan, report: &JobReport) -> BTreeSet<u32> {
                     .steps
                     .get(skip.step_index as usize)
                     .is_some_and(crate::deleter::is_write_protected_skip)
+                    && !crate::recovery::is_left_by_a_delete(&skip.reason)
             })
             .map(|skip| skip.step_index),
     );
@@ -181,6 +183,9 @@ pub enum NotAgain {
     AllDone,
     /// Nothing in it failed that could be tried again.
     Nothing,
+    /// The same, of one that was left open and that the user had cancelled: there can
+    /// be more that it never got to. It is closed.
+    Cancelled,
 }
 
 /// The rest of the job `original`, which ended with `report`, once more: its failed
@@ -241,7 +246,12 @@ pub async fn run_again(
         if let Ok(Err(e)) = tokio::task::spawn_blocking(close).await {
             tracing::error!("the journal of a job that is done could not be closed: {e}");
         }
-        return Err(NotAgain::AllDone);
+        return Err(match plan.tries_again {
+            Some(_) if report.was_cancelled => NotAgain::Cancelled,
+            // Whether the user had cancelled the one it was to go on with is not known.
+            Some(_) if never_began => NotAgain::Nothing,
+            _ => NotAgain::AllDone,
+        });
     }
     again(plan, Some(interrupted))
 }

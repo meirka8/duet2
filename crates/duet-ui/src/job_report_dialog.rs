@@ -328,6 +328,11 @@ fn not_again(why: &NotAgain) -> String {
             "Everything this job still had to do turned out to be done. Nothing was re-run."
                 .to_string()
         }
+        NotAgain::Cancelled => {
+            "You had cancelled this job, and nothing in it failed that could be \
+                                tried again. Nothing was re-run."
+                .to_string()
+        }
         NotAgain::Nothing => {
             "There is nothing in this job to run again. Nothing was re-run.".to_string()
         }

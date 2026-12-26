@@ -450,7 +450,7 @@ fn data_safety_a_panic_that_is_no_steps_ends_the_job_too() {
 }
 
 /// "Re-run failed", as the report's dialog does it.
-fn re_run(
+pub fn re_run(
     world: &World,
     kind: JobKind,
     plan: &Plan,
@@ -484,7 +484,7 @@ fn re_run(
 
 /// Neither offered at the next start nor there to be gone on with.
 #[track_caller]
-fn is_closed(world: &World, job: u64) {
+pub fn is_closed(world: &World, job: u64) {
     let left = world.scan(job);
     assert!(!left.is_some_and(|left| left.needs_attention()));
     let taken = Interrupted::take(JobId(job), &world.state);
@@ -492,7 +492,8 @@ fn is_closed(world: &World, job: u64) {
 }
 
 /// Found by the review: the old job was offered after its re-run, and deleted what
-/// had been made since under the old names.
+/// had been made since under the old names. Nor does the re-run itself delete: what
+/// it finds there can be new just as well.
 #[test]
 fn data_safety_what_is_made_after_a_re_run_is_not_deleted_by_the_first_job() {
     for failpoint in ["step.before_effect@0", "step.after_effect@0"] {
@@ -502,9 +503,17 @@ fn data_safety_what_is_made_after_a_re_run_is_not_deleted_by_the_first_job() {
         let report = panic_at(&world, &spec, failpoint);
         assert_eq!(report.left_open, Some(JobId(JOB)));
         let (outcome, second) = re_run(&world, scenario.kind, &scenario.plan, &report).unwrap();
-        assert_eq!(outcome, JobOutcome::Completed, "{failpoint}: {second:?}");
-        assert!(scenario.deletable.iter().all(|gone| !gone.exists()));
+        assert_eq!(
+            outcome,
+            JobOutcome::CompletedWithSkips,
+            "{failpoint}: {second:?}"
+        );
+        assert!(second.errors.is_empty(), "{failpoint}: {second:?}");
+        let left = scenario.deletable.iter().filter(|left| left.exists());
+        assert_eq!(left.count(), second.skipped.len(), "{second:?}");
 
+        // (Not over files that can't be written to.)
+        let _ = std::fs::remove_dir_all(&scenario.deletable[0]);
         let again = scenarios::delete_tree(&world);
         assert_eq!(again.plan.steps.len(), scenario.plan.steps.len());
         let new = world.capture();
@@ -591,7 +600,7 @@ fn data_safety_edits_after_a_re_run_of_an_overwriting_move_stay() {
 
 /// As if the user had cancelled the job when it had panicked, and only the step that
 /// did were known to it. `is_on_record`: its journal could take that.
-fn then_cancelled(world: &World, mut report: JobReport, is_on_record: bool) -> JobReport {
+pub fn then_cancelled(world: &World, mut report: JobReport, is_on_record: bool) -> JobReport {
     report.was_cancelled = true;
     report.errors.retain(|e| e.message.starts_with(MISTAKE));
     assert_eq!(report.errors.len(), 1, "{report:?}");
@@ -674,8 +683,9 @@ fn data_safety_what_the_user_cancelled_is_not_done_by_a_re_run() {
         assert!(report.errors.is_empty(), "{what}: {report:?}");
         for (i, (was, is)) in before.iter().zip(now()).enumerate() {
             match (i, kind) {
-                (3, JobKind::Delete { .. }) => assert_eq!(is.0, None, "{what}"),
-                (3, _) => assert_eq!(is.1, Some("new 3".to_string()), "{what}"),
+                (3, JobKind::Copy | JobKind::Move) => {
+                    assert_eq!(is.1, Some("new 3".to_string()), "{what}");
+                }
                 _ => assert_eq!(*was, is, "{what}: {i}"),
             }
         }
@@ -782,6 +792,53 @@ fn data_safety_a_re_run_of_a_cancelled_job_takes_nothing_new() {
     }
 }
 
+/// Whatever `Completion`s are missing (they can be lost with the drive the journal is
+/// on), the re-run of a cancelled job leaves what is new.
+#[test]
+fn data_safety_a_re_run_of_a_cancelled_job_does_not_rely_on_its_completions() {
+    for kind in [
+        JobKind::Copy,
+        JobKind::Move,
+        JobKind::Delete { permanent: true },
+    ] {
+        for lost_from in 0..5 {
+            let world = World::new();
+            let dst = world.root.join("dst");
+            let options = PlanOptions {
+                default_conflict: ConflictPolicy::Overwrite,
+                ..PlanOptions::default()
+            };
+            let plan = conflicts_in(&world.root, &dst, kind, 8, options);
+            let mut spec = Scenario::planned(kind, plan.clone()).spec(&world, Backend::Local);
+            spec.concurrency = 1;
+            let report = panic_at(&world, &spec, "step.after_effect@3");
+            let report = then_cancelled(&world, report, false);
+            let journal = world.state.join(format!("jobs/{JOB}.journal"));
+            let text = std::fs::read_to_string(&journal).unwrap();
+            let mut seen = 0;
+            let kept = text.split_inclusive('\n').filter(|line| {
+                let is_completion = line.contains("\"Completion\"");
+                seen += usize::from(is_completion);
+                !is_completion || seen <= lost_from
+            });
+            std::fs::write(&journal, kept.collect::<String>()).unwrap();
+            for i in 0..4 {
+                let [old, new] =
+                    ["src", "dst"].map(|f| world.root.join(f).join(format!("{i:02}.txt")));
+                if kind != JobKind::Copy {
+                    write_file(&old, b"another file");
+                }
+                write_file(&new, b"edited");
+            }
+            let before = world.capture();
+            let what = format!("{kind:?}, completions lost from {lost_from}");
+            let _ = re_run(&world, kind, &plan, &report);
+            assert_eq!(world.capture(), before, "{what}");
+            is_closed(&world, JOB);
+        }
+    }
+}
+
 /// What a rename left that was cut short is named by the re-run of a job that was
 /// cancelled, too, and where nobody can look, nothing is run again.
 #[test]
@@ -872,8 +929,9 @@ fn data_safety_a_step_not_attempted_counts_as_never_reached() {
         ..PlanOptions::default()
     };
     let plan = conflicts_in(&world.root, &dst, JobKind::Copy, 4, options);
-    let failed = |step_index, message: &str| JournalRecord::Completion {
+    let failed = |step_index, not_tried, message: &str| JournalRecord::Completion {
         step_index,
+        not_tried,
         outcome: duet_ops::StepOutcome::Failed(duet_ops::StepFailure {
             step_index,
             path: None,
@@ -883,8 +941,10 @@ fn data_safety_a_step_not_attempted_counts_as_never_reached() {
     };
     let mut records = vec![started(&plan, JobKind::Copy)];
     records.extend((0..4).map(|i| intent(&plan, i)));
-    records.push(failed(1, "not attempted: the job had stopped"));
-    records.push(failed(2, "stopped: it had been tried before"));
+    records.push(failed(1, true, "not attempted: the job had stopped"));
+    records.push(failed(2, false, "stopped: it had been tried before"));
+    // An older Duet said so of steps it had tried as well.
+    records.push(failed(3, false, "not attempted: the job had stopped"));
     let report = left_with(&world, records, 0);
     let (_, second) = re_run(&world, JobKind::Copy, &plan, &report).unwrap();
     assert_eq!(second.skipped.len(), 3, "{second:?}");

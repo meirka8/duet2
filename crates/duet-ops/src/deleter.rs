@@ -1192,6 +1192,7 @@ mod tests {
             journal
                 .append(&crate::journal::JournalRecord::Completion {
                     step_index: 0,
+                    not_tried: false,
                     outcome: crate::journal::StepOutcome::Succeeded,
                 })
                 .unwrap();
