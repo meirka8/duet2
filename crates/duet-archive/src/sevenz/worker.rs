@@ -31,10 +31,11 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use duet_vfs::mount::MountSource;
-use sevenz_rust2::{BlockDecoder, Error, Password};
+use sevenz_rust2::{BlockDecoder, Error};
 use tokio::runtime::Handle;
 
 use super::Info;
+use super::key::KeyedPassword;
 use super::source::{ContainerError, Windowed};
 use crate::solid::budget::MemBudget;
 use crate::solid::source::{Attended, CANCEL_GRAIN, Caller, SyncSource};
@@ -110,7 +111,7 @@ pub(super) struct Start<'a> {
     pub(super) budget: &'a Arc<MemBudget>,
     pub(super) counters: &'a Arc<Counters>,
     pub(super) handle: &'a Handle,
-    pub(super) password: Option<&'a Password>,
+    pub(super) password: Option<&'a KeyedPassword>,
     /// The password's serial number, 0 for none.
     pub(super) serial: u64,
 }
@@ -237,7 +238,7 @@ struct Run {
     caller: Caller,
     budget: Arc<MemBudget>,
     counters: Arc<Counters>,
-    password: Password,
+    password: KeyedPassword,
     requests: Receiver<Message>,
     replies: Sender<Reply>,
 }
@@ -266,6 +267,9 @@ impl Run {
             Err(_) if first.cancel.load(Ordering::Relaxed) => return refuse(Failure::Cancelled),
             Err(e) => return refuse(io_failure(e)),
         };
+        if !block.prepare_key(&self.password, &|| cancelled(&first)) {
+            return refuse(Failure::Cancelled);
+        }
         let container = match SyncSource::open(handle, &self.src) {
             Ok(c) => c,
             Err(e) => return refuse(io_failure(e)),

@@ -95,6 +95,7 @@ fn open(layer: Layer, workspace: &Entity<Workspace>, vcx: &mut VisualTestContext
         Layer::CopyMove => vcx.dispatch_action(CopyDialog),
         Layer::Delete => vcx.dispatch_action(DeleteDialog),
         Layer::Mkdir => vcx.dispatch_action(MkdirDialog),
+        Layer::Password => ask_for_a_password(workspace, vcx),
         Layer::Mask => vcx.dispatch_action(file_table::SelectGroup),
         Layer::Rename => vcx.dispatch_action(RenameDialog),
         Layer::Link => vcx.dispatch_action(SymlinkDialog),
@@ -146,6 +147,37 @@ fn open(layer: Layer, workspace: &Entity<Workspace>, vcx: &mut VisualTestContext
         workspace.read_with(vcx, |ws, _| layer.is_open(ws))
     });
     draw(vcx);
+    // A job's question takes no key at first.
+    vcx.executor().advance_clock(Duration::from_millis(310));
+}
+
+/// As the panel in use does it for an archive that is not there.
+fn ask_for_a_password(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) {
+    let file = crate::file_table::local_vpath(Path::new("/nowhere/x.7z")).unwrap();
+    let mount = duet_types::MountId::Nested {
+        scheme: duet_types::Scheme::new("sevenz").unwrap(),
+        parent: Arc::new(file.clone()),
+    };
+    let (answer, _) = tokio::sync::oneshot::channel();
+    let (wants_it, wanted) = tokio::sync::watch::channel(());
+    std::mem::forget(wants_it);
+    let question = Question {
+        need: crate::archives::PasswordNeed {
+            at: crate::archives::root_of(mount),
+            why: crate::archives::Why::Missing,
+        },
+        what: crate::archives::ToUnlock::Open(crate::archives::Destination::Container(file)),
+        answer,
+        wanted,
+    };
+    workspace.update_in(vcx, |ws, window, cx| {
+        let table = ws.focused_table(window, cx);
+        let who = Asking::Panel {
+            table: &table,
+            by_path: false,
+        };
+        assert!(ws.ask_password(question, who, window, cx));
+    });
 }
 
 /// As a job does it, at any moment.
@@ -274,6 +306,7 @@ fn a_question_that_comes_while_a_command_is_typed(cx: &mut TestAppContext) {
         vcx.simulate_keystrokes("shift-enter");
         assert_eq!(command_line(&workspace, vcx), "touch PRO");
         assert!(workspace.read_with(vcx, |ws, _| ws.conflict_dialog.is_some()));
+        vcx.executor().advance_clock(Duration::from_millis(310));
         vcx.simulate_keystrokes("escape");
         draw(vcx);
         vcx.simulate_input("OF");
@@ -440,6 +473,91 @@ fn the_palette_opens_over_the_viewer(cx: &mut TestAppContext) {
         draw(vcx);
         assert!(vcx.update(|window, _| Layer::Viewer.has_the_keyboard(window)));
         vcx.simulate_keystrokes("escape");
+        assert!(!workspace.read_with(vcx, |ws, _| ws.is_covered()));
+    });
+}
+
+/// A letter pressed just as a job's question comes up answers nothing, nor
+/// one held down since before, nor one that waited while the question was
+/// drawn; the next question of the queue the same.
+#[gpui::test]
+fn a_question_takes_no_key_before_it_can_be_read(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let path = |path| crate::file_table::local_vpath(Path::new(path)).unwrap();
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let (response_tx, answer) = std::sync::mpsc::channel();
+            answers.push(answer);
+            let request = ConflictRequest {
+                prompt: sample_conflict_prompt(path("/one"), path("/two"), 1, 2),
+                response_tx,
+            };
+            workspace.update_in(vcx, |ws, window, cx| {
+                ws.open_conflict_dialog_deferred(request, cx);
+                // In the same breath, before anything is drawn.
+                let handle = ws.conflict_dialog.as_ref().unwrap().focus_handle(cx);
+                window.focus(&handle);
+            });
+        }
+        let keys = ["alt-a", "alt-y", "alt-b", "escape", "enter"];
+        for answer in &answers {
+            for wait in [0, 200, 90] {
+                vcx.executor().advance_clock(Duration::from_millis(wait));
+                for key in keys {
+                    vcx.simulate_keystrokes(key);
+                }
+                assert!(answer.try_recv().is_err(), "answered at once");
+            }
+            vcx.executor().advance_clock(Duration::from_millis(20));
+            // Held down.
+            vcx.simulate_event(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("alt-a").unwrap(),
+                is_held: true,
+            });
+            vcx.run_until_parked();
+            assert!(answer.try_recv().is_err(), "a key held down answered");
+            vcx.simulate_keystrokes("alt-y");
+            let given = answer.try_recv().expect("an answer");
+            assert_eq!(given.policy, duet_ops::ConflictPolicy::Overwrite);
+            draw(vcx);
+        }
+        assert!(!workspace.read_with(vcx, |ws, _| ws.is_covered()));
+    });
+}
+
+/// Nor does a click answer it before that: it may be the second of a
+/// double-click, on the question before this one or on what was there.
+#[gpui::test]
+fn a_question_takes_no_click_before_it_can_be_read(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let path = |path| crate::file_table::local_vpath(Path::new(path)).unwrap();
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let (response_tx, answer) = std::sync::mpsc::channel();
+            answers.push(answer);
+            let request = ConflictRequest {
+                prompt: sample_conflict_prompt(path("/one"), path("/two"), 1, 2),
+                response_tx,
+            };
+            workspace.update(vcx, |ws, cx| ws.open_conflict_dialog_deferred(request, cx));
+        }
+        draw(vcx);
+        let at = vcx.debug_bounds("conflict-overwrite-0").unwrap().center();
+        let click = |vcx: &mut VisualTestContext| {
+            vcx.simulate_click(at, gpui::Modifiers::none());
+            draw(vcx);
+        };
+        for answer in &answers {
+            for wait in [0, 200, 90] {
+                vcx.executor().advance_clock(Duration::from_millis(wait));
+                click(vcx);
+                assert!(answer.try_recv().is_err(), "answered after {wait} ms");
+            }
+            vcx.executor().advance_clock(Duration::from_millis(20));
+            click(vcx);
+            let given = answer.try_recv().expect("an answer");
+            assert_eq!(given.policy, duet_ops::ConflictPolicy::Overwrite);
+        }
         assert!(!workspace.read_with(vcx, |ws, _| ws.is_covered()));
     });
 }
