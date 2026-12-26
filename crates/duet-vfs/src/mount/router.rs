@@ -243,20 +243,23 @@ impl FileSystem for Vfs {
 
     async fn open_read(&self, p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
         let (p, lease) = self.lease(p).await?;
-        let p = &p;
-        match self.on(&lease).open_read(p).await {
-            Ok(inner) => Ok(self.reader(inner, lease)),
-            Err(e) => Err(self.explained(&lease, e).await),
+        let fs = self.on(&lease);
+        if let Some(handle) = self.for_a_job(&lease) {
+            return self.open_for_a_job(handle, lease, fs, p).await;
         }
+        let inner = self
+            .opening(&lease, async move { fs.open_read(&p).await })
+            .await?;
+        Ok(self.reader(inner, lease))
     }
 
     async fn open_regular(&self, p: &VPath) -> Result<Option<Box<dyn AsyncReadSeek>>> {
         let (p, lease) = self.lease(p).await?;
-        let p = &p;
-        match self.on(&lease).open_regular(p).await {
-            Ok(inner) => Ok(inner.map(|inner| self.reader(inner, lease))),
-            Err(e) => Err(self.explained(&lease, e).await),
-        }
+        let fs = self.on(&lease);
+        let inner = self
+            .opening(&lease, async move { fs.open_regular(&p).await })
+            .await?;
+        Ok(inner.map(|inner| self.reader(inner, lease)))
     }
 
     async fn open_regular_with_metadata(
@@ -264,11 +267,14 @@ impl FileSystem for Vfs {
         p: &VPath,
     ) -> Result<Option<(Box<dyn AsyncReadSeek>, Metadata)>> {
         let (p, lease) = self.lease(p).await?;
-        let p = &p;
-        match self.on(&lease).open_regular_with_metadata(p).await {
-            Ok(opened) => Ok(opened.map(|(inner, meta)| (self.reader(inner, lease), meta))),
-            Err(e) => Err(self.explained(&lease, e).await),
-        }
+        let fs = self.on(&lease);
+        let opened = self
+            .opening(
+                &lease,
+                async move { fs.open_regular_with_metadata(&p).await },
+            )
+            .await?;
+        Ok(opened.map(|(inner, meta)| (self.reader(inner, lease), meta)))
     }
 
     async fn hold_off_writers(&self, p: &VPath) -> Result<Writers> {
@@ -555,6 +561,36 @@ mod tests {
             .unwrap_err();
         let why = e.source().unwrap_or_else(|| panic!("{e:?}"));
         assert!(why.is::<crate::local::NeverKnownAgain>(), "{e}");
+    }
+
+    /// Two mounts are asked, and what the second one finds is where it is among
+    /// all folders, not among its own.
+    #[tokio::test]
+    async fn the_first_folder_with_a_mount_is_counted_among_all_of_them() {
+        use duet_types::{MountId, Scheme, UnixPathBuf};
+        let at = |path: &str| UnixPathBuf::new(path).unwrap();
+        let elsewhere = MountId::Root {
+            scheme: Scheme::new("other").unwrap(),
+            authority: None,
+        };
+        let archived = MountId::Nested {
+            scheme: Scheme::new("zip").unwrap(),
+            parent: Arc::new(VPath::local(at("/not there.zip"))),
+        };
+        let table = MountTable::new(Default::default());
+        table.register_root(MountId::local(), Arc::new(crate::LocalFs));
+        table.register_root(elsewhere.clone(), Arc::new(crate::LocalFs));
+        let router = Vfs::new(table);
+        let dir = tempfile::TempDir::new().unwrap();
+        let empty = VPath::local(at(dir.path().to_str().unwrap()));
+        let mounted = VPath::local(at("/proc"));
+        for first in [elsewhere, archived] {
+            let folders = [VPath::new(first, at("/x")), empty.clone(), mounted.clone()];
+            let found = router.mount_inside(&folders).await.unwrap();
+            assert_eq!(found, Some((2, String::new())));
+            let found = router.mount_inside(&folders[..2]).await.unwrap();
+            assert_eq!(found, None);
+        }
     }
 
     /// Each method forwards to the backend serving the path, or answers

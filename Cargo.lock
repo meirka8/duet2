@@ -1823,7 +1823,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1927,6 +1926,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",
+ "crc32fast",
  "duet-types",
  "duet-vfs",
  "futures-core",

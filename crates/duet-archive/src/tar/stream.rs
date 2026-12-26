@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use duet_vfs::mount::MountSource;
+use duet_vfs::mount::{MountSource, Waiting, set_out};
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
@@ -343,7 +343,8 @@ pub struct MemberStream {
     buf_start: u64,
     dec: Option<Positioned>,
     slot: Slot,
-    task: Option<JoinHandle<io::Result<Fetched>>>,
+    /// Counted once the stream is dropped, if its read does not end.
+    task: Option<(JoinHandle<io::Result<Fetched>>, Waiting)>,
     cancel: Arc<AtomicBool>,
     /// A seek went back: the member is being read again (spill it).
     backward: bool,
@@ -387,7 +388,7 @@ impl MemberStream {
         }
     }
 
-    fn start_fetch(&mut self) {
+    fn start_fetch(&mut self) -> io::Result<()> {
         let want = (self.size - self.pos).min(CHUNK as u64);
         match self.locate(self.pos) {
             Err(hole) => {
@@ -398,6 +399,7 @@ impl MemberStream {
                 self.buf_start = self.pos;
             }
             Ok((at, len)) => {
+                let (waiting, working) = set_out()?;
                 let job = Job {
                     ctx: self.ctx.clone(),
                     dec: self.dec.take(),
@@ -413,9 +415,14 @@ impl MemberStream {
                     backward: self.backward,
                     stepping_back: self.pos < self.buf_start,
                 };
-                self.task = Some(self.ctx.handle.spawn_blocking(move || job.run()));
+                let task = self.ctx.handle.spawn_blocking(move || {
+                    let _working = working;
+                    job.run()
+                });
+                self.task = Some((task, waiting));
             }
         }
+        Ok(())
     }
 }
 
@@ -483,8 +490,9 @@ impl Job {
         // The tail ring (solid streams).
         if let Some(ring) = shared.ring()
             && ring.covers(self.at, self.n as u64)
+            // (Else from the archive after all.)
+            && ring.read(self.at, &mut data)
         {
-            ring.read(self.at, &mut data)?;
             return Ok(self.done(None, data));
         }
         if matches!(self.slot, Slot::Unknown) {
@@ -565,12 +573,15 @@ impl Job {
     fn serve_from_spill(mut self, sp: &MemberSpill, mut data: Vec<u8>) -> io::Result<Fetched> {
         let (pos, end) = (self.pos, self.pos + self.n as u64);
         let mut filled = sp.filled();
-        if end <= filled {
-            sp.read(pos, &mut data)?;
-            return Ok(self.done(None, data));
+        let there = (filled.min(end).saturating_sub(pos)) as usize;
+        if there > 0 && !sp.read(pos, &mut data[..there]) {
+            // From the archive after all.
+            self.slot = Slot::None;
+            self.data = data;
+            return self.run();
         }
-        if pos < filled {
-            sp.read(pos, &mut data[..(filled - pos) as usize])?;
+        if end <= filled {
+            return Ok(self.done(None, data));
         }
         let mut d = self.decoder(self.base + filled)?;
         let mut chunk = vec![0u8; CHUNK];
@@ -608,21 +619,20 @@ impl AsyncRead for MemberStream {
                 this.pos += n as u64;
                 return Poll::Ready(Ok(()));
             }
-            if let Some(task) = this.task.as_mut() {
+            if let Some((task, _)) = this.task.as_mut() {
                 let joined = match Pin::new(task).poll(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(j) => j,
                 };
                 this.task = None;
-                let fetched = joined
-                    .map_err(|e| io::Error::other(format!("archive read task failed: {e}")))??;
+                let fetched = joined.map_err(duet_vfs::mount::not_read)??;
                 this.dec = fetched.dec;
                 this.slot = fetched.slot;
                 this.buf = fetched.data;
                 this.buf_start = fetched.start;
                 continue;
             }
-            this.start_fetch();
+            this.start_fetch()?;
         }
     }
 }

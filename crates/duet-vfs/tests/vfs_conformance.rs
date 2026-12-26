@@ -764,6 +764,20 @@ async fn open_write_overwrite_replaces_existing_content_fully(f: Fixture) {
     assert_eq!(contents, b"short");
 }
 
+/// A backend may leave the flush of a commit out, not anything else.
+async fn open_write_flushed_later_publishes_the_same(f: Fixture) {
+    let p = f.path("a.txt");
+    let opts = WriteOpts::create_new().with_flushed_later(true);
+    write_file(&f.fs, &p, opts, b"content").await;
+    if let Some(handle) = f.fs.sync_handle(&p).await.unwrap() {
+        handle.sync_data().unwrap();
+    }
+    f.fs.sync(&p).await.unwrap();
+    assert_eq!(read_file_to_end(&f.fs, &p).await, b"content");
+    let again = expect_err(f.fs.open_write(&p, opts).await);
+    assert_eq!(again.kind(), ErrorKind::Conflict);
+}
+
 async fn open_write_to_missing_parent_is_not_found(f: Fixture) {
     let deep = f.path("missing-parent");
     let deep = deep.join("child.txt").unwrap();
@@ -919,6 +933,7 @@ for_each_backend!(
     unicode_filename_rename_round_trips,
     long_filename_within_temp_sibling_headroom_succeeds,
     caps_rename_is_honest,
+    open_write_flushed_later_publishes_the_same,
     caps_atomic_replace_is_honest,
     caps_symlink_is_honest,
     caps_xattr_is_honest_or_absent,

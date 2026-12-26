@@ -657,17 +657,24 @@ fn spawn_job(
         let journal = match opened {
             Ok(journal) => journal,
             Err(e) => {
-                fail_unstarted_job(
+                // What it was to go on with is there for the next try.
+                let left_open = plan.goes_on_with;
+                drop(taken_over);
+                fail_job(
                     &state,
                     &events,
                     id,
                     format!("couldn't create the job's record: {e}"),
+                    None,
+                    left_open,
                 );
                 try_start_next(&state, max_concurrent, &events, &runtime);
                 return;
             }
         };
 
+        let journal_id = journal.job_id();
+        let goes_on_with = plan.goes_on_with;
         let (tx, mut rx) = mpsc::unbounded_channel();
         let exec_handle = tokio::spawn(execute(
             fs,
@@ -681,13 +688,16 @@ fn spawn_job(
             resolver,
         ));
 
+        let mut has_finished = false;
+        let mut started_at = None;
         while let Some(event) = rx.recv().await {
             let is_space_pause = matches!(event, JobEvent::QueuePausedForSpace { .. });
             let is_finished = matches!(event, JobEvent::Finished { .. });
-            if matches!(event, JobEvent::Started { .. })
-                && let Some(taken_over) = taken_over.take()
-            {
-                taken_over.close();
+            if matches!(event, JobEvent::Started { .. }) {
+                started_at = Some(Timestamp::from(std::time::SystemTime::now()));
+                if let Some(taken_over) = taken_over.take() {
+                    taken_over.close();
+                }
             }
             apply_event(&state, id, &event);
             let _ = events.send(event);
@@ -695,40 +705,60 @@ fn spawn_job(
                 pause_queue_for_space(&state, id);
             }
             if is_finished {
+                has_finished = true;
                 break; // Finished is always execute()'s last event
             }
         }
-        let _ = exec_handle.await;
+        let ended = exec_handle.await;
 
-        {
+        if has_finished {
             let mut guard = state.lock().unwrap();
             guard.running = guard.running.saturating_sub(1);
-            guard.space_paused_jobs.remove(&id);
+        } else {
+            // Its task is gone: the job ends here. (Nothing known comes to this:
+            // `execute` catches a panic, of a step and of the job itself, and says
+            // so. It would take a second one in that, or a runtime that shuts
+            // down, and then nobody is left to look.)
+            let why = ended.map_or_else(|e| e.to_string(), |_| "it never said so".to_string());
+            let message = format!("the job stopped because of a mistake in Duet: {why}");
+            let left_open = match started_at {
+                Some(_) => journal_id,
+                None => goes_on_with.unwrap_or(journal_id),
+            };
+            drop(taken_over.take());
+            fail_job(&state, &events, id, message, started_at, Some(left_open));
         }
+        state.lock().unwrap().space_paused_jobs.remove(&id);
         // A slot may now be free (or a slot held by `id`, if it was
         // itself space-paused) -- give the scheduler another chance.
         try_start_next(&state, max_concurrent, &events, &runtime);
     });
 }
 
-/// Ends a job whose journal could not be opened. Mirrors `execute()`'s
-/// own precedent for a failed `JobStarted` append: nothing durable was
-/// promised yet, so the job fails outright rather than run steps a crash
-/// could never recover context for. Frees the job's slot.
-fn fail_unstarted_job(
+/// Ends a job that will not say itself that it has ended, and frees its slot: its
+/// journal could not be opened, and then it fails outright rather than run
+/// steps a crash could never recover context for (`execute()` does the same
+/// where `JobStarted` can't be written), or it is gone. What it did by then is
+/// not known here: `left_open`, the journal, says it.
+fn fail_job(
     state: &Arc<Mutex<QueueState>>,
     events: &mpsc::UnboundedSender<JobEvent>,
     id: JobId,
     message: String,
+    started_at: Option<Timestamp>,
+    left_open: Option<JobId>,
 ) {
     let mut guard = state.lock().unwrap();
     if let Some(entry) = guard.jobs.get_mut(&id) {
         let now = Timestamp::from(std::time::SystemTime::now());
+        let control = entry.control.as_ref();
         let report = JobReport {
-            started_at: None,
+            was_cancelled: control.is_some_and(|c| c.state() == crate::ControlState::Cancelled),
+            started_at,
+            left_open,
             finished_at: Some(now),
             errors: vec![StepFailure {
-                step_index: 0,
+                step_index: u32::MAX,
                 path: None,
                 kind: ErrorKind::Fatal,
                 message,

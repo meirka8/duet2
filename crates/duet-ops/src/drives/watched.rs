@@ -2,7 +2,9 @@
 //! The backend a job works with, whose failed writes and flushes are
 //! remembered (the module above).
 
+use std::any::Any;
 use std::ops::Deref;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -15,6 +17,7 @@ use duet_vfs::{
     PendingBytes, RemoveKind, RenameFlags, SyncFsOutcome, SyncHandle, VolumeStats, WriteOpts,
     Writers,
 };
+use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use tokio::io::AsyncWrite;
@@ -287,10 +290,47 @@ where
         }
     }
 
+    /// What `flush` answers, which was asked for the content of `file` at `p`, if
+    /// it is known, and for the drive of `on`. One that panics counts as failed: it
+    /// can have been told of a failed write, and the kernel tells that once.
+    async fn flushed<T>(
+        &self,
+        on: &[&Place],
+        p: &VPath,
+        file: Option<FileIdentity>,
+        flush: impl Future<Output = Result<T>> + Send,
+    ) -> Result<T> {
+        match AssertUnwindSafe(flush).catch_unwind().await {
+            Ok(answer) => answer,
+            Err(panic) => {
+                self.note_file(p, file, &Err(not_answered())).await;
+                for on in on {
+                    let _ = self.note::<()>(Call::Flush, on, Err(not_answered())).await;
+                }
+                resume_unwind(panic)
+            }
+        }
+    }
+
     /// The mount of `on`, unless a failed write there says nothing about the
     /// others: for what is written to later, and cannot ask then.
     async fn in_question(&self, on: Place) -> Option<Mount> {
         (!self.fs.journal_is_certain(&on.at).await).then_some(on.mount)
+    }
+}
+
+fn not_answered() -> Box<VfsError> {
+    Box::new(VfsError::new(ErrorKind::Fatal, "the flush panicked"))
+}
+
+/// Of a call for which a panic counts as a failed flush: the error to note, and
+/// the panic to go on with then.
+fn or_panicked<T>(
+    answer: std::result::Result<Result<T>, Box<dyn Any + Send>>,
+) -> (Result<T>, Option<Box<dyn Any + Send>>) {
+    match answer {
+        Ok(answer) => (answer, None),
+        Err(panic) => (Err(not_answered()), Some(panic)),
     }
 }
 
@@ -375,6 +415,7 @@ where
                 mount,
                 notes: Arc::clone(&self.notes),
                 failed: false,
+                panicked: None,
             }),
         })
     }
@@ -426,7 +467,9 @@ where
         on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
     ) -> Result<CopyOutcome> {
         let on = self.drive_of(around(to)).await;
-        let copied = self.fs.server_side_copy(from, to, on_progress).await;
+        // As a flush that panics: nobody knows what it had been told.
+        let copied = self.fs.server_side_copy(from, to, on_progress);
+        let copied = self.flushed(&[&on], to, None, copied).await;
         if matches!(&copied, Err(e) if e.path() == Some(from)) {
             // It could not be read.
             return copied;
@@ -440,7 +483,7 @@ where
     async fn sync(&self, p: &VPath) -> Result<()> {
         let on = self.drive_of(here(p)).await;
         let file = file_id(self, p).await;
-        let flushed = self.fs.sync(p).await;
+        let flushed = self.flushed(&[&on], p, file, self.fs.sync(p)).await;
         self.note_file(p, file, &flushed).await;
         self.note(Call::Flush, &on, flushed).await
     }
@@ -448,7 +491,8 @@ where
     async fn sync_published(&self, p: &VPath) -> Result<()> {
         let on = self.drive_of(around(p)).await;
         let file = file_id(self, p).await;
-        let flushed = self.fs.sync_published(p).await;
+        let flushed = self.fs.sync_published(p);
+        let flushed = self.flushed(&[&on], p, file, flushed).await;
         self.note_file(p, file, &flushed).await;
         self.note(Call::Flush, &on, flushed).await
     }
@@ -457,7 +501,8 @@ where
         let on = self.drive_of(around(p)).await;
         let within = self.drive_of(here(p)).await;
         let file = file_id(self, p).await;
-        let confirmed = self.fs.confirm_flushed(p).await;
+        let confirmed = self.fs.confirm_flushed(p);
+        let confirmed = self.flushed(&[&on, &within], p, file, confirmed).await;
         self.note_file(p, file, &confirmed).await;
         if confirmed.is_err() && within.mount != on.mount {
             // `p` may be the top folder of the drive, or a symlink to a folder.
@@ -489,7 +534,7 @@ where
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         let on = self.drive_of(here(p)).await;
-        let flushed = self.fs.sync_fs(p).await;
+        let flushed = self.flushed(&[&on], p, None, self.fs.sync_fs(p)).await;
         self.note(Call::Flush, &on, flushed).await
     }
 
@@ -550,17 +595,53 @@ struct WatchedWriter {
     notes: Arc<Notes>,
     /// A write failed: noted by the call that ends the writer.
     failed: bool,
+    /// One panicked, which goes on once that is noted: no call may end the writer
+    /// then.
+    panicked: Option<Mutex<Panicked>>,
 }
 
+/// The note, and the panic.
+type Panicked = (BoxFuture<'static, ()>, Box<dyn Any + Send>);
+
 impl WatchedWriter {
+    /// What `write` answers. One that panics counts as failed.
+    fn asked<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        write: impl FnOnce(Pin<&mut dyn AsyncWriteCommit>, &mut Context<'_>) -> Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        if self.panicked.is_none() {
+            let inner = Pin::new(&mut *self.inner);
+            match catch_unwind(AssertUnwindSafe(|| write(inner, cx))) {
+                Ok(answer) => return self.saw(answer),
+                Err(panic) => {
+                    self.lost();
+                    let (notes, mount) = (Arc::clone(&self.notes), self.mount.clone());
+                    let noted = async move { notes.mount_failed(mount, Because::Broken).await };
+                    self.panicked = Some(Mutex::new((Box::pin(noted), panic)));
+                }
+            }
+        }
+        if let Some(panicked) = &mut self.panicked {
+            let (noted, _) = panicked.get_mut().unwrap();
+            std::task::ready!(noted.as_mut().poll(cx));
+        }
+        let panicked = self.panicked.take().expect("it panicked");
+        resume_unwind(panicked.into_inner().unwrap().1)
+    }
+
+    /// At once: it may only be dropped.
+    fn lost(&mut self) {
+        failed_now(self.mount.dev);
+        remember_because(std::slice::from_ref(&self.mount), Because::Broken);
+        self.failed = true;
+    }
+
     fn saw<T>(&mut self, answer: Poll<std::io::Result<T>>) -> Poll<std::io::Result<T>> {
         if let Poll::Ready(Err(e)) = &answer {
             let kind = ErrorKind::from_io_error(e);
             if means_a_lost_write(Call::Change, kind, e.raw_os_error()) {
-                // At once, too: it may only be dropped.
-                failed_now(self.mount.dev);
-                remember_because(std::slice::from_ref(&self.mount), Because::Broken);
-                self.failed = true;
+                self.lost();
             }
         }
         answer
@@ -574,18 +655,15 @@ impl AsyncWrite for WatchedWriter {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let answer = Pin::new(&mut self.inner).poll_write(cx, buf);
-        self.saw(answer)
+        self.asked(cx, |inner, cx| inner.poll_write(cx, buf))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let answer = Pin::new(&mut self.inner).poll_flush(cx);
-        self.saw(answer)
+        self.asked(cx, |inner, cx| inner.poll_flush(cx))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let answer = Pin::new(&mut self.inner).poll_shutdown(cx);
-        self.saw(answer)
+        self.asked(cx, |inner, cx| inner.poll_shutdown(cx))
     }
 
     fn poll_write_vectored(
@@ -593,8 +671,7 @@ impl AsyncWrite for WatchedWriter {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        let answer = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
-        self.saw(answer)
+        self.asked(cx, |inner, cx| inner.poll_write_vectored(cx, bufs))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -606,7 +683,8 @@ impl AsyncWrite for WatchedWriter {
 #[async_trait]
 impl AsyncWriteCommit for WatchedWriter {
     async fn commit(self: Box<Self>) -> Result<CommitOutcome> {
-        let committed = self.inner.commit().await;
+        let committed = AssertUnwindSafe(self.inner.commit()).catch_unwind().await;
+        let (committed, panic) = or_panicked(committed);
         let lost = committed.as_ref().err();
         let lost = lost.filter(|e| lost_a_write(Call::Flush, e));
         if self.failed || lost.is_some() {
@@ -615,6 +693,9 @@ impl AsyncWriteCommit for WatchedWriter {
                 _ => Because::Broken,
             };
             self.notes.mount_failed(self.mount, why).await;
+        }
+        if let Some(panic) = panic {
+            resume_unwind(panic);
         }
         committed
     }
@@ -644,7 +725,8 @@ impl SyncHandle for WatchedHandle {
 
     /// (Not called on a thread of the runtime: it blocks for the drive.)
     fn sync_data(&self) -> Result<()> {
-        let flushed = self.inner.sync_data();
+        let flushed = catch_unwind(AssertUnwindSafe(|| self.inner.sync_data()));
+        let (flushed, panic) = or_panicked(flushed);
         if let Err(e) = &flushed
             && lost_a_write(Call::Flush, e)
         {
@@ -655,6 +737,9 @@ impl SyncHandle for WatchedHandle {
                 let noted = self.notes.mount_failed(mount, reason(e));
                 self.runtime.block_on(noted);
             }
+        }
+        if let Some(panic) = panic {
+            resume_unwind(panic);
         }
         flushed
     }
@@ -836,6 +921,21 @@ mod tests {
         }
         let full = VfsError::from_io(std::io::Error::from_raw_os_error(libc::ENOSPC));
         assert!(!lost_a_write(as_failed_by(&full), &full));
+
+        // The same through what watches the drive. (`EINTR` alone says nothing of a
+        // call that only makes something.)
+        let tell: Tell = Box::new(|_| Box::pin(async { true }));
+        let fs = Watched::new(
+            Arc::new(duet_vfs::LocalFs) as Arc<dyn FileSystem>,
+            tell,
+            Vec::new(),
+        );
+        let dev = Mount::of(&fs, &from).await.unwrap().dev;
+        let before = super::super::now();
+        let to = path(&below.join("lost-EINTR"));
+        let copied = fs.server_side_copy(&from, &to, &|_| false).await;
+        copied.unwrap_err();
+        assert!(super::super::failed_since(dev, before));
     }
 
     /// The writer may only be dropped after it, and another copy asks at once.
@@ -862,6 +962,7 @@ mod tests {
                 told: Mutex::default(),
             }),
             failed: false,
+            panicked: None,
         };
         let _ = writer.saw(Poll::Ready(Err::<(), _>(
             std::io::Error::from_raw_os_error(libc::EIO),

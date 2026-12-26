@@ -42,6 +42,11 @@
 //! `<dir>/release` exists (at most five minutes), then carries on. That is
 //! how a root-only test freezes the process at a point while it does
 //! something to the device underneath it.
+//!
+//! # Panicking instead
+//!
+//! With `DUET_FAILPOINT_PANIC` set, the selected point panics: a mistake in the
+//! code there, which ends a step or a thread and not the process.
 
 /// The system calls `local` acts as if the filesystem refused, below a
 /// folder of one of these names: a mount of a filesystem without them needs
@@ -127,16 +132,41 @@ pub fn refused_calls(p: &duet_types::VPath) -> Refused {
 #[cfg(any(test, feature = "failpoints"))]
 pub const LATE_ERRORS: &str = "duet-late-errors";
 
+/// The same for a drive that says it to an `fsync` of the open file, and not at the
+/// close: [`late_error_at_fsync`].
+#[cfg(any(test, feature = "failpoints"))]
+pub const LATE_AT_FSYNC: &str = "duet-late-at-fsync";
+
 /// For a file below [`LATE_ERRORS`] with `lost-<errno>` in its name: that error.
 ///
 /// # Errors
 /// That one.
 #[cfg(any(test, feature = "failpoints"))]
 pub fn late_error(p: &duet_types::VPath) -> std::io::Result<()> {
+    late_error_below(LATE_ERRORS, p)
+}
+
+/// [`late_error`] for a file below [`LATE_AT_FSYNC`].
+///
+/// # Errors
+/// That one.
+#[cfg(any(test, feature = "failpoints"))]
+pub fn late_error_at_fsync(p: &duet_types::VPath) -> std::io::Result<()> {
+    late_error_below(LATE_AT_FSYNC, p)
+}
+
+/// Whether `p` is on a drive as [`LATE_AT_FSYNC`] stands for.
+#[cfg(any(test, feature = "failpoints"))]
+pub fn is_told_at_fsync(p: &duet_types::VPath) -> bool {
+    crate::local::local_path(p).is_ok_and(|path| path.iter().any(|name| name == LATE_AT_FSYNC))
+}
+
+#[cfg(any(test, feature = "failpoints"))]
+fn late_error_below(folder: &str, p: &duet_types::VPath) -> std::io::Result<()> {
     let Ok(path) = crate::local::local_path(p) else {
         return Ok(());
     };
-    if !path.iter().any(|name| name == LATE_ERRORS) {
+    if !path.iter().any(|name| name == folder) {
         return Ok(());
     }
     let errno = match path.to_str().and_then(|path| path.split_once("lost-")) {
@@ -237,6 +267,9 @@ mod imp {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             return;
+        }
+        if std::env::var_os("DUET_FAILPOINT_PANIC").is_some() {
+            panic!("the test asked for it at {name}");
         }
         // A real SIGKILL to ourselves: the kernel tears the process down
         // with whatever is in the page cache and nothing else -- no
