@@ -234,8 +234,11 @@ impl Backend {
     pub fn fs(self) -> Arc<dyn FileSystem> {
         match self {
             Backend::Local => Arc::new(LocalFs),
-            Backend::Buffered => Arc::new(BufferedOnly { stick: false }),
-            Backend::Stick => Arc::new(BufferedOnly { stick: true }),
+            Backend::Buffered => Arc::new(BufferedOnly::default()),
+            Backend::Stick => Arc::new(BufferedOnly {
+                stick: true,
+                ..BufferedOnly::default()
+            }),
             Backend::Device(device) => Arc::new(crate::unmount::DeviceFs::new(device)),
             Backend::Drive(drive) => Arc::new(crate::drives::DriveFs::new(drive)),
             Backend::FoldCase => Arc::new(crate::same_name::FoldCaseFs::default()),
@@ -351,6 +354,16 @@ pub fn run_job(
         plan,
         concurrency,
     )
+}
+
+/// As [`run_job`], but a job that waits for space is cancelled.
+pub fn run_job_cancelled_when_full(
+    fs: Arc<dyn FileSystem>,
+    state_dir: &Path,
+    kind: JobKind,
+    plan: Plan,
+) -> JobReport {
+    run_job_or(WhenFull::Cancel, fs, state_dir, JOB, kind, plan, 4)
 }
 
 fn run_job_or(
@@ -637,9 +650,12 @@ pub fn assert_nothing_left_to_recover(world: &World) {
 }
 
 /// `LocalFs` that never accelerates a copy.
+#[derive(Default)]
 pub struct BufferedOnly {
     /// See [`Backend::Stick`].
     pub stick: bool,
+    /// `WriteOpts::flushed_later` of each file written.
+    pub later: std::sync::Mutex<Vec<bool>>,
 }
 
 #[async_trait]
@@ -666,6 +682,7 @@ impl FileSystem for BufferedOnly {
         LocalFs.open_read(p).await
     }
     async fn open_write(&self, p: &VPath, o: WriteOpts) -> VfsResult<Box<dyn AsyncWriteCommit>> {
+        self.later.lock().unwrap().push(o.flushed_later);
         LocalFs.open_write(p, o).await
     }
     async fn create_dir(&self, p: &VPath, mode: Option<Mode>) -> VfsResult<()> {

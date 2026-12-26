@@ -302,6 +302,10 @@ impl RingWriter {
             return None;
         }
         let file = self.file.take()?;
+        if let Err(e) = file.kept() {
+            tracing::debug!(%e, "tail ring dropped: the drive did not keep it");
+            return None;
+        }
         let lo = self.start.max(self.hi.saturating_sub(self.cap));
         (self.hi > lo).then_some(TailRing {
             file,
@@ -336,9 +340,15 @@ impl MemberSpill {
         !self.broken.load(Ordering::Relaxed)
     }
 
-    /// Reads `buf.len()` bytes at member offset `at` (below `filled`).
-    pub fn read(&self, at: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.file.read_exact_at(buf, at)
+    /// Reads `buf.len()` bytes at member offset `at` (below `filled`). `false` if
+    /// they cannot be had: the spill is not used for this member any more.
+    pub fn read(&self, at: u64, buf: &mut [u8]) -> bool {
+        let read = self.file.read_exact_at(buf, at);
+        if let Err(e) = &read {
+            tracing::debug!(%e, "member spill read failed; not using it");
+            self.broken.store(true, Ordering::Relaxed);
+        }
+        read.is_ok()
     }
 
     /// `data` was decoded at member offset `at`; kept if it continues what

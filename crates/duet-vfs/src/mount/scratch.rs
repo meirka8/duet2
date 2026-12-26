@@ -10,6 +10,10 @@
 //! ([`ScratchFile::grow_blocking`]) and gives them back when the last
 //! reference is dropped.
 //!
+//! What is read back is what was written, or an error: a drive that says only at a
+//! close that it could not keep what it took (sshfs, NFS: a cache folder can be on
+//! one) is asked before the first read after a write ([`ScratchFile::kept`]).
+//!
 //! Every call here blocks: use them from the blocking pool.
 
 use std::fmt;
@@ -18,8 +22,8 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use duet_types::Result;
 use tokio::runtime::Handle;
@@ -88,6 +92,11 @@ impl ScratchSpace {
             file,
             reserved: AtomicU64::new(0),
             written: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+            asked: Mutex::new(Asked {
+                writes: 0,
+                lost: false,
+            }),
         })
     }
 }
@@ -103,6 +112,17 @@ pub struct ScratchFile {
     /// High-water mark of what was written: reserved bytes below it are on
     /// disk, those above it still count as in flight against free space.
     written: AtomicU64,
+    /// How many writes ended.
+    writes: AtomicU64,
+    asked: Mutex<Asked>,
+}
+
+/// What the drive has said so far.
+struct Asked {
+    /// About so many writes.
+    writes: u64,
+    /// Something of them is lost. For good: it need not say so again.
+    lost: bool,
 }
 
 impl fmt::Debug for ScratchFile {
@@ -149,9 +169,30 @@ impl ScratchFile {
             ));
         }
         self.file.write_all_at(buf, offset)?;
+        self.writes.fetch_add(1, Ordering::SeqCst);
         let before = self.written.fetch_max(end, Ordering::SeqCst);
         if end > before {
             self.area.written_bytes(end - before);
+        }
+        Ok(())
+    }
+
+    /// Whether the drive kept all that was written so far. (Asks it only if
+    /// something was written since the last time.)
+    ///
+    /// # Errors
+    /// If it did not, or cannot be asked. The file is of no use then: this and every
+    /// read fails from then on.
+    pub fn kept(&self) -> io::Result<()> {
+        let mut asked = self.asked.lock().unwrap_or_else(|p| p.into_inner());
+        let writes = self.writes.load(Ordering::SeqCst);
+        if asked.lost {
+            return Err(io::Error::other("the drive did not keep a scratch file"));
+        }
+        if asked.writes != writes {
+            crate::local::kept_so_far(&self.file, &self.display)
+                .inspect_err(|_| asked.lost = true)?;
+            asked.writes = writes;
         }
         Ok(())
     }
@@ -160,11 +201,13 @@ impl ScratchFile {
     /// takes a file and not a `ScratchFile`. Its bytes stay reserved only as
     /// long as this one is kept.
     pub fn open_read(&self) -> io::Result<File> {
+        self.kept()?;
         File::open(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
     }
 
     /// Reads exactly `buf.len()` bytes at `offset`.
     pub fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        self.kept()?;
         self.file.read_exact_at(buf, offset)
     }
 }
@@ -209,6 +252,26 @@ mod tests {
         assert_eq!(f.capacity(), 4096);
         drop(f);
         assert_eq!(space.bytes_in_use(), 0);
+    }
+
+    #[test]
+    fn data_safety_what_the_drive_did_not_keep_is_not_read_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |name| tmp.path().join(crate::failpoint::LATE_ERRORS).join(name);
+        for (name, kept) in [("lost-EIO", false), ("fine", true)] {
+            let space = ScratchSpace::standalone(at(name).join("mounts"), Some(1 << 20));
+            let f = space.create_blocking().unwrap();
+            assert!(f.grow_blocking(4096).unwrap());
+            f.kept().expect("nothing was written");
+            f.write_at(b"hello", 0).unwrap();
+            let mut b = [0u8; 5];
+            // Nor the second time, when the drive may say that all is well.
+            for _ in 0..2 {
+                assert_eq!(f.read_exact_at(&mut b, 0).is_ok(), kept, "{name}");
+                assert_eq!(f.open_read().is_ok(), kept, "{name}");
+                assert_eq!(f.kept().is_ok(), kept, "{name}");
+            }
+        }
     }
 
     /// Reserved but unwritten bytes still count against the free-space

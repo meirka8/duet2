@@ -1868,9 +1868,12 @@ struct ProgressCounters {
     /// flush before (or after) they are published. Not "copying": no
     /// bytes move for them, so they are never the current file.
     awaiting_sync: AtomicU64,
-    /// Per-file copies inside their own inline `fsync` (the accelerated
-    /// path's `sync` before publish, the buffered path's commit, the
-    /// destination folder's `sync` after publish, a link's folder). They
+    /// Per-file copies that wait for the drive in their own step: for an
+    /// inline `fsync` (the accelerated path's `sync` before publish, the
+    /// buffered path's commit, the destination folder's `sync` after
+    /// publish, a link's folder), or for the close alone, in a commit whose
+    /// file is flushed later (`WriteOpts::flushed_later`): some drives write
+    /// everything only then. They
     /// keep their current-file slot (see "Current-file progress"); this
     /// only tells the estimator that a quiet stretch is a flush, not a
     /// stall.

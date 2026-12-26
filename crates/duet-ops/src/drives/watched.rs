@@ -55,6 +55,15 @@ pub(crate) fn is_refusal(e: &VfsError) -> bool {
     errno(e) == Some(libc::ELOOP)
 }
 
+/// What a copy made by the backend failed at: one the drive took and then did not
+/// keep has lost bytes as when a flush fails, also if the answer is "full".
+fn as_failed_by(e: &VfsError) -> Call {
+    match duet_vfs::local::was_not_kept(e) {
+        true => Call::Flush,
+        false => Call::Change,
+    }
+}
+
 fn reason(e: &VfsError) -> Because {
     match e.kind() {
         ErrorKind::Space => Because::Full,
@@ -418,7 +427,10 @@ where
             // It could not be read.
             return copied;
         }
-        self.note(Call::Change, &on, copied).await
+        let call = copied
+            .as_ref()
+            .map_or_else(|e| as_failed_by(e), |_| Call::Change);
+        self.note(call, &on, copied).await
     }
 
     async fn sync(&self, p: &VPath) -> Result<()> {
@@ -792,6 +804,43 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 2);
         confined.sync(&file).await.unwrap_err();
         assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    /// "Full" from a write took nothing; from the close it is about what was taken.
+    #[tokio::test]
+    async fn a_copy_the_drive_did_not_keep_is_a_lost_write() {
+        use duet_vfs::failpoint::LATE_ERRORS;
+        let dir = tempfile::tempdir().unwrap();
+        let below = dir.path().join(LATE_ERRORS);
+        std::fs::create_dir(&below).unwrap();
+        std::fs::write(dir.path().join("f"), b"content").unwrap();
+        let path = |p: &std::path::Path| {
+            VPath::local(duet_types::UnixPathBuf::new(p.to_str().unwrap()).unwrap())
+        };
+        let from = path(&dir.path().join("f"));
+        for errno in ["EIO", "ENOSPC", "EDQUOT", "EINTR"] {
+            let to = path(&below.join(format!("lost-{errno}")));
+            let copied = duet_vfs::LocalFs.server_side_copy(&from, &to, &|_| false);
+            let e = copied.await.unwrap_err();
+            assert!(lost_a_write(as_failed_by(&e), &e), "{e}");
+        }
+        let full = VfsError::from_io(std::io::Error::from_raw_os_error(libc::ENOSPC));
+        assert!(!lost_a_write(as_failed_by(&full), &full));
+
+        // The same through what watches the drive. (`EINTR` alone says nothing of a
+        // call that only makes something.)
+        let tell: Tell = Box::new(|_| Box::pin(async { true }));
+        let fs = Watched::new(
+            Arc::new(duet_vfs::LocalFs) as Arc<dyn FileSystem>,
+            tell,
+            Vec::new(),
+        );
+        let dev = Mount::of(&fs, &from).await.unwrap().dev;
+        let before = super::super::now();
+        let to = path(&below.join("lost-EINTR"));
+        let copied = fs.server_side_copy(&from, &to, &|_| false).await;
+        copied.unwrap_err();
+        assert!(super::super::failed_since(dev, before));
     }
 
     /// The writer may only be dropped after it, and another copy asks at once.
