@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use duet_types::{EntryKind, Metadata, Timestamp, VPath};
+use duet_types::{ContainerStamp, EntryKind, Metadata, Timestamp, VPath};
 use duet_vfs::{ConfineRoot, DeviceIdentity, EntryIdentity, FileSystem};
 
 use crate::anchor::{AnchorRole, DeviceAnchor};
@@ -198,6 +198,12 @@ pub struct Plan {
     /// before the field existed, which then counts as "not known".
     #[serde(default, skip_serializing_if = "crate::drives::Drives::is_empty")]
     pub drives: crate::drives::Drives,
+    /// The archive files the job reads from (the outermost ones, on the disk) as
+    /// they were when it was planned, to be recognised when it goes on later.
+    /// Empty for a job that reads from none, and in journals written before the
+    /// field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub containers: Vec<ContainerStamp>,
     /// The interrupted job this one goes on with, which it therefore takes the
     /// place of from its `JobStarted` on, also if Duet ends before that job's
     /// journal is closed: only this one is offered again
@@ -471,9 +477,35 @@ impl Plan {
             roots: Vec::new(),
             makes_first: None,
             drives: Default::default(),
+            containers: Vec::new(),
             goes_on_with: None,
             looks: Default::default(),
         }
+    }
+
+    /// The same plan, of a job that reads from these archives
+    /// ([`Plan::containers`]): for whoever pinned them for it
+    /// (`duet_vfs::mount::MountLease::container`). One that is given twice, by
+    /// two archives inside it, is kept once.
+    pub fn with_containers(mut self, containers: impl IntoIterator<Item = ContainerStamp>) -> Self {
+        for container in containers {
+            if !self.containers.contains(&container) {
+                self.containers.push(container);
+            }
+        }
+        self
+    }
+
+    /// How many files the planner left out because they are protected by a
+    /// password that is not known: each is a [`Step::Skip`].
+    pub fn password_protected(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|step| {
+                matches!(step, Step::Skip { reason, .. }
+                    if reason.starts_with(crate::planner::PASSWORD_PROTECTED))
+            })
+            .count()
     }
 
     pub(crate) fn with_first_made(mut self, destination: Option<VPath>) -> Self {
