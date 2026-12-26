@@ -20,7 +20,7 @@ use serde::de::DeserializeOwned;
 use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 use crate::error::{ConfigError, Result};
-use crate::io::{self, Expect};
+use crate::io::{self, Expect, Written};
 use crate::migrate::{MigrationRegistry, read_schema_version};
 
 /// A loaded, round-trip-preserving config file, generic over its typed read
@@ -260,23 +260,33 @@ impl<T: DeserializeOwned> ConfigFile<T> {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let at = io::backup_path(&self.path, from, ts);
-            io::write_backup(&at, old)?;
-            backup = Some(at);
+            backup = Some(io::write_backup(&at, old, &self.path)?);
         }
         let text = self.text();
         let written = io::atomic_write_over(&self.path, &text, expected);
-        if !matches!(written, Ok(true))
+        if matches!(written, Ok(Written::Not) | Err(_))
             && let Some(backup) = backup
         {
             // The old file is still there.
             let _ = std::fs::remove_file(backup);
         }
-        if !written? {
+        let written = written?;
+        if matches!(written, Written::Not) {
             return Err(changed());
         }
+        // The new file is there, even if a crash may still undo that.
         self.read = Some(text);
         self.migrated_from = None;
-        Ok(())
+        match written {
+            Written::ButNotSynced(err) => Err(err),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the file that was read has nothing in it.
+    pub(crate) fn was_empty(&self) -> bool {
+        let read = self.read.as_deref();
+        read.is_some_and(|text| text.trim_start_matches('\u{feff}').trim().is_empty())
     }
 
     /// The document as it is written: what `toml_edit` does not keep of the
@@ -482,11 +492,34 @@ some_new_key = 42
         let theirs = "[panels]\nshow_hidden = false\n";
         std::fs::write(&path, old).unwrap();
         let at = path.clone();
-        io::before_rename::set(move || std::fs::write(&at, theirs).unwrap());
+        io::before::set(io::before::Point::Look, move || {
+            std::fs::write(&at, theirs).unwrap()
+        });
         assert!(matches!(file.save(), Err(ConfigError::Changed { .. })));
-        io::before_rename::clear();
+        io::before::clear();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// The new file is in place then: its backup stays, and the next save
+    /// finds what it expects.
+    #[test]
+    fn a_folder_that_cannot_be_synced_does_not_undo_the_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "[panels]\nshow_hidden = true\n").unwrap();
+        let mut file = crate::settings::load(&path).unwrap();
+        io::tests::NO_SYNC.set(true);
+        let saved = file.save();
+        io::tests::NO_SYNC.set(false);
+        assert!(matches!(saved, Err(ConfigError::Write { .. })), "{saved:?}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("schema_version = 1"), "{text}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        file.set(&["panels", "show_hidden"], false);
+        file.save().unwrap();
+        // No second backup of what is no old file any more.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     /// A file without keys has nothing to keep a copy of.

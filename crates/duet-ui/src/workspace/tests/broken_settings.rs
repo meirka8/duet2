@@ -61,12 +61,7 @@ fn a_mistake_made_while_duet_runs_is_said_until_it_is_mended(cx: &mut TestAppCon
         ] {
             std::fs::write(&path, text).unwrap();
             let said = wait_to_be_told(&workspace, vcx);
-            assert!(
-                said.starts_with(
-                    "settings.toml can\u{2019}t be used, so the settings stay as they were: "
-                ),
-                "{said}"
-            );
+            assert!(said.contains(". The settings stay as they were."), "{said}");
             assert!(said.contains(says), "{said}");
             assert_eq!(notices(vcx), 1, "one for the file");
         }
@@ -84,9 +79,14 @@ fn a_mistake_that_was_there_at_the_start_is_said(cx: &mut TestAppContext) {
         let _watch = watch(&workspace, vcx);
         let said = wait_to_be_told(&workspace, vcx);
         assert!(
-            said.contains("Duet uses its own settings until the file is mended"),
+            said.contains("Duet is using its default settings"),
             "{said}"
         );
+        // Fixed, it is still not in use.
+        std::fs::write(settings_path(&workspace, vcx), "schema_version = 1\n").unwrap();
+        let said = wait_to_be_told(&workspace, vcx);
+        assert_eq!(said, "settings.toml is fine now. Restart Duet to use it.");
+        assert_eq!(notices(vcx), 1);
     });
 }
 
@@ -99,10 +99,10 @@ fn a_change_is_not_saved_over_a_mistake(cx: &mut TestAppContext) {
         workspace.update(vcx, |ws, cx| ws.toggle_panel_orientation(cx));
         let said = wait_to_be_told(&workspace, vcx);
         assert!(
-            said.contains("so the change isn\u{2019}t saved: line 4"),
+            said.starts_with("Change not saved: settings.toml, line 4"),
             "{said}"
         );
-        assert!(said.ends_with("Duet leaves the file as it is."), "{said}");
+        assert!(said.contains("make the change again."), "{said}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), WRONG);
     });
 }
@@ -150,12 +150,13 @@ fn a_hotlist_that_cannot_be_used_is_not_written() {
     let LoadedHotlist {
         entries,
         file,
+        is_newer,
         notice,
     } = load_hotlist(&path);
-    assert!(entries.is_empty() && file.is_none());
+    assert!(entries.is_empty() && file.is_none() && !is_newer);
     let notice = notice.unwrap();
     assert!(
-        notice.starts_with("hotlist.toml can\u{2019}t be used"),
+        notice.starts_with("hotlist.toml, line 3, column "),
         "{notice}"
     );
     assert!(
@@ -172,6 +173,7 @@ fn a_hotlist_that_cannot_be_used_is_not_written() {
     // One of a newer Duet is shown.
     std::fs::write(&path, "schema_version = 2\nentries = [{path = \"/a\"}]\n").unwrap();
     let newer = load_hotlist(&path);
+    assert!(newer.is_newer);
     assert_eq!(newer.entries.len(), 1);
     assert!(newer.notice.unwrap().contains("a newer Duet") && newer.file.is_none());
 }
@@ -234,6 +236,18 @@ fn a_bookmark_that_is_not_saved_is_not_called_one(cx: &mut TestAppContext) {
         workspace.update(vcx, |ws, _| ws.hotlist_file = None);
         let said = add(vcx);
         assert!(said.contains("only until Duet is closed"), "{said}");
+        assert!(
+            said.contains("couldn\u{2019}t be used when Duet started"),
+            "{said}"
+        );
+        workspace.update(vcx, |ws, _| ws.hotlist_is_newer = true);
+        let said = add(vcx);
+        assert!(said.contains("was written by a newer Duet"), "{said}");
+        assert!(!said.contains("Fix"), "{said}");
+        workspace.update(vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+        // (And the one that says "Bookmarked", if it is still there.)
+        assert!(notices(vcx) <= 2, "one for the file");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
     });
 }
@@ -241,8 +255,9 @@ fn a_bookmark_that_is_not_saved_is_not_called_one(cx: &mut TestAppContext) {
 /// The notice goes with the next save too, if nobody saw the file mended.
 #[gpui::test]
 fn a_saved_change_takes_the_notice_away(cx: &mut TestAppContext) {
-    with_configured_workspace(cx, Some(WRONG), |workspace, vcx, _| {
+    with_configured_workspace(cx, Some("schema_version = 1\n"), |workspace, vcx, _| {
         let path = settings_path(&workspace, vcx);
+        std::fs::write(&path, WRONG).unwrap();
         workspace.update(vcx, |ws, cx| ws.toggle_panel_orientation(cx));
         wait_to_be_told(&workspace, vcx);
         std::fs::write(&path, "schema_version = 1\n").unwrap();
@@ -283,7 +298,49 @@ fn an_unusable_session_is_kept() {
         let (session, notice) = load_session_with_notice(&path);
         assert!(session.is_none());
         let kept = dir.path().join("session.json.kept");
-        assert!(notice.unwrap().contains(kept.to_str().unwrap()));
+        let notice = notice.unwrap();
+        assert!(notice.contains("A copy is kept as session.json.kept in "));
         assert_eq!(std::fs::read(&kept).unwrap(), text);
     }
+    let newer = "{\"schema_version\": 9, \"windows\": []}";
+    std::fs::write(&path, newer).unwrap();
+    let notice = load_session_with_notice(&path).1.unwrap();
+    assert!(notice.contains("(a newer Duet wrote the file)"), "{notice}");
+    // Where no copy can be made that is said.
+    std::fs::remove_file(dir.path().join("session.json.kept")).unwrap();
+    std::fs::create_dir(dir.path().join("session.json.kept")).unwrap();
+    std::fs::write(&path, "{ nonsense").unwrap();
+    let notice = load_session_with_notice(&path).1.unwrap();
+    assert!(
+        notice.contains("(there is a mistake in line 1, column 3). No copy could be made"),
+        "{notice}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ nonsense");
+}
+
+/// A session that can't be saved is said to be so, once.
+#[gpui::test]
+fn a_session_that_cannot_be_saved_is_said_once(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let path = workspace.read_with(vcx, |ws, _| ws.session_path.clone().unwrap());
+        let writer = workspace.read_with(vcx, |ws, _| ws.state_writer.clone().unwrap());
+        assert!(writer.flush_timeout(Duration::from_secs(10)));
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        workspace.update(vcx, |ws, _| ws.told.clear());
+        for _ in 0..3 {
+            workspace.update(vcx, |ws, cx| ws.persist_session(cx));
+            assert!(writer.flush_timeout(Duration::from_secs(10)));
+        }
+        wait_until(vcx, |vcx| {
+            workspace.read_with(vcx, |ws, _| !ws.told.is_empty())
+        });
+        vcx.run_until_parked();
+        let told = workspace.read_with(vcx, |ws, _| ws.told.clone());
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].starts_with("Your tabs and folders can\u{2019}t be saved for the next start"),
+            "{told:?}"
+        );
+    });
 }

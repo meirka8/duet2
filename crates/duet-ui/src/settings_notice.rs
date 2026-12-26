@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 //! The one notice that `settings.toml` can't be used, with the line and what
-//! is wrong there. It stays while the file is being mended and goes once it
-//! is. And the notices on `hotlist.toml`, which is read only at the start.
+//! is wrong there. It stays until the file is fixed, and then until Duet is
+//! restarted if it runs with its default settings. And the notices on
+//! `hotlist.toml` and `session.json`, which are read only at the start.
 //!
 //! Duet leaves such a file alone and goes on with the settings it has: with
-//! its own if the file was broken when it started. (Reading it goes on in
+//! the default ones if the file was broken when it started. (Reading it goes on in
 //! `SortPrefs::install_from`, and writing it in `duet_config::writer`.)
 
 use std::path::Path;
@@ -12,13 +13,14 @@ use std::path::Path;
 use duet_config::ConfigError;
 use gpui::{App, Global};
 
+use crate::location::escape_for_display;
 use crate::theme_controller::reason;
 
 /// What the notice says in every window, if there is one.
 #[derive(Default)]
 pub(crate) struct SettingsNotice {
     text: Option<String>,
-    /// Duet started with its own settings, as the file could not be used.
+    /// Duet started with its default settings, as the file could not be used.
     started_without: bool,
 }
 
@@ -30,31 +32,42 @@ impl SettingsNotice {
             .and_then(|notice| notice.text.clone())
     }
 
-    /// The file was read when Duet started (`at_start`) or later. One that
-    /// is not there is as good as one that can be used.
+    /// The file was read when Duet started (`at_start`) or later. Without
+    /// one, the default settings are the right ones.
     pub(crate) fn was_read(
         path: &Path,
         at_start: bool,
-        broken: Option<&ConfigError>,
+        failed: Option<&ConfigError>,
         cx: &mut App,
     ) {
-        let broken = broken.filter(|err| err.is_a_broken_file());
-        let was = cx.try_global::<Self>();
-        let started_without =
-            broken.is_some() && (at_start || was.is_some_and(|was| was.started_without));
-        let text = broken.map(|err| {
-            let (name, why) = reason(path, err);
-            if started_without {
-                format!(
-                    "{name} can\u{2019}t be used, so Duet uses its own settings until the file \
-                     is mended and Duet started again: {why}"
-                )
-            } else {
-                format!("{name} can\u{2019}t be used, so the settings stay as they were: {why}")
-            }
-        });
-        // Nothing to take away, and nobody to wake.
-        if text.is_some() || was.is_some_and(|was| was.text.is_some()) {
+        let broken = failed.filter(|err| err.is_a_broken_file());
+        let (was, was_without) = match cx.try_global::<Self>() {
+            Some(was) => (was.text.clone(), was.started_without),
+            None => (None, false),
+        };
+        let started_without = was_without || (at_start && broken.is_some());
+        let text = match (broken, started_without) {
+            (Some(err), true) => Some(format!(
+                "{}. Duet is using its default settings and leaves the file as it is. Fix it, \
+                 then restart Duet. The file is in {}.",
+                what(path, err),
+                folder(path)
+            )),
+            (Some(err), false) => Some(format!(
+                "{}. The settings stay as they were. The file is in {}.",
+                what(path, err),
+                folder(path)
+            )),
+            // It was not read whole again: most settings are taken from it
+            // only at the start.
+            (None, true) if failed.is_none() => Some(format!(
+                "{} is fine now. Restart Duet to use it.",
+                name(path)
+            )),
+            (None, _) => None,
+        };
+        // Nobody is woken for nothing, nor told twice what they took away.
+        if broken.is_some() || text != was {
             cx.set_global(Self {
                 text,
                 started_without,
@@ -68,18 +81,54 @@ impl SettingsNotice {
         if !err.is_a_broken_file() {
             return false;
         }
-        let (name, why) = reason(path, err);
         let started_without = cx
             .try_global::<Self>()
             .is_some_and(|was| was.started_without);
+        let (what, folder) = (what(path, err), folder(path));
+        let text = if started_without {
+            format!(
+                "Change not saved: {what}. After fixing the file, make the change again. Duet is \
+                 still using its default settings. The file is in {folder}."
+            )
+        } else {
+            format!(
+                "Change not saved: {what}. After fixing the file, make the change again. The file \
+                 is in {folder}."
+            )
+        };
         cx.set_global(Self {
-            text: Some(format!(
-                "{name} can\u{2019}t be used, so the change isn\u{2019}t saved: {why}. Duet \
-                 leaves the file as it is."
-            )),
+            text: Some(text),
             started_without,
         });
         true
+    }
+}
+
+/// The name of the file at `path`.
+fn name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    escape_for_display(&name.to_string_lossy()).into_owned()
+}
+
+/// The folder of the file at `path`, from the home folder on if it is there.
+fn folder(path: &Path) -> String {
+    let folder = path.parent().unwrap_or(path);
+    let home = std::env::var_os("HOME").filter(|home| home.len() > 1);
+    let shown = match home.and_then(|home| folder.strip_prefix(home).ok().map(Path::to_owned)) {
+        Some(rest) => Path::new("~").join(rest),
+        None => folder.to_owned(),
+    };
+    escape_for_display(&shown.to_string_lossy()).into_owned()
+}
+
+/// Which file can't be used and why, with the place if there is one.
+fn what(path: &Path, err: &ConfigError) -> String {
+    let (name, why) = reason(path, err);
+    let why = why.trim_end_matches('.');
+    match err {
+        ConfigError::Parse { .. } => format!("{name}, {why}"),
+        ConfigError::Deserialize { line, .. } if *line > 0 => format!("{name}, {why}"),
+        _ => format!("{name} can\u{2019}t be used: {why}"),
     }
 }
 
@@ -93,13 +142,34 @@ pub(crate) fn not_saved_text(path: &Path, err: &ConfigError) -> String {
 pub(crate) const NEWER_HOTLIST: &str = "hotlist.toml was written by a newer Duet, so what you \
      change in the hotlist isn\u{2019}t saved. Duet leaves the file as it is.";
 
+/// The word on a change of the hotlist when its file is not to be written, as
+/// it is of a newer Duet (`is_newer`) or could not be used at the start.
+/// `added`: the folder that was bookmarked.
+pub(crate) fn hotlist_not_written_text(added: Option<&str>, is_newer: bool) -> String {
+    match (added, is_newer) {
+        (Some(added), true) => format!(
+            "Bookmarked {added} only until Duet is closed: hotlist.toml was written by a newer \
+             Duet, and this one leaves the file as it is."
+        ),
+        (None, true) => NEWER_HOTLIST.to_string(),
+        (Some(added), false) => format!(
+            "Bookmarked {added} only until Duet is closed: hotlist.toml couldn\u{2019}t be used \
+             when Duet started. Fix the file, then restart Duet."
+        ),
+        (None, false) => "The change to the hotlist isn\u{2019}t saved: hotlist.toml \
+                          couldn\u{2019}t be used when Duet started. Fix the file, then restart \
+                          Duet."
+            .to_string(),
+    }
+}
+
 /// The word on a change of the hotlist that could not be saved.
 pub(crate) fn hotlist_not_saved_text(path: &Path, err: &ConfigError) -> String {
     let (name, why) = reason(path, err);
     match err {
         ConfigError::Changed { .. } => format!(
-            "{name} was changed outside this Duet, so the change to the hotlist isn\u{2019}t \
-             saved. Start Duet again to read the file."
+            "{name} was changed outside this Duet, so your change isn\u{2019}t saved. Restart \
+             Duet to load the file, then make the change again."
         ),
         _ => format!("The change to the hotlist couldn\u{2019}t be saved in {name}: {why}"),
     }
@@ -107,10 +177,37 @@ pub(crate) fn hotlist_not_saved_text(path: &Path, err: &ConfigError) -> String {
 
 /// The word on a `hotlist.toml` that can't be used when Duet starts.
 pub(crate) fn hotlist_text(path: &Path, err: &ConfigError) -> String {
-    let (name, why) = reason(path, err);
     format!(
-        "{name} can\u{2019}t be used, so the hotlist is empty, and what is added to it isn\u{2019}t \
-         saved until the file is mended and Duet started again: {why}"
+        "{}. The hotlist is empty, and what you add to it isn\u{2019}t saved. Fix the file, then \
+         restart Duet. The file is in {}.",
+        what(path, err),
+        folder(path)
+    )
+}
+
+/// The word on a `session.json` that can't be used when Duet starts. `kept`:
+/// whether there is a copy of it.
+pub(crate) fn session_text(path: &Path, err: &ConfigError, kept: Option<&Path>) -> String {
+    let ((file, why), folder) = (reason(path, err), folder(path));
+    match kept {
+        Some(copy) => format!(
+            "Couldn\u{2019}t restore your last session: {file} can\u{2019}t be used ({why}). A \
+             copy is kept as {} in {folder}.",
+            name(copy)
+        ),
+        None => format!(
+            "Couldn\u{2019}t restore your last session: {file} can\u{2019}t be used ({why}). No \
+             copy could be made, and the file will be replaced. It is in {folder}."
+        ),
+    }
+}
+
+/// The word on a `session.json` that can't be written.
+pub(crate) fn session_not_saved_text(path: &Path, err: &ConfigError) -> String {
+    let ((name, why), folder) = (reason(path, err), folder(path));
+    format!(
+        "Your tabs and folders can\u{2019}t be saved for the next start: {name} in {folder} \
+         couldn\u{2019}t be written ({why})."
     )
 }
 
@@ -138,25 +235,59 @@ mod tests {
             SettingsNotice::was_read(path, false, Some(&wrong), cx);
             assert_eq!(
                 SettingsNotice::text(cx).unwrap(),
-                "settings.toml can\u{2019}t be used, so the settings stay as they were: line 3, \
-                 column 15: true or false is expected here, not the number 3"
+                "settings.toml, line 3, column 15: true or false is expected here, not the \
+                 number 3. The settings stay as they were. The file is in /c."
             );
             SettingsNotice::was_read(path, false, None, cx);
             assert_eq!(SettingsNotice::text(cx), None);
 
             SettingsNotice::was_read(path, true, Some(&wrong), cx);
             let own = SettingsNotice::text(cx).unwrap();
-            assert!(own.contains("Duet uses its own settings until"), "{own}");
+            assert_eq!(
+                own,
+                "settings.toml, line 3, column 15: true or false is expected here, not the \
+                 number 3. Duet is using its default settings and leaves the file as it is. Fix \
+                 it, then restart Duet. The file is in /c."
+            );
             assert!(SettingsNotice::was_not_saved(path, &wrong, cx));
             let kept = SettingsNotice::text(cx).unwrap();
             assert!(
-                kept.contains("the change isn\u{2019}t saved: line 3"),
+                kept.starts_with("Change not saved: settings.toml, line 3, column 15: "),
                 "{kept}"
             );
-            // Saved again with a mistake: still its own ones.
+            assert!(kept.contains("still using its default settings"), "{kept}");
+            // Saved again with a mistake: still the default ones.
             SettingsNotice::was_read(path, false, Some(&wrong), cx);
             assert_eq!(SettingsNotice::text(cx).unwrap(), own);
+            // Fixed: Duet does not use it yet. Broken again: nor then.
+            for _ in 0..2 {
+                SettingsNotice::was_read(path, false, None, cx);
+                assert_eq!(
+                    SettingsNotice::text(cx).unwrap(),
+                    "settings.toml is fine now. Restart Duet to use it."
+                );
+                SettingsNotice::was_read(path, false, Some(&wrong), cx);
+                assert_eq!(SettingsNotice::text(cx).unwrap(), own);
+            }
+            // Removed: the default ones are right.
+            let missing = duet_config::settings::load(Path::new("/nowhere/at/all.toml"));
+            SettingsNotice::was_read(path, false, missing.err().as_ref(), cx);
+            assert_eq!(SettingsNotice::text(cx), None);
         });
+    }
+
+    #[test]
+    fn a_system_error_is_told_in_words() {
+        let path = Path::new("/s/session.json");
+        let err = ConfigError::Write {
+            path: path.to_owned(),
+            source: std::io::Error::from_raw_os_error(28),
+        };
+        assert_eq!(
+            session_not_saved_text(path, &err),
+            "Your tabs and folders can\u{2019}t be saved for the next start: session.json in /s \
+             couldn\u{2019}t be written (No space left on device)."
+        );
     }
 
     #[gpui::test]

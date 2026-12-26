@@ -61,7 +61,8 @@ Migrations are forward-only, keyed on `(file_kind, schema_version)`, and run syn
 on load before the file is handed to its consumer, in memory: reading a file never writes
 it, as an editor can be halfway through a save. The next save of a setting writes the
 upgraded file, after a timestamped backup alongside the original
-(`settings.toml.v0.bak-<unix_ts>`), matching T-3.3.1's acceptance criterion. Parsing uses a
+(`settings.toml.v0.bak-<unix_ts>`, with `-1`, `-2`, ... after it if there is one of that
+name), matching T-3.3.1's acceptance criterion. The backup has the permissions of the file. Parsing uses a
 round-trip-preserving TOML representation (`toml_edit`, not `toml`/serde-only) so that keys
 Duet doesn't recognize — future keys from a newer version, or third-party additions — survive
 being rewritten by an older or same-version Duet, along with comments and formatting where

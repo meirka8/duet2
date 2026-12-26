@@ -214,13 +214,28 @@ fn apply(
     }]
 }
 
+/// How long an editor may take between emptying a file and writing it.
+const EDITOR_WRITES: Duration = Duration::from_millis(100);
+
 /// [`apply`]; `None` if the file was changed meanwhile.
 fn try_apply(
     path: &Path,
     patches: &BTreeMap<Vec<String>, Value>,
     known: &mut BTreeMap<Vec<String>, Value>,
 ) -> Option<Vec<ConfigError>> {
-    let mut file = match settings::load(path) {
+    let loaded = settings::load(path).and_then(|file| match file.was_empty() {
+        // Some editors empty the file and then write it: with only this change
+        // in it by then, theirs would find another file, or all they had in it
+        // be gone.
+        true => {
+            std::thread::sleep(EDITOR_WRITES);
+            #[cfg(test)]
+            crate::io::before::run(crate::io::before::Point::ReadAgain);
+            settings::load(path)
+        }
+        false => Ok(file),
+    });
+    let mut file = match loaded {
         Ok(file) => file,
         Err(err) if err.is_missing() => {
             match SettingsFile::for_new_file(
@@ -571,7 +586,7 @@ mod tests {
             Value::from(0.3),
         )]);
         let (at, mut edits) = (path.clone(), 0);
-        crate::io::before_rename::set(move || {
+        crate::io::before::set(crate::io::before::Point::Look, move || {
             if edits < 2 {
                 edits += 1;
                 let text = format!("schema_version = 1\n# edit {edits}\n");
@@ -587,14 +602,38 @@ mod tests {
         );
         // One who never stops is told of, not written over.
         let (at, mut edits) = (path.clone(), 0);
-        crate::io::before_rename::set(move || {
+        crate::io::before::set(crate::io::before::Point::Look, move || {
             edits += 1;
             std::fs::write(&at, format!("schema_version = 1\n# last {edits}\n")).unwrap();
         });
         assert_eq!(apply(&path, &patches, &mut BTreeMap::new()).len(), 1);
-        crate::io::before_rename::clear();
+        crate::io::before::clear();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# last"), "{text}");
+    }
+
+    /// Some editors empty the file and write it then: Duet waits for that.
+    #[test]
+    fn a_file_just_emptied_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "").unwrap();
+        let patches = BTreeMap::from([(
+            vec!["panels".to_string(), "splitter_ratio".to_string()],
+            Value::from(0.3),
+        )]);
+        let at = path.clone();
+        crate::io::before::set(crate::io::before::Point::ReadAgain, move || {
+            std::fs::write(&at, "schema_version = 1\n# mine\n").unwrap();
+        });
+        let errors = apply(&path, &patches, &mut BTreeMap::new());
+        crate::io::before::clear();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# mine") && text.contains("splitter_ratio = 0.3"),
+            "{text}"
+        );
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     /// A clean batch is told as well, for a notice to go.

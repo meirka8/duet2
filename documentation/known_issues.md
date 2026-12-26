@@ -1918,12 +1918,14 @@ PR #101 (both merged 2026-12-18).
 - **A setting changed by another program at the same moment can be lost.**
   The settings writer loads `settings.toml`, sets its keys and saves it. If
   the file changes meanwhile, also while the new text is put on the disk, it
-  loads it again, but what another program writes in the moment of the rename
-  itself is overwritten.
+  loads it again. A file that another program puts in its place in the last moment
+  is noticed and put back, except on filesystems that can't exchange two files:
+  there it is overwritten.
   **An editor that writes the file in two steps** (empties it, then writes
-  through the same handle) loses its edit if Duet saves a setting in between and
-  what is there so far has no mistake: the editor goes on writing to the old
-  file. Reading alone never writes since 2026-12-26 (an old file was migrated as
+  through the same handle): Duet waits 0.1 s before it saves a setting in an
+  empty file. If the editor takes longer, or Duet saves when only a part is
+  written and that part has no mistake, the edit is lost, and with an emptied file
+  the older settings too: the editor goes on writing to the old file. Reading alone never writes since 2026-12-26 (an old file was migrated as
   soon as it was read). Of the columns only
   what was changed in Duet is written; widths, order and comments edited in
   the file stay. Apart from the three sort settings (FR-NAV-06), the running
@@ -1931,7 +1933,9 @@ PR #101 (both merged 2026-12-18).
   Duet runs takes effect at the next start.
 - **A setting changed in Duet while `settings.toml` has a mistake in it is
   not saved, also not later.** The file is left as it is and a notice says so;
-  once it is mended, the next change is saved.
+  once it is fixed, the next change is saved. If the mistake was there when Duet
+  started, Duet runs with its default settings (also for the question before a
+  delete) until it is restarted, and says so when the file is fixed.
 - **`hotlist.toml` is read only at the start.** If it is edited while Duet
   runs, or another Duet saves its hotlist, a folder added to, moved in or removed
   from the hotlist after that is not saved, and Duet says so until it is started

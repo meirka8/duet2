@@ -225,9 +225,22 @@ pub(crate) fn reason(path: &Path, err: &ConfigError) -> (String, String) {
             "line {line}, column {column}: {}",
             expected(source.message())
         ),
+        ConfigError::SessionParse { source, .. } if source.is_eof() => {
+            "it ends too early".to_string()
+        }
+        ConfigError::SessionParse { source, .. } => format!(
+            "there is a mistake in line {}, column {}",
+            source.line(),
+            source.column()
+        ),
         other => other.to_string(),
     };
     let why = why.lines().next().unwrap_or_default().trim();
+    // The number of a system's error says nothing to who reads this.
+    let why = match why.rsplit_once(" (os error ") {
+        Some((words, number)) if number.trim_end_matches(')').parse::<i32>().is_ok() => words,
+        _ => why,
+    };
     (
         escape_for_display(&name.to_string_lossy()).into_owned(),
         escape_for_display(why).into_owned(),

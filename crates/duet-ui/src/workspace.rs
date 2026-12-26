@@ -550,6 +550,8 @@ pub(crate) struct StartupConfig {
     session_notice: Option<String>,
     hotlist_entries: Vec<HotlistEntry>,
     hotlist_file: Option<HotlistOnDisk>,
+    /// A newer Duet wrote it, which is why it is not to be written.
+    hotlist_is_newer: bool,
     /// A `hotlist.toml` that exists but can't be used, or not written.
     hotlist_notice: Option<String>,
     state_dir: Option<PathBuf>,
@@ -582,6 +584,7 @@ impl StartupConfig {
         let LoadedHotlist {
             entries: hotlist_entries,
             file: hotlist_file,
+            is_newer: hotlist_is_newer,
             notice: hotlist_notice,
         } = hotlist.unwrap_or_default();
         let hotlist_file = hotlist_file.map(|file| Arc::new(std::sync::Mutex::new(file)));
@@ -599,6 +602,7 @@ impl StartupConfig {
             session_notice,
             hotlist_entries,
             hotlist_file,
+            hotlist_is_newer,
             hotlist_notice,
             state_dir,
             recovery_reports,
@@ -922,7 +926,7 @@ struct Persistence {
     settings_path: Option<PathBuf>,
     settings: Option<duet_config::SettingsWriter>,
     state: Option<duet_config::SerialWriter>,
-    error_subscribers: Arc<std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Saved>>>>,
+    error_subscribers: Arc<std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Told>>>>,
     /// Whose session is saved once more on quitting: a cursor that was moved
     /// just before has not been.
     workspaces: Vec<gpui::WeakEntity<Workspace>>,
@@ -938,6 +942,15 @@ struct Saved {
     how: Result<(), Arc<duet_config::ConfigError>>,
 }
 
+/// What the writers tell every window.
+#[derive(Clone)]
+enum Told {
+    Settings(Saved),
+    /// `session.json` could not be written: what to say. (Once for as long as
+    /// that goes on.)
+    SessionNotSaved(String),
+}
+
 impl Persistence {
     /// The shared writers for `settings_path` (started on first use, with
     /// the one quit-time flush registered then), plus a receiver of
@@ -948,7 +961,7 @@ impl Persistence {
     ) -> (
         Option<duet_config::SettingsWriter>,
         Option<duet_config::SerialWriter>,
-        tokio::sync::mpsc::UnboundedReceiver<Saved>,
+        tokio::sync::mpsc::UnboundedReceiver<Told>,
     ) {
         let fresh = !cx.has_global::<Self>() || cx.global::<Self>().settings_path != settings_path;
         if fresh {
@@ -993,8 +1006,17 @@ impl Persistence {
 
     fn start(settings_path: Option<PathBuf>) -> Self {
         let error_subscribers: Arc<
-            std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Saved>>>,
+            std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Told>>>,
         > = Arc::default();
+        let tell =
+            |subscribers: &std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Told>>>,
+             told: Told| {
+                // Windows that closed drop out here.
+                subscribers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|tx| tx.send(told.clone()).is_ok());
+            };
         let subscribers = error_subscribers.clone();
         let settings = settings_path.clone().and_then(|path| {
             let of: Arc<Path> = path.as_path().into();
@@ -1003,11 +1025,7 @@ impl Persistence {
                     path: of.clone(),
                     how: how.map_err(Arc::new),
                 };
-                // Windows that closed drop out here.
-                subscribers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|tx| tx.send(saved.clone()).is_ok());
+                tell(&subscribers, Told::Settings(saved));
             })
             .map_err(|err| {
                 tracing::warn!(
@@ -1020,15 +1038,26 @@ impl Persistence {
         // `hotlist.toml` and `session.json` are rewritten whole: one serial
         // writer, latest content per file, so an older save can never land
         // after a newer one.
-        let state =
-            duet_config::SerialWriter::spawn("state", |_: &str, _: &duet_config::ConfigError| {})
-                .map_err(|err| {
-                    tracing::warn!(
-                        target: "duet_ui::workspace",
-                        "state writer not started; hotlist and session will not be saved: {err}"
-                    );
-                })
-                .ok();
+        let subscribers = error_subscribers.clone();
+        let of = duet_config::paths::session_path().ok();
+        let state = duet_config::SerialWriter::spawn(
+            "state",
+            move |file: &str, err: &duet_config::ConfigError| {
+                // (Who changes the hotlist is told there.)
+                if file == SESSION_FILE {
+                    let path = of.as_deref().unwrap_or(Path::new(file));
+                    let text = crate::settings_notice::session_not_saved_text(path, err);
+                    tell(&subscribers, Told::SessionNotSaved(text));
+                }
+            },
+        )
+        .map_err(|err| {
+            tracing::warn!(
+                target: "duet_ui::workspace",
+                "state writer not started; hotlist and session will not be saved: {err}"
+            );
+        })
+        .ok();
         Self {
             settings_path,
             settings,
@@ -1038,6 +1067,9 @@ impl Persistence {
         }
     }
 }
+
+/// What the state writer knows the session by.
+const SESSION_FILE: &str = "session.json";
 
 /// How long quitting waits for queued settings and state saves.
 const QUIT_FLUSH_BUDGET: Duration = Duration::from_millis(500);
@@ -1241,6 +1273,8 @@ pub struct Workspace {
     pending_theme_notice: Option<Option<String>>,
     /// The same for [`SettingsNotice`].
     pending_settings_notice: Option<Option<String>>,
+    /// The same for [`Self::set_hotlist_notice`].
+    pending_hotlist_notice: Option<Option<String>>,
     /// The left and the right header's breadcrumb as last drawn.
     crumbs: std::cell::RefCell<[KeptCrumbs; 2]>,
     /// What the notices said, for the tests.
@@ -1318,6 +1352,8 @@ pub struct Workspace {
     /// state writer: one that is another by now is not written over. `None` if
     /// it can't be used, or not written.
     hotlist_file: Option<HotlistOnDisk>,
+    /// See [`StartupConfig::hotlist_is_newer`].
+    hotlist_is_newer: bool,
     /// T-4.3.5's directory hotlist (FR-NAV-08): the canonical, in-memory,
     /// persisted list of bookmarks. Loaded once at startup; every
     /// add/remove/reorder updates this field *and* writes it back to
@@ -1743,6 +1779,7 @@ impl Workspace {
             session_notice: pending_notice,
             hotlist_entries,
             hotlist_file,
+            hotlist_is_newer,
             hotlist_notice,
             state_dir,
             recovery_reports,
@@ -1759,13 +1796,25 @@ impl Workspace {
         // The app-wide writers (one per app, not per window, so windows
         // never race each other on the same file); a failed settings save
         // is surfaced once as a notice (the loop below), which for a broken
-        // file is the one that is there until it is mended. The change is
+        // file is the one that is there until it is fixed. The change is
         // then dropped, and the next one is written once the file is
         // fixed.
         let (settings_writer, state_writer, mut errors_rx) =
             Persistence::subscribe(settings_path.clone(), cx);
         cx.spawn(async move |this, cx| {
-            while let Some(Saved { path, how }) = errors_rx.recv().await {
+            while let Some(told) = errors_rx.recv().await {
+                let Saved { path, how } = match told {
+                    Told::Settings(saved) => saved,
+                    Told::SessionNotSaved(message) => {
+                        let level = NoticeLevel::WarningThatStays;
+                        let alive =
+                            this.update(cx, |ws, cx| ws.push_pending_notice(level, message, cx));
+                        match alive {
+                            Ok(()) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                };
                 let alive = this.update(cx, |ws, cx| match how {
                     // It was read for that, and is in order.
                     Ok(()) => SettingsNotice::was_read(&path, false, None, cx),
@@ -1983,14 +2032,10 @@ impl Workspace {
         let mut pending_notice: Vec<PendingNotice> = pending_notice
             .into_iter()
             .map(|message| PendingNotice {
-                level: NoticeLevel::Warning,
+                level: NoticeLevel::WarningThatStays,
                 message,
             })
             .collect();
-        pending_notice.extend(hotlist_notice.map(|message| PendingNotice {
-            level: NoticeLevel::WarningThatStays,
-            message,
-        }));
 
         // T-5.2.1: the copy/move dialog's `QueueManager` and the event
         // channel every job it enqueues reports through. `state_dir`
@@ -2205,7 +2250,9 @@ impl Workspace {
             crumbs: Default::default(),
             pending_theme_notice: None,
             pending_settings_notice: SettingsNotice::text(cx).map(Some),
+            pending_hotlist_notice: hotlist_notice.map(Some),
             hotlist_file,
+            hotlist_is_newer,
             pending_focus_restore: None,
             focus_restore_waits: false,
             pending_panel_refresh: false,
@@ -3949,16 +3996,11 @@ impl Workspace {
     /// bookmarked, which is said once it is saved.
     fn persist_hotlist(&mut self, added: Option<String>, cx: &mut Context<Self>) {
         let (Some(file), Some(writer)) = (self.hotlist_file.clone(), &self.state_writer) else {
-            let message = match added {
-                Some(added) => format!(
-                    "Bookmarked {added} only until Duet is closed: hotlist.toml can\u{2019}t be \
-                     used, so it isn\u{2019}t saved."
-                ),
-                None => "hotlist.toml can\u{2019}t be used, so the change to the hotlist \
-                         isn\u{2019}t saved."
-                    .to_string(),
-            };
-            self.push_pending_notice(NoticeLevel::Warning, message, cx);
+            let message = crate::settings_notice::hotlist_not_written_text(
+                added.as_deref(),
+                self.hotlist_is_newer,
+            );
+            self.set_hotlist_notice(Some(message), cx);
             return;
         };
         let entries = self.hotlist_entries.clone();
@@ -3978,15 +4020,13 @@ impl Workspace {
             let Ok(how) = saved.await else {
                 return;
             };
-            let _ = this.update(cx, |ws, cx| match (how, added) {
-                (Err(message), _) => {
-                    ws.push_pending_notice(NoticeLevel::WarningThatStays, message, cx);
-                }
-                (Ok(()), Some(added)) => {
+            let _ = this.update(cx, |ws, cx| {
+                let saved = how.is_ok();
+                ws.set_hotlist_notice(how.err(), cx);
+                if let (true, Some(added)) = (saved, added) {
                     let message = format!("Bookmarked {added}");
                     ws.push_pending_notice(NoticeLevel::Success, message, cx);
                 }
-                (Ok(()), None) => {}
             });
         })
         .detach();
@@ -4012,7 +4052,7 @@ impl Workspace {
             right: self.right_panel.read(cx).snapshot(cx),
         };
         if let Some(writer) = &self.state_writer {
-            writer.send("session.json", move || {
+            writer.send(SESSION_FILE, move || {
                 duet_config::session::save(&path, &session)
             });
         }
@@ -4022,6 +4062,14 @@ impl Workspace {
     /// column are of use while the file is being mended. `None` takes it away.
     pub(crate) fn set_theme_notice(&mut self, message: Option<String>, cx: &mut Context<Self>) {
         self.pending_theme_notice = Some(message);
+        cx.notify();
+    }
+
+    /// The one notice on `hotlist.toml`, which stays. `None` takes it away.
+    fn set_hotlist_notice(&mut self, message: Option<String>, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        self.told.extend(message.clone());
+        self.pending_hotlist_notice = Some(message);
         cx.notify();
     }
 
@@ -6735,6 +6783,14 @@ impl Render for Workspace {
             Some(None) => window.remove_notification::<SettingsFileNotice>(cx),
             None => {}
         }
+        match self.pending_hotlist_notice.take() {
+            Some(Some(message)) => {
+                let note = toast::warning_that_stays(message).id::<HotlistFileNotice>();
+                window.push_notification(note, cx);
+            }
+            Some(None) => window.remove_notification::<HotlistFileNotice>(cx),
+            None => {}
+        }
         let manager_open = self.operation_manager.is_some();
         self.space_pause.sync_notice(manager_open, window, cx);
 
@@ -7978,6 +8034,9 @@ struct ThemeFileNotice;
 /// Marks the notice of [`SettingsNotice`].
 struct SettingsFileNotice;
 
+/// Marks the notice of [`Workspace::set_hotlist_notice`].
+struct HotlistFileNotice;
+
 /// T-4.2.7's per-panel footer text: `FR-SEL-05`'s "n of m files selected,
 /// x of y bytes" (T-4.2.3's stats, relocated here from a one-off slot in
 /// a *global* status bar -- TC's own footer is per-panel, not
@@ -8395,15 +8454,12 @@ fn load_session_with_notice(path: &Path) -> (Option<duet_config::Session>, Optio
                 "session.json failed to load ({path:?}): {err}; starting fresh"
             );
             // The first save of this one takes its place.
-            let kept = match duet_config::session::keep_copy(path) {
-                Ok(copy) => format!(" The old one is kept in {}.", copy.display()),
-                Err(err) => {
+            let kept = duet_config::session::keep_copy(path)
+                .map_err(|err| {
                     tracing::warn!(target: "duet_ui::workspace", "no copy of it: {err}");
-                    String::new()
-                }
-            };
-            let notice =
-                format!("Couldn't restore your last session ({err}) -- starting fresh.{kept}");
+                })
+                .ok();
+            let notice = crate::settings_notice::session_text(path, &err, kept.as_deref());
             (None, Some(notice))
         }
     }
@@ -8601,6 +8657,8 @@ struct LoadedHotlist {
     entries: Vec<HotlistEntry>,
     /// To save changes in; `None` if they are not to be.
     file: Option<duet_config::HotlistFile>,
+    /// A newer Duet wrote it.
+    is_newer: bool,
     notice: Option<String>,
 }
 
@@ -8608,7 +8666,7 @@ struct LoadedHotlist {
 /// [`StartupConfig::load`]. A missing file (no bookmarks saved yet, the
 /// ordinary case on first launch) gives an empty hotlist. So does one that
 /// can't be read, whatever is the reason, but with a notice, and nothing is
-/// saved in it, not even once it is mended: Duet does not have the user's
+/// saved in it, not even once it is fixed: Duet does not have the user's
 /// entries, and a list without them must not take their place. One of a newer
 /// Duet is used, but not written either.
 fn load_hotlist(path: &std::path::Path) -> LoadedHotlist {
@@ -8619,6 +8677,7 @@ fn load_hotlist(path: &std::path::Path) -> LoadedHotlist {
             LoadedHotlist {
                 entries,
                 file: (!is_newer).then_some(file),
+                is_newer,
                 notice: is_newer.then(|| crate::settings_notice::NEWER_HOTLIST.to_string()),
             }
         }
