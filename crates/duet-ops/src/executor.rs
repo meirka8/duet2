@@ -3437,6 +3437,9 @@ async fn run_step_with_retry(
     // data-safety suite, T-10.2.1). So they are remembered here and
     // removed again before each new attempt and once the step is decided.
     let mut abandoned_partials: Vec<String> = Vec::new();
+    // No list shows the files of the attempts, until the step is decided: one
+    // that is still there then is for the user to find.
+    let mut in_use = Vec::new();
     // Whether an `Intent` for this step is durable (journaled by the
     // caller's window or by an earlier attempt): a step the device guard
     // stops then gets its `Completion`, so the journal does not show it
@@ -3531,6 +3534,7 @@ async fn run_step_with_retry(
                 partial_name
             }
         };
+        in_use.extend(partial_name.as_deref().map(duet_vfs::unfinished::in_use));
         let _ = ctx.events.send(JobEvent::StepStarted {
             job_id: ctx.job_id,
             step_index,
@@ -12813,6 +12817,63 @@ mod tests {
         assert!(report.errors.is_empty(), "{:?}", report.errors);
     }
 
+    /// While the user is asked, the copy that waits for the answer is in no
+    /// list; whatever became of it, it would be in one afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_that_waits_for_an_answer_is_in_use_until_then() {
+        #[derive(Default)]
+        struct Sees {
+            dir: PathBuf,
+            seen: Mutex<Vec<(String, bool)>>,
+        }
+        impl ConflictResolver for Sees {
+            fn resolve(&self, _: &ConflictPrompt) -> ConflictResolution {
+                for entry in std::fs::read_dir(&self.dir).unwrap() {
+                    let name = entry.unwrap().file_name().into_string().unwrap();
+                    let is_in_use = duet_vfs::unfinished::is_in_use(&name);
+                    self.seen.lock().unwrap().push((name, is_in_use));
+                }
+                ConflictResolution::once(ConflictPolicy::Overwrite)
+            }
+        }
+        let (src, dst) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let state = TempDir::new().unwrap();
+        std::fs::write(src.path().join("a"), b"new").unwrap();
+        let into = dst.path().join(src.path().file_name().unwrap());
+        std::fs::create_dir(&into).unwrap();
+        std::fs::write(into.join("a"), b"old").unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+        let plan = plan_tree_copy(&*fs, src.path(), dst.path()).await;
+        let resolver = Arc::new(Sees {
+            dir: into.clone(),
+            ..Sees::default()
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let report = execute(
+            fs,
+            JobIdT(1),
+            JobKind::Copy,
+            plan,
+            Journal::open(JobIdT(1), state.path()).unwrap(),
+            1,
+            tx,
+            ExecutionControl::new(),
+            Some(Arc::clone(&resolver) as Arc<dyn ConflictResolver>),
+        )
+        .await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(std::fs::read(into.join("a")).unwrap(), b"new");
+        let mut seen = resolver.seen.lock().unwrap().clone();
+        seen.sort();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(
+            seen[0].0.starts_with(".duet-partial-") && seen[0].1,
+            "{seen:?}"
+        );
+        assert_eq!(seen[1], ("a".to_string(), false));
+        assert!(!duet_vfs::unfinished::is_in_use(&seen[0].0));
+    }
+
     /// Dropping the sampler's guard -- what happens when a worker panic
     /// unwinds through `execute` -- stops the sampler; it does not go on
     /// sending samples for a job that is gone.
@@ -13587,6 +13648,58 @@ mod tests {
         let run = run.await.unwrap();
         assert!(matches!(run, StepRun::Cancelled), "{run:?}");
         assert_eq!(std::fs::read(dst.path().join("big.bin")).unwrap(), b"old");
+    }
+
+    /// What an earlier attempt left is in no list while the step goes on, and in
+    /// each once it is over. So it is if the job is cancelled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_each_attempt_left_is_in_use_until_the_step_is_over() {
+        for cancels in [false, true] {
+            let (src, dst, state) = (
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+            );
+            let step = large_copy_step(src.path(), dst.path());
+            std::fs::write(dst.path().join("big.bin"), b"old").unwrap();
+            let mut fs = FaultFs::new(dst.path());
+            fs.fail_first_sync = Arc::new(true.into());
+            fs.fail_partial_remove = true;
+            struct Sees {
+                dir: PathBuf,
+                control: Option<ExecutionControl>,
+                seen: Mutex<Vec<(String, bool)>>,
+            }
+            impl ConflictResolver for Sees {
+                fn resolve(&self, _: &ConflictPrompt) -> ConflictResolution {
+                    let mut seen = self.seen.lock().unwrap();
+                    for name in names_in(&self.dir) {
+                        let is_in_use = duet_vfs::unfinished::is_in_use(&name);
+                        seen.push((name, is_in_use));
+                    }
+                    if let Some(control) = &self.control {
+                        control.cancel();
+                    }
+                    ConflictResolution::once(ConflictPolicy::Skip)
+                }
+            }
+            let (mut ctx, _) =
+                step_context(Arc::new(fs), state.path(), ConflictPolicy::Overwrite, true);
+            let sees = Arc::new(Sees {
+                dir: dst.path().to_path_buf(),
+                control: cancels.then(|| ctx.control.clone()),
+                seen: Mutex::default(),
+            });
+            ctx.resolver = Some(Arc::clone(&sees) as Arc<dyn ConflictResolver>);
+            let _ = run_step_with_retry(&ctx, 0, &step, None, None).await;
+            let seen = sees.seen.lock().unwrap().clone();
+            let partials = seen.iter().filter(|(name, _)| name != "big.bin");
+            assert_eq!(partials.count(), 2, "{cancels}: {seen:?}");
+            for (name, is_in_use) in &seen {
+                assert_eq!(*is_in_use, name != "big.bin", "{cancels}: {name}");
+                assert!(!duet_vfs::unfinished::is_in_use(name), "{cancels}: {name}");
+            }
+        }
     }
 
     /// What an earlier attempt staged is named as well if the step fails in the

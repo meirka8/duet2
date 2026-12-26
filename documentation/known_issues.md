@@ -1615,6 +1615,20 @@ step's `Completion`, and have the startup scan offer them alongside
 orphaned partials; or add a "clean up stale `.duet-partial-*` files
 here" command.
 
+## FR-OPS-07: unfinished files in the panels
+
+**Behavior:** what a running job of this Duet is still writing
+(`.duet-partial-*`) is in no panel, branch view or search result, whatever is
+set for hidden files: it can't be marked, filtered or counted there. The
+panel's footer says how many such files the folder has, where it is wide enough
+(not in a branch view). It is
+listed as soon as its step is over and it is still there, or if Duet was
+killed, so that it can be found and deleted. (The panels are read again when
+a job ends; until then a file left by one step of a longer job may not show.)
+Still shown are the unfinished files of another Duet, which can't be told
+from leftovers. Deleting, copying or moving the folder, and its size (Space),
+take in everything that is in it, unfinished files too.
+
 ## FR-OPS-07 / T-10.2.1: narrower recovery limitations
 
 **Found during:** T-10.2.1. (A third, "a resumed symlink with a relative
