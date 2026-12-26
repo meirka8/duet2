@@ -70,6 +70,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
 use duet_types::{ErrorKind, Result, VPath, VfsError};
 use duet_vfs::local::NeverKnownAgain;
@@ -83,7 +84,7 @@ use crate::anchor::AnchorRole;
 use crate::conflict::ConflictPolicy;
 use crate::destination::file_in_the_way;
 use crate::drives::Watched;
-use crate::drives::cut::{CutDrive, Unchecked};
+use crate::drives::cut::{self, CutDrive, Unchecked};
 use crate::executor::sources::{Asked, Look, Looks};
 use crate::job::JobKind;
 #[cfg(any(test, feature = "failpoints"))]
@@ -198,7 +199,7 @@ pub async fn prepare_resume(
     state_dir: &Path,
 ) -> std::result::Result<ResumePlan, ResumeError> {
     let fs = watched(fs, report, tell(report, state_dir));
-    decide(&fs, report, state_dir).await
+    decide(&fs, report, state_dir, cut::at_its_place()).await
 }
 
 impl Interrupted {
@@ -231,7 +232,7 @@ impl Interrupted {
     ) -> std::result::Result<ResumePlan, ResumeError> {
         let report = self.report();
         let fs = watched(fs, report, self.tell_of_drives());
-        decide(&fs, report, &self.state_dir()).await
+        decide(&fs, report, &self.state_dir(), cut::at_its_place()).await
     }
 
     /// Removes every scratch file the interrupted job left behind -- the whole
@@ -277,14 +278,15 @@ impl Interrupted {
     pub async fn discard_orphaned_partials(&self, fs: &dyn FileSystem) -> Result<Discarded> {
         let report = self.report();
         let fs = watched(fs, report, self.tell_of_drives());
-        discard(&fs, report, &self.state_dir()).await
+        discard(&fs, report, &self.state_dir(), cut::at_its_place()).await
     }
 }
 
-async fn decide(
+pub(crate) async fn decide(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
     state_dir: &Path,
+    places: Arc<dyn FileSystem>,
 ) -> std::result::Result<ResumePlan, ResumeError> {
     let report = &RecoveryReport {
         plan: report.plan.clone().with_roots_as_numbered_now(fs).await,
@@ -297,7 +299,7 @@ async fn decide(
     if !drives.is_empty() {
         return Err(ResumeError::Unchecked(drives));
     }
-    let cleared = clear_up(fs, report, &unchecked).await;
+    let cleared = clear_up_and_flush(fs, report, &unchecked, state_dir, places).await;
     let mut cleared = cleared.map_err(ResumeError::Partial)?;
     if let Some(partial) = cleared.left_alone.pop() {
         return Err(ResumeError::Partial(partial.why));
@@ -332,6 +334,9 @@ async fn decide(
         };
         (!content || fs.sync(published).await.is_ok())
             && crate::durability::settle(fs, &report.plan, &folders, published)
+                .await
+                .is_ok()
+            && crate::drives::none_failed_since(fs, published, folders.began())
                 .await
                 .is_ok()
     };
@@ -751,12 +756,6 @@ async fn decide(
             path,
         });
     }
-    if plan.steps.is_empty() {
-        // No job follows that would flush what was removed here.
-        let flushed =
-            crate::drives::cut::after_clearing(state_dir, report, crate::drives::cut::LONGEST);
-        flushed.await.map_err(ResumeError::Partial)?;
-    }
     Ok(ResumePlan {
         plan,
         redo: redo_list,
@@ -1131,17 +1130,17 @@ pub async fn discard_orphaned_partials(
     state_dir: &Path,
 ) -> Result<Discarded> {
     let fs = watched(fs, report, tell(report, state_dir));
-    discard(&fs, report, state_dir).await
+    discard(&fs, report, state_dir, cut::at_its_place()).await
 }
 
-async fn discard(
+pub(crate) async fn discard(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
     state_dir: &Path,
+    places: Arc<dyn FileSystem>,
 ) -> Result<Discarded> {
     let unchecked = Unchecked::now(fs, state_dir, Some(report)).await?;
-    let cleared = clear_up(fs, report, &unchecked).await?;
-    crate::drives::cut::after_clearing(state_dir, report, crate::drives::cut::LONGEST).await?;
+    let cleared = clear_up_and_flush(fs, report, &unchecked, state_dir, places).await?;
     let mut unseen: Vec<VPath> = cleared.unseen.into_iter().map(|(dir, _)| dir).collect();
     for dir in cleared.gone {
         if !unseen.contains(&dir) {
@@ -1247,6 +1246,24 @@ async fn unless_untouchable<T>(
         Some(why) => Err(why),
         None => Ok(answer),
     }
+}
+
+/// [`clear_up`], and what was removed is on its drive when it returns, whether all
+/// could be or not; a drive that went before is noted as cut off
+/// ([`cut::before_clearing`]). `places`: what the drives are flushed
+/// with.
+async fn clear_up_and_flush(
+    fs: &dyn FileSystem,
+    report: &RecoveryReport,
+    unchecked: &Unchecked,
+    state_dir: &Path,
+    places: Arc<dyn FileSystem>,
+) -> Result<Cleared> {
+    let clearing = cut::before_clearing(places, state_dir, report).await?;
+    let cleared = clear_up(fs, report, unchecked).await;
+    let flushed = clearing.done(cut::LONGEST).await;
+    let cleared = cleared?;
+    flushed.map(|()| cleared)
 }
 
 async fn clear_up(

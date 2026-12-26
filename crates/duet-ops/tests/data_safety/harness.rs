@@ -50,6 +50,8 @@ pub fn vp(path: &Path) -> VPath {
 }
 
 /// Where the journal of a report that a test made up is not.
+/// (Not for one on a drive a cut can harm: that is noted there before anything is
+/// removed, which fails here.)
 pub fn no_journals() -> &'static Path {
     Path::new("/there are no journals here")
 }

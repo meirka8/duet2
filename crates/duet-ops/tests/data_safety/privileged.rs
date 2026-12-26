@@ -1025,11 +1025,7 @@ fn fat_a_job_planned_on_one_stick_touches_nothing_on_another() {
             // mount point is on.
             for (kind, plan) in &plans {
                 let mut report = crate::drive_trash::interrupted(*kind, plan.clone());
-                let resumed = block_on(prepare_resume(
-                    &LocalFs,
-                    &report,
-                    crate::harness::no_journals(),
-                ));
+                let resumed = block_on(prepare_resume(&LocalFs, &report, &World::new().state));
                 assert!(
                     matches!(resumed, Err(duet_ops::ResumeError::NeverAgain { .. })),
                     "{fat}, no stick, {kind:?}: {resumed:?}"
@@ -1042,7 +1038,7 @@ fn fat_a_job_planned_on_one_stick_touches_nothing_on_another() {
                 let discarded = block_on(duet_ops::discard_orphaned_partials(
                     &LocalFs,
                     &report,
-                    crate::harness::no_journals(),
+                    &World::new().state,
                 ))
                 .unwrap();
                 let named = usize::from(*kind == JobKind::Copy);
@@ -1075,11 +1071,7 @@ fn fat_a_job_planned_on_one_stick_touches_nothing_on_another() {
                 let text = serde_json::to_string(&plan).unwrap();
                 let plan = serde_json::from_str(&text).unwrap();
                 let report = crate::drive_trash::interrupted(*kind, plan);
-                let resumed = block_on(prepare_resume(
-                    &LocalFs,
-                    &report,
-                    crate::harness::no_journals(),
-                ));
+                let resumed = block_on(prepare_resume(&LocalFs, &report, &World::new().state));
                 assert!(
                     matches!(resumed, Err(duet_ops::ResumeError::NeverAgain { .. })),
                     "{kind:?}: {resumed:?}"
@@ -1089,11 +1081,7 @@ fn fat_a_job_planned_on_one_stick_touches_nothing_on_another() {
                 for root in &mut older.plan.roots {
                     root.mount = None;
                 }
-                let resumed = block_on(prepare_resume(
-                    &LocalFs,
-                    &older,
-                    crate::harness::no_journals(),
-                ));
+                let resumed = block_on(prepare_resume(&LocalFs, &older, &World::new().state));
                 assert!(
                     matches!(resumed, Err(duet_ops::ResumeError::NeverAgain { .. })),
                     "older, {kind:?}: {resumed:?}"
@@ -1103,7 +1091,7 @@ fn fat_a_job_planned_on_one_stick_touches_nothing_on_another() {
                 for root in &mut covered.plan.roots {
                     root.identity = root.identity.map(|(dev, ino)| (dev ^ 0x3c3c, ino));
                 }
-                let journals = crate::harness::no_journals();
+                let journals = &World::new().state;
                 let resumed = block_on(prepare_resume(&LocalFs, &covered, journals));
                 assert!(
                     matches!(resumed, Err(duet_ops::ResumeError::Away { .. })),
@@ -1118,7 +1106,7 @@ fn fat_a_job_planned_on_one_stick_touches_nothing_on_another() {
                     let aside = folder.with_file_name("aside");
                     std::fs::rename(&folder, &aside).unwrap();
                     std::fs::write(&folder, b"in the way").unwrap();
-                    let journals = crate::harness::no_journals();
+                    let journals = &World::new().state;
                     let resumed = block_on(prepare_resume(&LocalFs, &older, journals));
                     assert!(
                         matches!(resumed, Err(duet_ops::ResumeError::Away { .. })),
@@ -1130,7 +1118,7 @@ fn fat_a_job_planned_on_one_stick_touches_nothing_on_another() {
                 block_on(duet_ops::discard_orphaned_partials(
                     &LocalFs,
                     &report,
-                    crate::harness::no_journals(),
+                    &World::new().state,
                 ))
                 .unwrap();
                 untouched("resumed or discarded");
@@ -1147,7 +1135,7 @@ fn fat_a_job_planned_on_one_stick_touches_nothing_on_another() {
                     let discarded = block_on(duet_ops::discard_orphaned_partials(
                         &LocalFs,
                         &report,
-                        crate::harness::no_journals(),
+                        &World::new().state,
                     ))
                     .unwrap();
                     assert_eq!(discarded.partials, [vp(&folder.join(name))]);
@@ -1315,7 +1303,7 @@ fn fat_a_drive_unmounted_during_a_discard_leaves_no_partial_unnamed() {
                 block_on(duet_ops::discard_orphaned_partials(
                     &LocalFs,
                     &report,
-                    crate::harness::no_journals(),
+                    &World::new().state,
                 ))
             });
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -1400,13 +1388,7 @@ fn fat_a_drive_that_is_only_not_found_is_not_given_up() {
             ))
             .unwrap();
             let report = crate::drive_trash::interrupted(JobKind::Copy, plan);
-            let resumed = || {
-                block_on(prepare_resume(
-                    &LocalFs,
-                    &report,
-                    crate::harness::no_journals(),
-                ))
-            };
+            let resumed = || block_on(prepare_resume(&LocalFs, &report, &World::new().state));
             assert!(resumed().is_ok());
             for case in ["renamed", "moved", "covered", "another", "no link"] {
                 if (case == "no link") != (way == &link) {
@@ -3304,6 +3286,58 @@ fn dm_flakey_a_discard_after_a_cut_is_on_the_drive_when_it_is_done() {
         "ext2 at least, with and without the later features"
     );
     assert!(back.is_empty(), "came back on {back:?}");
+}
+
+/// Duet is killed after a cut and its check, while it discards the job, and then the
+/// stick is pulled out: that is another cut.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_flakey_a_discard_that_was_killed_is_asked_about_once_the_stick_was_pulled() {
+    use crate::drives::{killed_in_a_process_of_its_own, told};
+    const NAME: &str = concat!(
+        "privileged::",
+        "dm_flakey_a_discard_that_was_killed_is_asked_about_once_the_stick_was_pulled"
+    );
+    if let Some(state) = told() {
+        let job = duet_ops::Interrupted::take(duet_ops::JobId(JOB), Path::new(&state)).unwrap();
+        block_on(job.discard_orphaned_partials(&LocalFs)).unwrap();
+        return;
+    }
+    for at in ["drives.clearing.noted@0", "drives.clearing.removed@0"] {
+        let fs = FlakeyFs::ext2(64);
+        let world = World::new();
+        write_file(&world.root.join("src/f"), &pattern(1, 9_000_000));
+        let to = fs.mnt.join("dst");
+        std::fs::create_dir(&to).unwrap();
+        let plan = copy_of(&world.root.join("src/f"), &to);
+        let copies = |step: &duet_ops::Step| matches!(step, duet_ops::Step::CopyFile { .. });
+        let step = plan.steps.iter().position(copies).unwrap();
+        let spec = ChildSpec {
+            plan: plan.clone(),
+            kind: JobKind::Copy,
+            job_id: JOB,
+            state_dir: world.state.clone(),
+            concurrency: 1,
+            backend: Backend::Local,
+            linger: false,
+        };
+        crash_at(&world, &spec, &format!("copy.before_publish@{step}"));
+        write_out(&fs.mnt);
+        fs.plugged_in_again();
+        let ask = || {
+            let cut = duet_ops::unchecked_drives(&LocalFs, &world.state, JobKind::Copy, &plan);
+            block_on(cut).unwrap()
+        };
+        let cut = ask();
+        assert_eq!(cut.len(), 1, "{at}: the premise");
+        duet_ops::drives_checked(&world.state, &cut).unwrap();
+        killed_in_a_process_of_its_own(NAME, world.state.to_str().unwrap(), at);
+        assert_eq!(walked(&to).is_empty(), at.contains("removed"), "{at}");
+        assert_eq!(ask(), [], "{at}: it is still there");
+        fs.mode("drop");
+        fs.plugged_in_again();
+        assert_eq!(ask().len(), 1, "{at}");
+    }
 }
 
 /// An encrypted drive that is pulled out leaves its mapping and its mount behind,

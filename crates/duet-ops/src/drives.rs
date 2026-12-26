@@ -65,8 +65,10 @@ pub(crate) mod cut;
 pub(crate) mod held;
 mod learned;
 mod place;
+mod running;
 mod watched;
 
+pub(crate) use running::others_done;
 pub(crate) use watched::{Tell, Watched, errno, is_refusal};
 
 /// One time a drive was mounted.
@@ -286,7 +288,10 @@ pub(crate) fn failed_since(dev: Option<u64>, since: Moment) -> bool {
 pub(crate) const FAILED_MEANWHILE: &str =
     "another write to this drive failed meanwhile, and this one may be missing there as well";
 
-/// `Ok` if no write to the drive of `at` failed after `since` ([`failed_since`]).
+/// `Ok` if no write to the drive of `at` failed after `since` ([`failed_since`]),
+/// for whoever has flushed what it wrote there. Waits for the flushes beside that
+/// one, which can have been told instead ([`others_done`]); given up on, nothing is
+/// known.
 ///
 /// # Errors
 /// Otherwise.
@@ -295,14 +300,29 @@ pub(crate) async fn none_failed_since(
     at: &VPath,
     since: Moment,
 ) -> duet_types::Result<()> {
-    if now() == since || fs.journal_is_certain(at).await {
+    let folder = at.parent().unwrap_or_else(|| at.clone());
+    let none = none_failed_in(fs, &folder, since).await;
+    none.map_err(|e| Box::new((*e).with_path(at.clone())))
+}
+
+/// [`none_failed_since`] for the drive `folder` leads to.
+///
+/// # Errors
+/// As there.
+pub(crate) async fn none_failed_in(
+    fs: &dyn FileSystem,
+    folder: &VPath,
+    since: Moment,
+) -> duet_types::Result<()> {
+    let is_known = running::none() && now() == since;
+    if is_known || fs.journal_is_certain(folder).await {
         return Ok(());
     }
-    let folder = at.parent().unwrap_or_else(|| at.clone());
-    let dev = fs.device_of(&folder).await.ok().and_then(|on| on.dev);
+    let dev = fs.device_of(folder).await.ok().and_then(|on| on.dev);
+    others_done(dev).await;
     if failed_since(dev, since) {
         let e = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, FAILED_MEANWHILE);
-        return Err(Box::new(e.with_path(at.clone())));
+        return Err(Box::new(e.with_path(folder.clone())));
     }
     Ok(())
 }

@@ -49,7 +49,7 @@ use duet_vfs::{EntryIdentity, FileSystem, WriterHold, Writers};
 
 use super::{
     ActiveGuard, ExecutorContext, ProgressCounters, StepAttempt, copy_file_step, entry_turns_on,
-    verify_step,
+    nobody_was_told, verify_step,
 };
 use crate::anchor::AnchorRole;
 use crate::drives::{self, Mount};
@@ -267,6 +267,7 @@ pub(super) async fn copy_instead(
         }),
         ..ctx.clone()
     };
+    let began = drives::now();
     let attempt = copy_file_step(
         &uncounted,
         step_index,
@@ -286,11 +287,17 @@ pub(super) async fn copy_instead(
     let finish = async {
         ctx.fs.set_meta(&at, &metadata_to_patch(&meta)).await?;
         if ctx.plan.options.durability == Durability::None {
-            return Ok(());
+            return Ok(Some(Ok(())));
         }
-        ctx.fs.sync_published(&at).await
+        ctx.fs.sync_published(&at).await?;
+        Ok::<_, Box<duet_types::VfsError>>(nobody_was_told(ctx, &at, began).await)
     };
-    Ok(Some(match finish.await {
+    let finished = match finish.await {
+        Ok(None) => return Ok(Some(StepAttempt::Interrupted)),
+        Ok(Some(told)) => told,
+        Err(e) => Err(e),
+    };
+    Ok(Some(match finished {
         Ok(()) => attempt,
         // Not an `Err`: tried again, it would meet its own copy.
         Err(e) => StepAttempt::Done(StepOutcome::Failed(StepFailure {
@@ -310,6 +317,7 @@ pub(super) async fn compare_again(
     source: &VPath,
     copy: &VPath,
 ) -> Result<StepAttempt> {
+    let began = drives::now();
     // Compared when the resume was prepared, and neither changed since.
     if let (Some(then), Some(copy_then)) = (ctx.plan.looks.get(source), ctx.plan.looks.get(copy)) {
         let (now, _) = Look::take(&*ctx.fs, source).await?;
@@ -317,7 +325,10 @@ pub(super) async fn compare_again(
             && let Ok((copy_now, _)) = Look::take(&*ctx.fs, copy).await
             && is_unchanged(ctx, copy, *copy_then, copy_now).await
         {
-            flush_content(ctx, copy, now.kind).await?;
+            let Some(flushed) = flush_content(ctx, copy, now.kind, began).await else {
+                return Ok(StepAttempt::Interrupted);
+            };
+            flushed?;
             ctx.sources.record(step_index, *then);
             return Ok(StepAttempt::Done(StepOutcome::Succeeded));
         }
@@ -325,7 +336,10 @@ pub(super) async fn compare_again(
     let (now, compared) = compare(ctx, step_index, source, copy).await?;
     Ok(match compared {
         Compared::Same => {
-            flush_content(ctx, copy, now.kind).await?;
+            let Some(flushed) = flush_content(ctx, copy, now.kind, began).await else {
+                return Ok(StepAttempt::Interrupted);
+            };
+            flushed?;
             ctx.sources.record(step_index, now);
             StepAttempt::Done(StepOutcome::Succeeded)
         }
@@ -437,9 +451,13 @@ pub(super) async fn before_removal(
         }
         // Nobody is to wait for a comparison, nor for a flush.
         drop(hold);
+        let began = drives::now();
         match compare(ctx, step_index, target, &copy).await? {
             (now, Compared::Same) => {
-                flush_compared(ctx, &copy, now.kind).await?;
+                let Some(flushed) = flush_compared(ctx, &copy, now.kind, began).await else {
+                    return Ok(Removal::Kept(StepAttempt::Interrupted));
+                };
+                flushed?;
                 then = Some(now);
                 compared = true;
             }
@@ -489,22 +507,43 @@ pub(super) async fn folder_kept(
 /// source is. It was flushed when it was made, but what was read just now can
 /// be something another program has put there since. (Not of a symlink: that
 /// what was flushed is still there was seen at the start of this very step.)
-async fn flush_compared(ctx: &ExecutorContext, copy: &VPath, kind: EntryKind) -> Result<()> {
+/// `began`: before it was read. `None`: cancelled, and it is not known.
+async fn flush_compared(
+    ctx: &ExecutorContext,
+    copy: &VPath,
+    kind: EntryKind,
+    began: drives::Moment,
+) -> Option<Result<()>> {
     if !kind.is_file() {
-        return Ok(());
+        return Some(Ok(()));
     }
-    flush_content(ctx, copy, kind).await?;
     // Writing, not stalled, for the progress estimate.
     let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
-    settle(&*ctx.fs, &ctx.plan, &ctx.folders, copy).await
+    let flushed = async {
+        ctx.fs.sync(copy).await?;
+        settle(&*ctx.fs, &ctx.plan, &ctx.folders, copy).await
+    };
+    match flushed.await {
+        Ok(()) => nobody_was_told(ctx, copy, began).await,
+        Err(_) if ctx.folders.was_given_up() => None,
+        failed => Some(failed),
+    }
 }
 
 /// The same where the name of `copy` is known to be on disk.
-async fn flush_content(ctx: &ExecutorContext, copy: &VPath, kind: EntryKind) -> Result<()> {
+async fn flush_content(
+    ctx: &ExecutorContext,
+    copy: &VPath,
+    kind: EntryKind,
+    began: drives::Moment,
+) -> Option<Result<()>> {
+    if !kind.is_file() {
+        return Some(Ok(()));
+    }
     let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
-    match kind.is_file() {
-        true => ctx.fs.sync(copy).await,
-        false => Ok(()),
+    match ctx.fs.sync(copy).await {
+        Ok(()) => nobody_was_told(ctx, copy, began).await,
+        failed => Some(failed),
     }
 }
 

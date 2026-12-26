@@ -478,36 +478,28 @@ impl RecoveryDialogState {
         let weak = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
-                let outcome = rx.await;
+                let (is_done, notice) = match rx.await {
+                    Ok(Ok(notice)) => (true, notice),
+                    Ok(Err(problem)) => (false, Some((NoticeLevel::Error, problem))),
+                    Err(_) => {
+                        let problem = "The recovery task was dropped before completing.";
+                        (false, Some((NoticeLevel::Error, problem.to_string())))
+                    }
+                };
                 let _ = weak.update_in(cx, |this, window, cx| {
                     this.busy = false;
-                    match outcome {
-                        Ok(Ok(notice)) => {
-                            this.retire(job_id, window, cx);
-                            if let Some((level, notice)) = notice {
-                                let _ = workspace.update(cx, |workspace, cx| {
-                                    workspace.push_pending_notice(level, notice, cx);
-                                });
-                            }
-                        }
-                        Ok(Err(problem)) => {
-                            cx.notify();
-                            let _ = workspace.update(cx, |workspace, cx| {
-                                workspace.push_pending_notice(NoticeLevel::Error, problem, cx);
-                            });
-                        }
-                        Err(_) => {
-                            cx.notify();
-                            let _ = workspace.update(cx, |workspace, cx| {
-                                workspace.push_pending_notice(
-                                    NoticeLevel::Error,
-                                    "The recovery task was dropped before completing.".to_string(),
-                                    cx,
-                                );
-                            });
-                        }
+                    match is_done {
+                        true => this.retire(job_id, window, cx),
+                        false => cx.notify(),
                     }
                 });
+                // Also when the dialog was closed meanwhile: a slow drive can take
+                // seconds to write out what a discard has removed.
+                if let Some((level, notice)) = notice {
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        workspace.push_pending_notice(level, notice, cx);
+                    });
+                }
                 if let Some(later) = later
                     && let Ok(problem) = later.await
                 {

@@ -1306,11 +1306,34 @@ async fn folder_turn(ctx: &ExecutorContext, dest: &VPath) -> FolderTurn {
 /// Makes what a step just published at `published` durable under that name,
 /// and every folder above it the job may have made: what has to be known
 /// before the source it was made from may be removed. See
-/// [`crate::durability::settle`].
-async fn make_published_durable(ctx: &ExecutorContext, published: &VPath) -> Result<()> {
-    settle(&*ctx.fs, &ctx.plan, &ctx.folders, published).await?;
-    // Asked last: the flushes above can take seconds.
-    is_still_ours(ctx, published).await
+/// [`crate::durability::settle`]. `since`: before the step wrote anything. `None`: it
+/// was cancelled while the flushes of others were waited for, and it is not known.
+async fn make_published_durable(
+    ctx: &ExecutorContext,
+    published: &VPath,
+    since: drives::Moment,
+) -> Option<Result<()>> {
+    let made = async {
+        settle(&*ctx.fs, &ctx.plan, &ctx.folders, published).await?;
+        // Asked last: the flushes above can take seconds.
+        is_still_ours(ctx, published).await
+    };
+    match made.await {
+        Ok(()) => nobody_was_told(ctx, published, since).await,
+        Err(_) if ctx.folders.was_given_up() => None,
+        made => Some(made),
+    }
+}
+
+/// What was flushed at `at` is on disk only if no other flush of the drive was told
+/// of a write that failed `since` ([`drives::none_failed_since`]). `None`: cancelled
+/// while the others were waited for.
+async fn nobody_was_told(
+    ctx: &ExecutorContext,
+    at: &VPath,
+    since: drives::Moment,
+) -> Option<Result<()>> {
+    ctx.folders.nobody_was_told(&*ctx.fs, at, since).await
 }
 
 /// `Ok` if what is at `published` is what this run put there -- asked where
@@ -1342,13 +1365,14 @@ async fn is_still_ours(ctx: &ExecutorContext, published: &VPath) -> Result<()> {
 /// just made.
 ///
 /// Otherwise (`needed` is false) it is done only for a link or folder that took
-/// the place of something else ([`enter_group`]).
+/// the place of something else ([`enter_group`]). `began`: before it was made.
 async fn flush_created(
     ctx: &ExecutorContext,
     step_index: u32,
     planned: &VPath,
     attempt: StepAttempt,
     needed: bool,
+    began: drives::Moment,
 ) -> StepAttempt {
     let needed = needed || ctx.own.is_in_group(step_index);
     if !needed || !matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
@@ -1364,7 +1388,9 @@ async fn flush_created(
         .unwrap_or_else(|| planned.clone());
     // Writing, not stalled, for the progress estimate.
     let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
-    let made = make_published_durable(ctx, &at).await;
+    let Some(made) = make_published_durable(ctx, &at, began).await else {
+        return StepAttempt::Interrupted;
+    };
     ctx.folders.published(&*ctx.fs, &at, None, &made).await;
     match made {
         Ok(()) => {
@@ -2797,7 +2823,7 @@ pub async fn execute(
         fs,
         job_id,
         journal,
-        control,
+        control: control.clone(),
         counters: Arc::new(counters),
         events: events.clone(),
         outcomes: Arc::new(Mutex::new(HashMap::new())),
@@ -2809,7 +2835,7 @@ pub async fn execute(
         plan: Arc::clone(&plan),
         guard,
         own: Arc::new(OwnOutputs::default()),
-        folders: Arc::new(Folders::of(&plan)),
+        folders: Arc::new(Folders::of(&plan).unless_cancelled(&control)),
         copies_at_once: concurrency,
         largest_copy: plan
             .steps
@@ -4026,8 +4052,9 @@ async fn dispatch_step(
 ) -> Result<StepAttempt> {
     match step {
         Step::CreateDir { dest, mode } => {
+            let began = drives::now();
             let attempt = create_dir_step(ctx, step_index, dest, *mode).await?;
-            Ok(flush_created(ctx, step_index, dest, attempt, false).await)
+            Ok(flush_created(ctx, step_index, dest, attempt, false, began).await)
         }
         Step::CopyFile {
             source,
@@ -5139,6 +5166,7 @@ async fn link_step(
     dest: &VPath,
     partial_name: Option<&str>,
 ) -> Result<StepAttempt> {
+    let began = drives::now();
     let attempt = match publishing(
         ctx,
         step_index,
@@ -5159,7 +5187,7 @@ async fn link_step(
         Err(e) => return Err(e),
     };
     // A move removes this name's source on the strength of this step.
-    Ok(flush_created(ctx, step_index, dest, attempt, ctx.durable_publish).await)
+    Ok(flush_created(ctx, step_index, dest, attempt, ctx.durable_publish, began).await)
 }
 
 async fn apply_link_conflict_resolution(
@@ -5407,6 +5435,7 @@ async fn symlink_step(
     link_path: &VPath,
     partial_name: Option<&str>,
 ) -> Result<StepAttempt> {
+    let began = drives::now();
     let attempt = match publishing(
         ctx,
         step_index,
@@ -5433,7 +5462,7 @@ async fn symlink_step(
         }
         Err(e) => return Err(e),
     };
-    let attempt = flush_created(ctx, step_index, link_path, attempt, false).await;
+    let attempt = flush_created(ctx, step_index, link_path, attempt, false, began).await;
     // On disk only once `settle_made_entry` says so (unless it replaced
     // something, above), which a cross-device
     // move asks before it removes the source link (FR-OPS-01; `mover`'s
@@ -6379,10 +6408,10 @@ async fn copy_file_step(
         && let Err(e) = {
             // Writing, not stalled, for the progress estimate.
             let _flushing = ActiveGuard::new(&ctx.counters.inline_syncs);
-            let made = match make_published_durable(ctx, &published_at).await {
-                // One of those flushed beside it may have been told instead.
-                Ok(()) => drives::none_failed_since(&*ctx.fs, &published_at, began).await,
-                made => made,
+            let Some(made) = make_published_durable(ctx, &published_at, began).await else {
+                // As above, for a copy that waits in a window.
+                take_back_credit();
+                return Ok(StepAttempt::Interrupted);
             };
             let on = answers_for;
             ctx.folders

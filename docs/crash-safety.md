@@ -363,14 +363,26 @@ cut is remembered until the user says that the drive was checked
   before, but the lists of what is used are written by the kernel up to half a
   minute later, and a stick pulled out in that time is as damaged as in the middle
   of the job. All drives at once, for at most 10 s; an error or a longer wait
-  counts as a cut. If the drive is done later after all, `Checked` is written for
+  counts as a cut, and so does a drive that is not found where the job wrote to it.
+  If the table of mounts cannot be read, any drive can be one of the job's. If the drive is done later after all, `Checked` is written for
   that cut, unless its mount is gone by then or any write to it was seen to fail
   meanwhile. Each flush takes its turn on the drive (`drives::flush_turn`, defect 81),
   so that it does not hear of a failed write in place of another job's window; the
   wait for the turn is part of the 10 s.
-- **A discard, and a resume that has nothing left to do, do the same** with the
-  drives they removed files from, as those are mounted then: after a cut that is
-  another mount than the one on record. A cut there is noted with the new one.
+- **Whoever flushes waits for the flushes beside its own** (`drives::others_done`)
+  before it believes that they were enough: the kernel tells only one of them of a
+  failed write, and that one can need seconds more to say so. Every flush of this
+  process is counted, by drive (`drives::running`), also those that take no turn
+  (a move flushes each file on its own), and one that nobody waits for any more. A
+  copy, link or folder is durable only if none of those was told of a failure since
+  it was begun; a source goes only after that. A cancelled job does not wait: the
+  copy stays without a `Completion` (row 6a of `CopyFile`).
+- **A discard, and the clearing up before a resume, do the same** with the drives
+  they remove files from, as those are mounted then: after a cut that is another
+  mount than the one on record, and the question about that one was answered. So
+  `Cut` is written for the new mount *before* the first removal, which asks nothing
+  while the drive stays mounted, and `Checked` for it once the drive was flushed
+  after the last one, whether all could be removed or not.
 - An open journal whose mount is gone says that the drive was cut off. A Duet that
   was only killed has harmed nothing: the mount is still there, by its unique id
   (Linux 6.8; before, that cannot be told, and it counts as gone). A drive that
@@ -382,12 +394,15 @@ cut is remembered until the user says that the drive was checked
   any at all). A journal with `JobFinished` is not open, whatever the
   job left behind. One that somebody else works on is: the look at the journals
   reads it too, and is made again before each question, as another Duet can have
-  been cut off since. (It reads only what was added to since the last one: the drives
-  are in the first record.)
+  been cut off since. (It reads only what was added to or changed since the last one,
+  by length, inode and time of change: the drives are in the first record.)
 - Before such a journal is closed the cut is appended to `cut-drives`, beside the
   folder `jobs`, and fsync'd. A job that comes to its end does the same if the
   mount is gone or a write to the drive failed. `Cut` and `Checked` are its
-  records; the answer holds for exactly the cuts it names. From 64 KiB on the file
+  records; the answer holds for exactly the cuts it names. Those of a
+  discard or of clearing up before a resume are numbered: there can be several on one
+  mount, and the answer to the first is none to the second. (What an open journal
+  says, and the end of its job, is always the same cut, and has no number.) From 64 KiB on the file
   is shortened before the next record: the new one is written beside it, fsync'd
   and renamed over it, under a lock on the state folder that every writer takes.
   What was answered goes, unless its job can still be gone on with.
@@ -426,10 +441,13 @@ cut is remembered until the user says that the drive was checked
 | `Cut` cannot be written | The journal stays open: a discard or resume fails and says so, a job reports that its record could not be written | It is still known from there. | `cut::an_answer_or_a_note_that_cannot_be_written_or_read_is_an_error` |
 | All steps are done, and the drive is not written out yet, or that fails or takes too long | No `JobFinished`; then `Cut`, then `JobFinished` | It is asked about once it was unplugged. | `cut::a_drive_that_was_not_written_out_at_the_end_is_asked_about`, `cut::a_job_waits_ten_seconds_for_a_slow_drive` |
 | The drive is done after the 10 s, but was pulled out, or another flush was told of a failed write | `Cut`, `JobFinished` | No `Checked`: it is asked about. | `drives::cut::tests::a_late_flush_answers_only_for_a_drive_that_is_there_and_lost_no_write` |
+| The drive does not say which one it is when it is to be written out | `Cut`, `JobFinished` | It was not flushed: it is asked about. | `drives::cut::tests::a_drive_that_could_not_be_flushed_is_asked_about` |
+| A discard is repeated on the same mount, after the first was flushed and answered for | `Cut`, `Checked`, `Cut` | The second counts on its own. | `drives::cut::tests::a_second_discard_is_noted_like_the_first` |
 | A job is held, or was when Duet ended | None of its own; an interrupted one it goes on with is open as before | Nothing was done. It is not offered again, but the interrupted one is, and the question is asked again. | `held::a_held_job_leaves_the_others_their_turn_and_nothing_on_the_disk`, `held::notes_that_cannot_be_read_hold_a_job_until_they_can_or_it_goes_on_anyway` |
 | The answer is fsync'd, the held jobs not started | `Checked` | As after any answer. One given in the moment a job is held counts for it too. | `held::an_answer_a_cancel_or_a_pause_in_the_moment_a_job_is_held_is_not_lost` |
 | All is done and written out, and `JobFinished` cannot be written | Open | It counts as interrupted: a cut after that is asked about. | `drives::cut::tests::a_job_whose_end_cannot_be_written_stays_one_that_can_be_cut_off` |
-| Partial files were removed by a discard, the journal is not closed; or that flush fails | As before; `Cut` if it fails | The removals are flushed before the journal is closed, on the mount there is now. Pulled out after that, the files stay gone. | `drives::cut::tests::a_discard_flushes_the_drive_as_it_is_mounted_now`, `privileged::dm_flakey_a_discard_after_a_cut_is_on_the_drive_when_it_is_done` |
+| A discard or resume is about to remove partial files (failpoint `drives.clearing.noted`), or has removed them and the drive is not flushed (`drives.clearing.removed`): killed, or pulled out | Open; `Cut` for the mount there is now | Nothing, or not surely, removed on the drive. It is asked about once it was unmounted, though the cut before was answered for. | `drives::cut::tests::a_drive_that_goes_while_files_are_removed_is_asked_about_again`, `privileged::dm_flakey_a_discard_that_was_killed_is_asked_about_once_the_stick_was_pulled` |
+| Partial files were removed by a discard and flushed, the journal is not closed; or that flush fails | As before; `Checked` for that `Cut`, unless it fails | The removals are flushed before the journal is closed, on the mount there is now. Pulled out after that, the files stay gone. | `drives::cut::tests::a_discard_flushes_the_drive_as_it_is_mounted_now`, `privileged::dm_flakey_a_discard_after_a_cut_is_on_the_drive_when_it_is_done` |
 | Pulled out after `JobFinished` | Finished | All of the job is on the drive, and so is what is used: the next job writes over nothing. | `privileged::dm_flakey_a_stick_pulled_out_after_a_move_keeps_its_files_through_the_next`, and the finished moves in `power_cut` |
 | Killed while `cut-drives` is shortened (failpoint `drives.cut.shortened`) | As before | The old file is whole and counts; the new one is replaced the next time. | `cut::a_kill_while_the_notes_are_shortened_loses_none` |
 | Killed while `Cut` or `Checked` is written | | A torn line does not count: the journal is still open, or the question is asked again. | the same |
@@ -717,7 +735,7 @@ was first run, and each is now pinned by the test named:
 | 78 | After a failed flush a job went on replacing files on that drive, and each new copy was then taken away again as not confirmed (`CopyFile` 6b). | **Data loss** on FAT, exFAT, NTFS, FUSE and network drives: one failed flush cost every older file that was still to be replaced, 40 of 40 in the audit. (The sources stayed.) | `drives::after_a_failed_flush_nothing_more_is_replaced`, `drives::a_window_whose_content_was_not_flushed_replaces_nothing`, `drives::a_later_job_replaces_nothing_until_the_drive_is_mounted_again`, `drives::a_file_stays_where_a_folder_should_go_after_a_failed_write`, `privileged::dm_flakey_a_stick_that_fails_writes_costs_no_file_that_was_still_to_be_replaced` |
 | 79 | A copy somebody made of a journal (`1 (copy).journal`) was read as a job of its own. | Job 1 was offered twice, and could be resumed or discarded again after it was closed. | `journal::tests::a_copy_of_a_journal_is_no_journal` |
 | 80 | A plain copy replaced up to a whole window of files (4096) before the flush of their names answered; so did the links of a copy, a move's symbolic links, and folders in the place of files. | **Data loss** on the drives of 78: one failed flush of the folder cost every older file of that window. (The sources stayed.) | `drives::after_a_failed_flush_nothing_more_is_replaced`, `drives::new_files_between_those_that_replace_one_change_nothing`, `drives::a_failed_flush_costs_one_file_that_a_folder_replaced`, `drives::a_cancel_or_pause_does_not_wait_for_everything_that_is_staged`, `drives::a_job_killed_while_a_group_is_flushed_is_gone_on_with`, `groups::tests` |
-| 81 | Two flushes of one drive at the same time (the window of a job's groups beside its own, those of two jobs, or two files of a move) hid a failed write from each other: the kernel tells only one of them. | **Data loss when the originals are deleted by hand**: on `ntfs3`, up to 28 new files of a copy whose drive failed were reported as done and were empty or missing after it was mounted again (9 of 72 rounds in one run, 20 of 72 in another). Now one window flushes such a drive at a time in the whole process (`drives::flush_turn`), and nothing on it is called durable if a write to it was noted as failed since its copy began (`drives::failed_since`), whatever its own flush said. Drives with a journal that is certain are as before. No new journal record: such a copy fails like one whose own flush did. | `durability::tests::windows_on_one_drive_do_not_hide_a_failed_write_from_each_other`, `drives::a_failed_write_another_job_was_told_of_counts_for_a_copy_under_way`; `ntfs3` and exFAT on a device that fails in a virtual machine, by hand |
+| 81 | Two flushes of one drive at the same time (the window of a job's groups beside its own, those of two jobs, or two files of a move) hid a failed write from each other: the kernel tells only one of them. | **Data loss when the originals are deleted by hand**: on `ntfs3`, up to 28 new files of a copy whose drive failed were reported as done and were empty or missing after it was mounted again (9 of 72 rounds in one run, 20 of 72 in another). Now one window flushes such a drive at a time in the whole process (`drives::flush_turn`), and nothing on it is called durable if a write to it was noted as failed since its copy began (`drives::failed_since`), whatever its own flush said. That was not enough while the other flush had not answered yet, and the files of a move took no turn: **all originals of a move were removed** (65 of 65, and 8 of 8) when the flush at the end of another job was told of the failure and took 1.5 s to say so. Now everybody waits for the flushes beside its own first (`drives::others_done`). Drives with a journal that is certain are as before. No new journal record: such a copy fails like one whose own flush did. | `durability::tests::windows_on_one_drive_do_not_hide_a_failed_write_from_each_other`, `drives::a_failed_write_another_job_was_told_of_counts_for_a_copy_under_way`, `drives::a_move_waits_for_the_flushes_of_other_jobs_before_it_removes_anything`, `drives::a_cancelled_move_does_not_wait_for_the_flushes_of_other_jobs`; `ntfs3` and exFAT on a device that fails in a virtual machine, by hand |
 | 82 | A copy out of an archive into the folder the archive is in could replace the archive by one of its own members, or one of the archives around it. (Found while the planner for it was written; nothing calls that yet.) | **Data loss** with "overwrite": everything that was not copied yet would be gone. The plan is refused (`PlannerError::OverItsArchive`), also where the destination is another hard link of the archive, written in other case, or below a symlink. Known by its number, or by name and folder where the drive has no numbers. What is moved there after planning is the executor's to refuse (T-6.1.10, step 4). | `duet-archive` `plan_copy::data_safety_an_archive_is_never_replaced_by_its_own_member`, `plan_copy::data_safety_an_archive_around_it_is_not_replaced_either`, `plan_copy::data_safety_on_a_drive_that_ignores_case_the_archive_is_known_all_the_same` |
 | 83 | A symlink out of an archive was made although it led out of the copy: the planner followed the links on its way as the archive has them, but another entry had that name in other case, or the destination had a folder there. (Found by the audit of the planner; nothing calls that yet.) | A hostile archive could have a program write to, or read, a file beside the copy through a link that looks like part of it. No link is followed any more: one is made only if its text alone keeps it within what is copied. | `duet-archive` `plan_copy::data_safety_what_a_link_goes_through_is_not_relied_on`, `plan_copy::data_safety_no_link_that_is_made_leads_out` |
 

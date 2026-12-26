@@ -21,6 +21,7 @@ use tokio::io::AsyncWrite;
 use tokio::runtime::Handle;
 
 use super::place::{mount_over, read_only};
+use super::running::Flushing;
 use super::{Because, Mount, add, failed_now, file_failed, file_id, remember_because};
 
 /// What a call does, for what its error means.
@@ -125,7 +126,8 @@ pub(crate) type Tell = Box<dyn Fn(Mount) -> BoxFuture<'static, bool> + Send + Sy
 
 /// A backend whose failed writes and flushes are remembered (module docs):
 /// each is noted before its answer is given, so that no caller can forget to,
-/// and none that has stopped waiting is needed for it.
+/// and none that has stopped waiting is needed for it. Until then a flush counts as
+/// under way ([`super::running`]).
 pub(crate) struct Watched<F> {
     fs: F,
     notes: Arc<Notes>,
@@ -424,39 +426,52 @@ where
     async fn sync(&self, p: &VPath) -> Result<()> {
         let on = self.drive_of(here(p)).await;
         let file = file_id(self, p).await;
+        let flushing = Flushing::of(on.mount.dev);
         let flushed = self.fs.sync(p).await;
         self.note_file(p, file, &flushed).await;
-        self.note(Call::Flush, &on, flushed).await
+        let flushed = self.note(Call::Flush, &on, flushed).await;
+        flushing.noted();
+        flushed
     }
 
     async fn sync_published(&self, p: &VPath) -> Result<()> {
         let on = self.drive_of(around(p)).await;
         let file = file_id(self, p).await;
+        let flushing = Flushing::of(on.mount.dev);
         let flushed = self.fs.sync_published(p).await;
         self.note_file(p, file, &flushed).await;
-        self.note(Call::Flush, &on, flushed).await
+        let flushed = self.note(Call::Flush, &on, flushed).await;
+        flushing.noted();
+        flushed
     }
 
     async fn confirm_flushed(&self, p: &VPath) -> Result<()> {
         let on = self.drive_of(around(p)).await;
         let within = self.drive_of(here(p)).await;
         let file = file_id(self, p).await;
+        let flushing = [&on, &within].map(|on| Flushing::of(on.mount.dev));
         let confirmed = self.fs.confirm_flushed(p).await;
         self.note_file(p, file, &confirmed).await;
-        if confirmed.is_err() && within.mount != on.mount {
-            // `p` may be the top folder of the drive, or a symlink to a folder.
+        // `p` may be the top folder of the drive, or a symlink to a folder.
+        let (is_within, is_on) = if confirmed.is_err() && within.mount != on.mount {
             match self.fs.stat(p, true).await {
-                Ok(meta) if meta.is_dir() => {
-                    return self.note(Call::Flush, &within, confirmed).await;
-                }
-                Err(e) if e.kind() != ErrorKind::NotFound => {
-                    let confirmed = self.note(Call::Flush, &within, confirmed).await;
-                    return self.note(Call::Flush, &on, confirmed).await;
-                }
-                _ => {}
+                Ok(meta) if meta.is_dir() => (true, false),
+                Err(e) if e.kind() != ErrorKind::NotFound => (true, true),
+                _ => (false, true),
+            }
+        } else {
+            (false, true)
+        };
+        let mut confirmed = confirmed;
+        for (is_it, on) in [(is_within, &within), (is_on, &on)] {
+            if is_it {
+                confirmed = self.note(Call::Flush, on, confirmed).await;
             }
         }
-        self.note(Call::Flush, &on, confirmed).await
+        for flushing in flushing {
+            flushing.noted();
+        }
+        confirmed
     }
 
     async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
@@ -473,14 +488,20 @@ where
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         let on = self.drive_of(here(p)).await;
+        let flushing = Flushing::of(on.mount.dev);
         let flushed = self.fs.sync_fs(p).await;
-        self.note(Call::Flush, &on, flushed).await
+        let flushed = self.note(Call::Flush, &on, flushed).await;
+        flushing.noted();
+        flushed
     }
 
     async fn flush_drive(&self, p: &VPath) -> Result<()> {
         let on = self.drive_of(here(p)).await;
+        let flushing = Flushing::of(on.mount.dev);
         let flushed = self.fs.flush_drive(p).await;
-        self.note(Call::Flush, &on, flushed).await
+        let flushed = self.note(Call::Flush, &on, flushed).await;
+        flushing.noted();
+        flushed
     }
 
     async fn sync_handle(&self, p: &VPath) -> Result<Option<Box<dyn SyncHandle>>> {
@@ -596,6 +617,7 @@ impl AsyncWrite for WatchedWriter {
 #[async_trait]
 impl AsyncWriteCommit for WatchedWriter {
     async fn commit(self: Box<Self>) -> Result<CommitOutcome> {
+        let flushing = Flushing::of(self.mount.dev);
         let committed = self.inner.commit().await;
         let lost = committed.as_ref().err();
         let lost = lost.filter(|e| lost_a_write(Call::Flush, e));
@@ -606,6 +628,7 @@ impl AsyncWriteCommit for WatchedWriter {
             };
             self.notes.mount_failed(self.mount, why).await;
         }
+        flushing.noted();
         committed
     }
 
@@ -634,6 +657,7 @@ impl SyncHandle for WatchedHandle {
 
     /// (Not called on a thread of the runtime: it blocks for the drive.)
     fn sync_data(&self) -> Result<()> {
+        let flushing = self.mount.as_ref().map(|on| Flushing::of(on.dev));
         let flushed = self.inner.sync_data();
         if let Err(e) = &flushed
             && lost_a_write(Call::Flush, e)
@@ -645,6 +669,9 @@ impl SyncHandle for WatchedHandle {
                 let noted = self.notes.mount_failed(mount, reason(e));
                 self.runtime.block_on(noted);
             }
+        }
+        if let Some(flushing) = flushing {
+            flushing.noted();
         }
         flushed
     }

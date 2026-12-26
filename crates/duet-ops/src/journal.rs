@@ -1001,8 +1001,19 @@ enum Before {
     Interrupted,
 }
 
-/// By the journal and its length: it is only ever appended to.
-type Seen = HashMap<(PathBuf, u64), Before>;
+/// By the journal: it is only ever appended to. But one can be deleted, and the next
+/// can get its number, so a longer file is not all that tells it is another one.
+type Seen = HashMap<PathBuf, (Version, Before)>;
+
+/// Its length, inode, and the time of its last change.
+type Version = (u64, u64, (i64, i64));
+
+fn version(path: &Path) -> Option<Version> {
+    use std::os::unix::fs::MetadataExt;
+    let there = std::fs::metadata(path).ok()?;
+    let changed = (there.ctime(), there.ctime_nsec());
+    Some((there.len(), there.ino(), changed))
+}
 
 fn seen<T>(with: impl FnOnce(&mut Seen) -> T) -> T {
     static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
@@ -1118,13 +1129,12 @@ impl JournalReader {
                     continue;
                 }
             }
-            let known = std::fs::metadata(&path).ok().map(|there| there.len());
-            let known = known.map(|length| (path.clone(), length));
+            let now = version(&path);
             // Asked on both sides of the reading: it can begin or end meanwhile.
             let runs =
                 || mine.is_none() && std::fs::File::open(&path).is_ok_and(|f| lock::is_held(&f));
-            let before = known.as_ref().filter(|_| only_open);
-            let before = before.and_then(|known| seen(|seen| seen.get(known).copied()));
+            let before = seen(|seen| seen.get(&path).copied()).filter(|_| only_open);
+            let before = before.and_then(|(then, before)| (now == Some(then)).then_some(before));
             if let Some(Before::Finished(goes_on_with)) = before {
                 taken_over.extend(goes_on_with);
                 continue;
@@ -1157,7 +1167,7 @@ impl JournalReader {
                 .map_err(io_error)
                 .and_then(|contents| Self::replay(&path, &contents));
             if !running
-                && let (Some(known), Ok(Some(report))) = (known, &read)
+                && let (Some(now), Ok(Some(report))) = (now, &read)
                 && report.was_interrupted() == report.needs_attention()
                 && of != Of::Unknown
             {
@@ -1169,7 +1179,7 @@ impl JournalReader {
                     true => Before::Interrupted,
                     false => Before::Finished(goes_on_with),
                 };
-                seen(|seen| seen.insert(known, before));
+                seen(|seen| seen.insert(path.clone(), (now, before)));
             }
             match (of, &read) {
                 (Of::Later(job), _) => taken_over.push(job),
@@ -1508,10 +1518,26 @@ mod tests {
         let path = journal.path().to_path_buf();
         drop(journal);
         assert_eq!(JournalReader::look_at_open(dir.path()).unwrap(), []);
-        std::fs::remove_file(path).unwrap();
+        let length = std::fs::metadata(&path).unwrap().len();
+        std::fs::remove_file(&path).unwrap();
         let mut journal = Journal::open(JobId(1), dir.path()).unwrap();
         journal.append(&started(1)).unwrap();
         drop(journal);
+        assert_eq!(JournalReader::look_at_open(dir.path()).unwrap(), [JobId(1)]);
+        // Also if it is as long: the end of one that a power cut left.
+        std::fs::remove_file(&path).unwrap();
+        let mut journal = Journal::open(JobId(1), dir.path()).unwrap();
+        journal.append(&started(1)).unwrap();
+        journal.append(&finished()).unwrap();
+        drop(journal);
+        assert_eq!(JournalReader::look_at_open(dir.path()).unwrap(), []);
+        let all = std::fs::read(&path).unwrap();
+        let first = all.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let mut other = all[..first].to_vec();
+        other.resize(length as usize, b' ');
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, other).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), length);
         assert_eq!(JournalReader::look_at_open(dir.path()).unwrap(), [JobId(1)]);
     }
 

@@ -18554,6 +18554,51 @@ mod tests {
         );
     }
 
+    /// Esc works while a discard is under way, which can take seconds: what comes of it
+    /// is said all the same.
+    #[gpui::test]
+    fn what_a_discard_came_to_is_said_after_the_recovery_dialog_was_closed(
+        cx: &mut TestAppContext,
+    ) {
+        let job_id = JobId(205);
+        with_configured_workspace_and_recovery_seed(
+            cx,
+            move |state_dir| {
+                let new = Path::new("/tmp/duet-recovery-test-closed");
+                let plan = duet_ops::Plan::new(
+                    vec![duet_ops::Step::CreateDir {
+                        dest: crate::file_table::local_vpath(new).unwrap(),
+                        mode: None,
+                    }],
+                    duet_ops::PlanOptions::default(),
+                );
+                write_dangling_journal(state_dir, job_id, JobKind::CreateDir, &plan, 0, None);
+            },
+            move |workspace, vcx, _data_dir| {
+                let dialog = recovery_dialog_state(&workspace, vcx).downgrade();
+                // Somebody has it, so that there is something to say.
+                let state_dir = duet_config::paths::duet_state_dir().unwrap();
+                let _held = Journal::open(job_id, &state_dir).unwrap();
+                // (In one go: the answer comes after it was closed.)
+                vcx.update(|window, cx| {
+                    window.dispatch_action(Box::new(RecoveryDialogDiscard), cx);
+                    window.dispatch_action(Box::new(CloseRecoveryDialog), cx);
+                });
+                // (The frame before keeps what it showed.)
+                for _ in 0..2 {
+                    let _ = vcx.update(|window, cx| window.draw(cx));
+                }
+                workspace.read_with(vcx, |ws, _| assert!(ws.recovery_dialog.is_none()));
+                assert!(dialog.upgrade().is_none(), "the premise: it is gone");
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| {
+                        ws.told.iter().any(|told| told.contains("another Duet"))
+                    })
+                });
+            },
+        );
+    }
+
     /// Enter on a job whose destination folder is away (its drive is not
     /// mounted, say): the job stays, in the dialog and in its journal, and can
     /// be resumed once the folder is back. (What

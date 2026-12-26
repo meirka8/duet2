@@ -243,6 +243,13 @@ What stays so:
   also what other programs have written to it, and also when the job is cancelled.
   After that it is done, and Duet asks for a check if the drive is unplugged before
   it has finished. (Not for drives that keep a journal.)
+- While one job waits for such a drive to write everything out, the other jobs that
+  copy or move to the same drive wait too, and without a limit: a file only counts as
+  copied once every flush that ran beside its own has ended, as Linux tells only one
+  of them of a failed write. On a slow stick to which another program has just
+  written much, that can take minutes. Nothing is wrong then, and the jobs can be
+  cancelled at any time. Before a resume or a discard Duet waits up to 10 seconds in
+  the same way. (Not for drives that keep a journal.)
 - If Duet is closed in those seconds, it cannot note that the drive has everything.
   The files are complete, but Duet asks for a check once the drive was unplugged or
   the computer restarted, also if the drive had finished writing.

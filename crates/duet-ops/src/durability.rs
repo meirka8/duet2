@@ -105,8 +105,14 @@
 //! time in this process ([`drives::flush_turn`]), and a request is only answered
 //! "durable" if no write to the drive was noted as failed since its copy began
 //! ([`Participant::began`]), whatever its own flush said. Only a window's own
-//! thread takes the turn, for one drive at a time, and it waits for nothing but
-//! the drive while it has it.
+//! thread takes the turn, and that of the flush at the end of a job, for one drive
+//! at a time, and it waits for nothing but the drive while it has it.
+//!
+//! What flushes file by file (a move) takes no turn: its copies would wait for each
+//! other. Instead everybody who was told "yes" waits, before believing it, until
+//! the flushes that ran beside its own have answered ([`drives::others_done`]). So
+//! does a window, also for its own `syncfs` that took longer than its budget: that
+//! one can be the one that is told.
 //!
 //! # Folders, links and moves
 //!
@@ -129,6 +135,7 @@ use tokio::sync::oneshot;
 
 use crate::disk_progress::DiskProgress;
 use crate::drives::{self, Moment};
+use crate::executor::{ControlState, ExecutionControl};
 
 /// A window is flushed once it holds this many staged files ...
 ///
@@ -781,7 +788,10 @@ impl Coordinator {
             } else {
                 answers
             };
-            // Or somebody else heard of it.
+            // Or somebody else heard of it, or is about to.
+            if turn.is_some() && answers.iter().any(|answer| answer.is_ok()) {
+                self.handle.block_on(drives::others_done(dev));
+            }
             let answers = answers.into_iter().zip(&members).map(|(answer, w)| {
                 if answer.is_ok() && turn.is_some() && drives::failed_since(dev, w.since) {
                     let e = VfsError::new(ErrorKind::Fatal, drives::FAILED_MEANWHILE);
@@ -1157,8 +1167,11 @@ impl Kept {
 /// is copied into one of them, and once is enough.) A flush that failed is
 /// remembered: the kernel reports it once, so asking again would be
 /// answered "fine".
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Folders {
+    /// When this run began: a write to a drive that failed since then, whoever was
+    /// told, is one of this run's ([`Folders::failed`]).
+    began: drives::Moment,
     /// The folders the plan makes, by the folder they are in.
     planned: HashMap<VPath, Vec<VPath>>,
     /// By folder: the ones in it. Locked across that folder's flush, and no
@@ -1175,6 +1188,27 @@ pub(crate) struct Folders {
     entries: Mutex<HashMap<VPath, Option<Kept>>>,
     /// Held while it does: a second caller then finds the answers.
     settling: tokio::sync::Mutex<()>,
+    /// Whether the job was cancelled: then nobody waits for flushes that are not
+    /// its own ([`drives::others_done`]).
+    control: Option<ExecutionControl>,
+    /// It was, while somebody did: what a flush said is not known.
+    given_up: AtomicBool,
+}
+
+impl Default for Folders {
+    fn default() -> Folders {
+        Folders {
+            began: drives::now(),
+            planned: HashMap::new(),
+            parents: Mutex::default(),
+            witnesses: Mutex::default(),
+            failed: Mutex::default(),
+            entries: Mutex::default(),
+            settling: tokio::sync::Mutex::default(),
+            control: None,
+            given_up: AtomicBool::new(false),
+        }
+    }
 }
 
 /// What is known of the folders in one folder.
@@ -1200,6 +1234,41 @@ impl Folders {
             planned,
             ..Folders::default()
         }
+    }
+
+    /// For a job that `control` can cancel.
+    pub(crate) fn unless_cancelled(mut self, control: &ExecutionControl) -> Folders {
+        self.control = Some(control.clone());
+        self
+    }
+
+    /// [`Folders::given_up`]
+    pub(crate) fn was_given_up(&self) -> bool {
+        self.given_up.load(Ordering::SeqCst)
+    }
+
+    /// [`drives::none_failed_since`]; `None`: cancelled while it waited.
+    pub(crate) async fn nobody_was_told(
+        &self,
+        fs: &dyn FileSystem,
+        at: &VPath,
+        since: drives::Moment,
+    ) -> Option<Result<()>> {
+        let is_cancelled = || {
+            let control = self.control.as_ref();
+            control.is_some_and(|control| control.state() == ControlState::Cancelled)
+        };
+        let answer =
+            unless_cancelled(&is_cancelled, drives::none_failed_since(fs, at, since)).await;
+        if answer.is_none() {
+            self.given_up.store(true, Ordering::SeqCst);
+        }
+        answer
+    }
+
+    /// [`Folders::began`]
+    pub(crate) fn began(&self) -> drives::Moment {
+        self.began
     }
 
     /// `Ok` once each of `folders` is on disk under its own name.
@@ -1275,7 +1344,14 @@ impl Folders {
                 // Asked in the folder itself: the one it is in may not be
                 // one the user can change.
                 self.confirm(fs, folder).await?;
-                Ok(named)
+                match self.nobody_was_told(fs, folder, self.began).await {
+                    Some(answer) => answer.map(|()| named),
+                    // (Of a kind that says nothing about the drive.)
+                    None => Err(Box::new(
+                        VfsError::new(ErrorKind::Conflict, "the operation was cancelled")
+                            .with_path(folder.clone()),
+                    )),
+                }
             }
         }
     }
@@ -1427,10 +1503,11 @@ impl Folders {
 /// filesystem commits those with the file; FAT does not.) See [`Folders`]
 /// for how often those are flushed.
 ///
-/// `Ok` is the only evidence on which a source may be removed. It rests on
-/// [`FileSystem::sync_published`], whose last act is to ask the filesystem
-/// whether it still commits anything: that comes after the folders'
-/// flushes, and so vouches for them too.
+/// `Ok` is the only evidence on which a source may be removed, together with that
+/// of [`drives::none_failed_since`], which the caller asks next: it knows when the
+/// entry was begun. It rests on [`FileSystem::sync_published`], whose last act is to
+/// ask the filesystem whether it still commits anything: that comes after the
+/// folders' flushes, and so vouches for them too.
 pub(crate) async fn settle(
     fs: &dyn FileSystem,
     plan: &crate::plan::Plan,
@@ -1586,7 +1663,14 @@ async fn flush_together(
                     folders.failed.lock().unwrap().insert(Some(*dev));
                     Err(e)
                 }
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    let asked = drives::none_failed_in(fs, &dir, folders.began);
+                    let answer = unless_cancelled(cancelled, asked).await?;
+                    if answer.is_err() {
+                        folders.failed.lock().unwrap().insert(Some(*dev));
+                    }
+                    answer
+                }
             },
         };
         answers.insert(*dev, answer);
@@ -1763,10 +1847,40 @@ async fn settle_one_by_one(
                 None => Ok(()),
             }
         };
-        let answer = answer.await;
+        let mut answer = answer.await;
+        if folders.was_given_up() {
+            return None;
+        }
+        if answer.is_ok() {
+            let asked = drives::none_failed_since(fs, at, folders.began);
+            answer = unless_cancelled(cancelled, asked).await?;
+            if let Err(e) = &answer {
+                let parent = at.parent().unwrap_or_else(|| (*at).clone());
+                folders.note(fs, &parent, e).await;
+            }
+        }
         folders.keep_answer(at, &answer);
     }
     Some(())
+}
+
+/// What `ask` says, which can be given up at any time; `None` if `cancelled` says so
+/// first.
+async fn unless_cancelled<T>(
+    cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ask: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(ask);
+    loop {
+        tokio::select! {
+            answer = &mut ask => return Some(answer),
+            () = tokio::time::sleep(CANCEL_POLL) => {
+                if cancelled() {
+                    return None;
+                }
+            }
+        }
+    }
 }
 
 /// The folders that the flushes of the finished copies at `copied` have put
@@ -2055,7 +2169,8 @@ mod tests {
             let now = on.fetch_add(1, Ordering::SeqCst) + 1;
             self.most.fetch_max(now, Ordering::SeqCst);
             let is_told = device(p) == 1 && failed.swap(false, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(50));
+            // (It says so later than the others say yes.)
+            std::thread::sleep(Duration::from_millis(if is_told { 300 } else { 50 }));
             on.fetch_sub(1, Ordering::SeqCst);
             if is_told { unused() } else { Ok(()) }
         }
@@ -2228,6 +2343,66 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(fs.most.load(Ordering::SeqCst), 1, "one at a time");
+    }
+
+    /// Nor does the flush of a single file of a move, which takes no turn, nor a
+    /// `syncfs` that the window did not wait for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_window_waits_for_the_flushes_beside_its_own() {
+        let fs = Arc::new(CountingFs {
+            whole: true,
+            told_once: Some(AtomicBool::new(true)),
+            ..CountingFs::default()
+        });
+        let job = || -> Arc<dyn FileSystem> {
+            Arc::new(drives::Watched::new(
+                Arc::clone(&fs),
+                Box::new(|_| Box::pin(async { true })),
+                Vec::new(),
+            ))
+        };
+        let window = SyncWindow::spawn_with(job(), LONG).unwrap();
+        let member = window.join(1).pop().unwrap();
+        let (a_move, runtime) = (job(), tokio::runtime::Handle::current());
+        let of_a_move =
+            std::thread::spawn(move || runtime.block_on(a_move.sync(&vp("/a/moved"))).is_err());
+        while fs.told_once.as_ref().unwrap().load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let answer = member.park(entry("/a/1"), 0, None).await;
+        assert!(answer.is_err(), "the other had not said so yet");
+        assert!(of_a_move.join().unwrap(), "the premise: it was told");
+    }
+
+    /// The name of the second folder is known to be on disk by the flush for the first;
+    /// its own is flushed beside another that is told of a failed write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_folder_whose_name_is_on_disk_waits_for_the_flushes_beside_its_own() {
+        let fs = Arc::new(CountingFs {
+            told_once: Some(AtomicBool::new(false)),
+            ..CountingFs::default()
+        });
+        let job = || {
+            let tell: drives::Tell = Box::new(|_| Box::pin(async { true }));
+            drives::Watched::new(Arc::clone(&fs), tell, Vec::new())
+        };
+        let (entries, plan) = many(2);
+        let folders = Folders::of(&plan);
+        let this = job();
+        let settle = async |at: &VPath| {
+            let at = std::slice::from_ref(at);
+            let answers = settle_entries(&this, None, &plan, &folders, at, &|| false).await;
+            answers.unwrap().pop().unwrap()
+        };
+        settle(&entries[0]).await.unwrap();
+        fs.told_once.as_ref().unwrap().store(true, Ordering::SeqCst);
+        let (other, runtime) = (job(), tokio::runtime::Handle::current());
+        let other = std::thread::spawn(move || runtime.block_on(other.sync(&vp("/a/other"))));
+        while fs.told_once.as_ref().unwrap().load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(settle(&entries[1]).await.is_err());
+        assert!(other.join().unwrap().is_err(), "the premise");
     }
 
     /// Flushes that succeeded on a filesystem that has given up its journal

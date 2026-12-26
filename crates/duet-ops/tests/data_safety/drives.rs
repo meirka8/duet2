@@ -189,6 +189,8 @@ pub struct DriveFs {
     failed_at: Mutex<Option<VPath>>,
     /// What happens when a file or folder with this in its path is flushed.
     meanwhile: Mutex<Option<(&'static str, Happens)>>,
+    /// After so many flushes of it.
+    not_yet: AtomicU64,
     /// The copy that gets this name panics then.
     panics_at: Option<&'static str>,
     /// Since then: how often it was mounted again, whether it is unmounted now, and
@@ -222,6 +224,7 @@ impl DriveFs {
             gone_too_late: Mutex::default(),
             failed_at: Mutex::default(),
             meanwhile: Mutex::default(),
+            not_yet: AtomicU64::new(0),
             panics_at: None,
             again: AtomicU64::new(0),
             away: AtomicBool::new(false),
@@ -257,7 +260,15 @@ impl DriveFs {
 
     fn flush(&self, p: &VPath) -> VfsResult<()> {
         let mut meanwhile = self.meanwhile.lock().unwrap();
-        if let Some((_, happens)) = meanwhile.take_if(|(of, _)| p.to_string().contains(*of)) {
+        let less = |left: u64| left.checked_sub(1);
+        let is_now = |of: &str| {
+            p.to_string().contains(of)
+                && self
+                    .not_yet
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, less)
+                    .is_err()
+        };
+        if let Some((_, happens)) = meanwhile.take_if(|(of, _)| is_now(of)) {
             happens();
         }
         drop(meanwhile);
@@ -478,6 +489,10 @@ impl FileSystem for DriveFs {
         match self.drive.at_the_end {
             AtTheEnd::Flush => self.sync(p).await,
             AtTheEnd::Fail => {
+                let happens = self.meanwhile.lock().unwrap().take();
+                if let Some((_, happens)) = happens {
+                    happens();
+                }
                 let e = std::io::Error::from_raw_os_error(libc::EIO);
                 Err(Box::new(VfsError::from_io(e)))
             }
@@ -991,7 +1006,7 @@ pub fn killed_in_a_process_of_its_own(name: &str, told: &str, failpoint: &str) {
     use std::os::unix::process::ExitStatusExt as _;
     let exe = std::env::current_exe().unwrap();
     let ran = std::process::Command::new(exe)
-        .args(["--exact", name, "--nocapture"])
+        .args(["--exact", name, "--nocapture", "--include-ignored"])
         .env("DUET_DRIVES_ALONE", told)
         .env(crate::harness::FAILPOINT_ENV, failpoint)
         .output()
@@ -1844,7 +1859,12 @@ fn a_window_whose_content_was_not_flushed_replaces_nothing() {
         let report = run_job(fs, &world.state, JOB, JobKind::Copy, plan, at_once);
         assert_eq!(old_and_gone(&world), (40, 0), "{report:?}");
         // All forty and the first. (Those flushed with it are not believed either.)
-        assert_eq!(report.errors.len(), 41, "{report:?}");
+        // And the folder: something is missing on the drive, which can be its name.
+        assert_eq!(report.errors.len(), 42, "{report:?}");
+        let of_folders = |e: &&duet_ops::StepFailure| e.message.contains("failed meanwhile");
+        let folders = report.errors.iter().filter(of_folders);
+        let folders = folders.filter(|e| e.message.contains("was created but"));
+        assert_eq!(folders.count(), 1, "{report:?}");
         assert!(world.capture().partials().is_empty(), "{report:?}");
     }
 }
@@ -2196,17 +2216,24 @@ fn a_failed_write_another_job_was_told_of_counts_for_a_copy_under_way() {
                 write_file(&into.join("src/n"), b"old");
             }
             let fs = DriveFs::new(Drive::sound(mounted));
+            let (ends, ended) = std::sync::mpsc::channel();
             let fails = Box::new(move || {
                 let drive = Drive {
                     failing: Some(1),
                     fails: Fails::Write,
                     ..Drive::sound(mounted)
                 };
+                let fs = Arc::new(DriveFs::new(drive));
+                let faults = Arc::clone(&fs.faults);
+                // (Its end waits for this very flush.)
                 let other = std::thread::spawn(move || {
-                    let fs = Arc::new(DriveFs::new(drive));
                     run_job(fs, &other_state, 771, JobKind::Copy, other, 1)
                 });
-                assert_eq!(other.join().unwrap().errors.len(), 1);
+                while !faults.failed.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                ends.send(other).unwrap();
             });
             // (Not of its scratch file.)
             *fs.meanwhile.lock().unwrap() = Some(("src/n", fails));
@@ -2214,11 +2241,296 @@ fn a_failed_write_another_job_was_told_of_counts_for_a_copy_under_way() {
             let report = run_job(fs.clone(), &world.state, JOB, JobKind::Copy, plan, 1);
             assert!(fs.meanwhile.lock().unwrap().is_none(), "{what}");
             assert!(mentions(&report, "failed meanwhile"), "{what}: {report:?}");
+            let others = ended.recv().unwrap().join().unwrap();
+            assert!(!others.errors.is_empty(), "{what}: {others:?}");
             let fs = Arc::new(DriveFs::new(Drive::sound(mounted)));
             let report = run_job(fs, &world.state, 772, JobKind::Copy, later, 1);
             assert!(report.errors.is_empty(), "{what}: {report:?}");
         }
     }
+}
+
+/// Another job on the drive: its copy of one file. A flush of it takes a while
+/// (`happens`) and is then told that a write failed: the one at the end of the job, or
+/// that of the file; or of none.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Told {
+    AtItsEnd,
+    OfItsFile,
+    Nothing,
+}
+
+fn another_job(
+    moved: &Moved,
+    drive: Drive,
+    told: Told,
+    happens: Happens,
+) -> std::thread::JoinHandle<JobReport> {
+    let state = moved.world.root.join("other state");
+    std::fs::create_dir(&state).unwrap();
+    write_file(&moved.world.root.join("another"), b"of the other job");
+    let drive = Drive {
+        id: (told == Told::AtItsEnd).then_some(0xABCD),
+        at_the_end: AtTheEnd::Fail,
+        failing: (told == Told::OfItsFile).then_some(1),
+        ..drive
+    };
+    let options = PlanOptions {
+        // (Then it waits for nobody before the flush at its end.)
+        durability: match told {
+            Told::AtItsEnd => Durability::None,
+            _ => Durability::PerFile,
+        },
+        ..PlanOptions::default()
+    };
+    let from = [vp(&moved.world.root.join("another"))];
+    let sound = DriveFs::new(Drive {
+        failing: None,
+        ..drive
+    });
+    let cancel = CancelToken::new();
+    let plan = block_on(plan_copy(&sound, &from, &moved.to, options, &cancel)).unwrap();
+    let fs = DriveFs::new(drive);
+    let of = match told {
+        Told::AtItsEnd => "nothing else",
+        _ => "another",
+    };
+    *fs.meanwhile.lock().unwrap() = Some((of, happens));
+    std::thread::spawn(move || run_job(Arc::new(fs), &state, 773, JobKind::Copy, plan, 1))
+}
+
+/// While a move is flushing, a flush of another job is told of a write that failed,
+/// and needs a while before it says so. The move's own flushes say yes, and nothing
+/// goes before the other has answered.
+#[test]
+fn a_move_waits_for_the_flushes_of_other_jobs_before_it_removes_anything() {
+    let mut mounted = 780_000;
+    for told in [Told::AtItsEnd, Told::OfItsFile, Told::Nothing] {
+        for (only_links, concurrency) in [(false, 1), (false, 8), (true, 1)] {
+            mounted += 1;
+            let what = format!("{told:?}, only links: {only_links}, {concurrency} at once");
+            let moved = Moved::new();
+            if only_links {
+                for name in ["a.bin", "d/b.bin", "d/empty.bin", "d/hard", "e"] {
+                    let at = moved.world.root.join("src").join(name);
+                    std::fs::remove_file(&at)
+                        .or_else(|_| std::fs::remove_dir_all(&at))
+                        .unwrap();
+                }
+            }
+            let sources = moved.sources();
+            let drive = Drive::sound(mounted);
+            let plan = moved.plan(drive);
+            let (begins, begun) = std::sync::mpsc::channel();
+            let other = another_job(
+                &moved,
+                drive,
+                told,
+                Box::new(move || {
+                    begins.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                }),
+            );
+            begun.recv().unwrap();
+            let fs = Arc::new(DriveFs::new(drive));
+            let state = &moved.world.state;
+            let report = run_job(fs, state, JOB, JobKind::Move, plan, concurrency);
+            let others = other.join().unwrap();
+            assert_eq!(others.errors.len(), usize::from(told == Told::OfItsFile));
+            if told == Told::Nothing {
+                assert!(report.errors.is_empty(), "{what}: {report:?}");
+                assert_eq!(moved.sources(), Vec::<&str>::new(), "{what}: {report:?}");
+            } else {
+                assert_eq!(moved.sources(), sources, "{what}: {report:?}");
+                assert!(!report.errors.is_empty(), "{what}: {report:?}");
+            }
+        }
+    }
+}
+
+/// The same where the copies were made by an earlier job, and are only compared:
+/// the re-run removes no source.
+#[test]
+fn a_rerun_waits_for_the_flushes_of_other_jobs_before_it_removes_anything() {
+    for (mounted, told) in [(785_001, Told::AtItsEnd), (785_002, Told::Nothing)] {
+        let moved = Moved::new();
+        let sources = moved.sources();
+        let drive = Drive::sound(mounted);
+        let plan = moved.plan(drive);
+        let mut first = DriveFs::new(drive);
+        first.sources_stuck = true;
+        let state = &moved.world.state;
+        let report = run_job(Arc::new(first), state, JOB, JobKind::Move, plan.clone(), 1);
+        assert_eq!(moved.sources(), sources, "the premise");
+        assert!(moved.all_arrived(), "the premise");
+        let rerun = plan_from_report(&plan, &report);
+        let (begins, begun) = std::sync::mpsc::channel();
+        let happens = Box::new(move || {
+            begins.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        });
+        let other = another_job(&moved, drive, told, happens);
+        begun.recv().unwrap();
+        let fs = Arc::new(DriveFs::new(drive));
+        let report = run_job(fs, state, RESUME_JOB, JobKind::Move, rerun, 1);
+        other.join().unwrap();
+        let left = match told {
+            Told::Nothing => Vec::new(),
+            _ => sources,
+        };
+        assert_eq!(moved.sources(), left, "{told:?}: {report:?}");
+    }
+}
+
+/// Killed after a file was in its place and before the journal said so: a resume leaves
+/// that copy out as done only if no other flush was told of a write that failed.
+#[test]
+fn a_resume_waits_for_the_flushes_of_other_jobs_before_it_calls_a_copy_done() {
+    for (mounted, told) in [(787_001, Told::AtItsEnd), (787_002, Told::Nothing)] {
+        let moved = Moved::new();
+        let drive = Drive::sound(mounted);
+        let plan = moved.plan(drive);
+        let copies = |step: &duet_ops::Step| matches!(step, duet_ops::Step::CopyFile { .. });
+        let copy = plan.steps.iter().position(copies).unwrap() as u32;
+        let at = format!("step.after_effect@{copy}");
+        crash_at(&moved.world, &moved.spec(drive), &at);
+        let report = moved.world.scan(JOB).unwrap();
+        assert!(report.incomplete_steps.contains(&copy), "the premise");
+        let (begins, begun) = std::sync::mpsc::channel();
+        let happens = Box::new(move || {
+            begins.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        });
+        let other = another_job(&moved, drive, told, happens);
+        begun.recv().unwrap();
+        let fs = DriveFs::new(drive);
+        let resume = duet_ops::prepare_resume(&fs, &report, &moved.world.state);
+        let resume = block_on(resume).unwrap();
+        other.join().unwrap();
+        let is_done = resume.already_applied.contains(&copy);
+        assert_eq!(is_done, told == Told::Nothing, "{resume:?}");
+    }
+}
+
+/// The flush that is told begins during any flush of a copy, also its last: that copy is
+/// not believed, whether it was just made, is compared, or is looked at by a resume.
+#[test]
+fn a_flush_that_begins_during_that_of_a_copy_counts_for_it() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum By {
+        Move,
+        Rerun,
+        Resume,
+    }
+    let mut mounted = 788_000;
+    for by in [By::Move, By::Rerun, By::Resume] {
+        for flushes in 0.. {
+            mounted += 1;
+            let what = format!("{by:?}, after {flushes} flushes");
+            let moved = Arc::new(Moved::new());
+            let drive = Drive::sound(mounted);
+            let state = moved.world.state.clone();
+            let mut plan = moved.plan(drive);
+            let is_it = |step: &duet_ops::Step| {
+                matches!(step, duet_ops::Step::CopyFile { dest, .. }
+                    if dest.to_string().ends_with("src/a.bin"))
+            };
+            let copy = plan.steps.iter().position(is_it).unwrap() as u32;
+            match by {
+                By::Move => {}
+                By::Rerun => {
+                    let mut first = DriveFs::new(drive);
+                    first.sources_stuck = true;
+                    let first = Arc::new(first);
+                    let report = run_job(first, &state, JOB, JobKind::Move, plan.clone(), 1);
+                    plan = plan_from_report(&plan, &report);
+                }
+                By::Resume => {
+                    let at = format!("step.after_effect@{copy}");
+                    crash_at(&moved.world, &moved.spec(drive), &at);
+                }
+            }
+            let fs = DriveFs::new(drive);
+            fs.not_yet.store(flushes, Ordering::SeqCst);
+            let (gives, given) = std::sync::mpsc::channel();
+            let of = Arc::clone(&moved);
+            let begins = Box::new(move || {
+                let (begins, begun) = std::sync::mpsc::channel();
+                let takes_a_while = Box::new(move || {
+                    begins.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                });
+                // (It plans, which this thread cannot: it is one of the runtime's.)
+                let other = std::thread::spawn(move || {
+                    another_job(&of, drive, Told::AtItsEnd, takes_a_while)
+                });
+                gives.send(other.join().unwrap()).unwrap();
+                begun.recv().unwrap();
+            });
+            *fs.meanwhile.lock().unwrap() = Some(("src/a.bin", begins));
+            let fs = Arc::new(fs);
+            let is_believed = if by == By::Resume {
+                let report = moved.world.scan(JOB).unwrap();
+                let resume = duet_ops::prepare_resume(&*fs, &report, &state);
+                let resume = block_on(resume).unwrap();
+                resume.already_applied.contains(&copy)
+            } else {
+                run_job(fs.clone(), &state, RESUME_JOB, JobKind::Move, plan, 1);
+                !moved.sources().contains(&"a.bin")
+            };
+            let Ok(other) = given.try_recv() else {
+                assert!(flushes > 0, "{what}: the premise");
+                assert!(is_believed, "{what}: there were no more");
+                break;
+            };
+            other.join().unwrap();
+            assert!(!is_believed, "{what}");
+        }
+    }
+}
+
+/// It does not wait for that once it is cancelled.
+#[test]
+fn a_cancelled_move_does_not_wait_for_the_flushes_of_other_jobs() {
+    let moved = Moved::new();
+    let sources = moved.sources();
+    let drive = Drive::sound(790_000);
+    let plan = moved.plan(drive);
+    let (begins, begun) = std::sync::mpsc::channel();
+    let (goes_on, may_go_on) = std::sync::mpsc::channel::<()>();
+    let happens = Box::new(move || {
+        begins.send(()).unwrap();
+        let _ = may_go_on.recv_timeout(std::time::Duration::from_secs(30));
+    });
+    let other = another_job(&moved, drive, Told::Nothing, happens);
+    begun.recv().unwrap();
+    let journal = Journal::create(JobId(JOB), &moved.world.state).unwrap();
+    let (events, _told) = tokio::sync::mpsc::unbounded_channel();
+    let control = ExecutionControl::new();
+    let took = block_on(async {
+        let job = duet_ops::execute(
+            Arc::new(DriveFs::new(drive)),
+            JobId(JOB),
+            JobKind::Move,
+            plan,
+            journal,
+            1,
+            events,
+            control.clone(),
+            None,
+        );
+        let cancel = async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            control.cancel();
+            std::time::Instant::now()
+        };
+        let (_, cancelled) = tokio::join!(job, cancel);
+        cancelled.elapsed()
+    });
+    goes_on.send(()).expect("the other still flushes");
+    other.join().unwrap();
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    assert_eq!(moved.sources(), sources);
 }
 
 /// Nor is a file given up for a folder.
