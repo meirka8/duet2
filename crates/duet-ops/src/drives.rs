@@ -592,6 +592,91 @@ pub(crate) struct ShowsRoom {
     /// A write to it failed before, so that it is not believed; without that
     /// there can be a quota, or a folder that takes no more names.
     pub(crate) is_broken: bool,
+    /// What helps then.
+    pub(crate) mend: Mend,
+}
+
+/// What a user can do about a drive on which writes fail.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mend {
+    /// The kernel has found errors in the filesystem.
+    pub is_damaged: bool,
+    /// The system runs from it, or the user's own files are on it, so it cannot
+    /// be unmounted.
+    pub is_system: bool,
+    /// Unmounting it in one place is not enough.
+    pub is_mounted_twice: bool,
+}
+
+impl Mend {
+    /// Of the drive `at` is on.
+    pub(crate) async fn of(at: &VPath) -> Mend {
+        let Ok(at) = duet_vfs::local::local_path(at) else {
+            return Mend::default();
+        };
+        let ask = tokio::task::spawn_blocking(move || Mend::of_folder(&at));
+        ask.await.unwrap_or_default()
+    }
+
+    /// Of the drive `folder` is on. Blocking.
+    #[must_use]
+    pub fn of_folder(folder: &Path) -> Mend {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let (is_system, is_mounted_twice) =
+            place::standing_of(folder, home.as_deref()).unwrap_or_default();
+        Mend {
+            is_damaged: duet_vfs::local::is_damaged(folder),
+            is_system,
+            is_mounted_twice,
+        }
+    }
+
+    /// As the beginning of a sentence.
+    pub(crate) fn said(self) -> &'static str {
+        // (The first " it" is the drive: the executor puts "the drive" there. A
+        // drive whose sixth field in fstab is 0 is not checked at the start.)
+        match (self.is_damaged, self.is_system, self.is_mounted_twice) {
+            (false, false, false) => "Unmount it and mount it again (unplug a USB drive)",
+            (false, false, true) => {
+                "Unmount it everywhere it is mounted and mount it again (unplug a USB drive)"
+            }
+            (true, false, false) => "Unmount it, check it with fsck and mount it again",
+            (true, false, true) => {
+                "Unmount it everywhere it is mounted, check it with fsck and mount it again"
+            }
+            (false, true, _) => "Restart the computer",
+            (true, true, _) => {
+                "Restart the computer, which usually checks this drive while starting (if this \
+                 comes back, start from a USB system and run fsck on the drive)"
+            }
+        }
+    }
+
+    /// The same where a write was lost and nobody knows what is missing: the drive
+    /// `at` is on has to be checked before anything is written to it or removed
+    /// ([`DriveCheck`]), whether the kernel has found errors in it or not. `again`:
+    /// what the user is to do then.
+    pub(crate) fn after_a_lost_write(self, at: Option<&VPath>, again: &str) -> String {
+        const FIRST: &str = "Before you copy or delete anything there, check it for errors";
+        if self.is_system {
+            return format!(
+                "{FIRST}: restart the computer, which usually does that while starting (if this \
+                 comes back, start from a USB system and run fsck on the drive). Then {again}"
+            );
+        }
+        let mut check = at.map_or(DriveCheck::UNKNOWN, DriveCheck::of).whole();
+        if self.is_mounted_twice {
+            let everywhere = "unmount the drive everywhere it is mounted";
+            check = check.replacen("unmount the drive", everywhere, 1);
+        }
+        format!("{FIRST}: {check}. Then mount it again (unplug a USB drive first) and {again}")
+    }
+}
+
+/// Whether the files in `folder` are on another computer, as far as its kind of
+/// filesystem says so. Blocking.
+pub(crate) fn is_remote(folder: &Path) -> bool {
+    place::is_remote(folder)
 }
 
 /// Room to spare for what a filesystem needs besides the content.
@@ -629,6 +714,10 @@ pub(crate) async fn says_full(
     is_enough.then_some(ShowsRoom {
         bytes: shows.available_bytes,
         is_broken,
+        mend: match is_broken {
+            true => Mend::of(&folder).await,
+            false => Mend::default(),
+        },
     })
 }
 
@@ -671,11 +760,11 @@ pub(crate) async fn why_kept(
             ));
         }
         if failed.is_some() {
+            let mend = Mend::of(at).await;
             return Some(format!(
                 "a write to the drive {at} is on failed, and Duet can't tell whether more is \
-                 missing there. Before you copy or delete anything there, check it for errors: {}. \
-                 Then mount it again (unplug a USB drive first) and move again",
-                DriveCheck::of(at).whole()
+                 missing there. {}",
+                mend.after_a_lost_write(Some(at), "move again")
             ));
         }
         if let Some(began_on) = began_on
@@ -696,6 +785,35 @@ pub(crate) async fn why_kept(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_helps_can_be_done_with_the_drive() {
+        for bits in 0..8 {
+            let [is_damaged, is_system, is_mounted_twice] = [1, 2, 4].map(|bit| bits & bit != 0);
+            let mend = Mend {
+                is_damaged,
+                is_system,
+                is_mounted_twice,
+            };
+            let said = mend.said();
+            assert_eq!(said.contains("nmount"), !is_system, "{mend:?}");
+            assert_eq!(said.contains("fsck"), is_damaged, "{mend:?}");
+            let everywhere = is_mounted_twice && !is_system;
+            assert_eq!(said.contains("everywhere"), everywhere, "{mend:?}");
+            // (What the executor makes of it.)
+            let named = said.replacen(" it", " the drive", 1);
+            let starts = named.starts_with("Unmount the drive") || said == named;
+            assert!(starts && (!is_system || said == named), "{named}");
+            let after = mend.after_a_lost_write(None, "move again");
+            assert!(
+                after.contains("anything there, check it for errors"),
+                "{after}"
+            );
+            assert_eq!(after.contains("unmount"), !is_system, "{after}");
+            assert_eq!(after.contains("everywhere"), everywhere, "{after}");
+            assert!(after.ends_with("move again"), "{after}");
+        }
+    }
 
     fn mount(dev: u64, ids: &[u64]) -> Mount {
         Mount {

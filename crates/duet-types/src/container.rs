@@ -75,6 +75,16 @@ impl ContainerStamp {
             (false, _) => ContainerMatch::Different,
         }
     }
+
+    /// [`Self::compare`] where a file's number is only lent (FAT, exFAT: it gets
+    /// another one after each mount): never [`ContainerMatch::Same`].
+    pub fn compare_unnumbered(&self, now: &Self) -> ContainerMatch {
+        let what = |s: &Self| (s.size, s.modified, s.created);
+        match self.path == now.path && what(self) == what(now) {
+            true => ContainerMatch::Perhaps,
+            false => ContainerMatch::Different,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -154,6 +164,40 @@ mod tests {
         };
         assert_eq!(unborn.compare(&unborn), Same);
         assert_eq!(unborn.compare(&elsewhere), Different);
+    }
+
+    #[test]
+    fn without_numbers_it_is_never_certain() {
+        use ContainerMatch::*;
+        let was = stamp();
+        let now = ContainerStamp {
+            dev: Some(9),
+            ino: Some(9),
+            changed: None,
+            ..stamp()
+        };
+        assert_eq!(was.compare_unnumbered(&now), Perhaps);
+        assert_eq!(was.compare_unnumbered(&was), Perhaps);
+        for other in [
+            ContainerStamp {
+                size: 11,
+                ..stamp()
+            },
+            ContainerStamp {
+                modified: None,
+                ..stamp()
+            },
+            ContainerStamp {
+                created: None,
+                ..stamp()
+            },
+            ContainerStamp {
+                path: "file:///b.zip".parse().unwrap(),
+                ..stamp()
+            },
+        ] {
+            assert_eq!(was.compare_unnumbered(&other), Different);
+        }
     }
 
     #[test]

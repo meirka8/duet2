@@ -50,17 +50,20 @@ crates/duet-ops/src/planner/foreign.rs | folders_above | 2 | counted; the mounts
 crates/duet-ops/src/recovery.rs | roots_are_there | 1 | shown in the message
 crates/duet-ops/src/recovery.rs | fmt | 1 | shown
 crates/duet-ops/src/recovery.rs | why_untouchable | 1 | compared: the deepest root above a path (is_within compares the mounts)
+crates/duet-ops/src/recovery/archives.rs | pin | 1 | only asked whether it is the root of a mount
 crates/duet-platform/src/clipboard.rs | path_from_file_uri | 1 | a file: URI another program put on the clipboard, no VPath
 crates/duet-search/src/archives.rs | archive | 1 | only its length
 crates/duet-search/src/walk.rs | bytes | 1 | only its length
 crates/duet-search/src/walk.rs | shown | 2 | shown; actions go by SearchHit::place
 crates/duet-ui/src/copy_move_dialog.rs | describe_planner_error | 1 | shown
 crates/duet-ui/src/delete_dialog.rs | write_protected_question | 1 | shown: the last component
+crates/duet-ui/src/dialog_job.rs | of_typed | 1 | shown
 crates/duet-ui/src/job_report_dialog.rs | error_path | 1 | shown
 crates/duet-ui/src/job_report_dialog.rs | skip_path | 1 | shown
 crates/duet-ui/src/link_dialog.rs | render | 2 | shown
 crates/duet-ui/src/location.rs | virtual_text | 3 | shown, or text for the path bar
 crates/duet-ui/src/own_removals.rs | below | 1 | compared with names in a local panel; the mount is checked first
+crates/duet-ui/src/plain_errors.rs | plain | 1 | shown in the message
 crates/duet-ui/src/recovery_dialog.rs | path_str | 1 | shown
 crates/duet-vfs/src/local/beneath.rs | new | 1 | of local roots only (filtered on the mount)
 crates/duet-vfs/src/local/beneath.rs | resolve | 2 | after check_local, compared
@@ -131,6 +134,7 @@ fn s(p: &VPath) { p.to_string().rsplit_once("!/"); } // BAD
 fn t(p: &VPath) { p.to_string().split('!').next_back(); } // BAD
 fn u(p: &VPath) { p.to_string().rsplitn(2, '!').next(); } // BAD
 fn w(p: &VPath) { f(r#"a " // "#, '"', "\" // x", p.inner()); } // BAD
+fn ws(p: &VPath) { f(br"\", cr#"\""#, br##""#"##, p.inner()); } // BAD
 fn x(p: &VPath) { f("https://x", 'a', p.inner()) } // BAD // twice
 #[cfg(test)]
 fn one_line_test(p: &VPath) { p.inner(); }
@@ -218,6 +222,42 @@ where
 }
 fn e(p: &VPath) { p.inner(); } // BAD
 #[cfg(test)] fn f(p: &VPath) { p.inner(); }
+fn g(p: &VPath) {
+    f(
+        #[cfg(test)]
+        async { 1 }.boxed(),
+        p.inner(), // BAD
+        #[cfg(test)]
+        unsafe { q() }.x,
+        p.inner(), // BAD
+        #[cfg(test)]
+        const { 1 }.x,
+        p.inner(), // BAD
+        #[cfg(test)]
+        async move |a| p.inner(),
+        p.inner(), // BAD
+    );
+}
+struct T(
+    #[cfg(test)] fn(A),
+    [u8; f(VPath::inner)], // BAD
+    #[cfg(test)] unsafe extern "C" fn(A),
+    [u8; f(VPath::inner)], // BAD
+);
+#[cfg(test)]
+unsafe extern "C" fn h<A, B>(p: &VPath) { p.inner(); }
+#[cfg(test)]
+const H: X<A, B> = f(VPath::inner);
+#[cfg(test)]
+const unsafe fn i<A, B>(p: &VPath) { p.inner(); }
+fn j(p: &VPath) { p.inner(); } // BAD
+// A string that says it is no attribute.
+const K: &str = "#[cfg(test)]";
+fn k(p: &VPath) { p.inner(); } // BAD
+const L: &str = r#"
+#[cfg(test)]
+"#;
+fn l(p: &VPath) { p.inner(); } // BAD
 RS
     cat >"$dir/good.rs" <<'RS'
 /// `p.inner().as_str()` in a comment.

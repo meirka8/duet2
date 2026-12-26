@@ -596,6 +596,8 @@ fn the_keyboard_comes_back_from_what_opened_over_the_dialog(cx: &mut TestAppCont
                     wait_until(vcx, |vcx| planning(&workspace, vcx).is_none());
                 }
                 assert_eq!(chosen(&workspace, vcx).as_ref(), Some(&asked), "{what}");
+                // Not what is typed on right after a question.
+                questions_take_keys(vcx);
                 vcx.simulate_keystrokes("end");
                 vcx.simulate_input("~");
                 let now = chosen(&workspace, vcx).unwrap();
@@ -726,7 +728,8 @@ fn a_name_that_is_none_is_refused_in_the_dialog(cx: &mut TestAppContext) {
 }
 
 /// The answer about write-protected files comes to nothing: the dialog says
-/// so, a second press right after is not taken, and Enter plans it again.
+/// so, a second press right after is not taken, and Enter plans it again. The
+/// file skipped stays, though nothing protects it any more.
 #[gpui::test]
 fn a_failed_answer_leaves_a_dialog_that_works(cx: &mut TestAppContext) {
     use crate::dialog_job::Plans as _;
@@ -750,13 +753,21 @@ fn a_failed_answer_leaves_a_dialog_that_works(cx: &mut TestAppContext) {
         assert!(dialog.read_with(vcx, |d, _| d.write_protected_paths().is_none()));
         assert!(free.exists() && guarded.exists());
 
+        assert_eq!(
+            dialog.read_with(vcx, |d, _| d.skipped_line()).as_deref(),
+            Some("The write-protected file you skipped stays.")
+        );
+
+        let writable = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+        std::fs::set_permissions(&guarded, writable).unwrap();
         dialog.update(vcx, |d, _| d.exchange_seen(seen));
         vcx.executor().advance_clock(Duration::from_millis(310));
         vcx.simulate_keystrokes("enter");
-        assert_eq!(failure(vcx), None);
-        let _ = wait_for_write_protected_prompt(&workspace, vcx);
-        vcx.simulate_keystrokes("enter");
         wait_until(vcx, |_| !free.exists());
+        wait_until(vcx, |vcx| {
+            workspace.read_with(vcx, |ws, _| ws.delete_dialog.is_none())
+        });
+        fast_keys::settle(vcx);
         assert!(guarded.exists(), "skipped");
     });
 }
@@ -764,4 +775,161 @@ fn a_failed_answer_leaves_a_dialog_that_works(cx: &mut TestAppContext) {
 fn press_enter_in_the_delete_dialog(vcx: &mut VisualTestContext) {
     vcx.executor().advance_clock(Duration::from_millis(310));
     vcx.simulate_keystrokes("enter");
+}
+
+/// "Skip" for the write-protected file, and nothing deleted for another
+/// reason: the ordinary question again. What was selected is in `dir`.
+fn a_skip_that_failed(
+    workspace: &Entity<Workspace>,
+    vcx: &mut VisualTestContext,
+) -> Entity<DeleteDialogState> {
+    vcx.dispatch_action(DeleteDialog);
+    open_delete_dialog_state(workspace, vcx);
+    press_enter_in_the_delete_dialog(vcx);
+    let dialog = wait_for_write_protected_prompt(workspace, vcx);
+    let nobody = tokio::sync::watch::channel(None).1;
+    let seen = dialog.update(vcx, |d, _| d.exchange_seen(Some(nobody)));
+    press_enter_in_the_delete_dialog(vcx);
+    wait_until(vcx, |vcx| {
+        dialog.update(vcx, |d, _| d.planning().failure().is_some())
+    });
+    dialog.update(vcx, |d, _| d.exchange_seen(seen));
+    vcx.executor().advance_clock(Duration::from_millis(310));
+    dialog
+}
+
+/// Skipped stays skipped: in the trash mode, and whatever has the name now.
+/// The dialog is about the rest, and says so once.
+#[gpui::test]
+fn a_skipped_file_is_no_target_any_more(cx: &mut TestAppContext) {
+    let settings = delete_settings("permanent", "always", true);
+    with_configured_workspace(cx, Some(&settings), |workspace, vcx, _| {
+        for (trash, now) in [
+            (false, "as it was"),
+            (true, "as it was"),
+            (false, "a file"),
+            (false, "a folder"),
+            (true, "a folder"),
+        ] {
+            let case = format!("trash {trash}, {now}");
+            let dir = tempfile::tempdir().unwrap();
+            let (free, guarded) =
+                select_a_free_and_a_write_protected_file(&workspace, vcx, dir.path());
+            let dialog = a_skip_that_failed(&workspace, vcx);
+            match now {
+                "a file" => exactly_what_was_chosen::replace(&guarded),
+                "a folder" => exactly_what_was_chosen::replace_by_a_folder(&guarded),
+                _ => {}
+            }
+            if trash {
+                vcx.simulate_keystrokes("ctrl-t");
+            }
+            dialog.read_with(vcx, |d, _| {
+                assert_eq!(d.permanent(), !trash);
+                let title = d.title_text();
+                assert!(title.contains("free.txt"), "{case}: {title}");
+                assert_eq!(
+                    d.skipped_line().as_deref(),
+                    Some("The write-protected file you skipped stays."),
+                    "{case}"
+                );
+            });
+            vcx.simulate_keystrokes("enter");
+            wait_until(vcx, |vcx| {
+                !free.exists() && workspace.read_with(vcx, |ws, _| ws.delete_dialog.is_none())
+            });
+            fast_keys::settle(vcx);
+            assert!(guarded.exists(), "{case}");
+        }
+    });
+}
+
+/// With everything skipped Enter closes the dialog.
+#[gpui::test]
+fn nothing_is_left_when_all_was_skipped(cx: &mut TestAppContext) {
+    let settings = delete_settings("permanent", "always", true);
+    with_configured_workspace(cx, Some(&settings), |workspace, vcx, _| {
+        let dir = tempfile::tempdir().unwrap();
+        let (free, guarded) = select_a_free_and_a_write_protected_file(&workspace, vcx, dir.path());
+        vcx.dispatch_action(DeleteDialog);
+        let dialog = open_delete_dialog_state(&workspace, vcx);
+        dialog.update(vcx, |d, _| {
+            let all = d.targets().to_vec();
+            d.skip(&all);
+            assert_eq!(d.title_text(), "Nothing is left to delete");
+        });
+        press_enter_in_the_delete_dialog(vcx);
+        fast_keys::settle(vcx);
+        workspace.read_with(vcx, |ws, _| {
+            assert!(ws.delete_dialog.is_none());
+            assert!(ws.queue.snapshot().is_empty());
+        });
+        assert!(free.exists() && guarded.exists());
+    });
+}
+
+/// A folder goes as a whole: with a skipped file in it, it stays, at once or
+/// when the delete is planned again, and the user is told before and after.
+#[gpui::test]
+fn the_folders_of_a_skipped_file_stay_with_it(cx: &mut TestAppContext) {
+    let settings = delete_settings("permanent", "always", true);
+    with_configured_workspace(cx, Some(&settings), |workspace, vcx, _| {
+        for (fails, trash) in [(false, false), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("note");
+            std::fs::create_dir(&folder).unwrap();
+            let kept = folder.join("note-kept");
+            let (inside, beside) = (folder.join("note-goes"), dir.path().join("note-beside"));
+            for file in [&kept, &inside, &beside] {
+                std::fs::write(file, "mine").unwrap();
+            }
+            let read_only = std::os::unix::fs::PermissionsExt::from_mode(0o444);
+            std::fs::set_permissions(&kept, read_only).unwrap();
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let search = open_search_dialog_state(&workspace, vcx);
+            run_search(vcx, &search, "note*", "");
+            vcx.dispatch_action(crate::search_dialog::SearchFeedToPanel);
+            fast_keys::settle(vcx);
+            vcx.dispatch_action(crate::file_table::SelectAll);
+            if fails {
+                let dialog = a_skip_that_failed(&workspace, vcx);
+                if trash {
+                    vcx.simulate_keystrokes("ctrl-t");
+                }
+                dialog.read_with(vcx, |d, _| {
+                    assert_eq!(d.targets().len(), 2);
+                    assert_eq!(d.warning_text(), None, "of the folder that stays");
+                    assert_eq!(
+                        d.kept_folders_line().as_deref(),
+                        Some(
+                            "The folder \u{201c}note\u{201d} stays too: a file you skipped is in it."
+                        )
+                    );
+                });
+                vcx.simulate_keystrokes("enter");
+            } else {
+                vcx.dispatch_action(DeleteDialog);
+                open_delete_dialog_state(&workspace, vcx);
+                press_enter_in_the_delete_dialog(vcx);
+                let dialog = wait_for_write_protected_prompt(&workspace, vcx);
+                assert_eq!(
+                    dialog
+                        .read_with(vcx, |d, _| d.kept_if_skipped_line())
+                        .as_deref(),
+                    Some(
+                        "If you skip, the folder \u{201c}note\u{201d} stays too: a write-protected \
+                         file is in it."
+                    )
+                );
+                press_enter_in_the_delete_dialog(vcx);
+            }
+            wait_until(vcx, |_| !inside.exists() && !beside.exists());
+            fast_keys::settle(vcx);
+            assert!(kept.exists(), "fails {fails}, trash {trash}");
+            if workspace.read_with(vcx, |ws, _| ws.delete_dialog.is_some()) {
+                panic!("the dialog is still open");
+            }
+            vcx.simulate_keystrokes("ctrl-w");
+        }
+    });
 }

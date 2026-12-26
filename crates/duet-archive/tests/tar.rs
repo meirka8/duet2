@@ -1745,6 +1745,43 @@ async fn a_failing_member_spill_falls_back_to_the_decoder() {
     assert!(again <= (4 * (4 << 20)) + (1 << 20), "decoded {again}");
 }
 
+/// The cache folder can be on a drive that says only at a close that it could not
+/// keep what it took: nothing is read back from it then, and the file is right.
+#[tokio::test]
+async fn data_safety_what_the_cache_did_not_keep_is_read_from_the_archive() {
+    let (tar, members) = many(12, 4 << 20);
+    for (name, kept) in [("lost-EIO", false), ("fine", true)] {
+        for tail in [0, 8 << 20] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cache = tmp.path().join(duet_vfs::failpoint::LATE_ERRORS).join(name);
+            let mem = MemFs::new();
+            mem.put("/t.tar", &zst(&tar));
+            let mut src = source(mem, "/t.tar", "tar");
+            src.options.scratch = Some(ScratchSpace::standalone(cache.join("mounts"), None));
+            let fmt = TarFormat {
+                spill: SpillConfig {
+                    tail,
+                    ..SpillConfig::DEFAULT
+                },
+                ..TarFormat::default()
+            };
+            let raw = Raw::over(src, Some(tmp), fmt, ArchiveLimits::DEFAULT).await;
+            let what = format!("{name} {tail}");
+            assert_eq!(raw.seek().ring().is_some(), kept && tail > 0, "{what}");
+            let (member, data) = &members[3];
+            for _ in 0..3 {
+                assert!(&raw.read(member).await == data, "{what}");
+            }
+            let before = raw.seek().decoded_bytes();
+            assert!(&raw.read(member).await == data, "{what}");
+            // (From the start of the archive, or not at all.)
+            assert_eq!(raw.seek().decoded_bytes() > before, !kept, "{what}");
+            let (last, data) = members.last().unwrap();
+            assert!(&raw.read(last).await == data, "{what}");
+        }
+    }
+}
+
 /// Safety re-audit: copying out every member of a solid stream with many
 /// small members creates no scratch files (or descriptors).
 #[tokio::test]

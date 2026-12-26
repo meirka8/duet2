@@ -141,8 +141,8 @@ pub use conflict::{
 };
 pub use creators::{plan_hardlink, plan_mkdir, plan_rename_in_place, plan_symlink};
 pub use deleter::{
-    DeleteMode, WRITE_PROTECTED_SKIP_REASON, plan_delete, skip_write_protected,
-    write_protected_targets,
+    DeleteMode, FOLDER_OF_SKIPPED_REASON, WRITE_PROTECTED_SKIP_REASON, folders_above, plan_delete,
+    skip_write_protected, write_protected_targets,
 };
 // T-5.3.2 phase 1: re-exported here (rather than making `duet-ui` add its
 // own direct `duet-platform` dependency) since every other trash-planning
@@ -150,9 +150,9 @@ pub use deleter::{
 // depends on `duet-ops`, not on `duet-platform` directly, matching the
 // crate-graph shape `documentation/design.md` §8.1 lays out (`duet-ops`
 // sits between `duet-platform`/`duet-vfs` and `duet-ui`).
-pub use destination::{ShownFolder, Target};
+pub use destination::{OtherDrive, ShownFolder, Target};
 pub use drives::{
-    CutDrive, DriveCheck, Drives, HeldFor, Mount, as_begun, drives_checked, unchecked_drives,
+    CutDrive, DriveCheck, Drives, HeldFor, Mend, Mount, as_begun, drives_checked, unchecked_drives,
 };
 pub use duet_platform::trash::{
     MountScan, TrashEntry, TrashError, TrashListing, list_trash_entries,
@@ -172,7 +172,9 @@ pub use plan::{Durability, JobRoot, Landing, Plan, PlanOptions, PlanTotals, Same
 pub use planner::{CancelToken, PlannerError, plan_copy};
 pub use published::Published;
 pub use queue::{NotAnswered, QueueError, QueueManager, QueueMove};
-pub use recovery::{Discarded, ResumeError, ResumePlan, orphaned_partial_path, plan_from_recovery};
+pub use recovery::{
+    Discarded, ResumeError, ResumePlan, orphaned_partial_path, pin_archives, plan_from_recovery,
+};
 // Without the journal's lock, for tests: see [`Interrupted`] for the real ones.
 #[cfg(any(test, feature = "failpoints"))]
 pub use recovery::{discard_orphaned_partials, prepare_resume};

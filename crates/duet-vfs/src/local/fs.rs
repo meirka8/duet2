@@ -174,6 +174,10 @@ impl FileSystem for LocalFs {
         UNCONFINED.drive_of(p).await
     }
 
+    async fn mount_inside(&self, folders: &[VPath]) -> Result<Option<(usize, String)>> {
+        UNCONFINED.mount_inside(folders).await
+    }
+
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
         UNCONFINED.sync_fs(p).await
     }
@@ -610,6 +614,10 @@ impl FileSystem for Confined {
             id,
             attached,
         }))
+    }
+
+    async fn mount_inside(&self, folders: &[VPath]) -> Result<Option<(usize, String)>> {
+        super::submount::first_with_mount(folders, |p| self.roots.resolve(p))
     }
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {

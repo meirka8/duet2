@@ -198,28 +198,96 @@ impl ThemeFiles {
 
 /// Whether `err` says only that there is no such file.
 fn is_missing(err: &ConfigError) -> bool {
-    matches!(err, ConfigError::Read { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
+    err.is_missing()
 }
 
-/// Why the theme file at `path` can't be used, in one line.
-fn reason(path: &Path, err: &ConfigError) -> (String, String) {
+/// The name of the file at `path` and why it can't be used, in one line.
+pub(crate) fn reason(path: &Path, err: &ConfigError) -> (String, String) {
     let name = path.file_name().unwrap_or(path.as_os_str());
     let why = match err {
-        ConfigError::Read { source, .. } => source.to_string(),
+        ConfigError::Read { source, .. }
+        | ConfigError::Write { source, .. }
+        | ConfigError::NotSynced { source, .. } => source.to_string(),
+        ConfigError::NewerSchema { .. } => "a newer Duet wrote the file".to_string(),
         ConfigError::Parse {
             line,
             column,
             message,
             ..
         } => format!("line {line}, column {column}: {message}"),
-        ConfigError::Deserialize { source, .. } => source.message().to_string(),
+        ConfigError::Deserialize {
+            line: 0, source, ..
+        } => expected(source.message()),
+        ConfigError::Deserialize {
+            line,
+            column,
+            source,
+            ..
+        } => format!(
+            "line {line}, column {column}: {}",
+            expected(source.message())
+        ),
+        ConfigError::SessionParse { source, .. } if source.is_eof() => {
+            "it ends too early".to_string()
+        }
+        ConfigError::SessionParse { source, .. } => format!(
+            "there is a mistake in line {}, column {}",
+            source.line(),
+            source.column()
+        ),
         other => other.to_string(),
     };
     let why = why.lines().next().unwrap_or_default().trim();
+    // The number of a system's error says nothing to who reads this.
+    let why = match why.rsplit_once(" (os error ") {
+        Some((words, number)) if number.trim_end_matches(')').parse::<i32>().is_ok() => words,
+        _ => why,
+    };
     (
         escape_for_display(&name.to_string_lossy()).into_owned(),
         escape_for_display(why).into_owned(),
     )
+}
+
+/// What `serde` says of a value of the wrong kind, in plain words.
+fn expected(message: &str) -> String {
+    let of_kind = message
+        .strip_prefix("invalid type: ")
+        .or_else(|| message.strip_prefix("invalid value: "))
+        .and_then(|rest| rest.rsplit_once(", expected "));
+    let Some((found, wanted)) = of_kind else {
+        let missing = message.strip_prefix("missing field `");
+        return match missing.and_then(|rest| rest.split_once('`')) {
+            Some((key, _)) => format!("\u{201c}{key}\u{201d} is missing"),
+            None => message.to_string(),
+        };
+    };
+    let quoted = found
+        .split_once('`')
+        .and_then(|(_, rest)| rest.rsplit_once('`'));
+    let text = found
+        .strip_prefix("string \"")
+        .and_then(|rest| rest.strip_suffix('"'));
+    let found = match (found, quoted, text) {
+        (_, _, Some(text)) => format!("the text \u{201c}{text}\u{201d}"),
+        (_, Some((value, _)), _) if found.starts_with("boolean") => value.to_string(),
+        (_, Some((value, _)), _) => format!("the number {value}"),
+        ("map", ..) => "a section".to_string(),
+        ("sequence", ..) => "a list".to_string(),
+        _ => found.to_string(),
+    };
+    let wanted = match wanted {
+        "a map" => "a section",
+        "a sequence" => "a list",
+        "a boolean" => "true or false",
+        "a string" => "a text in quotes",
+        "f32" | "f64" => "a number",
+        "u8" | "u16" | "u32" | "u64" | "usize" => "a whole number that is not negative",
+        "i8" | "i16" | "i32" | "i64" | "isize" => "a whole number",
+        wanted if wanted.starts_with("struct ") => "a section",
+        wanted => wanted,
+    };
+    format!("{wanted} is expected here, not {found}")
 }
 
 /// The word on a theme file that can't be used when its mode begins.
@@ -470,7 +538,10 @@ mod tests {
         let path = Path::new("/somewhere/duet-dark.toml");
         for (text, says) in [
             ("schema_version = 1\n[color\n", "line 2, column "),
-            ("schema_version = 1\ncolor = 3\n", "expected a map"),
+            (
+                "schema_version = 1\ncolor = 3\n",
+                "line 2, column 9: a section is expected here, not the number 3",
+            ),
         ] {
             let err = read(text).unwrap_err();
             assert!(!is_missing(&err));

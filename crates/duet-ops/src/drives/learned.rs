@@ -68,6 +68,7 @@ pub(super) fn append(state_dir: &Path, at: &Path, text: &[u8]) -> std::io::Resul
     }
     to.write_all(text)?;
     to.sync_all()?;
+    duet_vfs::local::close_written(to)?;
     File::open(state_dir)?.sync_all()
 }
 

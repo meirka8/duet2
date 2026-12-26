@@ -206,6 +206,17 @@ fn kinds(records: &[JournalRecord]) -> String {
     kinds.join(", ")
 }
 
+/// What the log says of `records` that could not be written: without what they say,
+/// since it is kept, and read by others when something is wrong. Names of files,
+/// which an archive may keep secret, are not for them.
+fn forgotten(journal: &Path, records: &[JournalRecord], e: &VfsError) -> String {
+    format!(
+        "{journal:?}: what came after the end of the job could not be written, and is forgotten \
+         when Duet is closed: {}: {e}",
+        kinds(records)
+    )
+}
+
 /// How a journaled step ended, recorded in its [`JournalRecord::Completion`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StepOutcome {
@@ -568,12 +579,7 @@ impl Journal {
             written
         });
         if let Err(e) = &written {
-            tracing::warn!(
-                "{:?}: what came after the end of the job could not be written, and is forgotten \
-                 when Duet is closed: {}: {e}",
-                self.path,
-                kinds(records)
-            );
+            tracing::warn!("{}", forgotten(&self.path, records, e));
         }
         written
     }
@@ -2306,42 +2312,24 @@ mod tests {
         assert_eq!(report.last_outcome, Some(JobOutcome::Cancelled));
     }
 
-    /// The log is kept, and read by others when something is wrong: names of
-    /// files, which an archive may keep secret, are not in it.
+    /// (The text and not the log: a subscriber of one thread is not always asked
+    /// while other tests run in the same process.)
     #[test]
     fn a_record_that_cannot_be_written_is_logged_without_its_content() {
-        #[derive(Clone, Default)]
-        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Log {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         let dir = TempDir::new().unwrap();
         let mut journal = Journal::open(JobId(1), dir.path()).unwrap();
         journal.append(&started(1)).unwrap();
         journal.let_go();
         let _other = Journal::open(JobId(1), dir.path()).unwrap();
-        let log = Log::default();
-        let sink = log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || sink.clone())
-            .finish();
         let landed = JournalRecord::Landed {
             step_index: 0,
             dest: "file:///home/a-secret-name".parse().unwrap(),
         };
-        tracing::subscriber::with_default(subscriber, || {
-            journal.note(&[landed, finished()]).unwrap_err();
-        });
-        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-        assert!(log.contains("Landed, JobFinished"), "{log}");
-        assert!(!log.contains("secret"), "{log}");
+        let records = [landed, finished()];
+        let e = journal.note(&records).unwrap_err();
+        let said = forgotten(&journal.path, &records, &e);
+        assert!(said.contains("Landed, JobFinished"), "{said}");
+        assert!(!said.contains("secret"), "{said}");
     }
 
     #[test]

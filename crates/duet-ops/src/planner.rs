@@ -119,7 +119,7 @@ use futures_util::StreamExt;
 
 use crate::anchor::AnchorBuilder;
 use crate::conflict::ConflictPolicy;
-use crate::destination::{Destination, Target};
+use crate::destination::{Destination, OtherDrive, ShownFolder, Target};
 use crate::job::JobKind;
 use crate::plan::{Plan, PlanOptions, SameNameRename};
 use crate::step::{Step, VerifyAlgorithm};
@@ -193,11 +193,26 @@ pub enum PlannerError {
         folder: Box<VPath>,
         dest: Box<VPath>,
     },
+    /// Something is mounted in `folder`, at `mount` seen from there, or at the
+    /// folder itself if that is empty: what is on it would go with the folder.
+    /// `moved`: into another place, across drives, and not deleted.
+    MountedInside {
+        folder: Box<VPath>,
+        mount: String,
+        moved: bool,
+    },
     /// The destination, or the folder it was to be made in, was there when the
     /// user chose it and is not now ([`crate::Target::starting_from`]).
     /// `replaced`: there is another one at its path, as when its drive was taken
-    /// out and that is the empty folder it was mounted on.
-    DestinationGone { folder: Box<VPath>, replaced: bool },
+    /// out and that is the empty folder it was mounted on. `was` and `now`: which
+    /// one, if that is known. `other_drive`: what is there is not on the same one.
+    DestinationGone {
+        folder: Box<VPath>,
+        replaced: bool,
+        was: Option<Box<ShownFolder>>,
+        now: Option<Box<ShownFolder>>,
+        other_drive: Option<OtherDrive>,
+    },
     /// Something is to be copied out of `archive` to `dest`, which is that
     /// archive, or one around it, under this or another name.
     OverItsArchive {
@@ -206,7 +221,40 @@ pub enum PlannerError {
     },
 }
 
-pub(crate) use foreign::{PASSWORD_PROTECTED, refuse_move_out};
+pub(crate) use foreign::{PASSWORD_PROTECTED, Passwords, left_out, refuse_move_out};
+
+/// Refuses to remove `folders` with all in them if anything is mounted there,
+/// see [`PlannerError::MountedInside`]: nobody means to empty a drive by
+/// deleting a folder around it. Refused too if that cannot be told: a move across
+/// drives has no other check.
+pub(crate) async fn refuse_mounted(
+    fs: &dyn FileSystem,
+    folders: &[VPath],
+    moved: bool,
+    cancel: &CancelToken,
+) -> Result<(), PlannerError> {
+    for folders in folders.chunks(256) {
+        if cancel.is_cancelled() {
+            return Err(PlannerError::Cancelled);
+        }
+        let found = fs.mount_inside(folders).await.map_err(PlannerError::Vfs)?;
+        if let Some((index, mount)) = found {
+            let at = &folders[index];
+            if mount.is_empty() && matches!(fs.stat(at, false).await, Ok(meta) if !meta.is_dir()) {
+                let why = "another file is mounted on this one. Unmount it first; nothing was \
+                           changed";
+                let e = VfsError::new(ErrorKind::Conflict, why).with_path(at.clone());
+                return Err(PlannerError::Vfs(Box::new(e)));
+            }
+            return Err(PlannerError::MountedInside {
+                folder: Box::new(folders[index].clone()),
+                mount,
+                moved,
+            });
+        }
+    }
+    Ok(())
+}
 
 /// Refuses to plan `source` onto `dest` when both name the same inode --
 /// see [`PlannerError::SameFile`]. Only a top-level source is checked:
@@ -1103,7 +1151,7 @@ pub async fn plan_copy(
         .with_renamed(renamed)
         .with_recorded_roots(fs)
         .await;
-    destination.confirm(plan)
+    destination.confirm(plan).await
 }
 
 #[cfg(test)]

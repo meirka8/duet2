@@ -385,3 +385,35 @@ once: no difference beyond the noise.
 | 10 ms for each write | 6.4-7.9 | 6.8-7.8 | 4.7-6.6 | 4.9-5.9 |
 
 Not measured: NTFS, and two jobs that write to one such drive at once.
+
+## Measured 2026-12-26: copying out of an archive, and what it costs local copies
+
+T-6.1.10, step 4: files of one archive are read one at a time, and their copies are
+flushed together (`Batched`) instead of each by itself. The machine was in use by
+others (load 10-25), so both builds ran in turn.
+
+**Local copies** go through the same lane without a turn. 10,000 files of 4 kB in 100
+folders on tmpfs (`copy_bench copy`), median and fastest, in seconds: no difference
+beyond the noise.
+
+| | runs each | before | after |
+|---|---|---|---|
+| `none`, 4 at once | 9 | 0.80 (0.75) | 0.81 (0.76) |
+| `batched`, 4 and 8 at once | 18 | 0.97 (0.90) | 0.98 (0.88) |
+
+**Out of an archive** (`crates/duet-archive/examples/extract_bench.rs`, `batched`, 4 at
+once), in seconds:
+
+| | before | after | the same files, local |
+|---|---|---|---|
+| 1,000 files, `tar.gz`, hard disk (ext4, busy), two rounds | stopped at 300, twice | 50, 80 | 40, 87 |
+| 10,000 files, `tar.gz`, tmpfs, median of 7 | 1.5 | 3.3 | 1.0 |
+| 10,000 files, `zip`, tmpfs, median of 7 | 1.2 | 3.0 | 1.0 |
+
+On tmpfs a flush costs nothing, and what is left is the price of the order: about
+0.2 ms more for each file, most of it handing the turn from one task to the next (the
+reading itself takes 0.05 ms). Letting several files in and only reading in turn gained
+0.5 s of it at best, for a second kind of waiting, and was dropped. Without an order a
+solid block would be unpacked again and again.
+
+Not measured: an SSD, large members, and `7z` with this bench.

@@ -31,6 +31,9 @@ enum Call {
     Flush,
     /// It changes something. Refusals are common, and mean nothing.
     Change,
+    /// It only changes what a file or folder has besides content and name. Some
+    /// drivers answer `EIO` to what they cannot do (ntfs-3g to permissions).
+    SetMeta,
 }
 
 /// Whether something that was written can be missing on the drive after `e`.
@@ -47,13 +50,22 @@ fn lost_a_write(call: Call, e: &VfsError) -> bool {
 /// looks like one that failed.)
 fn is_so_by_choice(call: Call, e: &VfsError, at: &VPath) -> bool {
     errno(e) == Some(libc::EROFS)
-        && read_only(at).is_some_and(|is| is.mount && (call == Call::Change || !is.drive))
+        && read_only(at).is_some_and(|is| is.mount && (call != Call::Flush || !is.drive))
 }
 
 /// Whether the backend itself refused the call, without asking the drive: a
 /// folder of the job is another one, or cannot be told (`local::beneath`).
 pub(crate) fn is_refusal(e: &VfsError) -> bool {
     errno(e) == Some(libc::ELOOP)
+}
+
+/// What a copy made by the backend failed at: one the drive took and then did not
+/// keep has lost bytes as when a flush fails, also if the answer is "full".
+fn as_failed_by(e: &VfsError) -> Call {
+    match duet_vfs::local::was_not_kept(e) {
+        true => Call::Flush,
+        false => Call::Change,
+    }
 }
 
 fn reason(e: &VfsError) -> Because {
@@ -100,7 +112,8 @@ fn means_a_lost_write(call: Call, kind: ErrorKind, errno: Option<i32>) -> bool {
             kind,
             ErrorKind::NotFound | ErrorKind::Conflict | ErrorKind::CrossMount
         ),
-        (Call::Change, errno) => matches!(
+        (Call::SetMeta, Some(libc::EIO)) => false,
+        (Call::Change | Call::SetMeta, errno) => matches!(
             errno,
             Some(
                 libc::EIO
@@ -401,7 +414,7 @@ where
     async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> Result<()> {
         let on = self.drive_of(around(p)).await;
         let set = self.fs.set_meta(p, m).await;
-        self.note(Call::Change, &on, set).await
+        self.note(Call::SetMeta, &on, set).await
     }
 
     fn watch(&self, p: &VPath) -> Result<BoxStream<'_, ChangeEvent>> {
@@ -415,12 +428,25 @@ where
         on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
     ) -> Result<CopyOutcome> {
         let on = self.drive_of(around(to)).await;
-        let copied = self.fs.server_side_copy(from, to, on_progress).await;
-        if matches!(&copied, Err(e) if e.path() == Some(from)) {
-            // It could not be read.
-            return copied;
+        // It ends by closing the file, which can be told of what was lost like a flush.
+        // Counted anew at each piece: nobody has to wait for the rest of a long copy.
+        let flushing = Mutex::new(Flushing::of(on.mount.dev));
+        let at = || flushing.lock().unwrap_or_else(|e| e.into_inner());
+        let progress = |bytes| {
+            std::mem::replace(&mut *at(), Flushing::of(on.mount.dev)).noted();
+            on_progress(bytes)
+        };
+        let mut copied = self.fs.server_side_copy(from, to, &progress).await;
+        // (Unless it could not be read.)
+        if !matches!(&copied, Err(e) if e.path() == Some(from)) {
+            let call = copied
+                .as_ref()
+                .map_or_else(|e| as_failed_by(e), |_| Call::Change);
+            copied = self.note(call, &on, copied).await;
         }
-        self.note(Call::Change, &on, copied).await
+        let flushing = flushing.into_inner();
+        flushing.unwrap_or_else(|e| e.into_inner()).noted();
+        copied
     }
 
     async fn sync(&self, p: &VPath) -> Result<()> {
@@ -484,6 +510,10 @@ where
 
     async fn drive_of(&self, p: &VPath) -> Result<duet_vfs::Drive> {
         self.fs.drive_of(p).await
+    }
+
+    async fn mount_inside(&self, folders: &[VPath]) -> Result<Option<(usize, String)>> {
+        self.fs.mount_inside(folders).await
     }
 
     async fn sync_fs(&self, p: &VPath) -> Result<SyncFsOutcome> {
@@ -689,6 +719,8 @@ mod tests {
     fn refusals_and_what_is_not_there_are_no_lost_writes() {
         for (call, errno, lost) in [
             (Call::Flush, libc::EIO, true),
+            (Call::SetMeta, libc::EIO, false),
+            (Call::SetMeta, libc::EROFS, true),
             (Call::Flush, libc::ENOSPC, true),
             (Call::Flush, libc::EROFS, true),
             (Call::Flush, libc::EINVAL, true),
@@ -829,6 +861,81 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 2);
         confined.sync(&file).await.unwrap_err();
         assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    /// "Full" from a write took nothing; from the close it is about what was taken.
+    #[tokio::test]
+    async fn a_copy_the_drive_did_not_keep_is_a_lost_write() {
+        use duet_vfs::failpoint::LATE_ERRORS;
+        let dir = tempfile::tempdir().unwrap();
+        let below = dir.path().join(LATE_ERRORS);
+        std::fs::create_dir(&below).unwrap();
+        std::fs::write(dir.path().join("f"), b"content").unwrap();
+        let path = |p: &std::path::Path| {
+            VPath::local(duet_types::UnixPathBuf::new(p.to_str().unwrap()).unwrap())
+        };
+        let from = path(&dir.path().join("f"));
+        for errno in ["EIO", "ENOSPC", "EDQUOT", "EINTR"] {
+            let to = path(&below.join(format!("lost-{errno}")));
+            let copied = duet_vfs::LocalFs.server_side_copy(&from, &to, &|_| false);
+            let e = copied.await.unwrap_err();
+            assert!(lost_a_write(as_failed_by(&e), &e), "{e}");
+        }
+        let full = VfsError::from_io(std::io::Error::from_raw_os_error(libc::ENOSPC));
+        assert!(!lost_a_write(as_failed_by(&full), &full));
+
+        // The same through what watches the drive. (`EINTR` alone says nothing of a
+        // call that only makes something.)
+        let tell: Tell = Box::new(|_| Box::pin(async { true }));
+        let fs = Watched::new(
+            Arc::new(duet_vfs::LocalFs) as Arc<dyn FileSystem>,
+            tell,
+            Vec::new(),
+        );
+        let dev = Mount::of(&fs, &from).await.unwrap().dev;
+        let before = super::super::now();
+        let to = path(&below.join("lost-EINTR"));
+        let copied = fs.server_side_copy(&from, &to, &|_| false).await;
+        copied.unwrap_err();
+        assert!(super::super::failed_since(dev, before));
+    }
+
+    /// Its close can be the one that is told: whoever flushes meanwhile waits for that,
+    /// but not for the rest of a long copy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_end_of_a_copy_is_waited_for_like_a_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), vec![7; 3 << 20]).unwrap();
+        let path = |name: &str| {
+            let p = dir.path().join(name);
+            VPath::local(duet_types::UnixPathBuf::new(p.to_str().unwrap()).unwrap())
+        };
+        let tell: Tell = Box::new(|_| Box::pin(async { true }));
+        let fs: Arc<dyn FileSystem> = Arc::new(duet_vfs::LocalFs);
+        let fs = Arc::new(Watched::new(fs, tell, Vec::new()));
+        let dev = Mount::of(&*fs, &path("f")).await.unwrap().dev;
+        let (begins, begun) = std::sync::mpsc::channel();
+        let (goes_on, may_go_on) = std::sync::mpsc::channel::<()>();
+        let may_go_on = Mutex::new(may_go_on);
+        let (from, to) = (path("f"), path("copy"));
+        let runtime = tokio::runtime::Handle::current();
+        let copy = std::thread::spawn(move || {
+            runtime.block_on(fs.server_side_copy(&from, &to, &|_| {
+                let _ = begins.send(());
+                let _ = may_go_on.lock().unwrap().recv();
+                false
+            }))
+        });
+        begun.recv().unwrap();
+        let waiting = super::super::others_done(dev);
+        let mut waiting = std::pin::pin!(waiting);
+        let soon = std::time::Duration::from_millis(100);
+        let waited = tokio::time::timeout(soon, waiting.as_mut()).await;
+        assert!(waited.is_err(), "it is not known yet what the drive says");
+        drop(goes_on);
+        copy.join().unwrap().unwrap();
+        let long = std::time::Duration::from_secs(20);
+        tokio::time::timeout(long, waiting).await.unwrap();
     }
 
     /// The writer may only be dropped after it, and another copy asks at once.

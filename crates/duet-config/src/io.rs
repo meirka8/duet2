@@ -20,11 +20,11 @@
 //!    can -- on some filesystems -- lose the rename despite the file
 //!    content itself being safely on disk).
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use rustix::fd::AsFd;
-use rustix::fs::{Mode, OFlags, RenameFlags};
+use rustix::fs::{Mode, OFlags, RenameFlags, Stat};
 
 use crate::error::{ConfigError, Result};
 
@@ -47,11 +47,14 @@ pub fn read_to_string(path: &Path) -> Result<String> {
 ///   and the temp file is written in *that* file's directory and renamed
 ///   over it, so the link still points at the new content instead of
 ///   being replaced by a regular file. A link is followed only if every
-///   link on the way is owned by the effective user, and, for root, only
-///   if the final file exists and is root's (the kernel's
-///   `fs.protected_symlinks` rule): otherwise the link itself is replaced
-///   by a regular file, so a link planted by someone else cannot redirect
-///   the write.
+///   link on the way is owned by the effective user or root (as a package
+///   manager's are), and, for root, only if the final file exists and is
+///   root's: otherwise nothing is written, so a link planted by someone else
+///   cannot redirect the write. No link is ever replaced.
+/// - **A file its owner made read-only is not replaced**, although the
+///   folder would allow it.
+/// - **A file with a second name** (a hard link) loses that: the other name
+///   keeps the old content.
 /// - **The existing file's permission bits are kept** (and its owner,
 ///   where the process may set it): the temp file gets them before the
 ///   rename, so a `0600` file stays `0600`. Setuid, setgid and sticky
@@ -63,16 +66,296 @@ pub fn read_to_string(path: &Path) -> Result<String> {
 /// The target's parent directory is created if it does not exist --
 /// including the directories a dangling symlink points into.
 pub fn atomic_write(path: &Path, contents: &str) -> Result<()> {
-    write(path, contents, false)
+    write(path, contents, false, Expect::Anything)?.durable()
+}
+
+/// What has to be at a path for a write to go on ([`atomic_write_over`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Expect<'a> {
+    Anything,
+    /// A file with this text.
+    Text(&'a str),
+    /// No file.
+    Nothing,
+}
+
+/// What became of a write.
+#[derive(Debug)]
+pub(crate) enum Written {
+    /// Something else than expected is there, as it was.
+    Not,
+    /// The new content is in place.
+    Durably,
+    /// So it is, but the folder could not be synced: a crash now may bring the
+    /// old file back.
+    ButNotSynced(ConfigError),
+}
+
+impl Written {
+    fn durable(self) -> Result<()> {
+        match self {
+            Self::Not | Self::Durably => Ok(()),
+            Self::ButNotSynced(err) => Err(err),
+        }
+    }
+}
+
+/// [`atomic_write`], unless something else than `expected` is there:
+/// [`Written::Not`] then. It is looked at once the new content is on the disk,
+/// right before that and the file change places, and once more after: a file
+/// that another program put there in between is put back, and so is one whose
+/// mode or owner was changed. (Where the filesystem can't exchange two files
+/// that one is lost, as is what a program writes *into* the old file after it
+/// was looked at.) A file that was not there is never replaced.
+pub(crate) fn atomic_write_over(
+    path: &Path,
+    contents: &str,
+    expected: Expect<'_>,
+) -> Result<Written> {
+    write(path, contents, false, expected)
 }
 
 /// [`atomic_write`] for a file only its owner may read: it has the mode
 /// `0600` from the start, the temp file too, whatever the old file had.
 pub fn atomic_write_private(path: &Path, contents: &str) -> Result<()> {
-    write(path, contents, true)
+    write(path, contents, true, Expect::Anything)?.durable()
 }
 
-fn write(path: &Path, contents: &str, private: bool) -> Result<()> {
+/// Test code to run between the steps of a write, on this thread.
+#[cfg(test)]
+pub(crate) mod before {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Point {
+        /// The temp file is there, still empty.
+        Created,
+        /// The new content is synced, and the old file not looked at yet.
+        Look,
+        /// It was.
+        Rename,
+        /// An empty file is about to be read again.
+        ReadAgain,
+        /// The new file is in place, and what was there is looked at.
+        SwapBack,
+    }
+
+    type Hook = Box<dyn FnMut()>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<(Point, Hook)>> = const { RefCell::new(None) };
+        /// As on a filesystem that can't exchange two files.
+        pub(super) static NO_EXCHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// What came out can't be put back.
+        pub(super) static NO_WAY_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(crate) fn set(at: Point, hook: impl FnMut() + 'static) {
+        HOOK.with(|now| *now.borrow_mut() = Some((at, Box::new(hook))));
+    }
+
+    pub(crate) fn clear() {
+        HOOK.with(|now| *now.borrow_mut() = None);
+    }
+
+    pub(crate) fn run(point: Point) {
+        HOOK.with(|now| {
+            if let Some((at, hook)) = now.borrow_mut().as_mut()
+                && *at == point
+            {
+                hook();
+            }
+        });
+    }
+}
+
+/// Whether the file `name` in `dir`, itself and no link, has this `text`.
+fn has_text(
+    dir: &rustix::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    text: &str,
+) -> std::io::Result<bool> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match rustix::fs::openat(dir, name, flags, Mode::empty()) {
+        Ok(file) => std::fs::File::from(file),
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP) => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(false);
+    }
+    let mut now = Vec::new();
+    // (No more than tells: it can be anything by now.)
+    file.take(text.len() as u64 + 1).read_to_end(&mut now)?;
+    Ok(now == text.as_bytes())
+}
+
+/// The file `name` in `dir`, itself and no link. While the descriptor is open
+/// no other file can get its inode's number.
+fn pin(
+    dir: &rustix::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<(rustix::fd::OwnedFd, Stat)> {
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file = rustix::fs::openat(dir, name, flags, Mode::empty())?;
+    let stat = rustix::fs::fstat(&file)?;
+    Ok((file, stat))
+}
+
+/// Whether who may do what with a file is the same.
+fn same_access(one: &Stat, other: &Stat) -> bool {
+    let of = |stat: &Stat| (stat.st_mode & 0o7777, stat.st_uid, stat.st_gid);
+    of(one) == of(other)
+}
+
+/// Not every filesystem can exchange two files or refuse to replace one.
+fn is_unsupported(err: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+    // (`NOTSUP` is the same.)
+    [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP].contains(&err)
+}
+
+/// The file `new` takes the place of `name`, which had the text `old` and was
+/// `was` when it was looked at. `false`, and what is there stays or comes back,
+/// if that is something else by the moment they change places.
+///
+/// Once they have, a file of somebody else may be at `new`: only what is known
+/// to be Duet's or to be done with is removed there. If it can't go back the
+/// error says where it is. Before that, `new` is left to the caller, who learns
+/// from `exchanged` which it is.
+fn exchange(
+    dir: &rustix::fd::OwnedFd,
+    new: &std::ffi::OsStr,
+    name: &std::ffi::OsStr,
+    (old, was): (&str, &Stat),
+    contents: &str,
+    exchanged: &mut bool,
+) -> std::io::Result<bool> {
+    let swap = || rustix::fs::renameat_with(dir, new, dir, name, RenameFlags::EXCHANGE);
+    #[cfg(test)]
+    let swap = || match before::NO_EXCHANGE.get() {
+        true => Err(rustix::io::Errno::INVAL),
+        false => swap(),
+    };
+    let (_ours, ours) = pin(dir, new)?;
+    match swap() {
+        Ok(()) => *exchanged = true,
+        Err(rustix::io::Errno::NOENT) => return Ok(false),
+        Err(err) if is_unsupported(err) => {
+            rustix::fs::renameat(dir, new, dir, name)?;
+            return Ok(true);
+        }
+        Err(err) => return Err(err.into()),
+    }
+    // (What can't be removed stays under its name, which says what it is.)
+    let remove = || {
+        let _ = rustix::fs::unlinkat(dir, new, rustix::fs::AtFlags::empty());
+    };
+    // The old file has the name of the new one now.
+    let came_out = pin(dir, new);
+    let same = came_out
+        .as_ref()
+        .is_ok_and(|(_, now)| same_access(now, was));
+    if same && has_text(dir, new, old).unwrap_or(false) {
+        remove();
+        return Ok(true);
+    }
+    #[cfg(test)]
+    before::run(before::Point::SwapBack);
+    // By a plain rename if Duet's file, say, was removed meanwhile.
+    let way_back = || swap().or_else(|_| rustix::fs::renameat(dir, new, dir, name));
+    #[cfg(test)]
+    let way_back = || match before::NO_WAY_BACK.get() {
+        true => Err(rustix::io::Errno::IO),
+        false => way_back(),
+    };
+    let back = || {
+        way_back().map_err(|err| {
+            std::io::Error::new(
+                err.kind(),
+                format!(
+                    "another program changed the file at the same moment, and what it wrote is \
+                     in {} now",
+                    new.to_string_lossy()
+                ),
+            )
+        })
+    };
+    back()?;
+    // Theirs again. Unless they put a still newer one there meanwhile, which
+    // came out now instead of Duet's.
+    let Ok((_, now)) = pin(dir, new) else {
+        return Ok(false);
+    };
+    let is = |file: &Stat| (now.st_dev, now.st_ino) == (file.st_dev, file.st_ino);
+    if is(&ours) || has_text(dir, new, contents).unwrap_or(false) {
+        remove();
+        return Ok(false);
+    }
+    back()?;
+    // The older one of theirs is done with. Not if a third one came.
+    if let (Ok((_, theirs)), Ok((_, now))) = (&came_out, pin(dir, new))
+        && (now.st_dev, now.st_ino) == (theirs.st_dev, theirs.st_ino)
+    {
+        remove();
+    }
+    Ok(false)
+}
+
+/// Keeps other Duets from saving in the folder meanwhile, until `dir` is
+/// closed. Not for long, and not where it can't be done: what they do is
+/// noticed all the same but for the very worst moment.
+fn lock(dir: &rustix::fd::OwnedFd) {
+    const TRIES: u32 = 50;
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+    for _ in 0..TRIES {
+        let how = rustix::fs::FlockOperation::NonBlockingLockExclusive;
+        match rustix::fs::flock(dir, how) {
+            Err(rustix::io::Errno::WOULDBLOCK) => std::thread::sleep(PAUSE),
+            _ => return,
+        }
+    }
+}
+
+/// The mode of a new file that is nobody's secret: `0644`, less what the user
+/// takes away from every file.
+fn usual_mode() -> Mode {
+    // (To ask by `umask` is to change it, for all threads.)
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let umask = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Umask:"))
+        .and_then(|umask| u32::from_str_radix(umask.trim(), 8).ok());
+    Mode::from_raw_mode(0o644 & !umask.unwrap_or(0o077))
+}
+
+/// Gives the file `tmp` the first free name for a file that is not cleaned up
+/// (`<file>.kept-<unix_ts>`), as another one may be under it if Duet is killed
+/// in the middle of [`exchange`]. `None` where that can't be done.
+fn rename_to_keep(
+    dir: &rustix::fd::OwnedFd,
+    tmp: &std::ffi::OsStr,
+    file_name: &std::ffi::OsStr,
+) -> std::io::Result<Option<std::ffi::OsString>> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now = now.map_or(0, |now| now.as_secs());
+    let mut number = 0;
+    loop {
+        let mut name = file_name.to_os_string();
+        name.push(format!(".kept-{now}"));
+        if number > 0 {
+            name.push(format!("-{number}"));
+        }
+        match rustix::fs::renameat_with(dir, tmp, dir, &name, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(Some(name)),
+            Err(rustix::io::Errno::EXIST) if number < 1000 => number += 1,
+            Err(err) if is_unsupported(err) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+fn write(path: &Path, contents: &str, private: bool, expected: Expect<'_>) -> Result<Written> {
     crate::guard::assert_not_ui_thread(path);
     let write_err = |source: std::io::Error| ConfigError::Write {
         path: path.to_path_buf(),
@@ -102,26 +385,38 @@ fn write(path: &Path, contents: &str, private: bool) -> Result<()> {
     .map_err(|e| write_err(e.into()))?;
     // The file being replaced, if any: its mode and owner carry over.
     let existing = rustix::fs::statat(&dir_fd, file_name, rustix::fs::AtFlags::empty()).ok();
+    let is_read_only = existing.is_some_and(|stat| {
+        let access = rustix::fs::Access::WRITE_OK;
+        let flags = rustix::fs::AtFlags::EACCESS;
+        // (Root may write to any: the bits say what is wanted.)
+        stat.st_mode & 0o222 == 0
+            || rustix::fs::accessat(&dir_fd, file_name, access, flags)
+                == Err(rustix::io::Errno::ACCESS)
+    });
+    if is_read_only {
+        return Err(write_err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the file is read-only",
+        )));
+    }
 
     let tmp_fd = rustix::fs::openat(
         &dir_fd,
         &tmp_name,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-        if private {
-            Mode::RUSR | Mode::WUSR
-        } else {
-            Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH
-        },
+        // Whatever it will be: who has it open keeps it open.
+        Mode::RUSR | Mode::WUSR,
     )
     .map_err(|e| write_err(e.into()))?;
 
-    // From here on the temp file exists: remove it on any failure.
-    let result = (|| -> std::io::Result<()> {
+    // From here on the temp file exists: remove it on any failure, for as long
+    // as it is that.
+    #[cfg(test)]
+    before::run(before::Point::Created);
+    let mut tmp_name = tmp_name;
+    let mut exchanged = false;
+    let result = (|| -> std::io::Result<bool> {
         if let Some(stat) = &existing {
-            if !private {
-                let mode = Mode::from_raw_mode(stat.st_mode) & Mode::from_raw_mode(0o777);
-                rustix::fs::fchmod(&tmp_fd, mode)?;
-            }
             let (uid, gid) = (stat.st_uid, stat.st_gid);
             // Best effort: an unprivileged process may only keep its own
             // owner and groups it belongs to; EPERM leaves the defaults.
@@ -136,20 +431,118 @@ fn write(path: &Path, contents: &str, private: bool) -> Result<()> {
         }
         let mut file = std::fs::File::from(tmp_fd);
         file.write_all(contents.as_bytes())?;
+        if !private {
+            let mode =
+                existing.map_or_else(usual_mode, |stat| Mode::from_raw_mode(stat.st_mode & 0o777));
+            rustix::fs::fchmod(&file, mode)?;
+        }
         file.sync_all()?;
-        drop(file);
+        close_written(file)?;
+        #[cfg(test)]
+        before::run(before::Point::Look);
+        if expected != Expect::Anything {
+            lock(&dir_fd);
+        }
+        if matches!(expected, Expect::Text(_))
+            && let Some(name) = rename_to_keep(&dir_fd, &tmp_name, file_name)?
+        {
+            tmp_name = name;
+        }
+        let rename =
+            |flags| rustix::fs::renameat_with(&dir_fd, &tmp_name, &dir_fd, file_name, flags);
+        match expected {
+            Expect::Anything => {}
+            Expect::Text(text) => {
+                // By its path, as a link can lead somewhere else by now, and
+                // where it led when this began, as it can do that twice.
+                match std::fs::read(path) {
+                    Ok(now) if now == text.as_bytes() => {}
+                    Ok(_) => return Ok(false),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(err) => return Err(err),
+                }
+                // Nor is a change of who may read it undone.
+                let now = rustix::fs::statat(&dir_fd, file_name, rustix::fs::AtFlags::empty()).ok();
+                let (Some(was), Some(now)) = (&existing, &now) else {
+                    return Ok(false);
+                };
+                if !same_access(was, now) || !has_text(&dir_fd, file_name, text)? {
+                    return Ok(false);
+                }
+                #[cfg(test)]
+                before::run(before::Point::Rename);
+                let expected = (text, was);
+                return exchange(
+                    &dir_fd,
+                    &tmp_name,
+                    file_name,
+                    expected,
+                    contents,
+                    &mut exchanged,
+                );
+            }
+            Expect::Nothing => match rename(RenameFlags::NOREPLACE) {
+                Ok(()) => return Ok(true),
+                Err(rustix::io::Errno::EXIST) => return Ok(false),
+                // Not every filesystem can.
+                Err(err) if is_unsupported(err) => {
+                    let flags = rustix::fs::AtFlags::SYMLINK_NOFOLLOW;
+                    if rustix::fs::statat(&dir_fd, file_name, flags).is_ok() {
+                        return Ok(false);
+                    }
+                }
+                Err(err) => return Err(err.into()),
+            },
+        }
         // Atomically replace the target with the temp file.
-        rustix::fs::renameat_with(&dir_fd, &tmp_name, &dir_fd, file_name, RenameFlags::empty())?;
-        Ok(())
+        rename(RenameFlags::empty())?;
+        Ok(true)
     })();
-    if let Err(err) = result {
-        let _ = rustix::fs::unlinkat(&dir_fd, &tmp_name, rustix::fs::AtFlags::empty());
-        return Err(write_err(err));
+    if !matches!(result, Ok(true)) {
+        // After an exchange it can be the file of somebody else.
+        if !exchanged {
+            let _ = rustix::fs::unlinkat(&dir_fd, &tmp_name, rustix::fs::AtFlags::empty());
+        }
+        return result.map(|_| Written::Not).map_err(write_err);
     }
     // Make the directory-entry update itself durable.
-    rustix::fs::fsync(dir_fd.as_fd()).map_err(|e| write_err(e.into()))?;
+    let synced = sync_folder(&dir_fd);
     remove_stale_temp_files(parent, &dir_fd, file_name);
-    Ok(())
+    Ok(match synced {
+        Ok(()) => Written::Durably,
+        Err(source) => Written::ButNotSynced(ConfigError::NotSynced {
+            path: path.to_path_buf(),
+            source,
+        }),
+    })
+}
+
+fn sync_folder(dir: &rustix::fd::OwnedFd) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::NO_SYNC.get() {
+        return Err(std::io::Error::other("no sync"));
+    }
+    match rustix::fs::fsync(dir.as_fd()) {
+        // Not every filesystem can do that with a folder.
+        Ok(()) | Err(rustix::io::Errno::INVAL | rustix::io::Errno::OPNOTSUPP) => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// `path` and, while that is a link, what it leads to: everything whose change
+/// changes what is read at `path`. (At most the 40 links the kernel follows.)
+pub(crate) fn links_from(path: &Path) -> Vec<PathBuf> {
+    let mut all = vec![path.to_path_buf()];
+    while let Some(link) = all.last().and_then(|last| std::fs::read_link(last).ok())
+        && all.len() <= 40
+    {
+        let last = all.last().expect("begins with one");
+        all.push(match last.parent() {
+            Some(dir) => dir.join(link),
+            None => link,
+        });
+    }
+    all
 }
 
 /// Removes `<file_name>.tmp-<pid>-*` siblings whose process no longer
@@ -187,18 +580,21 @@ fn remove_stale_temp_files(
 /// a dangling link resolves to the file it names.
 ///
 /// Links are followed only when it is safe to (see [`atomic_write`]):
-/// every link on the way owned by `euid`, and for `euid == 0` the final
-/// file existing and owned by root. Otherwise `path` itself comes back,
-/// and the write replaces the link with a regular file. `euid` is a
-/// parameter so the root rule can be tested without root.
+/// every link on the way owned by `euid` or root, and for `euid == 0` the
+/// final file existing and owned by root. Otherwise it is an error. `euid` is
+/// a parameter so the rules can be tested without root.
 fn resolve_symlinks(path: &Path, euid: u32) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::MetadataExt as _;
+    let refused = |why: &str| {
+        let kind = std::io::ErrorKind::PermissionDenied;
+        Err(std::io::Error::new(kind, why))
+    };
     let mut current = path.to_path_buf();
     for _ in 0..40 {
         match std::fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                if meta.uid() != euid {
-                    return Ok(path.to_path_buf());
+                if meta.uid() != euid && meta.uid() != 0 {
+                    return refused("the file is a link that belongs to another user");
                 }
                 let link = std::fs::read_link(&current)?;
                 current = match current.parent() {
@@ -208,13 +604,13 @@ fn resolve_symlinks(path: &Path, euid: u32) -> std::io::Result<PathBuf> {
             }
             Ok(meta) => {
                 if euid == 0 && current != path && meta.uid() != 0 {
-                    return Ok(path.to_path_buf());
+                    return refused("the file is a link to a file of another user");
                 }
                 return Ok(current);
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 if euid == 0 && current != path {
-                    return Ok(path.to_path_buf());
+                    return refused("the file is a link that leads nowhere");
                 }
                 return Ok(current);
             }
@@ -226,23 +622,59 @@ fn resolve_symlinks(path: &Path, euid: u32) -> std::io::Result<PathBuf> {
 
 /// Writes `contents` verbatim to a new backup file, fsync'd for durability,
 /// per `docs/config-schema.md`'s migration backup naming
-/// (`<file>.v<N>.bak-<unix_ts>`).
-pub fn write_backup(backup_path: &Path, contents: &str) -> Result<()> {
+/// (`<file>.v<N>.bak-<unix_ts>`). Only those may read it who may read
+/// `original`. A backup that is there stays: this one gets a number then. Gives
+/// its path.
+pub fn write_backup(backup_path: &Path, contents: &str, original: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     crate::guard::assert_not_ui_thread(backup_path);
-    let mut file = std::fs::File::create(backup_path).map_err(|source| ConfigError::Backup {
-        path: backup_path.to_path_buf(),
+    let failed = |path: &Path, source| ConfigError::Backup {
+        path: path.to_path_buf(),
         source,
-    })?;
-    file.write_all(contents.as_bytes())
-        .map_err(|source| ConfigError::Backup {
-            path: backup_path.to_path_buf(),
-            source,
-        })?;
-    file.sync_all().map_err(|source| ConfigError::Backup {
-        path: backup_path.to_path_buf(),
-        source,
-    })?;
-    Ok(())
+    };
+    let mode = std::fs::metadata(original).map_err(|err| failed(backup_path, err))?;
+    let mode = mode.permissions().mode() & 0o777;
+    let mut at = backup_path.to_path_buf();
+    let mut number = 1;
+    let mut file = loop {
+        let mut options = std::fs::OpenOptions::new();
+        match options.write(true).create_new(true).mode(0o600).open(&at) {
+            Ok(file) => break file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && number < 1000 => {
+                let mut name = backup_path.as_os_str().to_os_string();
+                name.push(format!("-{number}"));
+                at = name.into();
+                number += 1;
+            }
+            Err(err) => return Err(failed(&at, err)),
+        }
+    };
+    let done = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(mode)))
+        .and_then(|()| file.sync_all())
+        .and_then(|()| close_written(file));
+    match done {
+        Ok(()) => Ok(at),
+        Err(err) => {
+            let _ = std::fs::remove_file(&at);
+            Err(failed(&at, err))
+        }
+    }
+}
+
+/// Closes a file that was written to, and asks how that went: some drives (sshfs)
+/// say only now that they could not keep it. As `duet_vfs::local::close_written`,
+/// which this crate cannot use.
+///
+/// # Errors
+/// If what was written may be lost. The file is closed then as well: this is not
+/// to be tried again, not after `EINTR` either.
+fn close_written(file: std::fs::File) -> std::io::Result<()> {
+    let fd = std::os::fd::IntoRawFd::into_raw_fd(file);
+    // SAFETY: `fd` was just given up by its only owner, and is not used again,
+    // whatever the answer.
+    unsafe { rustix::io::try_close(fd) }.map_err(std::io::Error::from)
 }
 
 /// Builds `<original>.v<schema_version>.bak-<unix_ts>` next to `path`, per
@@ -267,8 +699,21 @@ fn tmp_file_name(file_name: &std::ffi::OsStr) -> std::ffi::OsString {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// The folder can't be synced.
+        pub(crate) static NO_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn written(path: &Path, contents: &str, expected: Expect<'_>) -> bool {
+        match atomic_write_over(path, contents, expected).unwrap() {
+            Written::Not => false,
+            Written::Durably => true,
+            Written::ButNotSynced(err) => panic!("{err}"),
+        }
+    }
 
     #[test]
     fn atomic_write_then_read_round_trips() {
@@ -321,11 +766,10 @@ mod tests {
         assert_eq!(leftovers, 0);
     }
 
-    /// A link owned by someone other than the effective user is not
-    /// followed: the write replaces the link. Uses an injected euid, so
-    /// it runs unprivileged.
+    /// A link owned by someone other than the effective user (and root) is not
+    /// followed. Uses an injected euid, so it runs unprivileged.
     #[test]
-    fn a_link_owned_by_another_user_is_replaced_not_followed() {
+    fn a_link_owned_by_another_user_is_refused() {
         use std::os::unix::fs::MetadataExt as _;
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real.toml");
@@ -335,11 +779,12 @@ mod tests {
         let me = std::fs::symlink_metadata(&link).unwrap().uid();
 
         assert_eq!(resolve_symlinks(&link, me).unwrap(), real);
-        assert_eq!(resolve_symlinks(&link, me.wrapping_add(1)).unwrap(), link);
+        // (Root's may be followed by anyone.)
+        assert_eq!(resolve_symlinks(&link, me + 1).is_err(), me != 0);
     }
 
     /// As root, a link is followed only to a file root owns: a link (even
-    /// root's own) to a user's file is replaced, not followed.
+    /// root's own) to a user's file is refused.
     #[test]
     fn as_root_a_link_to_a_file_root_does_not_own_is_not_followed() {
         use std::os::unix::fs::MetadataExt as _;
@@ -352,15 +797,15 @@ mod tests {
             return; // running as root: the target is root's, nothing to check
         }
         // Pretend root: the link is not root's either, and the target is
-        // not root's -- both rules refuse; the result is the link itself.
-        assert_eq!(resolve_symlinks(&link, 0).unwrap(), link);
+        // not root's -- both rules refuse.
+        assert!(resolve_symlinks(&link, 0).is_err());
     }
 
-    /// The real-uid case end to end: a link owned by someone else gets
-    /// replaced by a regular file. Only constructible as root (chown of
-    /// a symlink); skipped otherwise.
+    /// The real-uid case end to end: a link owned by someone else stays, and so
+    /// does its file. Only constructible as root (chown of a symlink); skipped
+    /// otherwise.
     #[test]
-    fn a_foreign_link_is_replaced_by_the_write() {
+    fn a_foreign_link_is_left_alone_by_the_write() {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real.toml");
         std::fs::write(&real, "old\n").unwrap();
@@ -376,13 +821,8 @@ mod tests {
         if chowned.is_err() {
             return; // not root: covered by the injected-euid test above
         }
-        atomic_write(&link, "new\n").unwrap();
-        assert!(
-            !std::fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(atomic_write(&link, "new\n").is_err());
+        assert!(link.is_symlink());
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "old\n");
     }
 
@@ -478,6 +918,384 @@ mod tests {
         assert!(live.exists());
     }
 
+    /// As a package manager makes them: the user's link leads to one of root's,
+    /// and that to a file of root's. `/proc/self/exe`-like links of root's are
+    /// there on every Linux.
+    #[test]
+    fn a_link_through_one_of_roots_is_not_replaced() {
+        use std::os::unix::fs::MetadataExt as _;
+        let theirs = ["/bin", "/lib", "/sbin", "/etc/mtab"].map(Path::new);
+        let is_link = |p: &&Path| {
+            let meta = std::fs::symlink_metadata(p);
+            meta.is_ok_and(|meta| meta.is_symlink() && meta.uid() == 0)
+        };
+        let me = rustix::process::geteuid().as_raw();
+        let Some(theirs) = theirs.iter().copied().find(is_link).filter(|_| me != 0) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("settings.toml");
+        std::os::unix::fs::symlink(theirs, &link).unwrap();
+        let end = resolve_symlinks(&link, me).unwrap();
+        assert!(end != link && !end.is_symlink(), "{end:?}");
+        // (There is nothing to be written there.)
+        assert!(atomic_write(&link, "new\n").is_err());
+        assert_eq!(std::fs::read_link(&link).unwrap(), theirs);
+    }
+
+    #[test]
+    fn a_read_only_file_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "old\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let err = atomic_write(&path, "new\n").unwrap_err().to_string();
+        assert!(err.ends_with("the file is read-only"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// What is there right before the rename decides.
+    #[test]
+    fn what_changed_after_the_sync_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let put = |text: &'static str| {
+            let path = path.clone();
+            before::set(before::Point::Look, move || {
+                std::fs::write(&path, text).unwrap();
+            });
+        };
+        put("theirs\n");
+        for expected in [Expect::Nothing, Expect::Text("old\n")] {
+            assert!(!written(&path, "new\n", expected));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\n");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+        assert!(written(&path, "new\n", Expect::Text("theirs\n")));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+        before::clear();
+        std::fs::remove_file(&path).unwrap();
+        assert!(!written(&path, "x\n", Expect::Text("new\n")));
+        assert!(!path.exists());
+        assert!(written(&path, "x\n", Expect::Nothing));
+    }
+
+    /// An editor puts its file there after the old one was looked at, and once
+    /// more when it is about to come back. A link counts as another file.
+    #[test]
+    fn a_file_put_there_in_the_last_moment_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let put = |text: &'static str| {
+            let path = path.clone();
+            let own = path.with_file_name("theirs");
+            move || {
+                std::fs::write(&own, text).unwrap();
+                std::fs::rename(&own, &path).unwrap();
+            }
+        };
+        std::fs::write(&path, "old\n").unwrap();
+        let old = Expect::Text("old\n");
+        before::set(before::Point::Rename, put("theirs\n"));
+        assert!(!written(&path, "new\n", old));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // A still newer one comes while theirs is about to go back.
+        let dir_fd = rustix::fs::open(
+            dir.path(),
+            OFlags::RDONLY | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+        .unwrap();
+        std::fs::write(&path, "theirs\n").unwrap();
+        std::fs::write(dir.path().join("tmp"), "new\n").unwrap();
+        before::set(before::Point::SwapBack, put("newer\n"));
+        let (tmp, name) = ("tmp".as_ref(), "settings.toml".as_ref());
+        let was = pin(&dir_fd, name).unwrap().1;
+        let old_file = ("old\n", &was);
+        let swapped = |exchanged: &mut bool| {
+            exchange(&dir_fd, tmp, name, old_file, "new\n", exchanged).unwrap()
+        };
+        assert!(!swapped(&mut false));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // Theirs stays if Duet's own can't be read when it is out again.
+        std::fs::write(&path, "theirs\n").unwrap();
+        std::fs::write(dir.path().join("tmp"), "new\n").unwrap();
+        let at = path.clone();
+        before::set(before::Point::SwapBack, move || {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o0)).unwrap();
+        });
+        assert!(!swapped(&mut false));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // Also a newer one that can't be read.
+        std::fs::write(&path, "theirs\n").unwrap();
+        std::fs::write(dir.path().join("tmp"), "new\n").unwrap();
+        let newer = put("newer\n");
+        let at = path.clone();
+        before::set(before::Point::SwapBack, move || {
+            use std::os::unix::fs::PermissionsExt as _;
+            newer();
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o0)).unwrap();
+        });
+        assert!(!swapped(&mut false));
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        std::fs::write(&path, "old\n").unwrap();
+        std::fs::write(dir.path().join("real"), "old\n").unwrap();
+        let at = path.clone();
+        before::set(before::Point::Rename, move || {
+            let _ = std::fs::remove_file(&at);
+            std::os::unix::fs::symlink("real", &at).unwrap();
+        });
+        assert!(!written(&path, "new\n", old));
+        assert!(path.is_symlink());
+        before::clear();
+    }
+
+    /// The names of what is beside `settings.toml`.
+    fn beside(dir: &Path) -> Vec<String> {
+        let names = std::fs::read_dir(dir).unwrap();
+        let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        names.filter(|name| name != "settings.toml").collect()
+    }
+
+    /// What somebody wrote and can't be put back is left, and the error says
+    /// where. So it is when Duet is killed at that moment, whoever saves next.
+    #[test]
+    fn a_file_that_cannot_go_back_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let (own, at) = (dir.path().join("theirs"), path.clone());
+        std::fs::write(&path, "old\n").unwrap();
+        let put = move || {
+            std::fs::write(&own, "theirs\n").unwrap();
+            std::fs::rename(&own, &at).unwrap();
+        };
+        before::set(before::Point::Rename, put);
+        before::NO_WAY_BACK.set(true);
+        let failed = atomic_write_over(&path, "new\n", Expect::Text("old\n"));
+        before::NO_WAY_BACK.set(false);
+        before::clear();
+        let left = beside(dir.path());
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].starts_with("settings.toml.kept-"), "{left:?}");
+        let said = failed.unwrap_err().to_string();
+        assert!(said.contains(&left[0]), "{said}");
+        for _ in 0..2 {
+            assert!(written(&path, "next\n", Expect::Text("new\n")));
+            assert!(written(&path, "new\n", Expect::Text("next\n")));
+        }
+        assert_eq!(beside(dir.path()), left);
+        let kept = std::fs::read_to_string(dir.path().join(&left[0])).unwrap();
+        assert_eq!(kept, "theirs\n");
+    }
+
+    #[test]
+    fn a_mode_changed_meanwhile_is_not_undone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for point in [before::Point::Look, before::Point::Rename] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.toml");
+            std::fs::write(&path, "old\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let at = path.clone();
+            before::set(point, move || {
+                std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o600)).unwrap();
+            });
+            assert!(!written(&path, "new\n", Expect::Text("old\n")));
+            // Known by now.
+            assert!(written(&path, "new\n", Expect::Text("old\n")));
+            before::clear();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert_eq!(beside(dir.path()), Vec::<String>::new());
+        }
+    }
+
+    /// The unfinished file is for nobody else, whatever it will be.
+    #[test]
+    fn a_new_file_is_private_until_it_is_whole() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (at, saw) = (dir.path().to_path_buf(), seen.clone());
+        before::set(before::Point::Created, move || {
+            let names = beside(&at);
+            assert_eq!(names.len(), 1, "{names:?}");
+            assert_eq!(mode(&at.join(&names[0])), 0o600);
+            saw.set(saw.get() + 1);
+        });
+        assert!(written(&path, "x\n", Expect::Nothing));
+        // As any other new file, less what is not for a text.
+        let usual = dir.path().join("usual");
+        std::fs::write(&usual, "").unwrap();
+        assert_eq!(mode(&path), mode(&usual) & 0o644);
+        std::fs::remove_file(&usual).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(written(&path, "y\n", Expect::Text("x\n")));
+        assert_eq!(mode(&path), 0o664);
+        assert_eq!(seen.get(), 2);
+        before::clear();
+    }
+
+    /// Killed with somebody's file under the other name: it is there for good.
+    #[test]
+    fn a_kill_before_the_way_back_costs_no_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "old\n").unwrap();
+        let (own, at) = (dir.path().join("theirs"), path.clone());
+        // Nothing after this moment is done, as after a kill.
+        let killed = std::thread::spawn(move || {
+            before::set(before::Point::SwapBack, || panic!("killed"));
+            let dir_fd = rustix::fs::open(
+                at.parent().unwrap(),
+                OFlags::RDONLY | OFlags::DIRECTORY,
+                Mode::empty(),
+            )
+            .unwrap();
+            let was = pin(&dir_fd, "settings.toml".as_ref()).unwrap().1;
+            // A pid that is no more, so that a later save cleans up after it.
+            let tmp = at.with_file_name("settings.toml.tmp-4294967294-0");
+            std::fs::write(&tmp, "new\n").unwrap();
+            let (tmp, name) = (tmp.file_name().unwrap(), at.file_name().unwrap());
+            let kept = rename_to_keep(&dir_fd, tmp, name).unwrap().unwrap();
+            std::fs::write(&own, "theirs\n").unwrap();
+            std::fs::rename(&own, &at).unwrap();
+            exchange(&dir_fd, &kept, name, ("old\n", &was), "new\n", &mut false)
+        });
+        assert!(killed.join().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+        assert!(written(&path, "next\n", Expect::Text("new\n")));
+        let left = beside(dir.path());
+        assert_eq!(left.len(), 1, "{left:?}");
+        let kept = std::fs::read_to_string(dir.path().join(&left[0])).unwrap();
+        assert_eq!(kept, "theirs\n");
+    }
+
+    /// Several Duets save beside an editor that replaces the file: no edit is
+    /// lost.
+    #[test]
+    fn no_edit_is_lost_among_several_writers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const EDITS: usize = 150;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "edit 0\n").unwrap();
+        let stop = AtomicBool::new(false);
+        let lost = std::thread::scope(|threads| {
+            for duet in 0..3 {
+                let (path, stop) = (&path, &stop);
+                threads.spawn(move || {
+                    let mut count = 0;
+                    while !stop.load(Ordering::Relaxed) {
+                        let Ok(old) = std::fs::read_to_string(path) else {
+                            continue;
+                        };
+                        count += 1;
+                        let edit = old.lines().next().unwrap_or_default();
+                        let new = format!("{edit}\nduet {duet}: {count}\n");
+                        atomic_write_over(path, &new, Expect::Text(&old)).unwrap();
+                    }
+                });
+            }
+            let mut lost = Vec::new();
+            for edit in 1..=EDITS {
+                let line = format!("edit {edit}\n");
+                let own = dir.path().join("theirs");
+                std::fs::write(&own, &line).unwrap();
+                std::fs::rename(&own, &path).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                // (For a moment another one can be there.)
+                let is_there = (0..500).any(|_| {
+                    let now = std::fs::read_to_string(&path).unwrap_or_default();
+                    now.starts_with(&line) || {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        false
+                    }
+                });
+                if !is_there {
+                    lost.push(edit);
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            lost
+        });
+        assert_eq!(lost, Vec::<usize>::new());
+        assert_eq!(beside(dir.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn where_files_cannot_be_exchanged_the_new_one_is_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "old\n").unwrap();
+        before::NO_EXCHANGE.set(true);
+        assert!(!written(&path, "new\n", Expect::Text("other\n")));
+        assert!(written(&path, "new\n", Expect::Text("old\n")));
+        before::NO_EXCHANGE.set(false);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// The link leads to one file when the write begins and to another, with
+    /// the text that is expected, when it is looked at.
+    #[test]
+    fn a_link_that_leads_elsewhere_meanwhile_costs_neither_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let [one, two] = ["one", "two"].map(|name| dir.path().join(name));
+        std::fs::write(&one, "changed\n").unwrap();
+        std::fs::write(&two, "old\n").unwrap();
+        let link = dir.path().join("settings.toml");
+        std::os::unix::fs::symlink("one", &link).unwrap();
+        let at = link.clone();
+        before::set(before::Point::Look, move || {
+            std::fs::remove_file(&at).unwrap();
+            std::os::unix::fs::symlink("two", &at).unwrap();
+        });
+        assert!(!written(&link, "new\n", Expect::Text("old\n")));
+        before::clear();
+        assert_eq!(std::fs::read_to_string(&one).unwrap(), "changed\n");
+        assert_eq!(std::fs::read_to_string(&two).unwrap(), "old\n");
+    }
+
+    #[test]
+    fn a_backup_is_as_private_as_the_file_and_replaces_none() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "x").unwrap();
+        for mode in [0o600, 0o644] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let at = backup_path(&path, 0, u64::from(mode));
+            let first = write_backup(&at, "first", &path).unwrap();
+            let second = write_backup(&at, "second", &path).unwrap();
+            assert_eq!(first, at);
+            for (path, text) in [(&first, "first"), (&second, "second")] {
+                assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+                let now = std::fs::metadata(path).unwrap().permissions().mode();
+                assert_eq!(now & 0o777, mode);
+            }
+        }
+    }
+
     /// A `0600` file stays `0600` after a rewrite.
     #[test]
     fn atomic_write_keeps_the_existing_mode() {
@@ -539,5 +1357,23 @@ mod tests {
             p,
             PathBuf::from("/home/x/.config/duet/settings.toml.v0.bak-1700000000")
         );
+    }
+
+    /// On the drive mounted at `DUET_TEST_DRIVE`, whose files are in
+    /// `DUET_TEST_STORE` (`scripts/data-safety-fuse.sh`).
+    #[test]
+    #[ignore = "needs a FUSE driver: scripts/data-safety-fuse.sh"]
+    fn a_file_the_drive_did_not_keep_replaces_nothing() {
+        let at = |name: &str| std::env::var_os(name).map(PathBuf::from);
+        let Some((drive, store)) = at("DUET_TEST_DRIVE").zip(at("DUET_TEST_STORE")) else {
+            eprintln!("skipped: DUET_TEST_DRIVE is not set");
+            return;
+        };
+        std::fs::write(store.join("lost-EIO.toml"), "old").unwrap();
+        atomic_write(&drive.join("lost-EIO.toml"), "new").unwrap_err();
+        assert_eq!(std::fs::read(store.join("lost-EIO.toml")).unwrap(), b"old");
+        let bak = drive.join("lost-EIO.bak");
+        write_backup(&bak, "new", &store.join("lost-EIO.toml")).unwrap_err();
+        eprintln!("the settings were run on the given drive");
     }
 }

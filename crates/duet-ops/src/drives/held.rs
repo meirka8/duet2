@@ -12,7 +12,8 @@
 
 use std::path::Path;
 
-use duet_types::{ErrorKind, VPath};
+use duet_types::{ContainerMatch, ContainerStamp, ErrorKind, VPath};
+use duet_vfs::mount::container_stamp;
 use duet_vfs::{DeviceIdentity, Drive, FileSystem, OnDrive};
 use serde::{Deserialize, Serialize};
 
@@ -118,7 +119,8 @@ impl Stood {
     async fn of(fs: &dyn FileSystem, plan: &Plan, written: Vec<WrittenTo>) -> Stood {
         let roots = plan.roots.iter().map(|root| &root.path);
         let anchors = plan.anchors.iter().map(|anchor| &anchor.path);
-        let folders = written.iter().map(WrittenTo::at);
+        let archives = plan.containers.iter().map(|archive| &archive.path);
+        let folders = archives.chain(written.iter().map(WrittenTo::at));
         let mut places: Vec<Place> = Vec::new();
         for at in roots.chain(anchors).chain(folders) {
             if !places.iter().any(|place| place.at == *at)
@@ -164,8 +166,31 @@ impl Stood {
                     root.know_again(fs).await;
                 }
             }
+            for archive in &mut plan.containers {
+                if archive.path == place.at && was_there(archive.dev, None) {
+                    know_again(archive, fs).await;
+                }
+            }
         }
         plan
+    }
+}
+
+/// An archive a job reads from, on a drive that was mounted again: the numbers it has
+/// now, by which the job does not replace it with what is in it. One that was changed
+/// meanwhile keeps the old ones, and is not read.
+async fn know_again(archive: &mut ContainerStamp, fs: &dyn FileSystem) {
+    let Ok(now) = container_stamp(fs, &archive.path).await else {
+        return;
+    };
+    let mut was = archive.clone();
+    was.dev = now.dev;
+    let found = match fs.numbers_are_lent(&archive.path).await {
+        true => was.compare_unnumbered(&now),
+        false => was.compare(&now),
+    };
+    if found != ContainerMatch::Different {
+        *archive = now;
     }
 }
 

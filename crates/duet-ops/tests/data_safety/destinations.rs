@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 
 use duet_ops::{
     CancelToken, ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver,
-    ExecutionControl, JobId, JobKind, JobReport, Journal, Plan, PlanOptions, PlannerError,
-    RecoveryReport, ShownFolder, Step, Target, execute, plan_copy, plan_from_report, plan_move,
-    prepare_resume,
+    ExecutionControl, JobId, JobKind, JobReport, Journal, OtherDrive, Plan, PlanOptions,
+    PlannerError, RecoveryReport, ShownFolder, Step, Target, execute, plan_copy, plan_from_report,
+    plan_move, prepare_resume,
 };
 use duet_vfs::{FileSystem, LocalFs};
 
@@ -788,13 +788,20 @@ pub fn shown(folder: &Path) -> ShownFolder {
         dev: meta.dev(),
         ino: meta.ino(),
         created: meta.created().ok().map(Into::into),
+        mount: block_on(LocalFs.device_of(&vp(folder))).unwrap().mount_id,
     }
 }
 
 /// The folder a panel showed as `which` is at `folder` no more: neither it, nor
 /// what was typed after it, is made or taken for the new name of a file.
 #[track_caller]
-fn refused_as_gone(from: &[PathBuf], folder: &Path, which: Option<ShownFolder>, replaced: bool) {
+fn refused_as_gone(
+    from: &[PathBuf],
+    folder: &Path,
+    which: Option<ShownFolder>,
+    replaced: bool,
+    other: Option<OtherDrive>,
+) {
     let shown = vp(folder);
     for kind in KINDS {
         // (Several, a folder, a file.)
@@ -818,11 +825,19 @@ fn refused_as_gone(from: &[PathBuf], folder: &Path, which: Option<ShownFolder>, 
                 let Err(PlannerError::DestinationGone {
                     folder,
                     replaced: r,
+                    was,
+                    now,
+                    other_drive,
                 }) = planned
                 else {
                     panic!("{kind:?} {from:?}: {planned:?}");
                 };
                 assert_eq!((*folder, r), (shown.clone(), replaced));
+                let there = replaced
+                    .then(|| Box::new(crate::destinations::shown(&crate::model::real(&shown))));
+                assert_eq!(now, there);
+                assert_eq!(was, which.map(Box::new));
+                assert_eq!(other_drive, other);
             }
         }
     }
@@ -857,11 +872,11 @@ fn a_destination_that_was_deleted_is_not_made_again() {
     plan_to(&LocalFs, JobKind::Move, &from, target).unwrap();
 
     let before = world.capture();
-    refused_as_gone(&from, &folder, None, false);
-    refused_as_gone(&from, &folder, Some(which), false);
+    refused_as_gone(&from, &folder, None, false, None);
+    refused_as_gone(&from, &folder, Some(which), false, None);
     assert_eq!(world.capture(), before);
     std::fs::remove_dir(folder.parent().unwrap()).unwrap();
-    refused_as_gone(&from, &folder, Some(which), false);
+    refused_as_gone(&from, &folder, Some(which), false, None);
     assert!(!folder.parent().unwrap().exists());
 
     // A file there now is not overwritten by one that is to go into the folder.
@@ -911,6 +926,9 @@ fn a_destination_on_a_drive_that_was_taken_out_is_not_made() {
 }
 
 pub fn on_a_drive_that_was_taken_out(small: &Path) {
+    // Whatever is mounted there is no drive of the system, but this one is.
+    // SAFETY: nothing else runs in this process.
+    unsafe { std::env::set_var("HOME", small) };
     let from = sources(&small.join("from"));
     let usb = small.join("usb");
     let photos = usb.join("photos");
@@ -932,16 +950,25 @@ pub fn on_a_drive_that_was_taken_out(small: &Path) {
         created: None,
         ..top
     };
-    refused_as_gone(&from, &usb, Some(bare), true);
-    refused_as_gone(&from, &photos, None, false);
-    refused_as_gone(&from, &photos, Some(folder), false);
-    refused_as_gone(&from, &usb, Some(top), true);
+    let own = Some(OtherDrive::System);
+    refused_as_gone(&from, &usb, Some(bare), true, own);
+    // (As another subvolume of a btrfs there.)
+    let same_mount = ShownFolder {
+        mount: shown(&usb).mount,
+        ..top
+    };
+    refused_as_gone(&from, &usb, Some(same_mount), true, None);
+    refused_as_gone(&from, &photos, None, false, None);
+    refused_as_gone(&from, &photos, Some(folder), false, None);
+    refused_as_gone(&from, &usb, Some(top), true, own);
     assert_eq!(Tree::capture(&[small.to_path_buf()]), before);
     // Another stick, with a folder of that name.
     mount();
     std::fs::create_dir(&photos).unwrap();
-    refused_as_gone(&from, &usb, Some(top), true);
-    refused_as_gone(&from, &photos, Some(folder), true);
+    // (It can have got the number of the first one.)
+    let another = (shown(&usb).dev != top.dev).then_some(OtherDrive::Another);
+    refused_as_gone(&from, &usb, Some(top), true, another);
+    refused_as_gone(&from, &photos, Some(folder), true, another);
 }
 
 /// Another program puts a file where the folder is to be made, or a link leads

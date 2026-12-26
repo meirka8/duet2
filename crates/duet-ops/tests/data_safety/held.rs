@@ -263,6 +263,37 @@ fn a_held_job_waits_for_its_drive_to_be_mounted_again() {
     });
 }
 
+/// The archive a job copies from is on its drive too. It is still not replaced by one of
+/// its files after the drive was mounted again, when it has other numbers.
+#[test]
+fn a_held_job_knows_its_archive_again() {
+    run(async {
+        let mut on = Held::new(stick(75_000)).await;
+        let archive = real(&on.moved.to).join("in it");
+        write_file(&archive, b"all of the archive");
+        let archive = on.moved.to.join("in it").unwrap();
+        let stamp = duet_vfs::mount::container_stamp(&*on.fs, &archive).await;
+        let new = on.moved.world.root.join("new/in it");
+        write_file(&new, b"one of its files");
+        let options = PlanOptions {
+            default_conflict: duet_ops::ConflictPolicy::Overwrite,
+            ..PlanOptions::default()
+        };
+        let (from, cancel) = ([vp(&new)], CancelToken::new());
+        let plan = plan_copy(&*on.fs, &from, &on.moved.to, options, &cancel).await;
+        let id = on.enqueue(plan.unwrap().with_containers([stamp.unwrap()]));
+        let cut = cuts(held(&mut on.events, id).await);
+        on.fs.again.fetch_add(1, Ordering::SeqCst);
+        on.fs.plug.store(0x1000, Ordering::SeqCst);
+        on.queue.drives_checked(id, cut).await.unwrap().unwrap();
+        let (_, report) = finished(&mut on.events, id).await;
+        let refused = |e: &duet_ops::StepFailure| e.message.contains("this is the archive");
+        assert!(report.errors.iter().any(refused), "{report:?}");
+        let there = std::fs::read(real(&archive)).unwrap();
+        assert_eq!(there, b"all of the archive");
+    });
+}
+
 #[test]
 fn notes_that_cannot_be_read_hold_a_job_until_they_can_or_it_goes_on_anyway() {
     run(async {
