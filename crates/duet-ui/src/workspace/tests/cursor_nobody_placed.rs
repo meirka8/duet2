@@ -600,10 +600,10 @@ fn f8_asks_when_the_marked_files_are_gone(cx: &mut TestAppContext) {
     });
 }
 
-/// Marks that the quick filter hides do not count, for F8 as for the
-/// question whether the user chose the file under the cursor.
+/// A mark that the quick filter hides, when a reread under it takes the
+/// cursor's file away: F8 is about neither.
 #[gpui::test]
-fn marks_a_filter_hides_do_not_vouch_for_the_cursor(cx: &mut TestAppContext) {
+fn a_reread_under_a_filter_that_hides_the_marks(cx: &mut TestAppContext) {
     use crate::file_table::listing_gate;
     with_no_confirmation(cx, |workspace, vcx| {
         let dir = folder();
@@ -621,7 +621,17 @@ fn marks_a_filter_hides_do_not_vouch_for_the_cursor(cx: &mut TestAppContext) {
         drop(held);
         wait_until(vcx, |vcx| table_names(vcx, &table) == ["x2"]);
         assert_eq!(selected_names_of(vcx, &table), ["a"]);
-        f8_asks(&workspace, vcx, &table, dir.path(), "x2");
+        // Not about the file that the cursor moved to, but about "a".
+        vcx.simulate_keystrokes("f8");
+        settle(vcx);
+        assert!(dialogs(&workspace, vcx).is_empty());
+        table.read_with(vcx, |t, _| {
+            let said = t.last_live_notice().unwrap();
+            assert!(said.contains("hidden by the filter"), "{said}");
+        });
+        for name in ["a", "x2"] {
+            assert!(dir.path().join(name).exists(), "{name}");
+        }
     });
 }
 

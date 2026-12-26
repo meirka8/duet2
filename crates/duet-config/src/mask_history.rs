@@ -25,6 +25,7 @@ use std::path::Path;
 use serde::Deserialize;
 use toml_edit::{Array, DocumentMut, value};
 
+use crate::document::deserialize_error;
 use crate::error::{ConfigError, Result};
 
 /// Current schema version of `mask_history.toml`.
@@ -114,10 +115,7 @@ impl MaskHistory {
     /// the error.
     pub fn from_toml(text: &str, path: &Path) -> Result<Self> {
         let on_disk: OnDisk =
-            toml_edit::de::from_str(text).map_err(|source| ConfigError::Deserialize {
-                path: path.to_path_buf(),
-                source,
-            })?;
+            toml_edit::de::from_str(text).map_err(|err| deserialize_error(path, text, err))?;
         Ok(Self::from_newest_first(on_disk.masks))
     }
 }

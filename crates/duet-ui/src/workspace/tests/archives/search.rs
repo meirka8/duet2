@@ -537,6 +537,8 @@ fn a_question_that_comes_up_meanwhile_keeps_the_keyboard(cx: &mut TestAppContext
         // Once it is answered, F3 does it.
         workspace.update_in(vcx, |ws, window, cx| ws.close_conflict_dialog(window, cx));
         dialog.update_in(vcx, |d, window, cx| window.focus(&d.focus_handle(cx)));
+        // (Not what is typed on right after it.)
+        questions_take_keys(vcx);
         vcx.simulate_keystrokes("f3");
         wait_until(vcx, |vcx| viewed(&workspace, vcx) == ["needle one"]);
         vcx.dispatch_action(crate::viewer::ViewerClose);
@@ -1222,13 +1224,24 @@ fn a_key_after_a_click_on_a_row_folds_the_form(cx: &mut TestAppContext) {
             vcx.simulate_keystrokes(key);
             assert!(folded(vcx), "{key}");
         }
-        // The row the cursor went to is in sight in the higher list.
-        let last = dialog.read_with(vcx, |d, _| d.results()[29].shown().into_owned());
-        let last = last.file_name().unwrap().to_str().unwrap().to_string();
-        let row = vcx.debug_bounds(format!("search-path-{last}").leak());
-        let (row, list) = (row.expect("drawn"), vcx.debug_bounds("search-results"));
-        let list = list.expect("drawn");
-        assert!(row.top() >= list.top() && row.bottom() <= list.bottom());
+        // The row the cursor went to is in sight in the higher list, and still
+        // when the form takes room from the list again.
+        // (Not by the bounds of the row: those of one that is no longer drawn
+        // stay.)
+        let last = |vcx: &mut VisualTestContext| dialog.read_with(vcx, |d, _| d.cursor_in_sight());
+        assert_eq!(last(vcx), (true, 29));
+        for tab in [false, true] {
+            if tab {
+                vcx.simulate_keystrokes("tab");
+            } else {
+                let line = vcx.debug_bounds("search-folded").expect("drawn").center();
+                vcx.simulate_click(line, gpui::Modifiers::none());
+            }
+            assert!(!folded(vcx));
+            assert_eq!(last(vcx), (true, 29), "Tab: {tab}");
+            vcx.simulate_keystrokes("shift-tab end");
+            assert!(folded(vcx));
+        }
     });
 }
 
@@ -1307,6 +1320,8 @@ fn a_wider_window_unfolds_the_form(cx: &mut TestAppContext) {
         wait_until(vcx, |vcx| list_has_focus(vcx, &dialog));
         let folded = |vcx: &mut VisualTestContext, width: f32, height: f32| {
             vcx.simulate_resize(gpui::size(px(width), px(height)));
+            vcx.executor().advance_clock(Duration::from_millis(160));
+            vcx.run_until_parked();
             dialog.read_with(vcx, |d, _| d.is_folded())
         };
         // The lowest one with room for it, at the greater width.
@@ -1319,6 +1334,20 @@ fn a_wider_window_unfolds_the_form(cx: &mut TestAppContext) {
         assert!(folded(vcx, 640., height));
         // Not wide enough: still, or again, folded.
         assert!(folded(vcx, 660., height));
+        // While the edge is dragged the form does not come and go; it is drawn
+        // once when the window stands still.
+        let frames = |vcx: &mut VisualTestContext| dialog.read_with(vcx, |d, _| d.unfolded_frames);
+        let before = frames(vcx);
+        for width in 661..760 {
+            vcx.simulate_resize(gpui::size(px(width as f32), px(height)));
+            vcx.executor().advance_clock(Duration::from_millis(16));
+            vcx.run_until_parked();
+        }
+        assert_eq!(frames(vcx), before);
+        vcx.executor().advance_clock(Duration::from_millis(160));
+        vcx.run_until_parked();
+        assert!(frames(vcx) <= before + 2, "{} {before}", frames(vcx));
+        assert!(!folded(vcx, 1000., height));
     });
 }
 
