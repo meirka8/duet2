@@ -5557,6 +5557,7 @@ impl FileTable {
             dev,
             ino,
             created: snap.dir_created.map(Into::into),
+            mount: snap.dir_mount,
         })
     }
 
@@ -8781,6 +8782,8 @@ struct ListingSnap {
     /// When the directory was made, where the filesystem says: one made
     /// again can get the inode number of the one deleted (ext4 does that).
     dir_created: Option<SystemTime>,
+    /// The mount the directory is on, see [`duet_ops::ShownFolder::mount`].
+    dir_mount: Option<u64>,
 }
 
 impl ListingSnap {
@@ -8845,6 +8848,12 @@ fn dir_stamp(dir: &Path) -> (Option<DirMtime>, Option<DirId>, Option<SystemTime>
     }
 }
 
+/// The mount `dir` is on, if it is the directory `id` still.
+async fn dir_mount(dir: &Path, id: Option<DirId>) -> Option<u64> {
+    let on = LocalFs.device_of(&local_vpath(dir).ok()?).await.ok()?;
+    on.mount_id.filter(|_| on.dev == id.map(|(dev, _)| dev))
+}
+
 /// Lists `dir` on the core runtime and fingerprints it there, noting
 /// when the read began and the directory's modification time then.
 fn spawn_listing(
@@ -8859,6 +8868,7 @@ fn spawn_listing(
         }
         let seq = crate::live_refresh::next_seq();
         let (dir_mtime, dir_id, dir_created) = dir_stamp(&dir);
+        let dir_mount = dir_mount(&dir, dir_id).await;
         let result = list_directory(dir).await.map(|entries| {
             let snap = ListingSnap {
                 fingerprint: ListingFingerprint::of(&entries),
@@ -8866,6 +8876,7 @@ fn spawn_listing(
                 dir_mtime,
                 dir_id,
                 dir_created,
+                dir_mount,
             };
             (entries, snap)
         });
@@ -9532,6 +9543,7 @@ mod tests {
             dir_mtime: None,
             dir_id,
             dir_created,
+            dir_mount: None,
         };
         let shown = snap(Some((1, 7)), at(100));
         assert!(!shown.replaced_by(&shown));

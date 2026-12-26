@@ -3206,3 +3206,66 @@ fn dm_flakey_a_writeback_error_reported_to_another_flush_still_fails_the_copy() 
     }
     drop(fs);
 }
+
+/// On FAT and exFAT only its time of birth tells a folder from the one that was
+/// there: to 10 ms.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn fat_a_folder_that_took_the_place_of_the_one_shown_is_not_filled() {
+    for fat in ["vfat", "exfat"] {
+        if !installed(&format!("mkfs.{fat}")) {
+            eprintln!("skipped: mkfs.{fat} is not installed");
+            continue;
+        }
+        let drive = LoopFs::fat(fat);
+        let world = World::new();
+        let from = world.root.join("new");
+        write_file(&from, b"new");
+        let folder = drive.mnt.join("photos");
+        std::fs::create_dir(&folder).unwrap();
+        let which = crate::destinations::shown(&folder);
+        for kind in [JobKind::Copy, JobKind::Move] {
+            let plan = || {
+                crate::while_planned::plan_into(&LocalFs, kind, &from, (&folder, which), &folder)
+            };
+            // Its number is another one now, and it is the same folder.
+            write_out(&drive.mnt);
+            device(&["drop-caches"]);
+            plan().unwrap_or_else(|e| panic!("{fat} {kind:?}: {e:?}"));
+            let away = drive.mnt.join("away");
+            std::fs::rename(&folder, &away).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            std::fs::create_dir(&folder).unwrap();
+            let refused = plan();
+            assert!(
+                matches!(
+                    refused,
+                    Err(duet_ops::PlannerError::DestinationGone { replaced: true, .. })
+                ),
+                "{fat} {kind:?}: {refused:?}"
+            );
+            std::fs::remove_dir(&folder).unwrap();
+            std::fs::rename(&away, &folder).unwrap();
+        }
+    }
+}
+
+/// The kernel counts what it finds wrong in an ext4 filesystem.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn an_ext4_drive_with_errors_is_known_to_be_damaged() {
+    let fs = LoopFs::new(16);
+    assert!(!duet_vfs::local::is_damaged(&fs.mnt));
+    device(&["ext4-error", fs.mnt.to_str().unwrap()]);
+    assert!(duet_vfs::local::is_damaged(&fs.mnt));
+}
+
+/// So is one behind the device mapper (LVM, LUKS).
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn an_ext4_drive_behind_the_device_mapper_is_known_to_be_damaged() {
+    let fs = FlakeyFs::new(16);
+    assert!(!duet_vfs::local::is_damaged(&fs.mnt));
+    device(&["ext4-error", fs.mnt.to_str().unwrap()]);
+    assert!(duet_vfs::local::is_damaged(&fs.mnt));
+}

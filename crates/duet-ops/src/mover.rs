@@ -499,7 +499,7 @@ pub async fn plan_move(
         .with_renamed(renamed)
         .with_recorded_roots(fs)
         .await;
-    destination.confirm(plan)
+    destination.confirm(plan).await
 }
 
 #[cfg(test)]

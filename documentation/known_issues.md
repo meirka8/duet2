@@ -221,10 +221,10 @@ one. Duet flushes such a drive one window at a time, and believes no flush if a
 write of its own failed there meanwhile. It can't know of one that only another
 program was told of, or of one that a flush it had stopped waiting for is told of
 later.
-This goes for the content of copies: a link or an empty folder made on
-such a drive at that moment can still count as made. If a link replaced an old
-file just then, that file can be gone without the report naming it. (A move looks for a failed
-drive again before it removes a source.)
+This goes for the content of copies, and for a link or folder that replaced
+something. A link or an empty folder made on such a drive at that moment, where
+nothing was, can still count as made. (A move looks for a failed drive again
+before it removes a source.)
 
 **To close this out:** keep the old file under a private name until the new one
 is confirmed. That needs a journal record, room for both, and recovery that puts
@@ -977,8 +977,21 @@ and what is left:
     before: `/run/media/me/stick/new`, typed when the stick is out, is made on
     the system's drive if that can be written to. There is no warning, although
     a panel, the hotlist or the drive list may know that a drive was there.
-  - If a network or cloud folder was mounted again since the panel listed it, it
-    counts as another one. Reload the panel (Ctrl+R) and open the dialog again.
+  - If a drive was taken out and its folder is on the computer's own disk now,
+    Enter in the dialog does nothing until the drive is back; Esc and a new F5 or
+    F6 is about what the panel shows then. That is so too in the rare case that
+    the folder was meant to be there: the panel listed the drive, it was unmounted
+    on purpose, or `/home` was mounted again under another number.
+  - A drive that was mounted again since the panel listed it (a network or cloud
+    folder, an encrypted drive unlocked again, a stick plugged in again) counts as
+    another one, since only its number tells them apart. The dialog says so, and
+    the next Enter goes into the folder that is there then. After a paste, paste
+    again.
+  - Files that were cut in another program are not compared before the paste:
+    what has their names by then is moved. Only what was cut in Duet is known.
+  - FAT and exFAT keep a folder's time of birth in steps of 10 ms, and nothing
+    else tells two folders there: one that took the place of another within that
+    time counts as the same.
   - The top folder of a FAT32 stick has no number of its own and no time of
     birth. If a stick is taken out and another one put in at the same path and
     under the same device number after the panel listed the first, but before the
