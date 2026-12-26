@@ -1001,23 +1001,16 @@ pub async fn plan_copy(
         }
     }
 
-    let foreign::Arranged {
-        steps: arranged,
-        now_at,
-        mut skipped,
-    } = foreign::arrange(fs, steps, cancel).await?;
-    let mut steps = arranged;
-    let now_at = |step: u32| now_at[step as usize];
+    let mut arranged = foreign::arrange(fs, steps, cancel).await?;
+    let mut steps = std::mem::take(&mut arranged.steps);
+    let mut skipped = std::mem::take(&mut arranged.skipped);
+    let now_at = |step: u32| arranged.now_at(step);
 
     if !foreign_links.is_empty() {
-        let links = foreign::Links::new(
-            &destination.dir,
-            top_level_dests.iter(),
-            deferred_non_regular.iter(),
-        );
+        let links = foreign::Links::new(&destination.dir, top_level_dests.iter());
         let mut lead_outside = Vec::new();
         for (checked, (at, source)) in foreign_links.into_iter().enumerate() {
-            if checked % 1024 == 0 {
+            if checked % 64 == 0 {
                 if cancel.is_cancelled() {
                     return Err(PlannerError::Cancelled);
                 }
@@ -1034,8 +1027,8 @@ pub async fn plan_copy(
         for (at, path) in lead_outside {
             deferred_non_regular[at] = Step::Skip {
                 path,
-                reason: "symbolic link that leads out of what is copied: not made, since it \
-                         would lead to something else here; left out of the copy"
+                reason: "symbolic link that leads out of what is copied, or could: not made, \
+                         since it would lead to something else here; left out of the copy"
                     .to_string(),
             };
         }
@@ -1068,7 +1061,10 @@ pub async fn plan_copy(
 
     // T-5.1.12: ditto for every deferred `Verify` (FR-OPS-08, when
     // `options.verify` is set) -- same barrier/batching reasoning as
-    // `SetMeta`/`Link` above.
+    // `SetMeta`/`Link` above. In the order of the copies: that of the data.
+    if !arranged.is_as_it_was() {
+        deferred_verify.sort_by_key(|&(_, _, copy_step)| now_at(copy_step));
+    }
     for (source, dest, copy_step) in deferred_verify {
         let Some(depends_on) = now_at(copy_step) else {
             continue;

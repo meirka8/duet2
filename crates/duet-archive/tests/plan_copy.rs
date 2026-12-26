@@ -20,7 +20,9 @@ use duet_ops::{
     CancelToken, ConflictPolicy, ExecutionControl, JobId, JobKind, JobReport, Journal, Plan,
     PlanOptions, PlannerError, Step, Target, execute, plan_copy, plan_move,
 };
-use duet_types::{Caps, MetaPatch, Metadata, MountId, Result, UnixPathBuf, VPath};
+use duet_types::{
+    Caps, ErrorKind, MetaPatch, Metadata, MountId, Result, UnixPathBuf, VPath, VfsError,
+};
 use duet_vfs::mount::{MountLease, MountOptions, PasswordCache, Secret, Vfs};
 use duet_vfs::{
     AsyncReadSeek, AsyncWriteCommit, ChangeEvent, CopyOutcome, DirEntry, FileSystem, ListOpts,
@@ -86,8 +88,15 @@ impl Disk {
 
     /// Plans and copies.
     async fn copy(&self, root: &VPath, names: &[&str]) -> (Plan, JobReport) {
-        let pinned = self.pin(&[root]).await;
-        let plan = plan(&pinned, &below(root, names), &self.out).await.unwrap();
+        self.copy_all(&below(root, names), ConflictPolicy::Overwrite)
+            .await
+    }
+
+    async fn copy_all(&self, sources: &[VPath], policy: ConflictPolicy) -> (Plan, JobReport) {
+        let mounts = sources.iter().map(VPath::mount);
+        let options = MountOptions::default();
+        let pinned = self.vfs.pin(mounts, "job", options).await.unwrap();
+        let plan = plan_by(&pinned, sources, &self.out, policy).await.unwrap();
         let state = tempfile::tempdir().unwrap();
         let (events, _told) = tokio::sync::mpsc::unbounded_channel();
         let report = execute(
@@ -111,8 +120,17 @@ async fn plan(
     sources: &[VPath],
     dest: &Path,
 ) -> std::result::Result<Plan, PlannerError> {
+    plan_by(fs, sources, dest, ConflictPolicy::Overwrite).await
+}
+
+async fn plan_by(
+    fs: &dyn FileSystem,
+    sources: &[VPath],
+    dest: &Path,
+    default_conflict: ConflictPolicy,
+) -> std::result::Result<Plan, PlannerError> {
     let options = PlanOptions {
-        default_conflict: ConflictPolicy::Overwrite,
+        default_conflict,
         verify: true,
         ..PlanOptions::default()
     };
@@ -207,6 +225,12 @@ async fn files_are_copied_in_the_order_of_their_data() {
     ] {
         let (plan, report) = d.copy(&root, &["a", "b", "top.a"]).await;
         assert_eq!(copied(&plan), want, "{root}");
+        // And read again in that order.
+        let compared = plan.steps.iter().filter_map(|s| match s {
+            Step::Verify { source, .. } => Some(name(source)),
+            _ => None,
+        });
+        assert_eq!(compared.collect::<Vec<_>>(), want, "{root}");
         check_steps(&plan);
         assert_eq!(plan.totals.files, 6);
         assert!(report.errors.is_empty(), "{root}: {report:?}");
@@ -334,7 +358,7 @@ async fn links_that_lead_out_of_the_copy_are_reported_instead() {
         .symlink("t/up", "../beside")
         .symlink("t/far", "../../../../../../etc/passwd")
         .symlink("t/abs", "/etc/passwd")
-        // Harmless alone; together they lead out.
+        // Down and up again: harmless only if there is no link on the way.
         .symlink("t/a/b/l1", "../..")
         .symlink("t/l2", "a/b/l1/../../secret");
     let d = Disk::new();
@@ -364,6 +388,144 @@ async fn links_that_lead_out_of_the_copy_are_reported_instead() {
     symlink("/etc/passwd", from.join("l")).unwrap();
     let plan = self::plan(&d.vfs, &[local(&from)], &d.out).await.unwrap();
     assert!(plan.steps.iter().any(|s| matches!(s, Step::Symlink { .. })));
+}
+
+/// Whether `path` leads out of `top`, looked at as the kernel follows it, also
+/// if there is nothing at its end.
+fn leads_out(top: &Path, path: &Path) -> bool {
+    let mut at = path.parent().unwrap().to_path_buf();
+    let mut todo = vec![path.file_name().unwrap().to_owned()];
+    for _ in 0..500 {
+        let Some(name) = todo.pop() else {
+            break;
+        };
+        if name == ".." {
+            at.pop();
+        } else if name != "." {
+            let there = at.join(&name);
+            match std::fs::read_link(&there) {
+                Ok(target) if target.is_absolute() => return true,
+                Ok(target) => todo.extend(target.iter().rev().map(ToOwned::to_owned)),
+                Err(_) => at = there,
+            }
+        }
+        if !at.starts_with(top) {
+            return true;
+        }
+    }
+    false
+}
+
+fn links_below(dir: &Path, found: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        let kind = e.file_type().unwrap();
+        if kind.is_symlink() {
+            found.push(e.path());
+        } else if kind.is_dir() {
+            links_below(&e.path(), found);
+        }
+    }
+}
+
+fn all_stay_inside(what: &str, top: &Path) -> usize {
+    let mut links = Vec::new();
+    links_below(top, &mut links);
+    for l in &links {
+        let to = std::fs::read_link(l).unwrap();
+        assert!(!leads_out(top, l), "{what}: {l:?} -> {to:?}");
+    }
+    links.len()
+}
+
+const POLICIES: [ConflictPolicy; 3] = [
+    ConflictPolicy::Overwrite,
+    ConflictPolicy::Skip,
+    ConflictPolicy::AutoRename,
+];
+
+/// What is on the way need not be what the archive has there: another entry has
+/// the name in other case, or the destination has a folder of that name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_safety_what_a_link_goes_through_is_not_relied_on() {
+    let mut other_case = TarW::new();
+    other_case
+        .file("t/x/y/z/w/f", b"f")
+        .file("t/l/f", b"f")
+        .symlink("t/L", "x/y/z/w")
+        .symlink("t/m", "l/../../../victim");
+    let mut folder_there = TarW::new();
+    folder_there
+        .file("t/x/y/z/w/f", b"f")
+        .symlink("t/l", "x/y/z/w")
+        .symlink("t/m", "l/../../../victim");
+    for (what, tar) in [
+        ("other case", other_case.finish()),
+        ("a folder is there", folder_there.finish()),
+    ] {
+        for policy in POLICIES {
+            let what = format!("{what}, {policy:?}");
+            let d = Disk::new();
+            std::fs::write(d.dir.join("victim"), "mine").unwrap();
+            std::fs::create_dir_all(d.out.join("t/l")).unwrap();
+            let root = d.put("t.tar", "tar", &tar);
+            let (plan, _) = d.copy_all(&below(&root, &["t"]), policy).await;
+            let left: Vec<String> = skipped(&plan).into_iter().map(|(n, _)| n).collect();
+            assert_eq!(left, ["m"], "{what}");
+            assert!(d.out.join("t/m").symlink_metadata().is_err(), "{what}");
+            all_stay_inside(&what, &d.out);
+        }
+    }
+}
+
+/// Links as they come, out of two archives into one folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_safety_no_link_that_is_made_leads_out() {
+    let mut made = 0;
+    let mut state = 0x9e37_79b9_u64;
+    let mut any = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 20) as usize % n
+    };
+    for round in 0..150 {
+        let d = Disk::new();
+        let mut sources = Vec::new();
+        for archive in ["1.tar", "2.tar"] {
+            let mut t = TarW::new();
+            let mut tops = HashSet::new();
+            for _ in 0..14 {
+                let names = ["a", "b", "A", "c"];
+                let at: Vec<&str> = (0..1 + any(3)).map(|_| names[any(4)]).collect();
+                tops.insert(at[0]);
+                let at = at.join("/");
+                if any(3) == 0 {
+                    t.file(&format!("{at}/f"), b"f");
+                    continue;
+                }
+                let parts = ["a", "b", "A", "c", "..", "..", "..", "."];
+                let mut to: Vec<&str> = (0..1 + any(5)).map(|_| parts[any(8)]).collect();
+                if any(2) == 0 {
+                    // Through one of them, and as far up as that seems to allow.
+                    to = vec![names[any(4)]];
+                    to.extend(vec![".."; 1 + any(4)]);
+                    to.push(names[any(4)]);
+                }
+                t.symlink(&at, &to.join("/"));
+            }
+            let root = d.put(archive, "tar", &t.finish());
+            let mut tops: Vec<&str> = tops.into_iter().collect();
+            tops.sort_unstable();
+            // Not all of what they lead to is copied.
+            tops.truncate(2 + any(3));
+            sources.extend(below(&root, &tops));
+        }
+        std::fs::create_dir_all(d.out.join("a/b")).unwrap();
+        d.copy_all(&sources, POLICIES[round % 3]).await;
+        made += all_stay_inside(&format!("round {round}"), &d.out);
+    }
+    assert!(made > 100, "{made} links were made");
 }
 
 // --------------------------------------------------------- passwords
@@ -412,6 +574,34 @@ async fn protected_files_are_left_out_and_counted_unless_the_password_is_known()
     }
     assert_eq!(std::fs::read(d.out.join("t/aes")).unwrap(), b"aes");
     assert_eq!(std::fs::read(d.out.join("t/two")).unwrap(), b"t/two");
+}
+
+/// Each try can take a while: after 16 the rest counts as the same. What cannot
+/// be opened for another reason stays in the plan, for the job to say why, and
+/// is not tried for ever either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_password_that_opens_nothing_is_not_tried_on_every_file() {
+    for (odd, locked, tries, left_out) in [(1, 20, 17, 20), (20, 20, 16, 0)] {
+        let odd: Vec<String> = (0..odd).map(|i| format!("odd{i:02}")).collect();
+        let files = odd.iter().cloned();
+        let files = files.chain((0..locked).map(|i| format!("z{i:02}")));
+        let files: Vec<M> = files
+            .map(|n| M::file(format!("t/{n}"), "secret").aes(2))
+            .collect();
+        let d = Disk::new();
+        let root = d.put("t.zip", "zip", &zip(&files));
+        let cache = PasswordCache::new();
+        d.w.table.set_secret_source(Some(Arc::new(cache.clone())));
+        let wrong = Secret::from_slice(b"another one");
+        cache.set(root.mount(), wrong).unwrap();
+        let fs = Split::new(d.pin(&[&root]).await, None);
+        let plan = plan(&fs, &below(&root, &["t"]), &d.out).await;
+        let plan = plan.unwrap();
+        assert_eq!(fs.opened.load(Ordering::SeqCst), tries);
+        assert_eq!(plan.password_protected(), left_out);
+        assert_eq!(copied(&plan)[..odd.len()], odd);
+        assert_eq!(copied(&plan).len() + left_out, files.len());
+    }
 }
 
 // ------------------------------------------- never over the archive
@@ -540,8 +730,12 @@ async fn data_safety_an_archive_around_it_is_not_replaced_either() {
     d.plan_to(&inner, &["inner.tar"], &d.dir).await.unwrap();
 }
 
+/// An archive on a FAT drive, and the other name it has there.
+const LONG: &str = "a long name.zip";
+const SHORT: &str = "ALONGN~1.ZIP";
+
 /// `LocalFs` as on a FAT drive: names are found in any case, and with dots after
-/// them.
+/// them, and one by its short name.
 struct Fat {
     /// Files get another number after so many looks; `None`: they have none.
     renumbered_at: Option<u64>,
@@ -550,7 +744,10 @@ struct Fat {
 
 impl Fat {
     fn find(p: &VPath) -> VPath {
-        let as_fat = |n: &str| n.trim_end_matches('.').to_lowercase();
+        let as_fat = |n: &str| match n {
+            SHORT => LONG.to_string(),
+            n => n.trim_end_matches('.').to_lowercase(),
+        };
         let Some(dir) = p.parent() else {
             return p.clone();
         };
@@ -641,23 +838,21 @@ async fn data_safety_on_a_drive_that_ignores_case_the_archive_is_known_all_the_s
         let file = d.dir.join("t.zip");
         std::fs::write(d.dir.join("OTHER"), "another file").unwrap();
         // From the first look of the plan.
-        let fat = Fat {
-            renumbered_at,
-            looks: AtomicU64::new(0),
-        };
-        let pinned = d.pin(&[&root]).await;
-        let fs = Split {
-            archives: pinned,
-            disk: fat,
-        };
+        let fs = Split::new(d.pin(&[&root]).await, renumbered_at);
         for name in ["T.ZIP", "t.zip."] {
             fs.disk.looks.store(0, Ordering::SeqCst);
             let plan = plan(&fs, &below(&root, &[name]), &d.dir).await;
             is_refused(&format!("{name}, {renumbered_at:?}"), &file, plan);
         }
         fs.disk.looks.store(0, Ordering::SeqCst);
-        let plan = plan(&fs, &below(&root, &["other"]), &d.dir).await;
-        plan.unwrap_or_else(|e| panic!("{renumbered_at:?}: {e:?}"));
+        let other = plan(&fs, &below(&root, &["other"]), &d.dir).await;
+        other.unwrap_or_else(|e| panic!("{renumbered_at:?}: {e:?}"));
+
+        // By its short name, which is in no listing.
+        let root = d.put(LONG, "zip", &zip(&[M::file(SHORT, "member")]));
+        let fs = Split::new(d.pin(&[&root]).await, renumbered_at);
+        let short = plan(&fs, &below(&root, &[SHORT]), &d.dir).await;
+        is_refused(&format!("{renumbered_at:?}"), &d.dir.join(LONG), short);
     }
 }
 
@@ -665,9 +860,22 @@ async fn data_safety_on_a_drive_that_ignores_case_the_archive_is_known_all_the_s
 struct Split {
     archives: Vfs,
     disk: Fat,
+    /// Members opened, of which those called `odd...` cannot be.
+    opened: AtomicU64,
 }
 
 impl Split {
+    fn new(archives: Vfs, renumbered_at: Option<u64>) -> Split {
+        Split {
+            archives,
+            disk: Fat {
+                renumbered_at,
+                looks: AtomicU64::new(0),
+            },
+            opened: AtomicU64::new(0),
+        }
+    }
+
     fn at(&self, p: &VPath) -> &dyn FileSystem {
         match p.is_nested() {
             true => &self.archives,
@@ -703,6 +911,13 @@ impl FileSystem for Split {
         self.at(p).volume_stats(p).await
     }
     async fn open_read(&self, p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
+        if p.is_nested() {
+            self.opened.fetch_add(1, Ordering::SeqCst);
+            if name(p).starts_with("odd") {
+                let e = VfsError::new(ErrorKind::Fatal, "damaged");
+                return Err(Box::new(e));
+            }
+        }
         self.at(p).open_read(p).await
     }
     async fn open_write(&self, _: &VPath, _: WriteOpts) -> Result<Box<dyn AsyncWriteCommit>> {

@@ -2680,13 +2680,17 @@ that does not do yet is the next section.
 
 (Planned and tested; the copy command does not offer it yet.)
 
-- **Symbolic links that lead out of what is copied** are not made, and the
-  report names them: they would lead to something else at the destination. So a
-  link in `bin` to `../lib` is left out if only `bin` is copied. A link that was
-  left out counts for those that go through it.
+- **Symbolic links that lead out of what is copied, or could,** are not made,
+  and the report names them: they would lead to something else at the
+  destination. So a link in `bin` to `../lib` is left out if only `bin` is
+  copied. One that goes down and up again (`a/../b`) is left out too, also where
+  it is harmless: where it leads depends on whether `a` is a link then.
 - **Files whose password is not known** are left out and counted. After 16 files
   in a row that the given password does not open, the rest of that archive counts
   as not to be opened with it.
+- **If files in a read-only folder could not be copied,** "re-run failed" ends
+  with "permission denied" for them: the folder is read-only by then. Make it
+  writable first.
 - **Two names that a drive takes for one** (`README` and `readme` on FAT or
   exFAT): the first is copied, the second is reported as left out. That is not
   known before the copy.

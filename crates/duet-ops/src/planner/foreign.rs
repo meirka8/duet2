@@ -8,8 +8,8 @@
 //!   counted ([`crate::Plan::password_protected`]), rather than fail one by one
 //!   when the job runs.
 //! - **Owner and mode** are somebody else's ([`patch`], [`folder_mode`]).
-//! - **Symlinks** may lead anywhere: only those that stay within what is copied
-//!   are made ([`Links`]).
+//! - **Symlinks** may lead anywhere: only those that cannot lead out of what is
+//!   copied are made ([`Links`]).
 //! - **The archive itself** may be where one of its members is to go
 //!   ([`refuse_over_containers`]).
 
@@ -27,8 +27,9 @@ use crate::step::Step;
 pub(crate) const PASSWORD_PROTECTED: &str = "password-protected";
 
 /// So many files in a row that the known password does not open, and it is taken
-/// for the wrong one for the rest too. (Each try can cost a key derivation.)
-const WRONG_PASSWORDS: u32 = 16;
+/// for the wrong one for the rest too. After as many that fail in another way
+/// the rest is left to the job. (Each try can cost a key derivation.)
+const TRIES: u32 = 16;
 
 /// The mode a new file or folder gets from an archive: what is recorded there,
 /// as far as the umask lets a new entry have it, and never setuid, setgid or
@@ -61,30 +62,62 @@ pub(super) fn patch(umask: u32, meta: &Metadata) -> MetaPatch {
 /// `steps` in the order they are to run in, and where each one is there.
 pub(super) struct Arranged {
     pub(super) steps: Vec<Step>,
-    /// By the old index. `None`: left out, see `skipped`.
-    pub(super) now_at: Vec<Option<u32>>,
+    /// By the old index; `None`: nothing moved.
+    now_at: Option<Vec<Option<u32>>>,
     pub(super) skipped: Vec<Step>,
 }
 
+impl Arranged {
+    /// Where the step is that was number `step`. `None`: left out, see
+    /// `skipped`.
+    pub(super) fn now_at(&self, step: u32) -> Option<u32> {
+        match &self.now_at {
+            Some(now_at) => now_at[step as usize],
+            None => Some(step),
+        }
+    }
+
+    pub(super) fn is_as_it_was(&self) -> bool {
+        self.now_at.is_none()
+    }
+}
+
 /// Puts the files of `steps` (folders and files only) in the order of their
-/// data, behind all folders, and leaves out those whose password is not known. Where order does not matter, as for
-/// local files, nothing moves.
+/// data, behind all folders, and leaves out those whose password is not known.
+/// Where neither matters, as for local files (and there can be millions), this
+/// takes no memory and nothing moves.
 pub(super) async fn arrange(
     fs: &dyn FileSystem,
     steps: Vec<Step>,
     cancel: &CancelToken,
 ) -> Result<Arranged, PlannerError> {
-    let mut mounts: HashMap<MountId, usize> = HashMap::new();
-    let mut files: Vec<(usize, u64, usize)> = Vec::new();
     let mut protected = false;
     let mut ordered = false;
     for (i, step) in steps.iter().enumerate() {
-        let Step::CopyFile { source, .. } = step else {
-            continue;
-        };
         if i % 1024 == 0 && cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
         }
+        if let Step::CopyFile { source, .. } = step {
+            ordered |= fs.read_locality(source).is_some();
+            protected |= fs.content_traits(source).encrypted;
+        }
+    }
+    if !ordered && !protected {
+        return Ok(Arranged {
+            steps,
+            now_at: None,
+            skipped: Vec::new(),
+        });
+    }
+    let mut mounts: HashMap<MountId, usize> = HashMap::new();
+    let mut files: Vec<(usize, u64, usize)> = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        if i % 1024 == 0 && cancel.is_cancelled() {
+            return Err(PlannerError::Cancelled);
+        }
+        let Step::CopyFile { source, .. } = step else {
+            continue;
+        };
         // Two mounts' places do not compare: one after the other.
         let mount = match mounts.get(source.mount()) {
             Some(mount) => *mount,
@@ -95,8 +128,6 @@ pub(super) async fn arrange(
             }
         };
         let place = fs.read_locality(source);
-        ordered |= place.is_some();
-        protected |= fs.content_traits(source).encrypted;
         files.push((mount, place.unwrap_or(u64::MAX), i));
     }
     let mut order: Vec<usize> = (0..steps.len()).collect();
@@ -134,7 +165,7 @@ pub(super) async fn arrange(
     }
     Ok(Arranged {
         steps: arranged,
-        now_at,
+        now_at: Some(now_at),
         skipped,
     })
 }
@@ -148,30 +179,42 @@ enum Password {
     /// It opened a file: the rest is copied, or fails by itself.
     Known,
     Missing,
-    /// It did not open the last so many files.
-    Wrong(u32),
+    /// It did not open so many files, and so many more could not be opened for
+    /// another reason.
+    Tried {
+        wrong: u32,
+        other: u32,
+    },
 }
 
 impl Passwords {
-    /// Why the protected file `source` cannot be read, if so. Opens it (which
-    /// asks nobody, and unpacks nothing) unless the answer is known.
+    /// Why the protected file `source` cannot be read, if so. Opens it unless
+    /// the answer is known: that asks nobody, and unpacks no more than a format
+    /// needs to tell a wrong password (7z: the beginning of a block).
     async fn missing(&mut self, fs: &dyn FileSystem, source: &VPath) -> Option<&'static str> {
         const MISSING: &str = "its password is not known";
         const WRONG: &str = "the password that was given does not open it";
-        let tried = match self.0.get(source.mount()) {
+        let (wrong, other) = match self.0.get(source.mount()) {
             Some(Password::Known) => return None,
             Some(Password::Missing) => return Some(MISSING),
-            Some(Password::Wrong(n)) if *n >= WRONG_PASSWORDS => return Some(WRONG),
-            Some(Password::Wrong(n)) => *n,
-            None => 0,
+            Some(Password::Tried { wrong: TRIES.., .. }) => return Some(WRONG),
+            Some(Password::Tried { other: TRIES.., .. }) => return None,
+            Some(Password::Tried { wrong, other }) => (*wrong, *other),
+            None => (0, 0),
         };
         let (now, why) = match fs.open_read(source).await {
             Ok(_) => (Password::Known, None),
             Err(e) => match e.kind() {
                 ErrorKind::NeedsPassword => (Password::Missing, Some(MISSING)),
-                ErrorKind::BadPassword => (Password::Wrong(tried + 1), Some(WRONG)),
+                ErrorKind::BadPassword => {
+                    let wrong = wrong + 1;
+                    (Password::Tried { wrong, other }, Some(WRONG))
+                }
                 // No matter of passwords: the job reports it.
-                _ => return None,
+                _ => {
+                    let other = other + 1;
+                    (Password::Tried { wrong, other }, None)
+                }
             },
         };
         self.0.insert(source.mount().clone(), now);
@@ -179,109 +222,65 @@ impl Passwords {
     }
 }
 
-/// So many components are followed to find where a link leads. The kernel gives
-/// up after 40 links, and a longer path is no honest one.
-const LINK_STEPS: usize = 256;
-
-/// The symlinks a job makes, to see where one of them leads once all are there.
+/// Which symlinks a job may make: those that cannot lead out of what it copies.
 ///
-/// Step by step, as the kernel does it: `l -> a/m/../..` looks harmless, unless
-/// `a/m` is a link itself.
+/// None is followed to find out. What is on the way there when the link is used
+/// may not be what the archive has: a name in other case, a folder that was at
+/// the destination before, or a second archive's file in its place. So a target
+/// is taken by its text, and only if the text decides: it goes up first, then
+/// only down. (`a/../b` is `b` only as long as `a` is no link.) Each link that
+/// is made leads down from a folder above itself, and so then do several in a
+/// row.
 pub(super) struct Links<'a> {
     dest_dir: &'a VPath,
     /// The names the job puts into the destination folder.
     top_level: HashSet<&'a str>,
-    /// By path below the destination in lower case: a drive may take two names
-    /// for one. Each with its path as it is.
-    by_path: HashMap<String, Vec<(String, &'a str)>>,
 }
 
 impl<'a> Links<'a> {
-    pub(super) fn new(
-        dest_dir: &'a VPath,
-        top_level: impl Iterator<Item = &'a VPath>,
-        links: impl Iterator<Item = &'a Step>,
-    ) -> Self {
-        let mut this = Links {
+    pub(super) fn new(dest_dir: &'a VPath, top_level: impl Iterator<Item = &'a VPath>) -> Self {
+        Links {
             dest_dir,
             top_level: top_level.filter_map(|p| p.inner().file_name()).collect(),
-            by_path: HashMap::new(),
-        };
-        for step in links {
-            if let Step::Symlink {
-                target, link_path, ..
-            } = step
-                && let Some(at) = this.below_destination(link_path)
-            {
-                let at = at.join("/");
-                let same = this.by_path.entry(at.to_lowercase()).or_default();
-                same.push((at, target));
-            }
         }
-        this
     }
 
-    /// The names on the way from the destination folder to `path`.
-    fn below_destination(&self, path: &VPath) -> Option<Vec<String>> {
-        let mut names = Vec::new();
-        let mut at = path.clone();
-        while at != *self.dest_dir {
-            names.push(at.inner().file_name()?.to_string());
-            at = at.parent()?;
+    /// How many folders of the copy `link_path` is in; `None` if it is not
+    /// below the destination.
+    fn folders_above(&self, link_path: &VPath) -> Option<usize> {
+        if link_path.mount() != self.dest_dir.mount() {
+            return None;
         }
-        names.reverse();
-        Some(names)
+        let top = self.dest_dir.inner().as_str().trim_end_matches('/');
+        let below = link_path.inner().as_str().strip_prefix(top)?;
+        Some(below.strip_prefix('/')?.matches('/').count())
     }
 
-    fn target_at(&self, path: &str) -> Option<&'a str> {
-        let same = self.by_path.get(&path.to_lowercase())?;
-        let exact = same.iter().find(|(at, _)| at == path);
-        exact.or(same.first()).map(|(_, target)| *target)
-    }
-
-    /// Whether the link `link_path` leads to something the job makes, or at
-    /// least to a place within it.
-    pub(super) fn stays_inside<'b>(&self, link_path: &VPath, target: &'b str) -> bool
-    where
-        'a: 'b,
-    {
-        let Some(mut at) = self.below_destination(link_path) else {
+    /// Whether the link `link_path` can only lead to something the job makes,
+    /// or at least to a place within it.
+    pub(super) fn stays_inside(&self, link_path: &VPath, target: &str) -> bool {
+        let Some(mut above) = self.folders_above(link_path) else {
             return false;
         };
-        at.pop();
-        // What is still to follow, the next name last.
-        let mut todo: Vec<&'b str> = Vec::new();
-        let follow = |target: &'b str, todo: &mut Vec<&'b str>| {
-            todo.extend(target.split('/').rev());
-            !target.starts_with('/')
-        };
-        if !follow(target, &mut todo) {
+        if target.starts_with('/') {
             return false;
         }
-        for _ in 0..LINK_STEPS {
-            match todo.pop() {
-                None => return !at.is_empty(),
-                Some("" | ".") => {}
-                Some("..") => {
-                    if at.pop().is_none() {
-                        return false;
-                    }
+        let mut down = false;
+        for name in target.split('/').filter(|n| !matches!(*n, "" | ".")) {
+            if name == ".." {
+                if down || above == 0 {
+                    return false;
                 }
-                Some(name) => {
-                    if at.is_empty() && !self.top_level.contains(name) {
-                        return false;
-                    }
-                    at.push(name.to_string());
-                    if let Some(target) = self.target_at(&at.join("/")) {
-                        at.pop();
-                        if !follow(target, &mut todo) {
-                            return false;
-                        }
-                    }
+                above -= 1;
+            } else {
+                // From the destination folder: to what is the job's own.
+                if !down && above == 0 && !self.top_level.contains(name) {
+                    return false;
                 }
+                down = true;
             }
         }
-        false
+        down || above > 0
     }
 }
 
@@ -418,7 +417,9 @@ async fn is_container(
         // two files only if the folder lists both.
         None => {
             let folders = file.parent().zip(dest.parent());
-            alike
+            // (Or a short name, `ARCHIV~1.ZIP`, which no folder lists.)
+            let same_look = (meta.size, meta.modified) == (there.size, there.modified);
+            (alike || same_look && is_listed(fs, dest).await == Some(false))
                 && folders.and_then(|(a, b)| duet_vfs::local::same_folder(&a, &b)) != Some(false)
                 && !(is_listed(fs, file).await == Some(true)
                     && is_listed(fs, dest).await == Some(true)
@@ -460,34 +461,22 @@ mod tests {
         VPath::local(UnixPathBuf::new(s).unwrap())
     }
 
-    /// For each of `links` (path below `/d`, target), whether it stays inside.
-    fn inside(top_level: &[&str], links: &[(&str, &str)]) -> Vec<bool> {
+    /// Whether the link at `at` (below `/d`) to `target` stays inside.
+    fn inside(top_level: &[&str], at: &str, target: &str) -> bool {
         let dest = p("/d");
         let tops: Vec<VPath> = top_level.iter().map(|t| dest.join(t).unwrap()).collect();
-        let steps: Vec<Step> = links
-            .iter()
-            .map(|(at, target)| Step::Symlink {
-                target: target.to_string(),
-                link_path: p(&format!("/d/{at}")),
-                depends_on: None,
-            })
-            .collect();
-        let all = Links::new(&dest, tops.iter(), steps.iter());
-        links
-            .iter()
-            .map(|(at, target)| all.stays_inside(&p(&format!("/d/{at}")), target))
-            .collect()
+        Links::new(&dest, tops.iter()).stays_inside(&p(&format!("/d/{at}")), target)
     }
 
     #[test]
-    fn a_link_is_followed_name_by_name() {
+    fn a_link_goes_up_first_and_then_down_to_what_is_copied() {
         for (target, stays) in [
             ("x", true),
             ("nothing/there", true),
             ("./x//y/", true),
             ("..", true),
             ("../b", true),
-            ("../../top/b", true),
+            (".././/../top/b", true),
             ("../../other/b", true),
             ("/etc/passwd", false),
             ("//d/top", false),
@@ -498,34 +487,44 @@ mod tests {
             ("../../beside", false),
             ("../../beside/../top", false),
             ("../../Top", false),
+            // Up again: from where depends on what `x` is then.
+            ("x/..", false),
+            ("x/../y", false),
+            ("../x/./../y", false),
         ] {
-            let got = inside(&["top", "other"], &[("top/a/l", target)]);
-            assert_eq!(got, [stays], "{target}");
+            let got = inside(&["top", "other"], "top/a/l", target);
+            assert_eq!(got, stays, "{target}");
         }
-        assert_eq!(inside(&["l", "x"], &[("l", "x")]), [true]);
-        assert_eq!(inside(&["l"], &[("l", "x")]), [false]);
-        assert_eq!(inside(&["l"], &[("l", ".")]), [false]);
+        assert!(inside(&["l", "x"], "l", "x"));
+        assert!(!inside(&["l"], "l", "x"));
+        assert!(!inside(&["l"], "l", "."));
+        assert!(!inside(&["l"], "l", "../d/l"));
+        // The root as the destination, and a link that is not in it.
+        let (root, tops) = (p("/"), [p("/t")]);
+        let links = Links::new(&root, tops.iter());
+        assert!(links.stays_inside(&p("/t/l"), "../t/x"));
+        assert!(!links.stays_inside(&p("/t/l"), "../etc"));
+        let (dest, tops) = (p("/d"), [p("/d/t")]);
+        assert!(!Links::new(&dest, tops.iter()).stays_inside(&p("/dd/t/l"), "x"));
     }
 
+    /// A tiny archive can have so many. (Following them took minutes.)
     #[test]
-    fn links_through_links_count_as_where_they_lead() {
-        // Taken by its text alone, `l2` is `t/a`.
-        let links = [("t/a/b/l1", "../.."), ("t/l2", "a/b/l1/..")];
-        assert_eq!(inside(&["t"], &links), [true, false]);
-        // Written in other case, which a drive may not mind.
-        let links = [("t/a/b/L1", "../.."), ("t/l2", "A/b/l1/..")];
-        assert_eq!(inside(&["t"], &links), [true, false]);
-        // Through one that is absolute, whichever comes first.
-        let links = [("t/l2", "l1/x"), ("t/l1", "/etc"), ("t/l3", "l2")];
-        assert_eq!(inside(&["t"], &links), [false, false, false]);
-        // The name of the link itself is no detour.
-        let links = [("t/l", "l/../../x"), ("t/m", "m")];
-        assert_eq!(inside(&["t"], &links), [false, false]);
-        // One that stays, over two others.
-        let links = [("t/a", "b/c"), ("t/b", "d"), ("t/d/c", "../e")];
-        assert_eq!(inside(&["t"], &links), [true, true, true]);
-        let long = "a/../".repeat(200);
-        assert_eq!(inside(&["t"], &[("t/l", &long)]), [false]);
+    fn many_links_to_a_long_one_take_no_time() {
+        let dest = p("/d");
+        let tops = [p("/d/t")];
+        let links = Links::new(&dest, tops.iter());
+        let long = "a/".repeat(2000);
+        let deep = p(&format!("/d/t/{long}l"));
+        let began = std::time::Instant::now();
+        assert!(links.stays_inside(&p("/d/t/long"), &long));
+        for i in 0..100_000 {
+            assert!(links.stays_inside(&p(&format!("/d/t/{i}")), "long"));
+        }
+        for _ in 0..10_000 {
+            assert!(links.stays_inside(&deep, "../long"));
+        }
+        assert!(began.elapsed().as_secs() < 30, "{:?}", began.elapsed());
     }
 
     #[test]
