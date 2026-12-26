@@ -60,7 +60,7 @@ use crate::dialog_job::{
     start_job,
 };
 use crate::file_table::local_vpath;
-use crate::workspace::{NoticeLevel, Workspace};
+use crate::workspace::Workspace;
 
 /// F7's dialog. See the module doc comment for the full architecture;
 /// `Workspace::open_mkdir_dialog` is the only constructor call site.
@@ -76,7 +76,7 @@ pub(crate) struct MkdirDialogState {
     /// `duet_config::paths::duet_state_dir()`'s result, captured at open
     /// time -- `None` under the same rare XDG-resolution failure
     /// `Workspace`'s other config paths already tolerate. [`Self::confirm`]
-    /// refuses to enqueue (with a toast, dialog left open) rather than
+    /// refuses to enqueue (and the dialog says why) rather than
     /// guessing a location for a job's crash-safety journal.
     state_dir: Option<PathBuf>,
     /// The workspace's one live, interactive resolver -- see
@@ -167,8 +167,10 @@ impl MkdirDialogState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let InputEvent::PressEnter { .. } = event {
-            self.confirm(window, cx);
+        match event {
+            InputEvent::PressEnter { .. } => self.confirm(window, cx),
+            InputEvent::Change if self.planning.forget_failure() => cx.notify(),
+            _ => {}
         }
     }
 
@@ -195,25 +197,16 @@ impl MkdirDialogState {
 
         let text = self.destination.value(cx);
         let Ok(dest) = local_vpath(Path::new(text.as_str())) else {
-            let workspace = self.workspace.clone();
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.push_pending_notice(
-                    NoticeLevel::Error,
-                    format!("\u{201c}{text}\u{201d} isn't a valid directory path."),
-                    cx,
-                );
-            });
+            self.planning.refuse(
+                format!("\u{201c}{text}\u{201d} isn't a valid directory path."),
+                cx,
+            );
+            cx.notify();
             return;
         };
         let Some(state_dir) = self.state_dir.clone() else {
-            let workspace = self.workspace.clone();
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.push_pending_notice(
-                    NoticeLevel::Error,
-                    crate::dialog_job::NO_STATE_DIR.to_string(),
-                    cx,
-                );
-            });
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            cx.notify();
             return;
         };
 

@@ -60,8 +60,9 @@ use duet_widgets::input::{IndentInline, InputState, OutdentInline, Position};
 use duet_widgets::theme::TokenPalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AsyncApp, Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, div, px,
+    App, AsyncApp, Context, EntityId, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    WeakEntity, Window, div, px,
 };
 use tokio::sync::oneshot;
 
@@ -69,6 +70,7 @@ use crate::as_shown::{AsShown, Replaced};
 use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
 use crate::delete_dialog::ENTER_HELD;
 use crate::flat_source::{FlatSource, check_flat};
+use crate::own_removals;
 use crate::workspace::{NoticeLevel, Workspace};
 
 /// There is nowhere to keep an operation's journal, without which none runs.
@@ -113,6 +115,8 @@ pub(crate) struct Handover {
     state: Arc<AtomicU8>,
     /// For the planners that look at one on their way.
     token: CancelToken,
+    /// The panel whose files the job takes away.
+    panel: Option<EntityId>,
     #[cfg(test)]
     gate: Option<Arc<planning_gate::Gate>>,
 }
@@ -126,8 +130,23 @@ impl Handover {
         Self {
             state: Arc::new(AtomicU8::new(PLANNING)),
             token: CancelToken::new(),
+            panel: None,
             #[cfg(test)]
             gate: planning_gate::current(),
+        }
+    }
+
+    /// The job is about the files of this panel ([`own_removals::started_from`]).
+    pub(crate) fn of_panel(mut self, panel: Option<EntityId>) -> Self {
+        self.panel = panel;
+        self
+    }
+
+    /// Puts the job into the queue with `enqueue`.
+    pub(crate) fn queue(&self, enqueue: impl FnOnce() -> JobId) -> JobId {
+        match self.panel {
+            Some(panel) => own_removals::started_from(panel, enqueue),
+            None => enqueue(),
         }
     }
 
@@ -324,6 +343,18 @@ impl Planning {
         });
     }
 
+    /// The same, where there is nothing to prepare yet: `why` is a whole
+    /// sentence, and says what to do.
+    pub(crate) fn refuse(&mut self, why: impl Into<String>, cx: &App) {
+        self.fail(NotPrepared(why.into()), cx);
+    }
+
+    /// The user is typing: what the dialog said was about the text before.
+    /// Whether it said anything.
+    pub(crate) fn forget_failure(&mut self) -> bool {
+        self.failed.take().is_some()
+    }
+
     /// Why the last job could not be prepared.
     pub(crate) fn failure(&self) -> Option<&str> {
         self.failed.as_ref().map(|failed| failed.message.as_str())
@@ -422,6 +453,7 @@ pub(crate) fn begin_planning<D: Plans>(
         });
     });
     let quit = handover.given_up_at_quit(cx);
+    dialog.planning().failed = None;
     dialog.planning().running = Some(Running {
         said: false,
         _timer: timer,
@@ -556,12 +588,42 @@ pub(crate) fn prepare_and_queue<E: Send + 'static>(
             // The work may have been in one system call since before it was
             // given up.
             Ok(_) if !handover.hand_over() => return,
-            Ok(job) => Ok(job.enqueue(&queue)),
+            Ok(job) => Ok(handover.queue(|| job.enqueue(&queue))),
             Err(message) => Err(message),
         };
         let _ = tx.send(outcome);
     });
     rx
+}
+
+/// Why no plan could be made.
+pub(crate) enum NoPlan {
+    /// A reason, to be told after what could not be done.
+    Because(String),
+    /// All there is to say.
+    Whole(String),
+}
+
+impl NoPlan {
+    /// Of a job of this `kind`.
+    pub(crate) fn of(kind: JobKind, err: &PlannerError) -> Self {
+        let why = describe_planner_error(err);
+        match (err, kind) {
+            (PlannerError::DestinationGone { .. }, JobKind::Move) => {
+                Self::Whole(format!("{why}. Nothing was moved."))
+            }
+            (PlannerError::DestinationGone { .. }, _) => {
+                Self::Whole(format!("{why}. Nothing was copied."))
+            }
+            _ => Self::Because(why),
+        }
+    }
+}
+
+impl From<String> for NoPlan {
+    fn from(why: String) -> Self {
+        Self::Because(why)
+    }
 }
 
 /// Why there is no job, as the user is told.
@@ -573,6 +635,15 @@ impl From<String> for NotPrepared {
     }
 }
 
+impl From<NoPlan> for NotPrepared {
+    fn from(why: NoPlan) -> Self {
+        match why {
+            NoPlan::Because(why) => why.into(),
+            NoPlan::Whole(message) => Self(message),
+        }
+    }
+}
+
 impl From<Replaced> for NotPrepared {
     fn from(Replaced(message): Replaced) -> Self {
         Self(message)
@@ -580,14 +651,14 @@ impl From<Replaced> for NotPrepared {
 }
 
 /// `work`, which then makes sure that the files are the ones that were `shown`.
-pub(crate) async fn checked<E: From<String> + From<Replaced>>(
+pub(crate) async fn checked<E: From<String> + From<Replaced>, P: Into<E>>(
     shown: Option<AsShown>,
-    work: impl Future<Output = Result<Prepared, String>>,
+    work: impl Future<Output = Result<Prepared, P>>,
     cancel: CancelToken,
 ) -> Result<Prepared, E> {
     match shown {
         Some(shown) => shown.after(work, cancel).await,
-        None => work.await.map_err(E::from),
+        None => work.await.map_err(Into::into),
     }
 }
 
@@ -703,7 +774,7 @@ pub(crate) async fn prepare<F, Fut>(
     resolver: Arc<dyn ConflictResolver>,
     guard: Option<(FlatSource, Vec<VPath>)>,
     plan: F,
-) -> Result<Prepared, String>
+) -> Result<Prepared, NoPlan>
 where
     F: FnOnce(Arc<dyn FileSystem>) -> Fut,
     Fut: Future<Output = Result<Plan, PlannerError>>,
@@ -717,7 +788,7 @@ where
     let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
     let mut plan = plan(Arc::clone(&fs))
         .await
-        .map_err(|err| describe_planner_error(&err))?;
+        .map_err(|err| NoPlan::of(kind, &err))?;
     crate::flat_source::confine_plan(flat.as_ref(), &mut plan, fs.as_ref()).await;
     Ok(Prepared {
         kind,

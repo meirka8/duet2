@@ -52,7 +52,7 @@ use crate::dialog_job::{
     prepare, start_job,
 };
 use crate::flat_source::FlatSource;
-use crate::workspace::{NoticeLevel, Workspace};
+use crate::workspace::Workspace;
 
 /// Splits an entry name into its stem and its extension, if it has one: the
 /// conflict dialog's new name is selected by it too.
@@ -201,8 +201,10 @@ impl RenameDialogState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let InputEvent::PressEnter { .. } = event {
-            self.confirm(window, cx);
+        match event {
+            InputEvent::PressEnter { .. } => self.confirm(window, cx),
+            InputEvent::Change if self.planning.forget_failure() => cx.notify(),
+            _ => {}
         }
     }
 
@@ -241,25 +243,27 @@ impl RenameDialogState {
             return;
         }
         if new_name.is_empty() {
-            let workspace = self.workspace.clone();
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.push_pending_notice(
-                    NoticeLevel::Warning,
-                    "A new name is required.".to_string(),
-                    cx,
-                );
-            });
+            self.planning.refuse("A new name is required.", cx);
+            cx.notify();
+            return;
+        }
+        let not_a_name = if new_name.contains('/') {
+            Some("A name can\u{2019}t contain \u{201c}/\u{201d}. F6 moves to another folder.")
+        } else if matches!(new_name.as_str(), "." | "..") {
+            Some(
+                "\u{201c}.\u{201d} and \u{201c}..\u{201d} can\u{2019}t be names: they mean folders.",
+            )
+        } else {
+            None
+        };
+        if let Some(why) = not_a_name {
+            self.planning.refuse(why, cx);
+            cx.notify();
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
-            let workspace = self.workspace.clone();
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.push_pending_notice(
-                    NoticeLevel::Error,
-                    crate::dialog_job::NO_STATE_DIR.to_string(),
-                    cx,
-                );
-            });
+            self.planning.refuse(crate::dialog_job::NO_STATE_DIR, cx);
+            cx.notify();
             return;
         };
 
@@ -276,7 +280,7 @@ impl RenameDialogState {
             move |_fs| async move { plan_rename_in_place(&source, &new_name, PlanOptions::default()) },
         );
         let handover = Handover::new();
-        let work = checked::<NotPrepared>(self.shown.clone(), work, handover.token().clone());
+        let work = checked::<NotPrepared, _>(self.shown.clone(), work, handover.token().clone());
         let start = JobStart {
             tokio_handle: self.tokio_handle.clone(),
             queue: self.queue.clone(),

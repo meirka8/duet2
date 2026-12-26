@@ -2915,6 +2915,117 @@ fn every_failure_of_the_exchange_path_keeps_what_it_took_out() {
     assert_eq!(partials_in(&dst), vec![pattern(31, 900)]);
 }
 
+/// A link of either kind, "overwrite", over a file of the user's below a
+/// [`NOCASE`] folder of `fs`: the world, the destination and the report.
+fn link_over(fs: FoldCaseFs, symbolic: bool) -> (World, std::path::PathBuf, JobReport) {
+    use duet_ops::{Plan, Step};
+    let world = World::new();
+    let source = world.root.join("src/a.txt");
+    write_file(&source, &pattern(32, 2000));
+    let dest = world.root.join(NOCASE).join("dst/a.txt");
+    write_file(&dest, &pattern(33, 700));
+    let step = match symbolic {
+        true => Step::Symlink {
+            target: source.to_str().unwrap().to_string(),
+            link_path: vp(&dest),
+            depends_on: None,
+        },
+        false => Step::Link {
+            source: vp(&source),
+            dest: vp(&dest),
+            original: None,
+            depends_on: None,
+        },
+    };
+    let options = PlanOptions {
+        default_conflict: ConflictPolicy::Overwrite,
+        ..PlanOptions::default()
+    };
+    let plan = Plan::new(vec![step], options);
+    let report = run(Arc::new(fs), &world, 1, JobKind::Copy, plan, 1, None);
+    (world, dest, report)
+}
+
+/// The link is there, by whichever kind.
+fn is_the_link(world: &World, dest: &Path, symbolic: bool) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let source = world.root.join("src/a.txt");
+    match symbolic {
+        true => std::fs::read_link(dest).is_ok_and(|target| target == source),
+        false => {
+            let ino = |path: &Path| std::fs::symlink_metadata(path).unwrap().ino();
+            ino(dest) == ino(&source)
+        }
+    }
+}
+
+/// Another program changes the destination just before a link is swapped in:
+/// a file of its own is treated like the one that was there, a folder stays
+/// whole and fails the step, and nothing is left lying around.
+#[test]
+fn what_another_program_puts_in_the_place_of_a_link_is_treated_as_for_a_copy() {
+    if !exchange_available() {
+        return;
+    }
+    for symbolic in [false, true] {
+        for outsider in [Outsider::File, Outsider::Dir, Outsider::Gone] {
+            let fs = FoldCaseFs {
+                before_exchange: Some(outsider),
+                ..FoldCaseFs::default()
+            };
+            let (world, dest, report) = link_over(fs, symbolic);
+            let what = format!("{symbolic} {outsider:?}: {report:?}");
+            assert!(partials_in(dest.parent().unwrap()).is_empty(), "{what}");
+            if outsider == Outsider::Dir {
+                assert_eq!(report.errors.len(), 1, "{what}");
+                let precious = std::fs::read(dest.join("precious.txt")).unwrap();
+                assert_eq!(precious, b"precious", "{what}");
+            } else {
+                assert!(report.errors.is_empty(), "{what}");
+                assert!(is_the_link(&world, &dest, symbolic), "{what}");
+            }
+        }
+    }
+}
+
+/// As for a copy: what came out of the destination is removed or named, never
+/// lost sight of.
+#[test]
+fn every_failure_of_a_links_swap_keeps_what_it_took_out() {
+    if !exchange_available() {
+        return;
+    }
+    for symbolic in [false, true] {
+        for fault in [
+            ExchangeFault::Refused,
+            ExchangeFault::AnswerLost,
+            ExchangeFault::IdentityOfPartialFails,
+            ExchangeFault::RemoveOfPartialFails,
+            ExchangeFault::FirstRemoveOfPartialFails,
+            ExchangeFault::AnswerLostThenIdentityFails,
+        ] {
+            let fs = FoldCaseFs {
+                exchange_fault: Some(fault),
+                ..FoldCaseFs::default()
+            };
+            let (world, dest, report) = link_over(fs, symbolic);
+            let what = format!("{symbolic} {fault:?}: {report:?}");
+            assert!(is_the_link(&world, &dest, symbolic), "{what}");
+            let left = partials_in(dest.parent().unwrap());
+            if matches!(fault, ExchangeFault::Refused | ExchangeFault::AnswerLost) {
+                assert!(report.errors.is_empty() && left.is_empty(), "{what}");
+            } else {
+                assert_eq!(left, [pattern(33, 700)], "{what}");
+                assert_eq!(report.errors.len(), 1, "{what}");
+                assert!(
+                    report.errors[0].message.contains(".duet-partial-"),
+                    "{what}"
+                );
+            }
+        }
+    }
+}
+
 /// The destination is removed between the check and the swap: the swap
 /// is refused (nothing to swap with), and the copy is published with no
 /// replace on the next look.

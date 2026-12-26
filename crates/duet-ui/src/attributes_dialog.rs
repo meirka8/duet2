@@ -114,7 +114,7 @@ use crate::dialog_job::{
 };
 use crate::file_table::{civil_from_unix, unix_from_civil, write_date};
 use crate::flat_source::FlatSource;
-use crate::workspace::{NoticeLevel, Workspace};
+use crate::workspace::Workspace;
 
 // This dialog's one option. `Ctrl+R` is **this codebase's own reasonable
 // default, not a verified TC chord**: `docs/keymap-tc.csv` has no row for
@@ -484,7 +484,10 @@ impl AttributesDialogState {
     ) {
         match event {
             InputEvent::PressEnter { .. } => self.confirm(window, cx),
-            InputEvent::Change => self.sync_symbolic_from_octal(window, cx),
+            InputEvent::Change => {
+                self.forget_failure(cx);
+                self.sync_symbolic_from_octal(window, cx);
+            }
             _ => {}
         }
     }
@@ -498,7 +501,10 @@ impl AttributesDialogState {
     ) {
         match event {
             InputEvent::PressEnter { .. } => self.confirm(window, cx),
-            InputEvent::Change => self.sync_octal_from_symbolic(window, cx),
+            InputEvent::Change => {
+                self.forget_failure(cx);
+                self.sync_octal_from_symbolic(window, cx);
+            }
             _ => {}
         }
     }
@@ -512,8 +518,16 @@ impl AttributesDialogState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let InputEvent::PressEnter { .. } = event {
-            self.confirm(window, cx);
+        match event {
+            InputEvent::PressEnter { .. } => self.confirm(window, cx),
+            InputEvent::Change => self.forget_failure(cx),
+            _ => {}
+        }
+    }
+
+    fn forget_failure(&mut self, cx: &mut Context<Self>) {
+        if self.planning.forget_failure() {
+            cx.notify();
         }
     }
 
@@ -574,7 +588,7 @@ impl AttributesDialogState {
     /// to arbitrate a real disagreement.
     ///
     /// A field that is non-empty but doesn't parse is a *refusal*, with a
-    /// toast and the dialog left open, not a silent "treat it as blank":
+    /// refusal and the dialog left open, not a silent "treat it as blank":
     /// silently ignoring text a user deliberately typed would apply a patch
     /// they didn't ask for. (The live sync makes an unparseable field
     /// reachable only by typing into one and pressing Enter before fixing
@@ -641,8 +655,8 @@ impl AttributesDialogState {
         };
 
         let modified = match self.parse_timestamp_field(
-            &self.modified,
-            &self.shown.modified,
+            &self.modified.clone(),
+            &self.shown.modified.clone(),
             "Modified",
             cx,
         ) {
@@ -650,8 +664,8 @@ impl AttributesDialogState {
             Err(()) => return,
         };
         let accessed = match self.parse_timestamp_field(
-            &self.accessed,
-            &self.shown.accessed,
+            &self.accessed.clone(),
+            &self.shown.accessed.clone(),
             "Accessed",
             cx,
         ) {
@@ -701,7 +715,7 @@ impl AttributesDialogState {
             move |fs| async move { plan_attributes(fs.as_ref(), &targets, patch, recursive).await },
         );
         let handover = Handover::new();
-        let work = checked::<NotPrepared>(self.as_shown.clone(), work, handover.token().clone());
+        let work = checked::<NotPrepared, _>(self.as_shown.clone(), work, handover.token().clone());
         let start = JobStart {
             tokio_handle: self.tokio_handle.clone(),
             queue: self.queue.clone(),
@@ -716,10 +730,10 @@ impl AttributesDialogState {
 
     /// `Ok(None)` for a blank field or one still as `shown` ("leave it
     /// alone"), `Ok(Some(t))` for a
-    /// parseable one, `Err(())` after toasting an unparseable one -- in
+    /// parseable one, `Err(())` after saying so for an unparseable one -- in
     /// which case the caller returns and the dialog stays open.
     fn parse_timestamp_field(
-        &self,
+        &mut self,
         field: &Entity<InputState>,
         shown: &str,
         label: &str,
@@ -744,15 +758,10 @@ impl AttributesDialogState {
         }
     }
 
-    /// Surfaces a validation failure as a toast, leaving the dialog open so
-    /// the user can fix what they typed. Goes through
-    /// `Workspace::push_pending_notice` for the same reason every sibling
-    /// dialog does -- see that method's own doc comment.
-    fn reject(&self, message: String, cx: &mut Context<Self>) {
-        let workspace = self.workspace.clone();
-        let _ = workspace.update(cx, |workspace, cx| {
-            workspace.push_pending_notice(NoticeLevel::Warning, message, cx);
-        });
+    /// What was typed is no good: the dialog says so and stays open.
+    fn reject(&mut self, message: String, cx: &mut Context<Self>) {
+        self.planning.refuse(message, cx);
+        cx.notify();
     }
 }
 

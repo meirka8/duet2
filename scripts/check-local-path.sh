@@ -52,6 +52,7 @@ crates/duet-platform/src/clipboard.rs | path_from_file_uri | 1 | a file: URI ano
 crates/duet-search/src/archives.rs | archive | 1 | only its length
 crates/duet-search/src/walk.rs | bytes | 1 | only its length
 crates/duet-search/src/walk.rs | shown | 2 | shown; actions go by SearchHit::place
+crates/duet-ui/src/copy_move_dialog.rs | describe_planner_error | 1 | shown
 crates/duet-ui/src/delete_dialog.rs | write_protected_question | 1 | shown: the last component
 crates/duet-ui/src/job_report_dialog.rs | error_path | 1 | shown
 crates/duet-ui/src/job_report_dialog.rs | skip_path | 1 | shown

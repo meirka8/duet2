@@ -1201,7 +1201,8 @@ impl FileTableDelegate {
             self.cursor_on_parent = true;
         }
         let place = self.keep_place(own);
-        let no_cursor = self.display_row().is_none() && !self.model.order().is_empty();
+        let no_cursor = self.display_row().is_none()
+            && (!self.model.order().is_empty() || self.model.filter().is_some());
         let selected = if keep_selection {
             self.selected_names()
         } else {
@@ -1563,10 +1564,45 @@ impl FileTableDelegate {
             return;
         };
         if session.mode == QuickSearchMode::Filter {
-            self.model.set_filter(None);
-            self.rebuild_row_text();
-            self.sync_cursor_row_from_model();
+            self.show_all();
+            if self.is_on_nothing()
+                && let Some(before) = session.before
+            {
+                self.go_back_to(before);
+            }
         }
+    }
+
+    /// Esc: [`Self::clear_quick_search`], and the cursor goes back to where
+    /// it was, unless the user has moved it since the filter did. Whatever
+    /// else ends a filter leaves it where the user sees it.
+    fn leave_quick_search(&mut self) {
+        let before = self.quick_search.as_mut().and_then(|s| s.before.take());
+        self.clear_quick_search();
+        if let Some(before) = before {
+            self.go_back_to(before);
+        }
+    }
+
+    /// [`Self::clear_quick_search`] for a click on display row `row`: where
+    /// what was clicked is then.
+    fn end_quick_search_at(&mut self, row: usize) -> usize {
+        let model_row = self.model_row(row);
+        let clicked = model_row.and_then(|row| self.model.order().get(row).copied());
+        self.clear_quick_search();
+        clicked
+            .and_then(|ix| self.model.order().iter().position(|&other| other == ix))
+            .map_or(row, |now| now + self.parent_offset())
+    }
+
+    fn show_all(&mut self) {
+        self.model.set_filter(None);
+        self.rebuild_row_text();
+        self.sync_cursor_row_from_model();
+    }
+
+    fn is_on_nothing(&self) -> bool {
+        self.cursor_row.is_none() && !self.cursor_on_parent
     }
 
     /// The active session's mode, if any -- `None` when no quick-search
@@ -1672,6 +1708,16 @@ impl FileTableDelegate {
     /// with nothing bringing the viewport along -- `FileTable::
     /// apply_quick_search` scrolls to whatever this returns).
     fn apply_quick_search_jump(&mut self, query: &str) -> Option<usize> {
+        // It was a filter until now (Ctrl+P).
+        if self.model.filter().is_some() {
+            self.show_all();
+            let before = self.quick_search.as_mut().and_then(|s| s.before.take());
+            if self.is_on_nothing()
+                && let Some(before) = before
+            {
+                self.go_back_to(before);
+            }
+        }
         let anchor_row = self.cursor_row.unwrap_or(0);
         let mut matched = self.jump_matches(query);
         matched.sort_by(|a, b| {
@@ -1764,10 +1810,10 @@ impl FileTableDelegate {
             }
             _ => None,
         };
-        let count = self.model.order().len();
+        let count = (mode == QuickSearchMode::Filter).then(|| self.count_matches(&query));
         if let Some(session) = self.quick_search.as_mut() {
             session.jump_match = found;
-            session.filter_match_count = (mode == QuickSearchMode::Filter).then_some(count);
+            session.filter_match_count = count;
         }
     }
 
@@ -1782,38 +1828,67 @@ impl FileTableDelegate {
     /// `FilterSpec::default()`'s `show_hidden: false` would hide
     /// dotfiles as an unintended side effect of adding quick-filter.
     ///
-    /// UAT: narrowing the listing routinely filters out whatever entry
-    /// the cursor was previously on -- `sync_cursor_row_from_model`
-    /// alone then leaves `cursor_row` at `None` (its own, correct
-    /// behavior: the entry it was tracking is no longer visible), which
-    /// left the filtered view with *no* cursor highlighted at all and
-    /// nothing for Enter/arrow keys to act on, even though the match
-    /// count shown was already correct. Falls back to row 0 -- the
-    /// first (and typically only, or close to it) remaining visible
-    /// entry -- whenever that happens, so a narrowed listing always has
-    /// an actionable cursor. Returns the (possibly just-reset) cursor's
-    /// display row so `FileTable::apply_quick_search` can scroll it into
-    /// view, same as `apply_quick_search_jump`.
+    /// When that hides the entry the cursor was on, the cursor goes to the
+    /// first one that matches: what the user typed leads there. Not to the
+    /// first row, which may be a folder: those stay in view whether they
+    /// match or not. If nothing matches the cursor is on nothing, or still
+    /// on `..`. Returns its display row, to be scrolled into view.
     fn apply_quick_search_filter(&mut self, query: &str) -> Option<usize> {
         self.user_moved_cursor = true;
+        let earlier = self.quick_search.as_mut().and_then(|s| s.before.take());
+        let put_by_filter = earlier.is_some();
+        let before = earlier.unwrap_or_else(|| self.where_it_is());
         self.model.set_filter(Some(Self::quick_filter(query)));
         self.rebuild_row_text();
         self.sync_cursor_row_from_model();
-        // `..` is never filtered out, so an empty query leaves it alone:
-        // opening and cancelling the filter must not aim at a file.
-        let stays_on_parent = self.cursor_on_parent && query.is_empty();
-        if self.cursor_row.is_none() && !stays_on_parent && !self.model.order().is_empty() {
-            // The user typed what leads there; a filter that leaves the
-            // cursor where it is points at nothing.
-            self.touch_cursor();
-            self.cursor_on_parent = false;
-            self.set_cursor_row(Some(0));
+        let on = self.cursor_row;
+        let stays = match on {
+            // Only the filter has it here, and a folder that does not match
+            // any more stays in view.
+            Some(row) if put_by_filter => self.row_matches(row, query),
+            Some(_) => true,
+            // An empty filter must not aim at a file.
+            None => self.cursor_on_parent && query.is_empty(),
+        };
+        if put_by_filter && self.can_go_back_to(&before, query) {
+            self.go_back_to(before);
+        } else if !stays {
+            let first = (0..self.model.order().len()).find(|&row| self.row_matches(row, query));
+            match first {
+                Some(row) => {
+                    self.touch_cursor();
+                    self.cursor_on_parent = false;
+                    self.set_cursor_row(Some(row));
+                }
+                None if before.on_parent => self.set_display_cursor(Some(0)),
+                None => self.set_display_cursor(None),
+            }
+            if let Some(session) = self.quick_search.as_mut() {
+                session.before = Some(before);
+            }
+        } else if put_by_filter && let Some(session) = self.quick_search.as_mut() {
+            session.before = Some(before);
         }
-        let count = self.model.order().len();
+        let count = self.count_matches(query);
         if let Some(session) = self.quick_search.as_mut() {
             session.filter_match_count = Some(count);
         }
         self.display_row()
+    }
+
+    /// Whether the entry in model row `row` has `query` in its name.
+    fn row_matches(&self, row: usize, query: &str) -> bool {
+        let name = |ix: &u32| self.model.entries().name(EntryId::new(*ix));
+        let name = self.model.order().get(row).map(name);
+        name.is_some_and(|name| {
+            query.is_empty() || quick_filter_highlight_range(name, query).is_some()
+        })
+    }
+
+    fn count_matches(&self, query: &str) -> usize {
+        (0..self.model.order().len())
+            .filter(|&row| self.row_matches(row, query))
+            .count()
     }
 
     /// The row-preparation half of [`Self::context_menu`] (`TableDelegate`
@@ -1835,7 +1910,7 @@ impl FileTableDelegate {
         }
         // A right-click is as much a "mouse click" as a left one --
         // FR-NAV-13's exit list applies the same way.
-        self.clear_quick_search();
+        let row_ix = self.end_quick_search_at(row_ix);
         self.move_cursor_to(row_ix);
         // Norton mode selects the right-clicked row; one already selected
         // stays selected, so the menu acts on the selection it belongs to
@@ -4540,9 +4615,13 @@ struct QuickSearchState {
     /// `Jump` mode's current best match, `None` if the query currently
     /// matches nothing. Always `None` while `mode` is `Filter`.
     jump_match: Option<JumpMatch>,
-    /// `Filter` mode's current visible-row count (`model.order().len()`
-    /// after the filter applies). Always `None` while `mode` is `Jump`.
+    /// How many entries match in `Filter` mode, without the folders it
+    /// shows all the same. Always `None` while `mode` is `Jump`.
     filter_match_count: Option<usize>,
+    /// Where the cursor was before the filter moved it
+    /// ([`FileTableDelegate::leave_quick_search`]); `None` once the user
+    /// has put it somewhere.
+    before: Option<targets::Before>,
 }
 
 /// `settings.toml` values read once by `Workspace::new` and passed down
@@ -5443,6 +5522,18 @@ impl FileTable {
         &self.location
     }
 
+    /// Which folder the listing of `dir` shown here is of; `None` if that is not
+    /// known, or it shows another.
+    pub(crate) fn shown_folder(&self, dir: &Path) -> Option<duet_ops::ShownFolder> {
+        let (listed, snap) = self.live.listing.as_ref()?;
+        let (dev, ino) = snap.dir_id.filter(|_| listed == dir)?;
+        Some(duet_ops::ShownFolder {
+            dev,
+            ino,
+            created: snap.dir_created.map(Into::into),
+        })
+    }
+
     /// [`PanelLocation::local_dir`] of [`Self::location`]: `None` inside an
     /// archive.
     pub(crate) fn local_dir(&self) -> Option<&Path> {
@@ -6030,7 +6121,7 @@ impl FileTable {
     /// until then.
     fn escape(&mut self, cx: &mut Context<Self>) {
         if self.state.read(cx).delegate().quick_search.is_some() {
-            self.exit_quick_search(cx);
+            self.leave_quick_search(cx);
         // T-6.1.13: Esc first stops a branch view still listing.
         } else if (self.goes_on_after_esc() || !self.cancel_opening(cx))
             && !self.stop_branch_walk(cx)
@@ -6213,7 +6304,10 @@ impl FileTable {
     /// select (`cursor_row` is `None` while the cursor is on it).
     fn handle_left_click(&mut self, row_ix: usize, modifiers: Modifiers, cx: &mut Context<Self>) {
         // FR-NAV-13's exit list explicitly includes "mouse click".
-        self.exit_quick_search(cx);
+        let row_ix = self.state.update(cx, |state, cx| {
+            cx.notify();
+            state.delegate_mut().end_quick_search_at(row_ix)
+        });
         let Some(model_row) = self.state.read(cx).delegate().model_row(row_ix) else {
             self.move_cursor_to(row_ix, cx);
             return;
@@ -6233,6 +6327,11 @@ impl FileTable {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn click_row_for_test(&mut self, row: usize, cx: &mut Context<Self>) {
+        self.handle_left_click(row, Modifiers::none(), cx);
+    }
+
     /// FR-NAV-07/FR-NAV-13: clears the active quick-search/quick-filter
     /// session, if any -- the single exit path every exit condition
     /// (Escape, idle timeout, jump-mode cursor movement, mouse click,
@@ -6243,6 +6342,19 @@ impl FileTable {
     pub(crate) fn exit_quick_search(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |state, cx| {
             state.delegate_mut().clear_quick_search();
+            cx.notify();
+        });
+    }
+
+    /// The user gives the search up: see
+    /// [`FileTableDelegate::leave_quick_search`].
+    fn leave_quick_search(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            let delegate = state.delegate_mut();
+            delegate.leave_quick_search();
+            if let Some(row) = delegate.display_row() {
+                state.scroll_to_row(row, cx);
+            }
             cx.notify();
         });
     }
@@ -6285,6 +6397,7 @@ impl FileTable {
                     generation: 0,
                     jump_match: None,
                     filter_match_count: None,
+                    before: None,
                 });
             session.query.push(c);
             session.generation += 1;
@@ -6328,7 +6441,7 @@ impl FileTable {
                 self.apply_quick_search(cx);
                 self.schedule_quick_search_idle_timeout(generation, cx);
             }
-            None => self.exit_quick_search(cx),
+            None => self.leave_quick_search(cx),
         }
     }
 
@@ -6375,6 +6488,7 @@ impl FileTable {
                         generation: 0,
                         jump_match: None,
                         filter_match_count: None,
+                        before: None,
                     });
                 }
             }
@@ -7577,6 +7691,7 @@ impl FileTable {
             History::Push | History::Keep => self.as_last_seen(&location, next_cursor),
             History::Back | History::Forward => next_cursor,
         };
+        let next_cursor = self.out_of_a_flat_listing(&location, next_cursor, cx);
         // T-5.3.7: any navigation replaces a fed listing with a real one;
         // T-6.1.13: dropping a branch view's walk stops it.
         self.fed = None;
@@ -7951,6 +8066,29 @@ impl FileTable {
         // They show the folder's own listing.
         let left = self.leaving(cx);
         (left.cursor, left.unchosen)
+    }
+
+    /// `next`, for `place`: out of a branch view, or search results, up to a
+    /// folder that has all of them in it the cursor goes to an entry that is
+    /// far more than the file it was on.
+    fn out_of_a_flat_listing(
+        &self,
+        place: &PanelLocation,
+        next: NextCursor,
+        cx: &App,
+    ) -> NextCursor {
+        if self.fed.is_none() {
+            return next;
+        }
+        let on = self.state.read(cx).delegate().cursor_key();
+        match (next, self.location.child_towards(place), on) {
+            (NextCursor::Named(names, unchosen), Some(way), Some(on))
+                if names.first() == Some(&way) =>
+            {
+                NextCursor::Named(names, unchosen.above(format!("{way}/{on}")))
+            }
+            (next, ..) => next,
+        }
     }
 
     /// The place the tab is in, for its history.
@@ -8863,7 +9001,7 @@ async fn jobs_removed<'a>(
         let delegate = state.read(cx).delegate();
         delegate
             .asks_what_jobs_removed(named, keep_marks)
-            .then(|| OwnJobs::since(delegate.listed_since, dir, cx))
+            .then(|| OwnJobs::since(delegate.listed_since, dir, state.entity_id(), cx))
     });
     match jobs {
         Ok(Some(jobs)) => jobs.removals(tokio).await,
@@ -9706,6 +9844,7 @@ mod tests {
                 indices: vec![],
             }),
             filter_match_count: None,
+            before: None,
         });
         assert_eq!(
             delegate.quick_search_indicator_text(),
@@ -9722,6 +9861,7 @@ mod tests {
             generation: 1,
             jump_match: None,
             filter_match_count: None,
+            before: None,
         });
         assert_eq!(
             delegate.quick_search_indicator_text(),
@@ -9738,6 +9878,7 @@ mod tests {
             generation: 1,
             jump_match: None,
             filter_match_count: Some(3),
+            before: None,
         });
         assert_eq!(
             delegate.quick_search_indicator_text(),
@@ -9762,6 +9903,7 @@ mod tests {
             generation: 1,
             jump_match: None,
             filter_match_count: None,
+            before: None,
         });
 
         let row = delegate.apply_quick_search_jump("f3");
@@ -9789,6 +9931,7 @@ mod tests {
             generation: 1,
             jump_match: None,
             filter_match_count: None,
+            before: None,
         });
 
         // Only "f4" matches -- "f2" (the cursor's entry) is filtered out.
@@ -10009,6 +10152,7 @@ mod tests {
             generation: 1,
             jump_match: None,
             filter_match_count: None,
+            before: None,
         });
         delegate.apply_quick_search_filter("png");
         delegate.select_by_mask(&mask("*.*"), false);
