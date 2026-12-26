@@ -1193,6 +1193,7 @@ mod tests {
                 .append(&crate::journal::JournalRecord::Completion {
                     step_index: 0,
                     outcome: crate::journal::StepOutcome::Succeeded,
+                    made: None,
                 })
                 .unwrap();
             // Step 1 (the Rename): its own Intent is recorded -- the

@@ -154,6 +154,11 @@ pub enum JournalRecord {
     Completion {
         step_index: u32,
         outcome: StepOutcome,
+        /// The folder that a `CreateDir` made: another one at its path by the time of a
+        /// resume is the user's. (An older Duet ignores the field. A record it does not
+        /// know would keep it from going on with the job.)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        made: Option<MadeFolder>,
     },
     /// `step_index` is about to publish its output under `dest` instead of
     /// its planned destination: a conflict answer (`AutoRename`,
@@ -185,9 +190,6 @@ pub enum JournalRecord {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_unsure: bool,
     },
-    /// The folder that `step_index` made, just before that step's `Completion`: another
-    /// one at its path by the time of a resume is the user's.
-    Made { step_index: u32, folder: MadeFolder },
     /// A write to a drive that is not certain to have a journal failed, or a
     /// flush of it: no copy there is evidence enough to remove its source, in
     /// this job or another, until the drive is mounted again (`crate::drives`).
@@ -214,7 +216,6 @@ fn kinds(records: &[JournalRecord]) -> String {
             JournalRecord::Landed { .. } => "Landed",
             JournalRecord::Withdrawing { .. } => "Withdrawing",
             JournalRecord::WasThere { .. } => "WasThere",
-            JournalRecord::Made { .. } => "Made",
             JournalRecord::DriveFailed { .. } => "DriveFailed",
             JournalRecord::JobFinished { .. } => "JobFinished",
         })
@@ -839,6 +840,7 @@ impl Journal {
                 outcome: StepOutcome::Skipped {
                     reason: reason.to_string(),
                 },
+                made: None,
             })?;
         }
         self.append(&JournalRecord::JobFinished {
@@ -1218,7 +1220,11 @@ impl JournalReader {
                 JournalRecord::Completion {
                     step_index,
                     outcome,
+                    made: folder,
                 } => {
+                    if let Some(folder) = folder {
+                        made.insert(*step_index, *folder);
+                    }
                     completed.insert(*step_index);
                     let is_done = matches!(outcome, StepOutcome::Succeeded);
                     succeeded.insert(*step_index, is_done);
@@ -1239,9 +1245,6 @@ impl JournalReader {
                     is_unsure,
                 } => {
                     were_there.insert(*step_index, *is_unsure);
-                }
-                JournalRecord::Made { step_index, folder } => {
-                    made.insert(*step_index, *folder);
                 }
                 JournalRecord::DriveFailed { mount } => drives_failed.push(mount.clone()),
                 JournalRecord::JobFinished { outcome, .. } => {
@@ -1294,12 +1297,13 @@ impl JournalReader {
             // (In a job that ended a folder without a `Completion` was not begun.)
             let is_open = !completed.contains(&index) && last_outcome.is_none();
             let is_made = is_open || once_succeeded.contains(&index);
-            let whose = match were_there.get(&index) {
-                Some(false) => Whose::Users,
-                Some(true) => Whose::Unsure,
-                None => match (made.get(&index), folders.get(dest)) {
-                    (Some(folder), _) => Whose::Own(Some(*folder)),
-                    (None, Some(known @ Whose::Own(_))) => *known,
+            // (What the job made it made after whatever was there before.)
+            let whose = match (made.get(&index), were_there.get(&index)) {
+                (Some(folder), _) => Whose::Own(Some(*folder)),
+                (None, Some(false)) => Whose::Users,
+                (None, Some(true)) => Whose::Unsure,
+                (None, None) => match folders.get(dest) {
+                    Some(known @ Whose::Own(_)) => *known,
                     _ if plan.looks_first && is_made => Whose::Own(None),
                     _ => Whose::Unsure,
                 },
@@ -1470,6 +1474,7 @@ mod tests {
         let intact = serde_json::to_string(&JournalRecord::Completion {
             step_index: 0,
             outcome: StepOutcome::Succeeded,
+            made: None,
         })
         .unwrap();
         let mut file = std::fs::OpenOptions::new()
@@ -1585,6 +1590,7 @@ mod tests {
             .append(&JournalRecord::Completion {
                 step_index: 0,
                 outcome: StepOutcome::Succeeded,
+                made: None,
             })
             .unwrap();
         journal
@@ -1650,6 +1656,7 @@ mod tests {
             .append(&JournalRecord::Completion {
                 step_index: 0,
                 outcome: StepOutcome::Succeeded,
+                made: None,
             })
             .unwrap();
         // Step 1: Intent only -- the crash landed mid-copy, with a
@@ -1715,6 +1722,7 @@ mod tests {
                 outcome: StepOutcome::Skipped {
                     reason: "special file".to_string(),
                 },
+                made: None,
             })
             .unwrap();
         // No JobFinished.
@@ -1745,6 +1753,39 @@ mod tests {
         assert!(!report.was_interrupted());
         assert!(report.remaining_steps().is_empty());
         assert!(!report.needs_attention());
+    }
+
+    /// An older Duet goes on with a job of this one: what it does not know in a record it
+    /// ignores, and only a record it does not know stops it.
+    #[test]
+    fn an_older_duet_reads_the_completion_of_a_folder() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        enum Older {
+            Completion {
+                step_index: u32,
+                outcome: StepOutcome,
+            },
+        }
+        let folder = duet_vfs::EntryIdentity {
+            ino: Some(7),
+            ..Default::default()
+        };
+        let completion = |made| JournalRecord::Completion {
+            step_index: 3,
+            outcome: StepOutcome::Succeeded,
+            made,
+        };
+        let older = Older::Completion {
+            step_index: 3,
+            outcome: StepOutcome::Succeeded,
+        };
+        for made in [MadeFolder::of(&folder), None] {
+            let line = serde_json::to_string(&completion(made)).unwrap();
+            assert_eq!(line.contains("made"), made.is_some(), "{line}");
+            assert_eq!(serde_json::from_str::<Older>(&line).unwrap(), older);
+            let back: JournalRecord = serde_json::from_str(&line).unwrap();
+            assert_eq!(back, completion(made));
+        }
     }
 
     /// T-5.2.5: `JournalRecord::JobStarted`'s new `kind` field must survive
@@ -1856,6 +1897,7 @@ mod tests {
             .append(&JournalRecord::Completion {
                 step_index: 0,
                 outcome: StepOutcome::Succeeded,
+                made: None,
             })
             .unwrap();
         // Step 1: Intent only -- the one genuinely dangling step.
@@ -1914,6 +1956,7 @@ mod tests {
             .map(|i| JournalRecord::Completion {
                 step_index: i,
                 outcome: StepOutcome::Succeeded,
+                made: None,
             })
             .collect();
         journal.append_batch(&completions).unwrap();
@@ -1998,6 +2041,7 @@ mod tests {
             .append(&JournalRecord::Completion {
                 step_index: 0,
                 outcome: StepOutcome::Succeeded,
+                made: None,
             })
             .unwrap();
         drop(journal);
@@ -2442,6 +2486,7 @@ mod tests {
         let completion = JournalRecord::Completion {
             step_index: 0,
             outcome: StepOutcome::Succeeded,
+            made: None,
         };
         let full_line = serde_json::to_string(&completion).unwrap();
         let torn = &full_line[..full_line.len() / 2];

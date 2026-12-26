@@ -988,10 +988,20 @@ fn data_safety_folders_in_an_older_journal_are_left_and_named() {
     let journal = std::fs::read_to_string(&path).unwrap();
     let older: String = journal
         .lines()
-        .filter(|line| !line.contains("WasThere") && !line.contains("\"Made\""))
-        .map(|line| line.replace(r#","looks_first":true"#, "") + "\n")
+        .filter(|line| !line.contains("WasThere"))
+        .map(|line| {
+            let line = line.replace(r#","looks_first":true"#, "");
+            let of_folder = line.find(r#","made":{"#);
+            // (The last field of the record.)
+            let line = of_folder.map_or(line.clone(), |at| line[..at].to_string() + "}}");
+            line + "\n"
+        })
         .collect();
-    assert!(!older.contains("looks_first") && older.len() < journal.len());
+    assert!(
+        !older.contains("looks_first")
+            && !older.contains("\"made\"")
+            && older.len() < journal.len()
+    );
     std::fs::write(&path, older).unwrap();
     let resumed = resume(&world, Backend::Local, &world.scan(JOB).unwrap());
     assert_eq!(mode_of(&to.join("d")), 0o700);
@@ -1283,4 +1293,41 @@ fn data_safety_a_drive_that_does_not_answer_does_not_hold_a_cancelled_job() {
         assert_eq!(to.join("d/sub/in").exists(), !is_cancelled, "{what}");
         assert_eq!(to.join("d").exists(), !is_cancelled, "{what}");
     }
+}
+
+/// Found by the review: the answer to a `mkdir` was lost, and the user made a private
+/// folder there before the next try. That it is not known to be the job's was not on
+/// record, and a resume opened it.
+#[test]
+fn data_safety_a_folder_made_before_a_second_try_is_the_users() {
+    let world = World::new();
+    let (d, to) = open_tree(&world);
+    let plan = planned(JobKind::Copy, &[&d], &to, PlanOptions::default());
+    let mut fs = DeviceFs::new(Device::Mounted);
+    let (sub, tries) = (to.join("d/sub"), Arc::new(AtomicUsize::new(0)));
+    let (at, tried) = (sub.clone(), Arc::clone(&tries));
+    fs.at_call = Some(Arc::new(move |op: &str, path: &Path| {
+        if op != "create_dir" || path != at || tried.fetch_add(1, Ordering::SeqCst) > 0 {
+            return None;
+        }
+        std::fs::create_dir(path).unwrap();
+        set_mode(path, 0o700);
+        Some(rustix::io::Errno::TIMEDOUT.raw_os_error())
+    }));
+    let report = run_job(Arc::new(fs), &world.state, JOB, JobKind::Copy, plan, 2);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(tries.load(Ordering::SeqCst) > 1, "not tried again");
+    is_left_and_named(&to, &report, "the job");
+
+    // As if it had been killed before the first mode is set.
+    let path = world.state.join(format!("jobs/{JOB}.journal"));
+    let journal = std::fs::read_to_string(&path).unwrap();
+    let is_mode = |line: &str| line.starts_with("{\"Intent\"") && line.contains("\"SetMeta\"");
+    let cut = journal.lines().take_while(|line| !is_mode(line));
+    let cut: String = cut.map(|line| line.to_string() + "\n").collect();
+    assert!(cut.len() < journal.len());
+    std::fs::write(&path, cut).unwrap();
+    set_mode(&to.join("d"), 0o700);
+    let resumed = resume(&world, Backend::Local, &world.scan(JOB).unwrap());
+    is_left_and_named(&to, &resumed.report.unwrap(), "the resume");
 }

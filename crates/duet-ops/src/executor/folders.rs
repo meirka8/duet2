@@ -135,20 +135,22 @@ fn whose(ctx: &ExecutorContext, folder: &VPath) -> Option<Whose> {
     ctx.own.folders.lock().unwrap().get(folder).copied()
 }
 
-/// `CreateDir` number `step_index` made `folder`, which is `entry` if that is known.
-pub(super) fn made(
-    ctx: &ExecutorContext,
-    step_index: u32,
-    folder: &VPath,
-    entry: Option<&EntryIdentity>,
-) {
+/// The job made `folder`, which is `entry` if that is known.
+pub(super) fn made(ctx: &ExecutorContext, folder: &VPath, entry: Option<&EntryIdentity>) {
     let entry = entry.filter(|entry| entry.is_dir != Some(false));
     let made = entry.and_then(MadeFolder::of);
     let mut all = ctx.own.folders.lock().unwrap();
     all.insert(folder.clone(), Whose::Own(made));
-    if let Some(folder) = made {
-        ctx.journal
-            .append_nowait(JournalRecord::Made { step_index, folder });
+}
+
+/// The folder of the job's own that `step` was to make, for its `Completion`.
+pub(super) fn made_by(ctx: &ExecutorContext, step: &Step) -> Option<MadeFolder> {
+    let Step::CreateDir { dest, .. } = step else {
+        return None;
+    };
+    match whose(ctx, dest) {
+        Some(Whose::Own(made)) => made,
+        _ => None,
     }
 }
 
@@ -184,7 +186,8 @@ pub(super) async fn is_replaced(ctx: &ExecutorContext, step_index: u32, target: 
     };
     let is_replaced = !is_it(ctx, target, made, &now).await;
     if is_replaced {
-        unsure(ctx, target);
+        // (Not for the journal: a resume of this one finds the same.)
+        let _ = unsure(ctx, step_index, target);
     }
     is_replaced
 }
@@ -193,34 +196,38 @@ pub(super) async fn is_replaced(ctx: &ExecutorContext, step_index: u32, target: 
 /// had not seen it, somebody else made it since, or the job did in an attempt whose
 /// answer was lost, or under another spelling of its name.
 pub(super) async fn is_there(ctx: &ExecutorContext, step_index: u32, folder: &VPath) {
-    if whose(ctx, folder).is_some() {
+    let known = whose(ctx, folder);
+    if matches!(known, Some(Whose::Own(_) | Whose::Users)) {
         return;
     }
     let entry = ctx.fs.entry_identity(folder).await.ok();
     let inode = entry.as_ref().and_then(inode_of);
     let is_own = inode.is_some_and(|inode| ctx.own.inodes.lock().unwrap().contains_key(&inode));
-    if is_own {
-        return made(ctx, step_index, folder, entry.as_ref());
+    if is_own && known.is_none() {
+        return made(ctx, folder, entry.as_ref());
     }
-    unsure(ctx, folder);
-    let record = JournalRecord::WasThere {
-        step_index,
-        is_unsure: true,
-    };
     // (If that fails the journal does, and the next step says so.)
-    let _ = ctx.journal.append(record).await;
+    let _ = ctx.journal.append(unsure(ctx, step_index, folder)).await;
 }
 
-/// `folder` could not be made, as far as `e` says.
-pub(super) fn failed(ctx: &ExecutorContext, folder: &VPath, e: &VfsError) {
+/// `CreateDir` number `step_index` could not make `folder`, as far as `e` says. It can be
+/// there all the same, or somebody else's by the next try.
+pub(super) fn failed(ctx: &ExecutorContext, step_index: u32, folder: &VPath, e: &VfsError) {
     if !did_nothing(e) && whose(ctx, folder).is_none() {
-        unsure(ctx, folder);
+        // (On disk no later than the `Intent` of the next try.)
+        let record = unsure(ctx, step_index, folder);
+        ctx.journal.append_nowait(record);
     }
 }
 
-fn unsure(ctx: &ExecutorContext, folder: &VPath) {
+/// It is not known whose `folder` is. With what the journal is to say of that.
+fn unsure(ctx: &ExecutorContext, step_index: u32, folder: &VPath) -> JournalRecord {
     let mut all = ctx.own.folders.lock().unwrap();
     all.insert(folder.clone(), Whose::Unsure);
+    JournalRecord::WasThere {
+        step_index,
+        is_unsure: true,
+    }
 }
 
 /// Whether step `index` is the `SetMeta` of a folder that is not the job's.

@@ -458,6 +458,7 @@ fn resuming_a_move_keeps_the_source_whose_copy_into_an_archive_is_refused() {
                     kind: ErrorKind::Fatal,
                     message: "not a local path; nothing was done".into(),
                 }),
+                made: None,
             });
             records.push(JournalRecord::Intent {
                 step_index: 2,

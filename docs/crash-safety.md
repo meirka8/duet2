@@ -406,29 +406,31 @@ opened first, not to what is at the path by then (`duet_vfs::until_given_up`,
 `private_files::data_safety_a_late_call_leaves_a_new_file_alone`). A new folder that its
 owner may not write to can be written to after that, so that the copy can be made again.
 
-**Whose a folder is.** A folder that was there is the user's: no run, resume or re-run of
-the job changes its mode, access list or times. One the job made was made closed and has
-to get them. So the job looks at where its folders go before it writes their `Intent`s,
-and a `WasThere` for each that is there goes to disk in the same batch, ahead of those
-(`executor::folders`). To a resume a folder is the job's own if it has an `Intent` and no
-`WasThere`; a re-run goes by the report, which names the steps that made one. Where it is
-not known (it could not be looked at, came to be there between the look and the `mkdir`,
-or the `mkdir` failed in a way that may have made it), the `WasThere` says `is_unsure`:
-the folder is left as it is, and named in the report. So are all folders in the journal
-of an older Duet, whose plan has no `looks_first`. Not covered: a folder that somebody
-makes at a name the job had looked at and not got to, between the kill and the resume,
-counts as the job's own (at most a window of 64 `Intent`s, and only after a kill).
+**Whose a folder is.** A folder that was there is the user's: no run, resume or re-run
+of the job changes its mode, access list or times. One the job made was made closed and
+has to get them. So the job looks at where its folders go before it writes their
+`Intent`s, and a `WasThere` for each that is there goes to disk in the same batch, ahead
+of those (`executor::folders`). To a resume a folder is the job's own if it has an
+`Intent` and no `WasThere`; a re-run goes by the report, which names the steps that made
+one. Where it is not known (it could not be looked at, came to be there between the look
+and the `mkdir`, or the `mkdir` failed in a way that may have made it; the last is on
+record before it is tried again), the `WasThere` says `is_unsure`: the folder is left as
+it is, and named in the report. So are all folders in the journal of an older Duet,
+whose plan has no `looks_first`. Not covered: a folder that somebody makes at a name the
+job had looked at and not got to, between the kill and the resume, counts as the job's
+own (at most a window of 64 `Intent`s, and only after a kill).
 
 The user can also put a folder of their own in the place of one the job made. So the job
-notes the number and time of birth of each it makes (`Made`, in the journal just before
-the `Completion`, and in the report), and a resume or re-run leaves one alone, and names
-it, that is not the same. (Not on FAT and exFAT, which number their entries anew and have
-no rights to give. On a network drive that does that, sshfs for one, the job's own folders
-can be left closed and named after it was mounted again.) `Made` is not waited for: a kill
-can lose those of the last window, and a folder without one that has an `Intent` counts as
-the job's own. So does any folder of the job that the user deleted and made again on a
-drive without times of birth that uses numbers again (ext4 with 128-byte inodes, probably
-ext3): the new one has the number of the old, and nothing else tells them apart
+notes the number and time of birth of each it makes (`made`, in the `Completion` of its
+step, and in the report), and a resume or re-run leaves one alone, and names it, that is
+not the same. (Not on FAT and exFAT, which number their entries anew and have no rights
+to give. On a network drive that does that, sshfs for one, the job's own folders can be
+left closed and named after it was mounted again.) A `Completion` is not waited for: a
+kill can lose those of the last window, and a folder with an `Intent` and without `made`
+counts as the job's own. So does any folder of the job that the user deleted and made
+again on a drive without times of birth that uses numbers again (ext4 with 128-byte
+inodes, probably ext3): the new one has the number of the old, and nothing else tells
+them apart
 (`plan::tests::a_folder_with_the_same_number_and_no_time_of_birth_counts_as_the_same`).
 (`private_files::data_safety_a_folder_that_was_there_keeps_its_mode_and_list`,
 `private_files::data_safety_a_resume_opens_no_private_folder_of_the_users`,

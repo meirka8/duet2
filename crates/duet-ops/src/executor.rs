@@ -990,7 +990,7 @@ where
             create.await?;
             let entry = ctx.fs.entry_identity(at).await;
             if kind == EntryKind::Directory {
-                folders::made(ctx, step_index, at, entry.as_ref().ok());
+                folders::made(ctx, at, entry.as_ref().ok());
             }
             if let Ok(entry) = entry {
                 // Someone may have put a file of theirs there already.
@@ -1566,6 +1566,7 @@ fn made_but_not_on_disk(ctx: &ExecutorContext, step_index: u32, at: VPath, e: &V
     ctx.journal.append_nowait(JournalRecord::Completion {
         step_index,
         outcome,
+        made: None,
     });
     let _ = ctx.events.send(JobEvent::StepFailed {
         job_id: ctx.job_id,
@@ -3079,6 +3080,7 @@ async fn run_job(
                     ctx.journal.append_nowait(JournalRecord::Completion {
                         step_index,
                         outcome: StepOutcome::Succeeded,
+                        made: None,
                     });
                     continue;
                 }
@@ -3514,6 +3516,7 @@ async fn run_step_with_retry(
                 let completion = JournalRecord::Completion {
                     step_index,
                     outcome: outcome.clone(),
+                    made: None,
                 };
                 if redo_safe(step) {
                     ctx.journal.append_nowait(completion);
@@ -3750,6 +3753,7 @@ async fn run_step_with_retry(
         let completion = JournalRecord::Completion {
             step_index,
             outcome: outcome.clone(),
+            made: folders::made_by(ctx, step),
         };
         // The window panicked, perhaps with the copy at its final name already:
         // that is for a resume to find out, so the step stays open ([`panicked`]).
@@ -4412,7 +4416,7 @@ async fn create_dir_step(
             attempt
         }
         Err(e) => {
-            folders::failed(ctx, dest, &e);
+            folders::failed(ctx, step_index, dest, &e);
             Err(e)
         }
     }
@@ -7202,11 +7206,6 @@ fn journal_failpoints(records: &[JournalRecord], moment: JournalMoment) {
             JournalRecord::WasThere { step_index, .. } => (
                 "journal.was_there.before_write",
                 "journal.was_there.after_fsync",
-                u64::from(*step_index),
-            ),
-            JournalRecord::Made { step_index, .. } => (
-                "journal.made.before_write",
-                "journal.made.after_fsync",
                 u64::from(*step_index),
             ),
             JournalRecord::DriveFailed { .. } => (
@@ -12262,6 +12261,7 @@ mod tests {
             let JournalRecord::Completion {
                 step_index,
                 outcome: StepOutcome::Succeeded,
+                ..
             } = record
             else {
                 continue;
@@ -12420,6 +12420,7 @@ mod tests {
             if let JournalRecord::Completion {
                 step_index,
                 outcome: StepOutcome::Succeeded,
+                ..
             } = record
             {
                 // Only the `CreateDir` may have succeeded.
@@ -14507,6 +14508,7 @@ mod tests {
             if let JournalRecord::Completion {
                 step_index,
                 outcome: StepOutcome::Succeeded,
+                ..
             } = record
             {
                 assert!(

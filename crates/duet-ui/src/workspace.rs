@@ -19299,6 +19299,7 @@ mod tests {
                     .append(&JournalRecord::Completion {
                         step_index: 0,
                         outcome: StepOutcome::Succeeded,
+                        made: None,
                     })
                     .unwrap();
                 journal
