@@ -565,12 +565,15 @@ impl Job {
     fn serve_from_spill(mut self, sp: &MemberSpill, mut data: Vec<u8>) -> io::Result<Fetched> {
         let (pos, end) = (self.pos, self.pos + self.n as u64);
         let mut filled = sp.filled();
-        if end <= filled {
-            sp.read(pos, &mut data)?;
-            return Ok(self.done(None, data));
+        let there = (filled.min(end).saturating_sub(pos)) as usize;
+        if there > 0 && !sp.read(pos, &mut data[..there]) {
+            // From the archive after all.
+            self.slot = Slot::None;
+            self.data = data;
+            return self.run();
         }
-        if pos < filled {
-            sp.read(pos, &mut data[..(filled - pos) as usize])?;
+        if end <= filled {
+            return Ok(self.done(None, data));
         }
         let mut d = self.decoder(self.base + filled)?;
         let mut chunk = vec![0u8; CHUNK];

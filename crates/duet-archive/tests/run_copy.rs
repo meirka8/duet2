@@ -553,6 +553,52 @@ async fn flushes_are_those_the_job_was_asked_for() {
     }
 }
 
+/// A drive that says only at the close that it could not keep what it took: what
+/// came out of the archive is not there, and what was there stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn data_safety_a_copy_the_drive_did_not_keep_is_not_published() {
+    let names = ["a", "lost-EIO", "z"].map(String::from);
+    let bytes = tar_of(&names);
+    for durability in [Durability::None, Durability::Batched, Durability::PerFile] {
+        for is_there in [false, true] {
+            let mut d = Disk::new();
+            d.out = d.dir.join(duet_vfs::failpoint::LATE_ERRORS);
+            std::fs::create_dir(&d.out).unwrap();
+            if is_there {
+                std::fs::write(d.out.join("lost-EIO"), "old").unwrap();
+            }
+            let root = d.put("t.tar", "tar", &bytes);
+            let options = PlanOptions {
+                durability,
+                ..options()
+            };
+            let job = d.start(all_of(&root, &names), options).await;
+            let job_plan = job.plan.clone();
+            let report = job.end().await;
+            let what = format!("{durability:?} {is_there} {report:?}");
+            let later = durability != Durability::PerFile;
+            assert_eq!(*d.seen.later.lock().unwrap(), [later; 3], "{what}");
+            let failed =
+                |n: &str| {
+                    let of = |e: &duet_ops::StepFailure| job_plan.steps.get(e.step_index as usize);
+                    report.errors.iter().filter_map(of).any(
+                        |step| matches!(step, Step::CopyFile { source, .. } if name(source) == n),
+                    )
+                };
+            assert!(failed("lost-EIO"), "{what}");
+            let old = std::fs::read(d.out.join("lost-EIO")).ok();
+            assert_eq!(old, is_there.then(|| b"old".to_vec()), "{what}");
+            d.copies();
+            // (Of this drive nothing is known: one flushed after the failure is not
+            // believed to be kept, and says so.)
+            for n in ["a", "z"] {
+                let expected = (!failed(n)).then(|| content(n));
+                assert_eq!(std::fs::read(d.out.join(n)).ok(), expected, "{what}");
+            }
+        }
+    }
+}
+
 // ----------------------------------------------------------- giving up
 
 /// A member far inside can take minutes to come, or never does.

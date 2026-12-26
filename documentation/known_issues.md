@@ -88,6 +88,12 @@ and neither when that is closed nor to a later flush of the file, is not heard
 either; none is known. What a driver says when the file is closed (sshfs, NFS) is
 heard: that file is not published and no source removed.
 
+Duet's own journal of a job stays open while the job runs, and is flushed at every
+entry. With the state folder (`~/.local/state/duet`) on a drive that says nothing
+to a flush and tells a failed write only at the close, an entry can be missing
+although Duet believes it is written; a recovery after a crash then knows less than
+happened.
+
 **Filesystems that cannot answer.** On FUSE (so NTFS through `ntfs-3g`)
 and network filesystems a read past the page cache is answered by the
 driver or the server from a cache of its own. Everything is flushed there

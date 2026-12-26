@@ -701,6 +701,13 @@ impl SpillArea {
                 .with_path(path.clone()),
             ));
         }
+        // Nobody may notice wrong bytes later: a tar has no checksums.
+        let g = guard.clone();
+        blocking(self.handle.as_ref(), move || {
+            crate::local::kept_so_far(&g.file, &g.display)
+                .map_err(|e| io_err(e, "cannot write", &g.display))
+        })
+        .await?;
         drop(reservation); // the copy is on disk: no longer in flight
         Ok(guard)
     }
@@ -1152,6 +1159,28 @@ mod tests {
         assert_eq!((short.disk, short.limit), (false, 50));
         let panels = Arc::new(SpillArea::new(root, None, None, false));
         assert_eq!(taken(&panels, 100), 50);
+    }
+
+    /// The cache folder can be on a drive that says only at a close that it could
+    /// not keep what it took.
+    #[tokio::test]
+    async fn data_safety_a_copy_the_drive_did_not_keep_is_not_served() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, kept) in [("lost-EIO", false), ("fine", true)] {
+            let cache = tmp.path().join(crate::failpoint::LATE_ERRORS).join(name);
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let a = area(cache.join("mounts"));
+            let mem = crate::memfs::MemFs::new();
+            mem.put("/c", b"0123456789");
+            let p = VPath::local(UnixPathBuf::new("/c").unwrap());
+            let r = a.reserve(10).await.unwrap().unwrap();
+            let from = mem.open_read(&p).await.unwrap();
+            let copied = a.spill(r, from, &p, 10, &CancelToken::new(), None).await;
+            assert_eq!(copied.is_ok(), kept, "{name}");
+            drop(copied);
+            assert_eq!(a.bytes_in_use(), 0);
+        }
     }
 
     #[tokio::test]
