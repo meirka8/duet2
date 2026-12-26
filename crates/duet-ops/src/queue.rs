@@ -110,7 +110,10 @@ pub enum QueueError {
 /// the scheduler needs to actually run and reorder it.
 struct JobEntry {
     job: Job,
-    fs: Arc<dyn FileSystem>,
+    /// Until the job starts, which then has it for itself, or is cancelled before.
+    /// The entry stays until Duet ends, and a filesystem can hold something open
+    /// that has to be let go: an archive, and with it the drive it is on.
+    fs: Option<Arc<dyn FileSystem>>,
     state_dir: PathBuf,
     concurrency: usize,
     resolver: Option<Arc<dyn ConflictResolver>>,
@@ -325,7 +328,7 @@ impl QueueManager {
                 id,
                 JobEntry {
                     job,
-                    fs,
+                    fs: Some(fs),
                     state_dir,
                     concurrency,
                     resolver,
@@ -448,10 +451,7 @@ impl QueueManager {
         let entry = state.jobs.get_mut(&id).ok_or(QueueError::NotFound(id))?;
         match &entry.job.state {
             JobState::Queued => {
-                if let Some(taken_over) = entry.taken_over.take() {
-                    // It closes a file, and this can be the UI's thread.
-                    self.runtime.spawn_blocking(move || drop(taken_over));
-                }
+                let held = (entry.taken_over.take(), entry.fs.take());
                 let now = Timestamp::from(std::time::SystemTime::now());
                 let report = JobReport {
                     started_at: None,
@@ -468,6 +468,8 @@ impl QueueManager {
                     report,
                 });
                 drop(state);
+                // It closes files, and this can be the UI's thread.
+                self.runtime.spawn_blocking(move || drop(held));
                 try_start_next(
                     &self.state,
                     self.max_concurrent,
@@ -578,13 +580,14 @@ fn try_start_next(
                     entry.job.state = JobState::Running { current_step: 0 };
                     entry.control = Some(control.clone());
                     let taken_over = entry.taken_over.take();
+                    let fs = entry.fs.take().expect("a job that waits has it");
                     guard.running += 1;
                     let entry = guard.jobs.get(&id).unwrap();
                     (
                         id,
                         entry.job.kind,
                         Plan::clone(&entry.job.plan),
-                        Arc::clone(&entry.fs),
+                        fs,
                         entry.state_dir.clone(),
                         entry.concurrency,
                         entry.resolver.clone(),
@@ -660,6 +663,7 @@ fn spawn_job(
                 // What it was to go on with is there for the next try.
                 let left_open = plan.goes_on_with;
                 drop(taken_over);
+                drop(fs);
                 fail_job(
                     &state,
                     &events,
@@ -888,6 +892,8 @@ mod tests {
         /// to `false`, exactly like a real "disk full, then freed up"
         /// episode.
         space_failing: Arc<AtomicBool>,
+        /// Whoever has the other end hears when this is dropped.
+        _held: Option<oneshot::Sender<()>>,
     }
 
     #[async_trait::async_trait]
@@ -989,7 +995,90 @@ mod tests {
             inner: LocalFs,
             delay,
             space_failing: Arc::new(AtomicBool::new(false)),
+            _held: None,
         })
+    }
+
+    /// A finished job stays in the queue until Duet ends, but not what it read
+    /// from: an archive would stay open, and its drive could not be ejected.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_that_is_over_holds_no_filesystem() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Ends {
+            Finished,
+            Failed,
+            CancelledRunning,
+            CancelledWaiting,
+            WithoutJournal,
+        }
+        use Ends::*;
+        let all = [
+            (Finished, JobOutcome::Completed),
+            (Failed, JobOutcome::Failed),
+            (CancelledRunning, JobOutcome::Cancelled),
+            (CancelledWaiting, JobOutcome::Cancelled),
+            (WithoutJournal, JobOutcome::Failed),
+        ];
+        for (ends, outcome) in all {
+            let root = TempDir::new().unwrap();
+            let state = TempDir::new().unwrap();
+            let src = make_source(root.path(), "src");
+            let dst = root.path().join("dst");
+            std::fs::create_dir(&dst).unwrap();
+            let plan = small_copy_plan(&LocalFs, &src, &dst).await;
+            if ends == Failed {
+                std::fs::remove_file(src.join("a.txt")).unwrap();
+            }
+            let journals = match ends {
+                WithoutJournal => src.join("a.txt"),
+                _ => state.path().to_path_buf(),
+            };
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let queue = QueueManager::new(1, tx);
+            // With no space left it waits for ever.
+            let enqueue = |is_full: bool| {
+                let (held, let_go) = oneshot::channel();
+                let fs = Arc::new(SlowFs {
+                    inner: LocalFs,
+                    delay: Duration::ZERO,
+                    space_failing: Arc::new(AtomicBool::new(is_full)),
+                    _held: Some(held),
+                });
+                let (plan, at) = (plan.clone(), journals.clone());
+                let id = queue.enqueue(JobKind::Copy, plan, 0, fs, at, 1, None);
+                (id, let_go)
+            };
+            let running = (ends == CancelledWaiting).then(|| enqueue(true));
+            let (id, mut let_go) = enqueue(ends == CancelledRunning);
+            if matches!(ends, CancelledRunning | CancelledWaiting) {
+                while !matches!(rx.recv().await, Some(JobEvent::QueuePausedForSpace { .. })) {}
+                assert!(matches!(
+                    let_go.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                queue.cancel(id).unwrap();
+            }
+            let over = tokio::time::timeout(Duration::from_secs(20), let_go).await;
+            assert!(over.is_ok(), "{ends:?}: it still has it");
+            if let Some((other, mut let_go)) = running {
+                assert!(let_go.try_recv() == Err(oneshot::error::TryRecvError::Empty));
+                queue.cancel(other).unwrap();
+            }
+            loop {
+                match rx.recv().await.unwrap() {
+                    JobEvent::Finished {
+                        job_id,
+                        outcome: is,
+                        ..
+                    } if job_id == id => {
+                        assert_eq!(is, outcome, "{ends:?}");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(queue.job(id).is_some(), "{ends:?}");
+        }
     }
 
     /// Builds a one-file-source `Plan` copying `src` (a directory
@@ -1439,6 +1528,7 @@ mod tests {
             inner: LocalFs,
             delay: Duration::from_millis(100),
             space_failing: Arc::clone(&space_flag),
+            _held: None,
         });
         // A healthy but slower job, so it's still genuinely `Running` (not
         // already finished) when A's space failure should pause it.

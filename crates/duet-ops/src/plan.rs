@@ -554,15 +554,22 @@ impl Plan {
     }
 
     /// How many files the planner left out because they are protected by a
-    /// password that is not known: each is a [`Step::Skip`].
+    /// password that is not known.
     pub fn password_protected(&self) -> usize {
-        self.steps
-            .iter()
-            .filter(|step| {
-                matches!(step, Step::Skip { reason, .. }
-                    if reason.starts_with(crate::planner::PASSWORD_PROTECTED))
-            })
-            .count()
+        self.password_protected_files().count()
+    }
+
+    /// Which files those are: each is a [`Step::Skip`]. Whoever asks for the
+    /// password can try it on the first one.
+    pub fn password_protected_files(&self) -> impl Iterator<Item = &VPath> {
+        self.steps.iter().filter_map(|step| match step {
+            Step::Skip { path, reason }
+                if reason.starts_with(crate::planner::PASSWORD_PROTECTED) =>
+            {
+                Some(path)
+            }
+            _ => None,
+        })
     }
 
     pub(crate) fn with_first_made(mut self, destination: Option<VPath>) -> Self {

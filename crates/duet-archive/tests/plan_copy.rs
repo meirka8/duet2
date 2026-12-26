@@ -662,6 +662,16 @@ async fn protected_files_are_left_out_and_counted_unless_the_password_is_known()
         let plan = d.plan(&root, &["t"]).await;
         assert_eq!(copied(&plan), ["open"], "{root}");
         assert_eq!(plan.password_protected(), 2);
+        let without: Vec<&VPath> = plan.password_protected_files().collect();
+        assert_eq!(without.len(), 2);
+        for path in without {
+            // The file in the archive, for the password to be tried on.
+            assert_eq!(path.mount(), root.mount(), "{path}");
+            assert!(
+                d.w.vfs.stat(path, false).await.unwrap().kind.is_file(),
+                "{path}"
+            );
+        }
         assert!(skipped(&plan)[0].1.contains("password is not known"));
         check_steps(&plan);
         // Read back from a journal, it says so too.
