@@ -3898,9 +3898,9 @@ fn apply_outcome(report: &mut JobReport, step_index: u32, step: &Step, outcome: 
             }
         }
         StepOutcome::Skipped { reason } => {
-            // Of a file that is to be chosen again, where that is.
+            // Of an item that stays, where that is.
             let left = match step {
-                Step::Rename { source, .. } if crate::chosen::is_for_the_user(&reason) => {
+                Step::Rename { source, .. } if crate::chosen::is_where_it_was(&reason) => {
                     Some(source.clone())
                 }
                 step => step_primary_path(step),

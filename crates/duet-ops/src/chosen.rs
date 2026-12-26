@@ -45,6 +45,12 @@ pub(crate) fn is_for_the_user(reason: &str) -> bool {
         .any(|why| reason.starts_with(why))
 }
 
+/// Whether a step was skipped because of what it was to take away, which is still where
+/// it was.
+pub(crate) fn is_where_it_was(reason: &str) -> bool {
+    is_for_the_user(reason) || reason.starts_with(HOLDS_A_FAILED_ONE)
+}
+
 /// How an item looked when the job was planned.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Item {

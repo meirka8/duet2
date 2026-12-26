@@ -92,6 +92,7 @@
 //! existing "backend-agnostic, environment-agnostic" boundary with
 //! `duet-config` everywhere else.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
@@ -178,7 +179,7 @@ async fn plan_trash_delete(
     // the trash gets the link alone, and the file, which was chosen as well,
     // needs a step of its own, before the link that leads to it goes.
     let all: HashSet<&VPath> = targets.iter().collect();
-    let (ordered, _) = inner_first(targets, cancel).await?;
+    let (ordered, inside) = inner_first(targets, cancel).await?;
     for target in &ordered {
         if cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
@@ -284,11 +285,13 @@ async fn plan_trash_delete(
             });
         }
     }
-    Ok(Plan::new(steps, options)
+    let mut plan = Plan::new(steps, options)
         .with_roots(roots)
         .with_chosen(chosen)
         .with_recorded_roots(fs)
-        .await)
+        .await;
+    plan.inside = inside;
+    Ok(plan)
 }
 
 /// `std::path::Path` -> `VPath` for a path `duet_platform::trash` produced
@@ -359,6 +362,7 @@ async fn inner_first(
     let sorted = tokio::task::spawn_blocking(move || sort_inner_first(targets, &cancel));
     match sorted.await {
         Ok(sorted) => sorted.ok_or(PlannerError::Cancelled),
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
         // (The runtime is going away.)
         Err(_) => Err(PlannerError::Cancelled),
     }
@@ -369,7 +373,7 @@ fn sort_inner_first(targets: Vec<VPath>, cancel: &CancelToken) -> Option<(Vec<VP
     let real = real_places(&targets, cancel)?;
     let written = targets.iter().map(|target| match local_path(target) {
         Ok(path) => sort_key(path.as_os_str().as_bytes()),
-        Err(_) => target.to_string().into_bytes(),
+        Err(_) => sort_key(target.to_string().as_bytes()),
     });
     let written = nearest_above(written.map(Some).collect(), cancel)?;
     let really = real.iter().map(|real| {
@@ -387,9 +391,17 @@ fn sort_inner_first(targets: Vec<VPath>, cancel: &CancelToken) -> Option<(Vec<VP
             written
         })
         .collect();
-    let depth = depths(&is_in);
-    let mut ordered: Vec<usize> = (0..targets.len()).collect();
-    ordered.sort_by_key(|&index| std::cmp::Reverse(depth[index]));
+    let mut circles = circles(&is_in);
+    for circle in &mut circles {
+        // No order is right for all of a circle by their paths. But what is really in
+        // another one has the longer real path: that is compared before the other goes.
+        // The other way round, the first can take the rest with it, whatever that is.
+        let length = |&index: &usize| real[index].as_ref().map_or(0, |at| at.as_os_str().len());
+        circle.items.sort_unstable();
+        circle.items.sort_by_key(|index| Reverse(length(index)));
+    }
+    circles.sort_by_key(|circle| (Reverse(circle.depth), circle.items.iter().min().copied()));
+    let ordered = circles.iter().flat_map(|circle| &circle.items);
     let mut inside = HashMap::new();
     for (index, above) in is_in.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -406,7 +418,7 @@ fn sort_inner_first(targets: Vec<VPath>, cancel: &CancelToken) -> Option<(Vec<VP
         };
         inside.insert(targets[index].clone(), is_in);
     }
-    let ordered = ordered.into_iter().map(|index| targets[index].clone());
+    let ordered = ordered.map(|&index| targets[index].clone());
     Some((ordered.collect(), Arc::new(inside)))
 }
 
@@ -448,54 +460,80 @@ fn nearest_above(keys: Vec<Option<Vec<u8>>>, cancel: &CancelToken) -> Option<Vec
     Some(above)
 }
 
-/// In how many of the others, one in the other, each is.
-fn depths(is_in: &[Vec<usize>]) -> Vec<usize> {
-    #[derive(Clone, Copy, PartialEq)]
-    enum At {
-        NotYet,
-        Open,
-        Is(usize),
-    }
-    let mut depth = vec![At::NotYet; is_in.len()];
-    for start in 0..is_in.len() {
-        let mut stack = vec![start];
-        while let Some(&index) = stack.last() {
-            if matches!(depth[index], At::Is(_)) {
-                stack.pop();
+/// Items that are in each other all round, by way of a link that leads back up.
+struct Circle {
+    /// In how many others, one in the other, they are.
+    depth: usize,
+    items: Vec<usize>,
+}
+
+/// All items, each in a circle of its own unless links make one, in no order.
+fn circles(is_in: &[Vec<usize>]) -> Vec<Circle> {
+    const NOT_YET: usize = usize::MAX;
+    let count = is_in.len();
+    // (Tarjan's strongly connected components, without recursion.)
+    let mut seen_as = vec![NOT_YET; count];
+    let mut reaches = vec![0; count];
+    let mut circle_of = vec![NOT_YET; count];
+    let mut circles: Vec<Circle> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut seen = 0;
+    for start in 0..count {
+        if seen_as[start] != NOT_YET {
+            continue;
+        }
+        let mut path = vec![(start, 0)];
+        while let Some((item, next)) = path.last_mut() {
+            let item = *item;
+            if *next == 0 {
+                (seen_as[item], reaches[item]) = (seen, seen);
+                seen += 1;
+                open.push(item);
+            }
+            if let Some(&above) = is_in[item].get(*next) {
+                *next += 1;
+                if seen_as[above] == NOT_YET {
+                    path.push((above, 0));
+                } else if circle_of[above] == NOT_YET {
+                    reaches[item] = reaches[item].min(seen_as[above]);
+                }
                 continue;
             }
-            let is_first_look = depth[index] == At::NotYet;
-            depth[index] = At::Open;
-            let above = is_in[index].iter().copied();
-            let waits: Vec<usize> = above.filter(|&at| depth[at] == At::NotYet).collect();
-            if is_first_look && !waits.is_empty() {
-                stack.extend(waits);
+            path.pop();
+            if let Some((below, _)) = path.last() {
+                reaches[*below] = reaches[*below].min(reaches[item]);
+            }
+            if reaches[item] != seen_as[item] {
                 continue;
             }
-            // (Links can lead round in a circle. One that is open is where it is cut.)
-            let above = is_in[index].iter().map(|&at| match depth[at] {
-                At::Is(depth) => depth + 1,
-                At::NotYet | At::Open => 1,
+            // Those from here on are in each other; what they are in is known.
+            let from = open.iter().rposition(|&at| at == item).unwrap_or(0);
+            let items = open.split_off(from);
+            for &item in &items {
+                circle_of[item] = circles.len();
+            }
+            let above = items.iter().flat_map(|&item| &is_in[item]);
+            let above = above.map(|&above| circle_of[above]);
+            let others = above.filter(|&above| above != circles.len());
+            let depth = others.map(|above| circles[above].depth + 1).max();
+            circles.push(Circle {
+                depth: depth.unwrap_or(0),
+                items,
             });
-            depth[index] = At::Is(above.max().unwrap_or(0));
-            stack.pop();
         }
     }
-    let known = depth.into_iter().map(|at| match at {
-        At::Is(depth) => depth,
-        At::NotYet | At::Open => 0,
-    });
-    known.collect()
+    circles
 }
 
 /// Adds `folders` to `known`, with all that they are in by their paths, and by `inside`.
-/// Those of `folders` and `inside` that were new.
+/// All folders that were named so, some more than once: not those only passed on the way
+/// up.
 pub(crate) fn add_with_theirs(
     folders: Vec<VPath>,
     inside: &Inside,
     known: &mut HashSet<VPath>,
 ) -> Vec<VPath> {
-    let mut new = Vec::new();
+    let mut named = Vec::new();
     let mut rest = folders;
     while let Some(folder) = rest.pop() {
         let mut at = Some(folder.clone());
@@ -503,14 +541,12 @@ pub(crate) fn add_with_theirs(
             if let Some(is_in) = inside.get(&path) {
                 rest.extend(is_in.folders.iter().cloned());
             }
-            if path == folder {
-                new.push(path.clone());
-            }
             at = path.parent();
             known.insert(path);
         }
+        named.push(folder);
     }
-    new
+    named
 }
 
 /// Of each chosen item that is in others, which those are (`Plan::inside`).
@@ -1085,15 +1121,18 @@ mod tests {
             "to-c",
             "to-c/x",
             "a/b/c/y",
+            "d/e/to-top/d",
+            "d/e/to-top/a/b",
+            "a/to-e/to-top/a",
         ];
         let mut seed = 7_u64;
-        for _ in 0..200 {
+        for _ in 0..1_000 {
             let mut chosen: Vec<VPath> = names.iter().map(|name| vpath_for(&at(name))).collect();
             for i in (1..chosen.len()).rev() {
                 seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                 chosen.swap(i, (seed >> 33) as usize % (i + 1));
             }
-            chosen.truncate(3 + (seed >> 40) as usize % 14);
+            chosen.truncate(3 + (seed >> 40) as usize % 17);
             let (ordered, inside) = sort_inner_first(chosen.clone(), &CancelToken::new()).unwrap();
             assert_eq!(ordered.len(), chosen.len());
             let place = |path: &VPath| ordered.iter().position(|at| at == path).unwrap();
@@ -1102,9 +1141,13 @@ mod tests {
                 let folder = path.parent().unwrap().canonicalize().unwrap();
                 folder.join(path.file_name().unwrap())
             };
-            for item in &chosen {
+            let stay_with = |item: &VPath| {
                 let mut above = HashSet::new();
                 add_with_theirs(vec![item.clone()], &inside, &mut above);
+                above
+            };
+            for item in &chosen {
+                let above = stay_with(item);
                 for folder in chosen.iter().filter(|folder| *folder != item) {
                     let written = std::iter::successors(item.parent(), VPath::parent);
                     let is_written = written.into_iter().any(|at| at == *folder);
@@ -1113,15 +1156,13 @@ mod tests {
                     if is_written || is_real {
                         assert!(above.contains(folder), "{item} in {folder}: {inside:?}");
                     }
-                    // (Round in a circle there is no order that is right for all.)
-                    let is_round = [item, folder]
-                        .iter()
-                        .any(|p| p.to_string().contains("to-top"));
-                    if (is_written || is_real) && !is_round {
-                        assert!(
-                            place(item) < place(folder),
-                            "{item} in {folder}: {ordered:?}"
-                        );
+                    let is_before = place(item) < place(folder);
+                    if is_real {
+                        // Always: else the folder takes the item before that is compared.
+                        assert!(is_before, "{item} in {folder}: {ordered:?}");
+                    } else if is_written && !stay_with(folder).contains(item) {
+                        // (Not in each other.)
+                        assert!(is_before, "{item} by {folder}: {ordered:?}");
                     }
                 }
             }

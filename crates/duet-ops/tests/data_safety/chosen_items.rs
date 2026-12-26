@@ -360,6 +360,118 @@ fn data_safety_what_is_left_alone_is_not_taken_with_its_folder() {
     }
 }
 
+/// Found by the review: a link leads back up to the folder that holds the chosen ones, so
+/// that each is in the other by some way. In some orders the outer one went first, with a
+/// new file in it that was never compared.
+#[test]
+fn data_safety_round_in_a_circle_nothing_goes_uncompared() {
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for order in orders {
+        for replaced in ["file", "folder", "nothing"] {
+            for is_trash in [false, true] {
+                let what = format!("{order:?}, {replaced}, trash {is_trash}");
+                let world = World::new();
+                let top = world.root.join("top");
+                let inner = top.join("d/r");
+                write_file(&inner.join("x"), b"old");
+                std::os::unix::fs::symlink(&top, inner.join("up")).unwrap();
+                let chosen = [inner.join("up/d"), inner.clone(), inner.join("x")];
+                let targets = order.map(|i: usize| vp(&chosen[i]));
+                let mode = match is_trash {
+                    true => duet_ops::DeleteMode::Trash {
+                        data_home: vp(&world.root.join("data")),
+                    },
+                    false => duet_ops::DeleteMode::Permanent,
+                };
+                let kind = JobKind::Delete {
+                    permanent: !is_trash,
+                };
+                let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+                let plan = plan_delete(&LocalFs, &targets, mode, options, &cancel);
+                let plan = block_on(plan).unwrap();
+                match replaced {
+                    "file" => replace(&inner.join("x")),
+                    "folder" => {
+                        std::fs::rename(&inner, world.root.join("aside")).unwrap();
+                        write_file(&inner.join("x"), b"new");
+                        std::os::unix::fs::symlink(&top, inner.join("up")).unwrap();
+                    }
+                    _ => {}
+                }
+                let report = run(&world, kind, &plan);
+                if replaced == "nothing" {
+                    assert!(!inner.exists(), "{what}: {report:?}");
+                    continue;
+                }
+                let is_step = |step: &Step| match step {
+                    Step::Remove { target, .. } | Step::Rename { source: target, .. } => {
+                        real(target) == inner.join("x")
+                    }
+                    _ => false,
+                };
+                // (The trash gets a file with its folder: then it is not compared.)
+                if replaced == "file" && !plan.steps.iter().any(is_step) {
+                    assert!(is_trash, "{what}");
+                    continue;
+                }
+                assert!(inner.join("x").exists(), "{what}: {report:?}");
+            }
+        }
+    }
+}
+
+/// Found by the review: a folder that was only passed on the way up from the first item
+/// that stays was not looked up when the second one named it. So the same folder, chosen
+/// through a link, went to the trash with that in it.
+#[test]
+fn data_safety_a_folder_that_stays_is_known_by_all_its_paths() {
+    // A resumed job does not have what the plan knew of links.
+    for is_from_the_journal in [false, true] {
+        let world = World::new();
+        let folder = world.root.join("real/a");
+        let elsewhere = world.root.join("elsewhere");
+        let alias = world.root.join("alias");
+        write_file(&folder.join("y"), b"old");
+        write_file(&elsewhere.join("k"), b"old");
+        std::os::unix::fs::symlink(&elsewhere, folder.join("to")).unwrap();
+        std::os::unix::fs::symlink(folder.parent().unwrap(), &alias).unwrap();
+        let first = folder.join("to/k");
+        let second = folder.join("y");
+        let by_alias = alias.join("a");
+        let targets = [&first, &second, &elsewhere, &by_alias].map(|at| vp(at));
+        let mode = duet_ops::DeleteMode::Trash {
+            data_home: vp(&world.root.join("data")),
+        };
+        let kind = JobKind::Delete { permanent: false };
+        let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+        let plan = plan_delete(&LocalFs, &targets, mode, options, &cancel);
+        let mut plan = block_on(plan).unwrap();
+        let taken = plan.steps.iter().filter_map(|step| match step {
+            Step::Rename { source, .. } => Some(real(source)),
+            _ => None,
+        });
+        let expected = [&first, &second, &elsewhere, &by_alias].map(PathBuf::clone);
+        assert_eq!(taken.collect::<Vec<_>>(), expected);
+        if is_from_the_journal {
+            let text = serde_json::to_string(&plan).unwrap();
+            plan = serde_json::from_str(&text).unwrap();
+        }
+        replace(&first);
+        replace(&second);
+        let report = run(&world, kind, &plan);
+        let named: Vec<_> = report.skipped.iter().map(|s| real(&s.path)).collect();
+        assert_eq!(named, expected, "{is_from_the_journal}: {report:?}");
+        assert!(second.exists() && first.exists());
+    }
+}
+
 const HOLDS_A_FAILED_ONE: &str = "Something in it failed, so the folder stays too";
 
 /// Found by the audit: the folder went with a file in it that the job had just failed to
@@ -455,6 +567,32 @@ fn data_safety_a_folder_stays_with_what_was_not_found_in_it() {
             assert_eq!(plan.steps.len(), 2, "{now:?} {nth}");
         }
     }
+}
+
+/// Nor does it go to the trash with it.
+#[test]
+fn a_folder_is_not_trashed_with_what_was_not_found_in_it() {
+    let world = World::new();
+    let folder = world.root.join("folder");
+    let link = world.root.join("link");
+    write_file(&folder.join("f"), b"old");
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    let targets = [&folder, &link.join("f")].map(|at| vp(at));
+    let mode = duet_ops::DeleteMode::Trash {
+        data_home: vp(&world.root.join("data")),
+    };
+    let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+    let plan = block_on(plan_delete(&LocalFs, &targets, mode, options, &cancel)).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    let report = run(&world, JobKind::Delete { permanent: false }, &plan);
+    let failed: Vec<_> = report.errors.iter().map(|e| e.path.clone()).collect();
+    assert_eq!(failed.len(), 1, "{report:?}");
+    let [kept] = &report.skipped[..] else {
+        panic!("{report:?}");
+    };
+    assert_eq!(real(&kept.path), folder);
+    assert!(kept.reason.starts_with(HOLDS_A_FAILED_ONE), "{kept:?}");
+    assert!(folder.join("f").exists());
 }
 
 /// The same, and nothing was replaced: all goes, each by its own step, in the trash too.

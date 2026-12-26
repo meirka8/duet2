@@ -1684,6 +1684,8 @@ compares that.)
 - **A file chosen by a path that leads through a link in another chosen folder** (`x/link/f`
   by way of another link to `x`) can have its turn after that folder. It is then not
   found, and reported as failed. Nothing is lost: delete it again by its real path.
+  The same if a link leads round in a circle, so that two chosen folders are each in the
+  other: the one that is really in the other goes first.
 - **Times in steps of a second.** On ext2, and to 2 s on FAT, a folder that is replaced
   in the very step in which the job took something out of it is not told from the chosen
   one, if the drive keeps no times of birth. It is deleted.

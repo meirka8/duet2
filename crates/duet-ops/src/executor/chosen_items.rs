@@ -45,6 +45,8 @@ struct Folders {
     written: HashSet<VPath>,
     /// Without links.
     real: HashSet<PathBuf>,
+    /// Those of `written` whose real path was looked for.
+    resolved: HashSet<VPath>,
 }
 
 impl ChosenItems {
@@ -81,10 +83,13 @@ impl ChosenItems {
 
     /// `folders` are to stay, and all that those are in.
     async fn leave_folders(&self, folders: Vec<VPath>, inside: &Inside, left: Left) {
-        // (Those that are known to stay already have been here with theirs.)
-        let new = {
-            let written = &mut self.folders(left).lock().unwrap().written;
-            crate::deleter::add_with_theirs(folders, inside, written)
+        let new: Vec<VPath> = {
+            let known = &mut *self.folders(left).lock().unwrap();
+            let named = crate::deleter::add_with_theirs(folders, inside, &mut known.written);
+            // (One that was only passed on the way up before is not among these.)
+            let new = named.into_iter();
+            new.filter(|folder| known.resolved.insert(folder.clone()))
+                .collect()
         };
         for folder in new {
             if let Some(real) = real_path(&folder).await {
