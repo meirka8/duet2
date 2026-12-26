@@ -173,7 +173,6 @@
 //! conflict-per-job count).
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use duet_ops::{
     ConflictPolicy, ConflictPrompt, ConflictResolution, ConflictResolver, ConflictScope,
@@ -192,8 +191,8 @@ use gpui::{
 };
 use tokio::io::AsyncReadExt;
 
-use crate::delete_dialog::ENTER_HELD;
 use crate::file_table::{write_byte_count, write_date};
+use crate::pause::Pause;
 use crate::rename_dialog::split_stem_extension;
 use crate::workspace::Workspace;
 
@@ -421,9 +420,8 @@ pub(crate) struct ConflictDialogState {
     /// `Window`" section for why this can't simply be built in `Self::new`.
     rename_input: Option<NameField>,
     rename_error: Option<String>,
-    was_drawn: bool,
-    /// See [`Self::takes_no_key`]; `None` until the question is on the screen.
-    keys_held_until: Option<Instant>,
+    /// See [`Self::takes_no_key`].
+    pause: Pause,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -452,21 +450,19 @@ impl ConflictDialogState {
             renaming: false,
             rename_input: None,
             rename_error: None,
-            was_drawn: false,
-            keys_held_until: None,
+            pause: Pause::begun(),
             _subscriptions: Vec::new(),
         }
     }
 
-    /// Whether the user has had [`ENTER_HELD`] to see the question.
+    /// Whether the user has had [`crate::pause::ENTER_HELD`] to see the question.
     fn was_seen(&self, cx: &App) -> bool {
-        let now = cx.background_executor().now();
-        self.keys_held_until.is_some_and(|until| now >= until)
+        self.pause.is_over(cx)
     }
 
     /// The question comes whenever the job gets there, also between two keys
     /// meant for something else, and a letter of it overwrites a file. So
-    /// none is for it before the user has had [`ENTER_HELD`] to see it, nor
+    /// none is for it before the user has had [`crate::pause::ENTER_HELD`] to see it, nor
     /// one held down since before. What was pressed while the question was
     /// being drawn comes before that time begins.
     pub(crate) fn takes_no_key(&self, cx: &App) -> bool {
@@ -883,15 +879,7 @@ fn metadata_lines(meta: &duet_types::Metadata) -> (String, String) {
 
 impl Render for ConflictDialogState {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !std::mem::replace(&mut self.was_drawn, true) {
-            // This frame first.
-            cx.spawn(async move |this, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.keys_held_until = Some(cx.background_executor().now() + ENTER_HELD);
-                });
-            })
-            .detach();
-        }
+        Pause::drawn(self, |this| &mut this.pause, cx);
         // Extracted as plain `Hsla` values (not a held `&TokenPalette`)
         // specifically so this doesn't keep an immutable borrow of `cx`
         // alive across the `cx.listener(...)` calls further down --

@@ -875,7 +875,7 @@ fn esc_cancels_opening_and_leaves_everything_as_it_was(cx: &mut TestAppContext) 
         assert!(table.read_with(vcx, |t, _| t.is_opening()));
         vcx.simulate_keystrokes("alt-home");
         assert!(!table.read_with(vcx, |t, _| t.is_opening()));
-        vcx.run_until_parked();
+        run_until_idle(vcx);
         assert!(!table.read_with(vcx, |t, _| t.location().is_virtual()));
         wait_all_closed(&workspace, vcx);
     });

@@ -58,6 +58,13 @@ fn is_asked(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> bool 
     workspace.read_with(vcx, |ws, _| ws.password_dialog.is_some())
 }
 
+/// The user does that after having seen what the last password opened: an Enter
+/// right after the one for the password is not for the panel.
+fn press_on(vcx: &mut VisualTestContext, table: &Entity<FileTable>, name: &str, key: &str) {
+    questions_take_keys(vcx);
+    super::press_on(vcx, table, name, key);
+}
+
 /// Waits for the question; what it is about.
 #[track_caller]
 fn wait_asked(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> String {
