@@ -253,9 +253,12 @@ impl PanelLocation {
 
     /// A short name to show, for a tab: the last component (the archive's
     /// own name at its root), or the whole location when there is none.
+    /// Escaped ([`escape_for_display`]), on disk too: it is drawn as one line.
     pub(crate) fn label(&self) -> String {
         let name = match self {
-            PanelLocation::Local(_) => self.file_name().map(Cow::into_owned),
+            PanelLocation::Local(_) => self
+                .file_name()
+                .map(|name| escape_for_display(&name).into_owned()),
             PanelLocation::Virtual(at) => at
                 .inner()
                 .file_name()
@@ -305,7 +308,7 @@ fn local_segments(dir: &Path) -> Vec<(String, PanelLocation)> {
     for component in dir.components() {
         let label = match component {
             Component::RootDir => "/".to_string(),
-            Component::Normal(name) => name.to_string_lossy().into_owned(),
+            Component::Normal(name) => escape_for_display(&name.to_string_lossy()).into_owned(),
             Component::CurDir | Component::ParentDir | Component::Prefix(_) => continue,
         };
         so_far.push(component);
@@ -331,10 +334,7 @@ fn virtual_segments(at: &VPath) -> Vec<(String, PanelLocation)> {
     }
     let mut segments = match here.mount().parent() {
         Some(container) => match local_path(container) {
-            Ok(archive) => local_segments(&archive)
-                .into_iter()
-                .map(|(label, target)| (escape_for_display(&label).into_owned(), target))
-                .collect(),
+            Ok(archive) => local_segments(&archive),
             Err(_) => virtual_segments(container),
         },
         None => vec![(

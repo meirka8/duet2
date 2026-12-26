@@ -264,6 +264,12 @@ pub struct Panel {
 }
 
 impl Panel {
+    /// What the tab strip shows, without the headers' own truncation.
+    #[cfg(test)]
+    pub(crate) fn tab_labels_for_test(&self, cx: &App) -> Vec<SharedString> {
+        self.tabs.iter().map(|tab| tab_label(tab, cx)).collect()
+    }
+
     /// Builds a panel from `tabs` (as loaded from `session.json`, or a
     /// single synthetic entry at the process's cwd on first launch / a
     /// corrupt session -- see `workspace.rs`'s session-loading code).

@@ -960,6 +960,8 @@ fn the_dialog_with_all_its_lines_fits_a_small_window(cx: &mut TestAppContext) {
                 let line = vcx.debug_bounds("search-skipped-line").expect("drawn");
                 let at = format!("{width}x{height} {lists_skipped}");
                 assert!(list.size.height >= px(60.), "{at}: {list:?}");
+                let rows = (list.size.height - px(2.)) / px(20.);
+                assert!((rows - rows.round()).abs() < 0.01, "{at}: whole rows");
                 assert!(line.bottom() <= list.top(), "{at}: {line:?} {list:?}");
                 assert!(list.bottom() <= hints.top(), "{at}: {list:?} {hints:?}");
                 assert!(hints.bottom() <= card.bottom(), "{at}: {hints:?} {card:?}");
@@ -1103,6 +1105,37 @@ fn the_columns_of_the_results_line_up(cx: &mut TestAppContext) {
                 assert!(date.right() <= list.right() && date.right() > list.right() - px(20.));
             }
         }
+    });
+}
+
+/// Of a result deep in folders the name is in sight, not only their
+/// beginning.
+#[gpui::test]
+fn the_name_of_a_result_deep_in_folders_stays_in_sight(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let deep = format!("{}needle.txt", "deep/".repeat(30));
+        let (_dir, dir) = folder(&[("a.zip", zip(&[(deep.as_str(), b"x")]))]);
+        let (_, dialog) = dialog_at(&workspace, vcx, &dir);
+        search(vcx, &dialog, "needle*", "");
+        assert_eq!(dialog.read_with(vcx, |d, _| d.results().len()), 1);
+        vcx.simulate_resize(gpui::size(px(640.), px(700.)));
+        vcx.run_until_parked();
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        // However many characters of the folders there is room for.
+        let whole = format!("a.zip/{deep}");
+        let folders = whole.strip_suffix("needle.txt").unwrap();
+        let drawn = (1..folders.len()).find_map(|head| {
+            (1..folders.len()).find_map(|tail| {
+                let tail = &folders[folders.len() - tail..];
+                let shown = format!("{}\u{2026}{tail}needle.txt", &folders[..head]);
+                let selector: &'static str = format!("search-path-{shown}").leak();
+                vcx.debug_bounds(selector)
+            })
+        });
+        let drawn = drawn.expect("cut among the folders");
+        let date = vcx.debug_bounds("search-date-0").expect("drawn");
+        assert!(drawn.right() < date.left(), "{drawn:?} {date:?}");
+        assert!(drawn.size.width > px(200.), "{drawn:?}");
     });
 }
 
