@@ -1656,7 +1656,8 @@ compares that.)
   note which drive it was on.
 - **What is added to a folder while its deletion waits goes too.** Before each item
   goes, Duet looks whether it is still the one that was chosen, and leaves a file
-  that was changed since if the job waited for more than 10 s before it began. Of a
+  that was changed since if the job waited for more than 10 s before it began, or was
+  paused, by hand or because the disk was full, and more than 10 s have passed. Of a
   folder it knows only the folder itself. The same goes for what is put in after a delete
   failed and before “Re-run failed”. On FAT, FUSE drives and servers a file counts as the
   same if kind, time of birth, size and time of the last write are (without a wait only
@@ -1680,6 +1681,9 @@ compares that.)
   places (a bind mount), if the file was selected at the one and the folder at the other,
   as search results over both can show them. Duet can't see that they belong together, and
   the file goes with the folder.
+- **A file chosen by a path that leads through a link in another chosen folder** (`x/link/f`
+  by way of another link to `x`) can have its turn after that folder. It is then not
+  found, and reported as failed. Nothing is lost: delete it again by its real path.
 - **Times in steps of a second.** On ext2, and to 2 s on FAT, a folder that is replaced
   in the very step in which the job took something out of it is not told from the chosen
   one, if the drive keeps no times of birth. It is deleted.

@@ -408,7 +408,9 @@ fn data_safety_a_folder_stays_with_what_was_not_found_in_it() {
         LeadsNowhere,
         FileIsGone,
     }
-    for now in [Now::LeadsElsewhere, Now::LeadsNowhere, Now::FileIsGone] {
+    let all = [Now::LeadsElsewhere, Now::LeadsNowhere, Now::FileIsGone];
+    // Also in the plan with the user's answer about another, write-protected file.
+    for (now, answered) in all.into_iter().flat_map(|now| [(now, false), (now, true)]) {
         let world = World::new();
         let folder = world.root.join("folder");
         let other = world.root.join("other");
@@ -416,7 +418,16 @@ fn data_safety_a_folder_stays_with_what_was_not_found_in_it() {
         write_file(&folder.join("f"), b"old");
         write_file(&other.join("f"), b"other");
         std::os::unix::fs::symlink(&folder, &link).unwrap();
-        let plan = delete(&[folder.clone(), link.join("f")]);
+        let mut chosen = vec![folder.clone(), link.join("f")];
+        let protected = world.root.join("protected");
+        if answered {
+            write_file(&protected, b"old");
+            chosen.push(protected.clone());
+        }
+        let mut plan = delete(&chosen);
+        if answered {
+            plan = duet_ops::skip_write_protected(plan, &[vp(&protected)]);
+        }
         match now {
             Now::FileIsGone => std::fs::remove_file(folder.join("f")).unwrap(),
             _ => std::fs::remove_file(&link).unwrap(),
@@ -425,9 +436,9 @@ fn data_safety_a_folder_stays_with_what_was_not_found_in_it() {
             std::os::unix::fs::symlink(&other, &link).unwrap();
         }
         // (A re-run knows it as well.)
-        let mut plan = plan;
         for nth in 0..2 {
-            let report = run(&world, PERMANENT, &plan);
+            let mut report = run(&world, PERMANENT, &plan);
+            report.skipped.retain(|skip| real(&skip.path) != protected);
             assert_eq!(report.errors.len(), 1, "{now:?} {nth}: {report:?}");
             assert_eq!(std::fs::read(other.join("f")).unwrap(), b"other", "{now:?}");
             if now == Now::FileIsGone {
@@ -589,6 +600,52 @@ fn a_log_goes_with_a_job_that_takes_long() {
     assert_eq!(skipped(&report), []);
     assert!(files.iter().all(|at| !at.exists()));
     crate::harness::assert_nothing_left_to_recover(&world);
+}
+
+/// But a pause is a wait as well.
+#[test]
+fn data_safety_what_was_written_while_the_job_was_paused_stays() {
+    for seconds in [8, 0] {
+        let world = World::new();
+        let files = ["first", "log"].map(|name| world.root.join(name));
+        files.iter().for_each(|at| write_file(at, b"old"));
+        let plan = waited(&delete(&files), seconds);
+        let control = duet_ops::ExecutionControl::new();
+        let pauses = control.clone();
+        let fs = MeanwhileFs::new(Numbers::Kept).then("removing first", move || pauses.pause());
+        let journal = duet_ops::Journal::create(duet_ops::JobId(1), &world.state).unwrap();
+        let (events, _told) = tokio::sync::mpsc::unbounded_channel();
+        let goes_on = std::thread::spawn({
+            let (control, files) = (control.clone(), files.clone());
+            move || {
+                let began = std::time::Instant::now();
+                while files[0].exists() {
+                    assert!(began.elapsed() < Duration::from_secs(60), "never got there");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(2_500));
+                write_file(&files[1], b"it grows");
+                control.resume();
+            }
+        });
+        let report = block_on(duet_ops::execute(
+            Arc::new(fs),
+            duet_ops::JobId(1),
+            PERMANENT,
+            plan,
+            journal,
+            1,
+            events,
+            control,
+            None,
+        ));
+        goes_on.join().unwrap();
+        // (Not if it is all a matter of seconds.)
+        let expected = [(files[1].clone(), CHANGED)];
+        let expected = if seconds > 0 { &expected[..] } else { &[] };
+        assert_eq!(skipped(&report), expected, "{seconds} s");
+        assert_eq!(files[1].exists(), seconds > 0, "{seconds} s");
+    }
 }
 
 /// Two jobs with one name of a file each: the first gives the other name another change

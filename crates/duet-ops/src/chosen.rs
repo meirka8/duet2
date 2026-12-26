@@ -221,8 +221,9 @@ impl Chosen {
     }
 
     /// Whether it is so long ago that a file can have been changed by more than
-    /// what was going on anyway. Also if the clock was set back. Asked once, when the
-    /// job begins: what takes long after that is the job itself.
+    /// what was going on anyway. Also if the clock was set back. Asked when
+    /// the job begins, and when it goes on after a pause: what takes long besides is the
+    /// job itself.
     pub(crate) fn has_waited(&self) -> bool {
         let nanos = |t: Timestamp| i128::from(t.secs) * 1_000_000_000 + i128::from(t.nanos);
         self.at.is_some_and(|at| {

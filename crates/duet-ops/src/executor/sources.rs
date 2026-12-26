@@ -41,7 +41,6 @@
 //! not show (`documentation/known_issues.md`).
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -50,20 +49,17 @@ use duet_vfs::{EntryIdentity, FileSystem, WriterHold, Writers};
 
 use super::{
     ActiveGuard, ExecutorContext, ProgressCounters, StepAttempt, copy_file_step, entry_turns_on,
-    one_folder::real_path, verify_step,
+    verify_step,
 };
 use crate::anchor::AnchorRole;
-use crate::chosen::{Again, Compare, Differs, Left, NOTE_OF_ANOTHER, Numbers, TakenFrom, differs};
-use crate::deleter::Inside;
 use crate::drives::{self, Mount};
 use crate::durability::settle;
 use crate::job::{JobKind, StepFailure};
 use crate::journal::StepOutcome;
-use crate::plan::{Durability, birth_of};
+use crate::plan::Durability;
 use crate::planner::metadata_to_patch;
 use crate::recovery::producer_of;
 use crate::step::{Step, StepKind, VerifyAlgorithm};
-use crate::trash_restore::content_of_note;
 
 /// How files looked, by path.
 pub(crate) type Looks = HashMap<VPath, Look>;
@@ -158,8 +154,6 @@ impl Asked {
     }
 }
 
-type LeftIn = Mutex<(HashSet<VPath>, HashSet<PathBuf>)>;
-
 /// What the running job knows of its sources.
 #[derive(Default)]
 pub(super) struct Sources {
@@ -173,102 +167,16 @@ pub(super) struct Sources {
     /// Files of which the job has removed a hard link, which gives the others
     /// a new change time.
     unlinked: Mutex<HashSet<(u64, u64)>>,
-    /// Folders the job has taken something out of, which gives them another write time
-    /// (only noted on drives without times of birth).
-    taken_from: Mutex<HashMap<VPath, TakenFrom>>,
-    /// The folders above what was left alone because it is not what the user chose, as
-    /// they are written and without links: to take one would take that.
-    left_in: LeftIn,
-    /// The same for what could not be taken away.
-    failed_in: LeftIn,
-    /// [`crate::chosen::Chosen::has_waited`], when the job began.
-    has_waited: bool,
-    /// By device.
-    numbers: Mutex<HashMap<u64, Numbers>>,
     asked: Asked,
 }
 
 impl Sources {
-    pub(super) fn of(
-        kind: JobKind,
-        plan: &crate::plan::Plan,
-        began_on: Option<Vec<Mount>>,
-    ) -> Sources {
+    pub(super) fn of(kind: JobKind, began_on: Option<Vec<Mount>>) -> Sources {
         Sources {
             is_move: kind == JobKind::Move,
-            has_waited: plan.chosen.has_waited(),
             began_on,
             ..Sources::default()
         }
-    }
-
-    /// Asked once for each drive: a server is asked every time.
-    async fn numbers_at(&self, fs: &dyn FileSystem, path: &VPath, meta: &Metadata) -> Numbers {
-        let known = |dev| self.numbers.lock().unwrap().get(&dev).copied();
-        if let Some(numbers) = meta.dev.and_then(known) {
-            return numbers;
-        }
-        let numbers = Numbers::at(fs, path).await;
-        if let Some(dev) = meta.dev {
-            self.numbers.lock().unwrap().insert(dev, numbers);
-        }
-        numbers
-    }
-
-    /// The folders of `path` are to stay, since it does: those above it by its path, or
-    /// really, and those the plan knows it is in, as a link can lead elsewhere by now.
-    async fn leave(&self, path: &VPath, inside: &Inside, left: Left) {
-        let mut folders: Vec<VPath> = path.parent().into_iter().collect();
-        folders.extend(
-            inside
-                .get(path)
-                .into_iter()
-                .flat_map(|is| is.folders.clone()),
-        );
-        for folder in folders {
-            self.leave_folder(folder, left).await;
-        }
-    }
-
-    /// `folder` is to stay, and those above it.
-    async fn leave_folder(&self, folder: VPath, left: Left) {
-        let real = real_path(&folder).await;
-        let mut left_in = self.left_in(left).lock().unwrap();
-        let above = std::iter::successors(Some(folder), VPath::parent);
-        left_in.0.extend(above);
-        let real = real.iter().flat_map(|folder| folder.ancestors());
-        left_in.1.extend(real.map(Path::to_path_buf));
-    }
-
-    fn left_in(&self, left: Left) -> &LeftIn {
-        match left {
-            Left::Alone => &self.left_in,
-            Left::Failed => &self.failed_in,
-        }
-    }
-
-    /// Whether something in the folder `path`, by whatever way, stays.
-    async fn holds_one(&self, path: &VPath) -> Option<Left> {
-        let mut real = None;
-        for left in [Left::Alone, Left::Failed] {
-            {
-                let left_in = self.left_in(left).lock().unwrap();
-                if left_in.0.contains(path) {
-                    return Some(left);
-                }
-                if left_in.0.is_empty() {
-                    continue;
-                }
-            }
-            if real.is_none() {
-                real = real_path(path).await;
-            }
-            let in_there = |real| self.left_in(left).lock().unwrap().1.contains(real);
-            if real.as_ref().is_some_and(in_there) {
-                return Some(left);
-            }
-        }
-        None
     }
 
     fn look(&self, step: u32) -> Option<Look> {
@@ -277,8 +185,15 @@ impl Sources {
 
     /// Whether the job itself gave the file its change time ([`Sources::unlinked`]).
     fn unlinked(&self, look: &Look) -> bool {
-        let unlinked = self.unlinked.lock().unwrap();
-        look.number.is_some_and(|number| unlinked.contains(&number))
+        look.number.is_some_and(|number| self.has_unlinked(number))
+    }
+
+    pub(super) fn has_unlinked(&self, number: (u64, u64)) -> bool {
+        self.unlinked.lock().unwrap().contains(&number)
+    }
+
+    pub(super) fn unlinks(&self, number: (u64, u64)) {
+        self.unlinked.lock().unwrap().insert(number);
     }
 
     fn record(&self, step: u32, look: Look) {
@@ -522,7 +437,7 @@ pub(super) async fn before_removal(
                 return kept(format!("{target} was not removed: {why}"));
             }
             if let Some(number) = now.number.filter(|_| now.has_links) {
-                ctx.sources.unlinked.lock().unwrap().insert(number);
+                ctx.sources.unlinks(number);
             }
             return Ok(Removal::Now(hold));
         }
@@ -721,196 +636,6 @@ fn why_kept(source: &VPath, copy: &VPath, why: &Compared) -> String {
     }
 }
 
-/// What [`not_the_chosen`] says.
-pub(super) enum Chosen {
-    /// How the step ends: it is not the item the user chose any more.
-    Not(StepAttempt),
-    /// It may be taken. [`has_taken`] wants this then.
-    Is(Taking),
-}
-
-#[derive(Default)]
-pub(super) struct Taking {
-    /// It has other names.
-    number: Option<(u64, u64)>,
-    /// The folder it is taken out of, and when that was written to.
-    from: Option<(VPath, Option<Timestamp>)>,
-}
-
-/// Before `step_index` takes `path` away: whether that is still the item the user chose
-/// ([`crate::chosen`]).
-///
-/// A delete also leaves a file that was written to since, if the job had to wait. A
-/// move, or a restore from the trash, takes that along; only where nothing else tells
-/// one file from another does it count there too.
-///
-/// What is left alone is not taken with a chosen folder it is in, either.
-pub(super) async fn not_the_chosen(
-    ctx: &ExecutorContext,
-    step_index: u32,
-    path: &VPath,
-) -> Result<Chosen> {
-    let checked = is_the_chosen(ctx, step_index, path).await?;
-    if matches!(checked, Chosen::Not(_)) {
-        ctx.sources.leave(path, &ctx.plan.inside, Left::Alone).await;
-    }
-    Ok(checked)
-}
-
-async fn is_the_chosen(ctx: &ExecutorContext, step_index: u32, path: &VPath) -> Result<Chosen> {
-    let not = |reason: String| Ok(Chosen::Not(skipped(reason)));
-    let of_the_trash = matches!(ctx.kind, JobKind::RestoreFromTrash | JobKind::PurgeTrash);
-    let about = content_of_note(path).filter(|_| of_the_trash);
-    if let Some(about) = &about {
-        // The job has taken that away before it comes here.
-        match ctx.fs.stat(about, false).await {
-            Ok(_) => return not(NOTE_OF_ANOTHER.to_string()),
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    }
-    let restores = ctx.kind == JobKind::RestoreFromTrash && about.is_none();
-    let again = match ctx.kind {
-        JobKind::Move => Again::Move,
-        JobKind::RestoreFromTrash => Again::Restore,
-        _ => Again::Delete,
-    };
-    // Its note says that another item has the name now.
-    if restores && is_of_another_note(ctx, step_index).await? {
-        return not(Differs::Another.reason(again));
-    }
-    let Some(item) = ctx.plan.chosen.get(step_index) else {
-        return Ok(Chosen::Is(Taking::default()));
-    };
-    let meta = match ctx.fs.stat(path, false).await {
-        Ok(meta) => meta,
-        // For the step to report.
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Chosen::Is(Taking::default())),
-        Err(e) => return Err(e),
-    };
-    if meta.is_dir()
-        && let Some(left) = ctx.sources.holds_one(path).await
-    {
-        return not(again.holds_one(left));
-    }
-    let drive = ctx.sources.numbers_at(&*ctx.fs, path, &meta).await;
-    let takes_along = ctx.sources.is_move || restores;
-    let number = meta.dev.zip(meta.ino);
-    let compare = Compare {
-        content: ctx.sources.has_waited && !(takes_along && drive.kept),
-        by_the_job: number.is_some_and(|n| ctx.sources.unlinked.lock().unwrap().contains(&n)),
-        taken_from: ctx.sources.taken_from.lock().unwrap().get(path).copied(),
-        drive,
-    };
-    if let Some(differs) = differs(item, path, &meta, compare).await {
-        return not(match about {
-            Some(_) => NOTE_OF_ANOTHER.to_string(),
-            None => differs.reason(again),
-        });
-    }
-    let mut taking = Taking {
-        number: number.filter(|_| meta.nlink > Some(1)),
-        from: None,
-    };
-    if birth_of(&meta).is_none()
-        && let Some(folder) = path.parent()
-    {
-        let before = written(&*ctx.fs, &folder).await;
-        taking.from = Some((folder, before));
-    }
-    Ok(Chosen::Is(taking))
-}
-
-/// The step that was to take `taking` ended with `attempt`: what it changed elsewhere is
-/// no change by somebody else. (Steps of these kinds run one by one.)
-pub(super) async fn has_taken(ctx: &ExecutorContext, taking: Taking, attempt: &StepAttempt) {
-    if !matches!(attempt, StepAttempt::Done(StepOutcome::Succeeded)) {
-        return;
-    }
-    if let Some(number) = taking.number {
-        ctx.sources.unlinked.lock().unwrap().insert(number);
-    }
-    let Some((folder, before)) = taking.from else {
-        return;
-    };
-    let after = written(&*ctx.fs, &folder).await;
-    let mut taken_from = ctx.sources.taken_from.lock().unwrap();
-    match taken_from.get_mut(&folder) {
-        // Somebody wrote to it since the last time: it stays as it was then, and so
-        // another one.
-        Some(last) if last.after != before => {}
-        Some(last) => last.after = after,
-        None => {
-            taken_from.insert(folder, TakenFrom { before, after });
-        }
-    }
-}
-
-async fn written(fs: &dyn FileSystem, folder: &VPath) -> Option<Timestamp> {
-    fs.stat(folder, true).await.ok()?.modified
-}
-
-/// `step` ended with `outcome`: if it could not take a chosen item away, the chosen
-/// folders that is in are to stay. They would go with it in them.
-///
-/// One that is not there needs nothing. But it may only not be found by its path any
-/// more, which led through a link.
-pub(super) async fn has_ended(
-    ctx: &ExecutorContext,
-    step_index: u32,
-    step: &Step,
-    outcome: &StepOutcome,
-) {
-    let (Step::Remove { target: path, .. } | Step::Rename { source: path, .. }) = step else {
-        return;
-    };
-    let StepOutcome::Failed(failure) = outcome else {
-        return;
-    };
-    // (Once the job was stopped, nothing goes any more.)
-    if ctx.plan.chosen.get(step_index).is_none() || ctx.guard.halted().is_some() {
-        return;
-    }
-    let inside = &ctx.plan.inside;
-    if failure.kind != ErrorKind::NotFound || !is_gone(&*ctx.fs, path).await {
-        return ctx.sources.leave(path, inside, Left::Failed).await;
-    }
-    if let Some(is_in) = inside.get(path)
-        && let Some(real) = &is_in.real
-        && !is_gone(&*ctx.fs, real).await
-    {
-        for folder in &is_in.folders {
-            ctx.sources.leave_folder(folder.clone(), Left::Failed).await;
-        }
-    }
-}
-
-async fn is_gone(fs: &dyn FileSystem, path: &VPath) -> bool {
-    matches!(fs.stat(path, false).await, Err(e) if e.kind() == ErrorKind::NotFound)
-}
-
-/// Whether the `.trashinfo` of what `step_index` restores is not the one that was there
-/// when the job was planned. One that is missing says nothing.
-async fn is_of_another_note(ctx: &ExecutorContext, step_index: u32) -> Result<bool> {
-    let note = step_index + 1;
-    let Some(Step::Remove {
-        target,
-        depends_on: Some(content),
-        ..
-    }) = ctx.plan.steps.get(note as usize)
-    else {
-        return Ok(false);
-    };
-    let Some(item) = ctx.plan.chosen.get(note).filter(|_| *content == step_index) else {
-        return Ok(false);
-    };
-    match crate::chosen::is_untouched(&*ctx.fs, item, target).await {
-        Ok(is_untouched) => Ok(!is_untouched),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
-fn skipped(reason: String) -> StepAttempt {
+pub(super) fn skipped(reason: String) -> StepAttempt {
     StepAttempt::Done(StepOutcome::Skipped { reason })
 }

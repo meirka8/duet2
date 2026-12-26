@@ -336,6 +336,7 @@ use crate::journal::{Journal, JournalRecord, StepOutcome};
 use crate::plan::{Durability, Plan, is_within};
 use crate::step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 
+mod chosen_items;
 mod in_order;
 mod its_archive;
 pub(crate) mod one_folder;
@@ -518,6 +519,8 @@ struct ExecutorContext {
     staged_modes: Arc<HashMap<u32, Mode>>,
     /// How the sources looked when they were copied.
     sources: Arc<sources::Sources>,
+    /// What became of the items the user chose.
+    chosen_items: Arc<chosen_items::ChosenItems>,
     /// Set before the first step if it is not certain that a source folder
     /// is not the destination.
     doubt: Arc<std::sync::OnceLock<one_folder::Doubt>>,
@@ -2900,11 +2903,13 @@ async fn run_job(
             .max()
             .unwrap_or(0),
         staged_modes: Arc::new(plan.private_until_the_end()),
-        sources: Arc::new(sources::Sources::of(kind, &plan, began_on)),
+        sources: Arc::new(sources::Sources::of(kind, began_on)),
+        chosen_items: Arc::default(),
         doubt: Arc::default(),
         no_more: Arc::default(),
     };
 
+    ctx.chosen_items.goes_on(&plan);
     let totals = regime_totals(&plan.steps);
     // Held in an abort-on-drop guard: if this panics or is dropped, the
     // sampler must not live on, sending samples for a job that is gone.
@@ -3147,6 +3152,7 @@ async fn wait_out_pause(ctx: &ExecutorContext) -> ControlState {
                     // Anything may have happened to the drives while the
                     // job was paused: no check made before counts.
                     ctx.guard.forget_checks();
+                    ctx.chosen_items.goes_on(&ctx.plan);
                     let _ = ctx.events.send(JobEvent::Resumed { job_id: ctx.job_id });
                 }
                 return ControlState::Running;
@@ -3710,7 +3716,7 @@ async fn run_step_with_retry(
             }
         }
         remove_sidecar_of_nothing(ctx, step, &outcome).await;
-        sources::has_ended(ctx, step_index, step, &outcome).await;
+        chosen_items::has_ended(ctx, step_index, step, &outcome).await;
         // T-10.2.1 crash point: the step's side effect is finished (or was
         // skipped/failed) and its `Completion` has not been handed to the
         // journal yet.
@@ -4252,12 +4258,12 @@ async fn dispatch_step(
             if ctx.kind == (JobKind::Delete { permanent: false }) {
                 refuse_mounted_since(&*ctx.fs, source).await?;
             }
-            let taking = match sources::not_the_chosen(ctx, step_index, source).await? {
-                sources::Chosen::Not(kept) => return Ok(kept),
-                sources::Chosen::Is(taking) => taking,
+            let taking = match chosen_items::not_the_chosen(ctx, step_index, source).await? {
+                chosen_items::Checked::Not(kept) => return Ok(kept),
+                chosen_items::Checked::Is(taking) => taking,
             };
             let attempt = rename_step(ctx, step_index, *conflict, source, dest).await?;
-            sources::has_taken(ctx, taking, &attempt).await;
+            chosen_items::has_taken(ctx, taking, &attempt).await;
             Ok(attempt)
         }
         Step::SetMeta {
@@ -4294,13 +4300,13 @@ async fn dispatch_step(
                     sources::Removal::Now(hold) => _hold = hold,
                 }
             }
-            let taking = match sources::not_the_chosen(ctx, step_index, target).await? {
-                sources::Chosen::Not(kept) => return Ok(kept),
-                sources::Chosen::Is(taking) => taking,
+            let taking = match chosen_items::not_the_chosen(ctx, step_index, target).await? {
+                chosen_items::Checked::Not(kept) => return Ok(kept),
+                chosen_items::Checked::Is(taking) => taking,
             };
             // (Until the end of it.)
             let attempt = remove_step(&*ctx.fs, target, *mode).await?;
-            sources::has_taken(ctx, taking, &attempt).await;
+            chosen_items::has_taken(ctx, taking, &attempt).await;
             Ok(attempt)
         }
         Step::Link {
@@ -10624,6 +10630,7 @@ mod tests {
             largest_copy: 0,
             staged_modes: Arc::default(),
             sources: Arc::default(),
+            chosen_items: Arc::default(),
         };
 
         let step = Step::CopyFile {
@@ -11180,6 +11187,7 @@ mod tests {
             largest_copy: 0,
             staged_modes: Arc::default(),
             sources: Arc::default(),
+            chosen_items: Arc::default(),
         };
 
         let step1 = Step::CopyFile {
@@ -11450,6 +11458,7 @@ mod tests {
             largest_copy: 0,
             staged_modes: Arc::default(),
             sources: Arc::default(),
+            chosen_items: Arc::default(),
         };
         let mut report = JobReport::default();
         for (i, step) in steps.iter().enumerate() {
@@ -13246,6 +13255,7 @@ mod tests {
             largest_copy: 0,
             staged_modes: Arc::default(),
             sources: Arc::default(),
+            chosen_items: Arc::default(),
         };
         (ctx, counters)
     }

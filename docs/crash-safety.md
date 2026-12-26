@@ -179,12 +179,12 @@ from being closed. A move is not meant: its sources are compared with their copi
 for a drive. The plan of a delete (for good, from the trash, or into it), of a restore
 from the trash and of a move within one filesystem records how each item looked (`Plan::chosen`, in
 `JobStarted` only; missing in older journals, and an older Duet does not read it).
-Just before the item goes, the executor compares (`chosen.rs`):
+Just before the item goes, the executor compares (`chosen.rs`, `executor/chosen_items.rs`):
 
 | Compared | When |
 |---|---|
 | Kind and time of birth; the inode number where numbers are kept (ext4, btrfs, XFS, F2FS, tmpfs). The time of birth doesn't count on overlayfs. One that is known on one side only is another item. | Always |
-| Of a file: size, time of the last write, and where numbers are kept the change time | In a delete, if more than 10 s lay between the plan and the start of the job (asked once): a log that grows is to go all the same, also from a job that takes long. In a move or a restore only where numbers aren't kept: elsewhere what was written goes along. |
+| Of a file: size, time of the last write, and where numbers are kept the change time | In a delete, if more than 10 s lay between the plan and the start of the job (asked again after a pause): a log that grows is to go all the same, also from a job that takes long. In a move or a restore only where numbers aren't kept: elsewhere what was written goes along. |
 | Of a file all three of these, and of a folder the time of the last write | Always, where neither side has a time of birth (ext2, `ntfs-3g`, FAT without a clock) and on overlayfs if the times differ; also at once, and in a job that goes on after another. Not the change time on FAT and exFAT, which keep none. |
 | Of what is restored also its `.trashinfo`, before the content moves | Always, if it is there. |
 | Neither the device's number nor, in a job that goes on after another, where the time of birth is known, anything but the first row | A drive mounted again has another number (`Plan::roots` stands for the drive); a `chmod` that lets the item go is no reason to leave it. |

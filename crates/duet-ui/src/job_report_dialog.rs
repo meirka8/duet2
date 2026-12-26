@@ -156,6 +156,8 @@ pub(crate) struct JobReportDialogState {
     /// queue's `Job`, never copied.
     plan: Arc<Plan>,
     report: JobReport,
+    /// Whether anything in it can be run again.
+    can_rerun: bool,
     focus_handle: FocusHandle,
     /// The Enter that opened this can come twice, and the list of jobs may
     /// have had another one: neither runs the job again.
@@ -206,7 +208,9 @@ impl JobReportDialogState {
         // dialog ends with a live `Window`, so focus is taken immediately
         // rather than deferred to the next render.
         window.focus(&focus_handle);
+        let can_rerun = !report.lists_what_is_left() && can_run_again(&plan, &report);
         Self {
+            can_rerun,
             job,
             kind,
             plan,
@@ -269,10 +273,6 @@ impl JobReportDialogState {
         });
     }
 
-    fn can_rerun(&self) -> bool {
-        !self.report.lists_what_is_left() && can_run_again(&self.plan, &self.report)
-    }
-
     /// `R`/Enter: enqueues what is left of this job (`duet_ops::run_again`: its
     /// failed and skipped items, or, if it was left open, what its journal says)
     /// as a fresh job of the same kind, prepared off the UI thread.
@@ -281,7 +281,7 @@ impl JobReportDialogState {
     /// retry job itself (this app's own "dialog closes, operation proceeds
     /// in background" convention); on failure it stays open and says why.
     fn rerun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.pause.takes_a_press(cx) || !self.planning.takes_enter(cx) || !self.can_rerun() {
+        if !self.pause.takes_a_press(cx) || !self.planning.takes_enter(cx) || !self.can_rerun {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
@@ -535,7 +535,7 @@ impl Render for JobReportDialogState {
                 div()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
-                    .child(footer(&self.report, self.can_rerun())),
+                    .child(footer(&self.report, self.can_rerun)),
                 &self.planning,
                 "Preparing the new job\u{2026} (Esc cancels)",
                 tokens,

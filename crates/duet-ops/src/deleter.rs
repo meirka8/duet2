@@ -92,7 +92,8 @@
 //! existing "backend-agnostic, environment-agnostic" boundary with
 //! `duet-config` everywhere else.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -177,8 +178,8 @@ async fn plan_trash_delete(
     // the trash gets the link alone, and the file, which was chosen as well,
     // needs a step of its own, before the link that leads to it goes.
     let all: HashSet<&VPath> = targets.iter().collect();
-    let (ordered, _) = inner_first(targets).await;
-    for target in ordered {
+    let (ordered, _) = inner_first(targets, cancel).await?;
+    for target in &ordered {
         if cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
         }
@@ -343,50 +344,173 @@ async fn is_really_in_one_of(fs: &dyn FileSystem, path: &VPath, folders: &HashSe
 /// In it as its path is written, or where it really is: a file reached through a link
 /// goes before the link and before the folder it is in. Else in the order given.
 ///
-/// With it, for each that is in others, which those are.
-async fn inner_first(targets: &[VPath]) -> (Vec<&VPath>, Inside) {
+/// With it, for each that is in others, the nearest of those.
+///
+/// # Errors
+/// [`PlannerError::Cancelled`]. (Thousands of folders, one in the other, take a while.)
+async fn inner_first(
+    targets: &[VPath],
+    cancel: &CancelToken,
+) -> Result<(Vec<VPath>, Inside), PlannerError> {
     if targets.len() < 2 {
-        return (targets.iter().collect(), Inside::default());
+        return Ok((targets.to_vec(), Inside::default()));
     }
-    let real = real_places(targets).await;
-    let written: HashMap<&VPath, usize> = targets.iter().zip(0..).collect();
-    let mut really: HashMap<&Path, Vec<usize>> = HashMap::new();
-    for (real, index) in real.iter().zip(0..) {
-        if let Some(real) = real {
-            really.entry(real).or_default().push(index);
-        }
+    let (targets, cancel) = (targets.to_vec(), cancel.clone());
+    let sorted = tokio::task::spawn_blocking(move || sort_inner_first(targets, &cancel));
+    match sorted.await {
+        Ok(sorted) => sorted.ok_or(PlannerError::Cancelled),
+        // (The runtime is going away.)
+        Err(_) => Err(PlannerError::Cancelled),
     }
-    let is_in: Vec<Vec<usize>> = targets
-        .iter()
-        .zip(&real)
-        .map(|(target, real)| {
-            let above = std::iter::successors(target.parent(), VPath::parent);
-            let above = above.filter_map(|above| written.get(&above).copied());
-            let real = real.iter().flat_map(|real| real.ancestors().skip(1));
-            let real = real.filter_map(|above| really.get(above)).flatten();
-            above.chain(real.copied()).collect()
+}
+
+/// `None`: cancelled. Blocking.
+fn sort_inner_first(targets: Vec<VPath>, cancel: &CancelToken) -> Option<(Vec<VPath>, Inside)> {
+    let real = real_places(&targets, cancel)?;
+    let written = targets.iter().map(|target| match local_path(target) {
+        Ok(path) => sort_key(path.as_os_str().as_bytes()),
+        Err(_) => target.to_string().into_bytes(),
+    });
+    let written = nearest_above(written.map(Some).collect(), cancel)?;
+    let really = real.iter().map(|real| {
+        let real = real.as_ref()?;
+        Some(sort_key(real.as_os_str().as_bytes()))
+    });
+    let really = nearest_above(really.collect(), cancel)?;
+    let is_in: Vec<Vec<usize>> = written
+        .into_iter()
+        .zip(really)
+        .map(|(mut written, really)| {
+            written.extend(really);
+            written.sort_unstable();
+            written.dedup();
+            written
         })
         .collect();
-    // In how many of the others, one in the other, each is.
-    let mut depth: Vec<Option<usize>> = vec![None; targets.len()];
-    for index in 0..targets.len() {
-        depth_of(index, &is_in, &mut depth);
-    }
-    let mut ordered: Vec<(usize, &VPath)> = targets.iter().enumerate().collect();
-    ordered.sort_by_key(|(index, _)| std::cmp::Reverse(depth[*index]));
-    let ordered = ordered.into_iter().map(|(_, target)| target).collect();
-    let inside = targets.iter().zip(real.iter().zip(&is_in));
-    let inside = inside.filter(|(_, (_, above))| !above.is_empty());
-    let inside = inside.map(|(target, (real, above))| {
-        let real = real.as_ref().and_then(|real| real.to_str());
+    let depth = depths(&is_in);
+    let mut ordered: Vec<usize> = (0..targets.len()).collect();
+    ordered.sort_by_key(|&index| std::cmp::Reverse(depth[index]));
+    let mut inside = HashMap::new();
+    for (index, above) in is_in.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        if above.is_empty() {
+            continue;
+        }
+        let real = real[index].as_ref().and_then(|real| real.to_str());
         let real = real.and_then(|real| UnixPathBuf::new(real).ok());
         let is_in = IsIn {
             real: real.map(VPath::local),
             folders: above.iter().map(|&above| targets[above].clone()).collect(),
         };
-        (target.clone(), is_in)
+        inside.insert(targets[index].clone(), is_in);
+    }
+    let ordered = ordered.into_iter().map(|index| targets[index].clone());
+    Some((ordered.collect(), Arc::new(inside)))
+}
+
+/// `path` so that what is in a folder comes right after it, before what only begins with
+/// its name.
+fn sort_key(path: &[u8]) -> Vec<u8> {
+    let path = path.strip_suffix(b"/").unwrap_or(path);
+    let key = path.iter().map(|&byte| if byte == b'/' { 0 } else { byte });
+    key.collect()
+}
+
+/// For each of `keys` ([`sort_key`]), the nearest others above it: more than one if the
+/// same place was chosen by several ways. `None`: cancelled.
+fn nearest_above(keys: Vec<Option<Vec<u8>>>, cancel: &CancelToken) -> Option<Vec<Vec<usize>>> {
+    let mut by_key: BTreeMap<&[u8], Vec<usize>> = BTreeMap::new();
+    for (index, key) in keys.iter().enumerate() {
+        if let Some(key) = key {
+            by_key.entry(key).or_default().push(index);
+        }
+    }
+    let mut above = vec![Vec::new(); keys.len()];
+    // The folders the last one is in, and itself.
+    let mut open: Vec<(&[u8], &Vec<usize>)> = Vec::new();
+    for (key, indices) in &by_key {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let holds = |folder: &[u8]| key.get(folder.len()) == Some(&0) && key.starts_with(folder);
+        while open.last().is_some_and(|(folder, _)| !holds(folder)) {
+            open.pop();
+        }
+        if let Some((_, folders)) = open.last() {
+            for &index in indices {
+                above[index].clone_from(folders);
+            }
+        }
+        open.push((key, indices));
+    }
+    Some(above)
+}
+
+/// In how many of the others, one in the other, each is.
+fn depths(is_in: &[Vec<usize>]) -> Vec<usize> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum At {
+        NotYet,
+        Open,
+        Is(usize),
+    }
+    let mut depth = vec![At::NotYet; is_in.len()];
+    for start in 0..is_in.len() {
+        let mut stack = vec![start];
+        while let Some(&index) = stack.last() {
+            if matches!(depth[index], At::Is(_)) {
+                stack.pop();
+                continue;
+            }
+            let is_first_look = depth[index] == At::NotYet;
+            depth[index] = At::Open;
+            let above = is_in[index].iter().copied();
+            let waits: Vec<usize> = above.filter(|&at| depth[at] == At::NotYet).collect();
+            if is_first_look && !waits.is_empty() {
+                stack.extend(waits);
+                continue;
+            }
+            // (Links can lead round in a circle. One that is open is where it is cut.)
+            let above = is_in[index].iter().map(|&at| match depth[at] {
+                At::Is(depth) => depth + 1,
+                At::NotYet | At::Open => 1,
+            });
+            depth[index] = At::Is(above.max().unwrap_or(0));
+            stack.pop();
+        }
+    }
+    let known = depth.into_iter().map(|at| match at {
+        At::Is(depth) => depth,
+        At::NotYet | At::Open => 0,
     });
-    (ordered, Arc::new(inside.collect()))
+    known.collect()
+}
+
+/// Adds `folders` to `known`, with all that they are in by their paths, and by `inside`.
+/// Those of `folders` and `inside` that were new.
+pub(crate) fn add_with_theirs(
+    folders: Vec<VPath>,
+    inside: &Inside,
+    known: &mut HashSet<VPath>,
+) -> Vec<VPath> {
+    let mut new = Vec::new();
+    let mut rest = folders;
+    while let Some(folder) = rest.pop() {
+        let mut at = Some(folder.clone());
+        while let Some(path) = at.filter(|path| !known.contains(path)) {
+            if let Some(is_in) = inside.get(&path) {
+                rest.extend(is_in.folders.iter().cloned());
+            }
+            if path == folder {
+                new.push(path.clone());
+            }
+            at = path.parent();
+            known.insert(path);
+        }
+    }
+    new
 }
 
 /// Of each chosen item that is in others, which those are (`Plan::inside`).
@@ -396,45 +520,64 @@ pub(crate) type Inside = Arc<HashMap<VPath, IsIn>>;
 pub(crate) struct IsIn {
     /// Where the item is, without links on the way.
     pub(crate) real: Option<VPath>,
-    /// By its path, or really.
+    /// By its path, or really: only the nearest, which are in others in turn.
     pub(crate) folders: Vec<VPath>,
 }
 
-fn depth_of(index: usize, is_in: &[Vec<usize>], depth: &mut [Option<usize>]) -> usize {
-    if let Some(known) = depth[index] {
-        return known;
+/// [`real_place`] of each, `None` for one that is not local. Each folder is looked at
+/// once. `None` for all: cancelled. Blocking.
+fn real_places(targets: &[VPath], cancel: &CancelToken) -> Option<Vec<Option<PathBuf>>> {
+    let mut folders: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    let mut places = Vec::with_capacity(targets.len());
+    for target in targets {
+        let Ok(path) = local_path(target) else {
+            places.push(None);
+            continue;
+        };
+        let real = match (path.parent(), path.file_name()) {
+            (Some(folder), Some(name)) => {
+                let folder = real_folder(folder, &mut folders, cancel)?;
+                folder.map(|folder| folder.join(name))
+            }
+            _ => None,
+        };
+        places.push(Some(real.unwrap_or(path)));
     }
-    // (Links can lead round in a circle. Then this is where it is cut.)
-    depth[index] = Some(0);
-    let above = is_in[index].iter();
-    let deepest = above.map(|&above| depth_of(above, is_in, depth) + 1).max();
-    let deepest = deepest.unwrap_or(0);
-    depth[index] = Some(deepest);
-    deepest
+    Some(places)
 }
 
-/// [`real_place`] of each, `None` for one that is not local. Each folder is asked about
-/// once.
-async fn real_places(targets: &[VPath]) -> Vec<Option<PathBuf>> {
-    let paths: Vec<Option<PathBuf>> = targets.iter().map(|t| local_path(t).ok()).collect();
-    let shown = paths.clone();
-    let real = tokio::task::spawn_blocking(move || {
-        let mut folders: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
-        let mut real = |path: PathBuf| {
-            let (folder, name) = (path.parent()?, path.file_name()?);
-            if !folders.contains_key(folder) {
-                let real = std::fs::canonicalize(folder).ok();
-                folders.insert(folder.to_path_buf(), real);
-            }
-            Some(folders[folder].as_ref()?.join(name))
+/// Where `folder` is without links; `Some(None)` if that can't be found out. From the
+/// nearest folder above it that is known already.
+fn real_folder(
+    folder: &Path,
+    known: &mut HashMap<PathBuf, Option<PathBuf>>,
+    cancel: &CancelToken,
+) -> Option<Option<PathBuf>> {
+    let mut below = Vec::new();
+    let mut real = None;
+    for at in folder.ancestors() {
+        if let Some(is) = known.get(at) {
+            real.clone_from(is);
+            break;
+        }
+        below.push(at);
+    }
+    for at in below.into_iter().rev() {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let shown = match (&real, at.file_name()) {
+            (Some(above), Some(name)) => Some(above.join(name)),
+            _ => None,
         };
-        let real = paths.into_iter().map(|path| {
-            let path = path?;
-            real(path.clone()).or(Some(path))
-        });
-        real.collect()
-    });
-    real.await.unwrap_or(shown)
+        let is_folder = |at: &PathBuf| at.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+        real = match shown {
+            Some(shown) if is_folder(&shown) => Some(shown),
+            _ => std::fs::canonicalize(at).ok(),
+        };
+        known.insert(at.to_path_buf(), real.clone());
+    }
+    Some(real)
 }
 
 async fn plan_permanent_delete(
@@ -445,8 +588,8 @@ async fn plan_permanent_delete(
 ) -> Result<Plan, PlannerError> {
     let mut steps = Vec::new();
     let mut chosen = Chosen::now();
-    let (ordered, inside) = inner_first(targets).await;
-    for target in ordered {
+    let (ordered, inside) = inner_first(targets, cancel).await?;
+    for target in &ordered {
         if cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
         }
@@ -541,26 +684,16 @@ impl Plan {
     /// stay. Those above them, as their paths are written, and the chosen ones they
     /// really are in. (No I/O: the plan knows them.)
     pub fn folders_that_stay_with(&self, kept: &[VPath]) -> HashSet<VPath> {
-        let mut above = folders_above(kept);
-        let really = kept.iter().filter_map(|path| self.inside.get(path));
-        above.extend(really.flat_map(|is_in| is_in.folders.iter().cloned()));
-        above
-    }
-}
-
-/// The folders above `kept`, as their paths are written.
-fn folders_above(kept: &[VPath]) -> HashSet<VPath> {
-    let mut above = HashSet::new();
-    for path in kept {
-        let mut folder = path.parent();
-        while let Some(path) = folder {
-            folder = path.parent();
-            if !above.insert(path) {
-                break;
+        let mut stay = HashSet::new();
+        for path in kept {
+            let mut folders: Vec<VPath> = path.parent().into_iter().collect();
+            if let Some(is_in) = self.inside.get(path) {
+                folders.extend(is_in.folders.iter().cloned());
             }
+            add_with_theirs(folders, &self.inside, &mut stay);
         }
+        stay
     }
-    above
 }
 
 /// `plan` with each removal whose target is in `keep` replaced by a
@@ -919,6 +1052,112 @@ mod tests {
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.skipped.len(), 3, "{:?}", report.skipped);
         assert!(ro.exists() && !rw.exists() && !other.exists());
+    }
+
+    /// Each before every other it is in, however many there are and by whatever way.
+    #[test]
+    fn what_is_in_another_comes_before_it() {
+        let dir = TempDir::new().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let at = |name: &str| top.join(name);
+        for folder in ["a/b/c", "a/bc", "a-b", "d/e/f", "g/h"] {
+            std::fs::create_dir_all(at(folder)).unwrap();
+        }
+        // To a folder beside, to one above (a circle), and to one below.
+        for (link, to) in [("a/to-e", "d/e"), ("d/e/to-top", ""), ("to-c", "a/b/c")] {
+            std::os::unix::fs::symlink(at(to), at(link)).unwrap();
+        }
+        let names = [
+            "a",
+            "a-b",
+            "a/b",
+            "a/b/c",
+            "a/bc",
+            "a/to-e",
+            "a/to-e/f",
+            "d",
+            "d/e",
+            "d/e/f",
+            "d/e/to-top",
+            "d/e/to-top/g",
+            "g",
+            "g/h",
+            "to-c",
+            "to-c/x",
+            "a/b/c/y",
+        ];
+        let mut seed = 7_u64;
+        for _ in 0..200 {
+            let mut chosen: Vec<VPath> = names.iter().map(|name| vpath_for(&at(name))).collect();
+            for i in (1..chosen.len()).rev() {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                chosen.swap(i, (seed >> 33) as usize % (i + 1));
+            }
+            chosen.truncate(3 + (seed >> 40) as usize % 14);
+            let (ordered, inside) = sort_inner_first(chosen.clone(), &CancelToken::new()).unwrap();
+            assert_eq!(ordered.len(), chosen.len());
+            let place = |path: &VPath| ordered.iter().position(|at| at == path).unwrap();
+            let real = |path: &VPath| {
+                let path = local_path(path).unwrap();
+                let folder = path.parent().unwrap().canonicalize().unwrap();
+                folder.join(path.file_name().unwrap())
+            };
+            for item in &chosen {
+                let mut above = HashSet::new();
+                add_with_theirs(vec![item.clone()], &inside, &mut above);
+                for folder in chosen.iter().filter(|folder| *folder != item) {
+                    let written = std::iter::successors(item.parent(), VPath::parent);
+                    let is_written = written.into_iter().any(|at| at == *folder);
+                    let is_real =
+                        real(item) != real(folder) && real(item).starts_with(real(folder));
+                    if is_written || is_real {
+                        assert!(above.contains(folder), "{item} in {folder}: {inside:?}");
+                    }
+                    // (Round in a circle there is no order that is right for all.)
+                    let is_round = [item, folder]
+                        .iter()
+                        .any(|p| p.to_string().contains("to-top"));
+                    if (is_written || is_real) && !is_round {
+                        assert!(
+                            place(item) < place(folder),
+                            "{item} in {folder}: {ordered:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Found by the review: with 1,878 folders, one in the other, this took over 20 s,
+    /// and could not be cancelled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn folders_one_in_the_other_are_sorted_in_no_time() {
+        let dir = TempDir::new().unwrap();
+        let mut path = dir.path().canonicalize().unwrap();
+        let mut targets = Vec::new();
+        while path.as_os_str().len() < 4000 {
+            path.push("a");
+            std::fs::create_dir(&path).unwrap();
+            targets.push(vpath_for(&path));
+        }
+        assert!(targets.len() > 1_500);
+        let cancel = CancelToken::new();
+        let started = std::time::Instant::now();
+        let (ordered, inside) = inner_first(&targets, &cancel).await.unwrap();
+        let took = started.elapsed();
+        println!("{} folders: {took:?}", targets.len());
+        assert!(ordered.iter().eq(targets.iter().rev()));
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        let mut above = HashSet::new();
+        add_with_theirs(vec![ordered[0].clone()], &inside, &mut above);
+        assert!(targets.iter().all(|target| above.contains(target)));
+
+        cancel.cancel();
+        let cancelled = inner_first(&targets, &cancel).await;
+        assert!(matches!(cancelled, Err(PlannerError::Cancelled)));
+        // Each part of it, or it would go on for a while.
+        assert!(real_places(&targets, &cancel).is_none());
+        assert!(nearest_above(vec![Some(b"\0a".to_vec())], &cancel).is_none());
     }
 
     /// Also one it is only in through a link, with a shorter path or a longer one.
