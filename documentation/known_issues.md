@@ -963,14 +963,16 @@ and what is left:
     before: `/run/media/me/stick/new`, typed when the stick is out, is made on
     the system's drive if that can be written to. There is no warning, although
     a panel, the hotlist or the drive list may know that a drive was there.
-  - If a drive was taken out and its folder is on another one now, Enter in the
-    dialog does nothing until the drive is back; Esc and a new F5 or F6 is about
-    what the panel shows then. The top folder of another FAT stick, mounted at the
-    same place and given the first one's device number, is not told apart from
-    it: it has the same number, and no time of birth.
-  - If a network or cloud folder was mounted again since the panel listed it, it
-    counts as another one. The dialog says so and has the panel read it again;
-    the next Enter goes there. After a paste, paste again.
+  - If a drive was taken out and its folder is on the computer's own disk now,
+    Enter in the dialog does nothing until the drive is back; Esc and a new F5 or
+    F6 is about what the panel shows then. That is so too in the rare case that
+    the folder was meant to be there: the panel listed the drive, it was unmounted
+    on purpose, or `/home` was mounted again under another number.
+  - A drive that was mounted again since the panel listed it (a network or cloud
+    folder, an encrypted drive unlocked again, a stick plugged in again) counts as
+    another one, since only its number tells them apart. The dialog says so, and
+    the next Enter goes into the folder that is there then. After a paste, paste
+    again.
   - Files that were cut in another program are not compared before the paste:
     what has their names by then is moved. Only what was cut in Duet is known.
   - FAT and exFAT keep a folder's time of birth in steps of 10 ms, and nothing

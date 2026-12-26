@@ -619,6 +619,12 @@ impl Mend {
     }
 }
 
+/// Whether the files in `folder` are on another computer, as far as its kind of
+/// filesystem says so. Blocking.
+pub(crate) fn is_remote(folder: &Path) -> bool {
+    place::is_remote(folder)
+}
+
 /// Room to spare for what a filesystem needs besides the content.
 const FOR_ITSELF: u64 = 4 << 20;
 

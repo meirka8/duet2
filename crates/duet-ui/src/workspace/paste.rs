@@ -113,7 +113,7 @@ impl From<NoPlan> for NotPasted {
                 let mut message = format!("{why}. Nothing was {done}.");
                 message.push_str(match gone {
                     Gone::Nothing => "",
-                    Gone::OnAnotherDrive => {
+                    Gone::OnOwnDisk => {
                         " Connect the drive again, or look at the panel, before you paste again."
                     }
                     _ => " The panel is being read again: look at it, then paste again.",
