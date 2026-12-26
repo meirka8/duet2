@@ -1688,6 +1688,7 @@ dependencies = [
  "duet-types",
  "duet-ui",
  "duet-vfs",
+ "log",
  "tempfile",
  "tracing",
  "tracing-subscriber",
@@ -1913,6 +1914,7 @@ dependencies = [
  "nucleo-matcher",
  "resvg",
  "rustix 1.1.6",
+ "sevenz-rust2",
  "tempfile",
  "tokio",
  "tracing",
@@ -1946,6 +1948,7 @@ dependencies = [
  "gpui-component",
  "resvg",
  "unicode-segmentation",
+ "zeroize",
 ]
 
 [[package]]

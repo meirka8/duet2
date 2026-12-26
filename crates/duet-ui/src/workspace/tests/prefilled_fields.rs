@@ -106,6 +106,7 @@ fn typing_a_new_name_for_a_taken_one(cx: &mut TestAppContext) {
                 dialog.rename_input().unwrap().read(cx).value().to_string()
             })
         };
+        questions_take_keys(vcx);
         vcx.simulate_keystrokes("alt-r");
         draw(vcx);
         assert_eq!(name(vcx), "into.tar");

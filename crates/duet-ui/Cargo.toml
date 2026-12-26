@@ -133,6 +133,8 @@ async-trait.workspace = true
 # T-6.1.1: the archives the panel tests open (`src/workspace/tests/
 # archives.rs`), gzip and the zip CRC. Already in the graph (duet-archive).
 flate2 = "1.1"
+# T-6.1.5: writes the encrypted ones; the reader's own version.
+sevenz-rust2 = { version = "=0.30.0", default-features = false, features = ["compress", "aes256"] }
 # `svg_helper`: a reply with open files attached. `bench_file_table`: a
 # thread's CPU time.
 rustix = { workspace = true, features = ["net", "time"] }

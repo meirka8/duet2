@@ -736,9 +736,10 @@ impl<L> IndexBuilder<L> {
         &self.limits
     }
 
-    /// The names themselves were encrypted: the index and everything it
-    /// leads to is confidential, whether a member's data is encrypted or
-    /// not.
+    /// The names themselves were encrypted, here or in the archive around
+    /// this one: the index and everything it leads to is confidential,
+    /// whether a member's data is encrypted or not. Before anything is
+    /// added: what is refused is logged.
     pub fn mark_confidential(&mut self) {
         self.index.confidential = true;
     }
@@ -908,9 +909,19 @@ impl<L> IndexBuilder<L> {
         self.record_rejected_display(display_raw(raw_name), reason);
     }
 
+    /// `name` for the log: quoted, as a line break in it would forge a line,
+    /// and not at all if it was encrypted, as the log would keep it in the
+    /// clear.
+    fn for_the_log(&self, name: &str) -> String {
+        match self.index.confidential {
+            true => "(encrypted name)".to_string(),
+            false => format!("{name:?}"),
+        }
+    }
+
     fn record_rejected_display(&mut self, name: String, reason: RejectReason) {
-        // Quoted: a line break in a name would forge a line of the log.
-        tracing::debug!(member = ?name, %reason, "archive member rejected");
+        let member = self.for_the_log(&name);
+        tracing::debug!(%member, %reason, "archive member rejected");
         self.index.rejected_total += 1;
         if self.index.rejected.len() < MAX_REJECTED_KEPT {
             self.index.rejected.push(Rejected { name, reason });
@@ -954,8 +965,8 @@ impl<L> IndexBuilder<L> {
                 if let Some(c) = compressed
                     && ratio_exceeded(&self.limits, size, c)
                 {
-                    let path = path.to_string();
-                    tracing::warn!("member {path:?} would expand from {c} to {size} bytes");
+                    let member = self.for_the_log(&path.to_string());
+                    tracing::warn!("member {member} would expand from {c} to {size} bytes");
                     return Err(self.limits.over_ratio());
                 }
                 NodeKind::File { size, data }
@@ -1154,6 +1165,55 @@ mod tests {
 
     fn p(s: &str) -> UnixPathBuf {
         UnixPathBuf::new(s).unwrap()
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What is refused is logged with its name, unless that was encrypted.
+    #[test]
+    fn no_encrypted_name_is_logged() {
+        for confidential in [false, true] {
+            let log = Log::default();
+            let sink = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
+                .with_writer(move || sink.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                let mut b = builder();
+                if confidential {
+                    b.mark_confidential();
+                }
+                file(&mut b, "../okapi-up", 1);
+                b.reject(b"okapi-raw", RejectReason::Shadowed).unwrap();
+                let bomb = RawMember {
+                    name: b"okapi-bomb",
+                    kind: RawKind::File {
+                        size: 1 << 50,
+                        compressed: Some(1),
+                        data: 3,
+                    },
+                    meta: MemberMeta::default(),
+                };
+                assert!(b.add(bomb).is_err());
+            });
+            let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(log.lines().count(), 3, "{log}");
+            for name in ["okapi-up", "okapi-raw", "okapi-bomb"] {
+                assert_eq!(log.contains(name), !confidential, "{name}: {log}");
+            }
+        }
     }
 
     #[test]

@@ -966,6 +966,12 @@ impl CommandLineState {
                 .is_some_and(|a| a.input.read(cx).focus_handle(cx).is_focused(window))
     }
 
+    /// Whether the keyboard is here with nothing typed since the Enter after a
+    /// `cd` that is still on its way.
+    pub(crate) fn only_waits_for_cd(&self, window: &Window, cx: &App) -> bool {
+        self.pending_cd.is_some() && self.has_focus(window, cx) && self.value(cx).is_empty()
+    }
+
     /// Shows a fresh, empty answer field (dropping any previous one and
     /// its undo history), focused when the command line had the focus.
     fn new_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {

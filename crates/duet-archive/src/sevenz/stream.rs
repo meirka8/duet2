@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use duet_types::{ErrorKind, VfsError};
 use duet_vfs::mount::MountSource;
-use sevenz_rust2::Password;
 use tokio::runtime::Handle;
 
+use super::key::KeyedPassword;
 use super::worker::{Counters, Failure, Pool, Start, Worker};
 use super::{FileInfo, Info};
 use crate::solid::budget::{MemBudget, abandoned};
@@ -27,7 +27,7 @@ use crate::zip::crypto::UsedSecret;
 /// The password a member is read with.
 #[derive(Clone)]
 pub(super) struct Key {
-    pub(super) password: Password,
+    pub(super) password: KeyedPassword,
     pub(super) used: Arc<UsedSecret>,
     /// Blocks in which a file came out with the right checksum: there, a
     /// wrong one means damage, not a wrong password.

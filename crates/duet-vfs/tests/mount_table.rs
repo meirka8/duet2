@@ -455,6 +455,24 @@ async fn leak_report_names_the_holders_of_open_mounts() {
     assert_eq!(w.table.leak_report(), None);
 }
 
+/// The log gets it, and a name in an archive can be encrypted.
+#[tokio::test]
+async fn leak_report_names_nothing_inside_an_archive() {
+    let w = world();
+    let inner = toy(&[("f", b"1")]);
+    w.remote.put("/a.zip", &toy(&[("okapi.zip", &inner)]));
+    let deep = vp("zip:zip:sftp://host/a.zip!/okapi.zip!/");
+    let _lease = w.table.mount(deep.mount(), "viewer").await.unwrap();
+    if cfg!(debug_assertions) {
+        let report = w.table.leak_report().expect("an open mount is reported");
+        assert!(
+            report.contains("inside sftp://host/a.zip (1 lease(s): viewer)"),
+            "{report}"
+        );
+        assert!(!report.contains("okapi"), "{report}");
+    }
+}
+
 #[test]
 fn a_lease_dropped_on_the_ui_thread_defers_its_teardown_to_the_next_reap() {
     let rt = tokio::runtime::Builder::new_current_thread()
