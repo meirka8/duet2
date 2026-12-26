@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use duet_ops::{
-    CancelToken, ConflictPolicy, JobKind, Plan, PlanOptions, StepFailure, TrashEntry, plan_delete,
-    plan_from_report, plan_move, plan_trash_purge, plan_trash_restore,
+    CancelToken, ConflictPolicy, JobKind, Plan, PlanOptions, Step, StepFailure, TrashEntry,
+    plan_delete, plan_from_report, plan_move, plan_trash_purge, plan_trash_restore,
 };
 use duet_platform::trash::entry_now;
 use duet_vfs::LocalFs;
@@ -318,8 +318,9 @@ fn without_births_a_delete_is_not_stopped_by_itself() {
 #[test]
 fn data_safety_what_is_left_alone_is_not_taken_with_its_folder() {
     const HOLDS_ONE: &str = "Something in it was left alone, so the folder stays too";
-    for through_a_link in [false, true] {
-        let what = format!("link {through_a_link}");
+    // (A shorter path than the folder's has no meaning for the order.)
+    for link in [None, Some("link"), Some("a/b/c/d/link")] {
+        let what = format!("link {link:?}");
         let world = World::new();
         let outer = world.root.join("outer");
         let folder = outer.join("folder");
@@ -329,15 +330,16 @@ fn data_safety_what_is_left_alone_is_not_taken_with_its_folder() {
         write_file(&folder.join("kept"), b"old");
         write_file(&beside.join("f"), b"old");
         write_file(&other.join("f"), b"old");
-        // (So deep that the file comes before the folder.)
-        let links = world.root.join("a/b/c");
-        std::fs::create_dir_all(&links).unwrap();
-        let link = links.join("link");
-        std::os::unix::fs::symlink(&folder, &link).unwrap();
-        let file = match through_a_link {
-            true => link.join("f"),
-            false => folder.join("f"),
+        let through = match link {
+            Some(link) => {
+                let link = world.root.join(link);
+                std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(&folder, &link).unwrap();
+                link
+            }
+            None => folder.clone(),
         };
+        let file = through.join("f");
         let targets = [&outer, &folder, &beside, &file, &other].map(PathBuf::clone);
         let plan = delete(&targets);
         replace(&file);
@@ -355,6 +357,37 @@ fn data_safety_what_is_left_alone_is_not_taken_with_its_folder() {
         // What was chosen beside it goes.
         assert!(!other.exists() && !beside.exists(), "{what}");
         assert!(plan_from_report(&plan, &report).steps.is_empty(), "{what}");
+    }
+}
+
+/// The same, and nothing was replaced: all goes, each by its own step, in the trash too.
+#[test]
+fn a_file_chosen_through_a_link_goes_before_the_folder_it_is_in() {
+    for kind in [PERMANENT, JobKind::Delete { permanent: false }] {
+        let world = World::new();
+        let folder = world.root.join("outer/folder");
+        write_file(&folder.join("in/f"), b"old");
+        let link = world.root.join("link");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        // The link itself, too: once it is gone, nothing is reached through it.
+        let file = link.join("in/f");
+        let targets = [&folder, &link, &file].map(|at| vp(at));
+        let mode = match kind {
+            PERMANENT => duet_ops::DeleteMode::Permanent,
+            _ => duet_ops::DeleteMode::Trash {
+                data_home: vp(&world.root.join("data")),
+            },
+        };
+        let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+        let plan = block_on(plan_delete(&LocalFs, &targets, mode, options, &cancel)).unwrap();
+        let report = run(&world, kind, &plan);
+        assert_eq!(skipped(&report), [], "{kind:?}");
+        assert!(!folder.exists() && link.symlink_metadata().is_err());
+        let taken = plan.steps.iter().filter_map(|step| match step {
+            Step::Remove { target, .. } | Step::Rename { source: target, .. } => Some(real(target)),
+            _ => None,
+        });
+        assert_eq!(taken.collect::<Vec<_>>(), [file, folder, link], "{kind:?}");
     }
 }
 
@@ -379,8 +412,9 @@ fn data_safety_without_births_a_folder_is_compared_after_the_job_took_from_it() 
         for at in [&one, &two, &between, &after, &folder.join("more")] {
             write_file(at, b"old");
         }
-        // (What is deeper goes first, then the others, each in this order.)
-        let targets = [&after, &folder, &one, &between, &two].map(|at| vp(at));
+        // (What is in another one goes first, then the others, each in this order.)
+        let elsewhere = between.parent().unwrap().to_path_buf();
+        let targets = [&after, &folder, &elsewhere, &one, &between, &two].map(|at| vp(at));
         let (options, cancel) = (PlanOptions::default(), CancelToken::new());
         let mode = duet_ops::DeleteMode::Permanent;
         let mut fs = birthless();

@@ -1674,9 +1674,7 @@ compares that.)
   FAT and exFAT keep no time of the last change, so there a write that keeps a file's size
   and time is not noticed.
 - **A folder stays if something chosen in it stays.** If a file and the folder it is in
-  were both selected, and the file was replaced since, both are left alone and named. Not
-  if the file was selected through a link: then the folder can be deleted before Duet
-  looks at the file.
+  were both selected, and the file was replaced since, both are left alone and named.
 - **A write between two names of one file can be missed.** If a job deletes several names
   of a file, and another program writes to that file in between, keeping its size and
   setting its time back (`touch -r`, `rsync --inplace -t`), the other names go too.

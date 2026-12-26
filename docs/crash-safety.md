@@ -194,7 +194,7 @@ since the user has to choose it again. A change time that comes from the job's o
 removal of another hard link does not count. Of a folder it took something out of, the
 write time after that is what counts from then on, if nobody wrote to it in between.
 Whatever is left alone keeps the chosen folders above it as well, each named: they are
-removed as a whole, and what is in a folder goes first. The list of the trash can be older than the plan: both planners read
+removed as a whole, and what is in a folder, by its path or really, goes first. The list of the trash can be older than the plan: both planners read
 the `.trashinfo` again, and an entry that says another path or time than the one in the
 list is a `Step::Skip` (`duet_platform::trash::entry_now`). The `.trashinfo` waits for its
 content (`depends_on`), so what stays in the trash can be restored. No crash point

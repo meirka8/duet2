@@ -92,7 +92,7 @@
 //! existing "backend-agnostic, environment-agnostic" boundary with
 //! `duet-config` everywhere else.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use duet_types::{ErrorKind, UnixPathBuf, VPath};
@@ -176,7 +176,7 @@ async fn plan_trash_delete(
     // the trash gets the link alone, and the file, which was chosen as well,
     // needs a step of its own, before the link that leads to it goes.
     let all: HashSet<&VPath> = targets.iter().collect();
-    for target in inner_first(targets) {
+    for target in inner_first(targets).await {
         if cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
         }
@@ -337,14 +337,77 @@ async fn is_really_in_one_of(fs: &dyn FileSystem, path: &VPath, folders: &HashSe
 /// `targets`, what is in another one of them (in search results, say) before
 /// that: once the folder is gone it would be missing. It keeps its own step, as
 /// it still goes if the folder is to stay ([`skip_write_protected`]).
-fn inner_first(targets: &[VPath]) -> Vec<&VPath> {
-    let all: HashSet<&VPath> = targets.iter().collect();
-    let mut ordered: Vec<&VPath> = targets.iter().collect();
-    if targets.iter().any(|t| is_in_one_of(t, &all)) {
-        let depth = |t: &&VPath| std::iter::successors(t.parent(), VPath::parent).count();
-        ordered.sort_by_cached_key(|t| std::cmp::Reverse(depth(t)));
+///
+/// In it as its path is written, or where it really is: a file reached through a link
+/// goes before the link and before the folder it is in. Else in the order given.
+async fn inner_first(targets: &[VPath]) -> Vec<&VPath> {
+    if targets.len() < 2 {
+        return targets.iter().collect();
     }
-    ordered
+    let real = real_places(targets).await;
+    let written: HashMap<&VPath, usize> = targets.iter().zip(0..).collect();
+    let mut really: HashMap<&Path, Vec<usize>> = HashMap::new();
+    for (real, index) in real.iter().zip(0..) {
+        if let Some(real) = real {
+            really.entry(real).or_default().push(index);
+        }
+    }
+    let is_in: Vec<Vec<usize>> = targets
+        .iter()
+        .zip(&real)
+        .map(|(target, real)| {
+            let above = std::iter::successors(target.parent(), VPath::parent);
+            let above = above.filter_map(|above| written.get(&above).copied());
+            let real = real.iter().flat_map(|real| real.ancestors().skip(1));
+            let real = real.filter_map(|above| really.get(above)).flatten();
+            above.chain(real.copied()).collect()
+        })
+        .collect();
+    // In how many of the others, one in the other, each is.
+    let mut depth: Vec<Option<usize>> = vec![None; targets.len()];
+    for index in 0..targets.len() {
+        depth_of(index, &is_in, &mut depth);
+    }
+    let mut ordered: Vec<(usize, &VPath)> = targets.iter().enumerate().collect();
+    ordered.sort_by_key(|(index, _)| std::cmp::Reverse(depth[*index]));
+    ordered.into_iter().map(|(_, target)| target).collect()
+}
+
+fn depth_of(index: usize, is_in: &[Vec<usize>], depth: &mut [Option<usize>]) -> usize {
+    if let Some(known) = depth[index] {
+        return known;
+    }
+    // (Links can lead round in a circle. Then this is where it is cut.)
+    depth[index] = Some(0);
+    let above = is_in[index].iter();
+    let deepest = above.map(|&above| depth_of(above, is_in, depth) + 1).max();
+    let deepest = deepest.unwrap_or(0);
+    depth[index] = Some(deepest);
+    deepest
+}
+
+/// [`real_place`] of each, `None` for one that is not local. Each folder is asked about
+/// once.
+async fn real_places(targets: &[VPath]) -> Vec<Option<PathBuf>> {
+    let paths: Vec<Option<PathBuf>> = targets.iter().map(|t| local_path(t).ok()).collect();
+    let shown = paths.clone();
+    let real = tokio::task::spawn_blocking(move || {
+        let mut folders: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+        let mut real = |path: PathBuf| {
+            let (folder, name) = (path.parent()?, path.file_name()?);
+            if !folders.contains_key(folder) {
+                let real = std::fs::canonicalize(folder).ok();
+                folders.insert(folder.to_path_buf(), real);
+            }
+            Some(folders[folder].as_ref()?.join(name))
+        };
+        let real = paths.into_iter().map(|path| {
+            let path = path?;
+            real(path.clone()).or(Some(path))
+        });
+        real.collect()
+    });
+    real.await.unwrap_or(shown)
 }
 
 async fn plan_permanent_delete(
@@ -355,7 +418,7 @@ async fn plan_permanent_delete(
 ) -> Result<Plan, PlannerError> {
     let mut steps = Vec::new();
     let mut chosen = Chosen::now();
-    for target in inner_first(targets) {
+    for target in inner_first(targets).await {
         if cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
         }
