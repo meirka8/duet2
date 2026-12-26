@@ -862,7 +862,11 @@ fn progress_line(job: &Job, progress: Option<ProgressSnapshot>) -> String {
             JobOutcome::Completed => {
                 let mut bytes = String::new();
                 write_byte_count(&mut bytes, report.bytes_completed);
-                format!("{} file(s), {bytes}.", report.files_completed)
+                let noted = match report.noted.len() {
+                    0 => String::new(),
+                    n => format!(" {n} open to fewer people."),
+                };
+                format!("{} file(s), {bytes}.{noted}", report.files_completed)
             }
             JobOutcome::CompletedWithSkips => format!(
                 "{} file(s) completed, {} skipped.",
@@ -2488,6 +2492,24 @@ mod tests {
             },
         );
         assert_eq!(progress_line(&j, None), "Failed \u{2014} 1 error(s).");
+    }
+
+    #[test]
+    fn progress_line_and_hint_tell_of_copies_open_to_fewer_people() {
+        let report = duet_ops::JobReport {
+            files_completed: 4,
+            noted: vec![SkipEntry {
+                step_index: 0,
+                path: VPath::local(duet_types::UnixPathBuf::new("/tmp/y").unwrap()),
+                reason: "Copied, but".to_string(),
+            }],
+            ..Default::default()
+        };
+        let outcome = JobOutcome::Completed;
+        let state = JobState::Terminal { outcome, report };
+        assert_eq!(controls_hint(&state), "Enter report");
+        let line = progress_line(&job(1, JobKind::Copy, state), None);
+        assert!(line.ends_with(". 1 open to fewer people."), "{line}");
     }
 
     #[test]

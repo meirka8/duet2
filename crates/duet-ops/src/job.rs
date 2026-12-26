@@ -92,6 +92,8 @@ pub struct Job {
 }
 
 /// A [`Job`]'s lifecycle state.
+// (One per job of the queue: the size does not matter.)
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum JobState {
     /// Waiting in the queue; not yet planning or running.
@@ -183,6 +185,16 @@ pub struct JobReport {
     /// to be on disk does not set this: everything else was done.
     #[serde(default)]
     pub no_destination: bool,
+    /// Folders that things were put into and that were there before: a re-run does not
+    /// take them for the job's own ([`crate::plan_from_report`]).
+    #[serde(default)]
+    pub were_there: Vec<VPath>,
+    /// What was carried over, but lets in fewer people than its source, as its
+    /// group or access list could not be kept. Neither a skip nor an error, and
+    /// nothing that running it again would change: [`crate::plan_from_report`]
+    /// leaves it alone.
+    #[serde(default)]
+    pub noted: Vec<SkipEntry>,
 }
 
 /// One item of a finished job that was carried over under another name
@@ -237,5 +249,6 @@ mod tests {
         let report: JobReport = serde_json::from_str(json).expect("an old report still loads");
         assert_eq!(report.files_completed, 3);
         assert!(report.renamed.is_empty() && report.landed.is_empty());
+        assert!(report.noted.is_empty());
     }
 }

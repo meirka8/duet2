@@ -216,6 +216,11 @@ pub struct Plan {
     /// ([`crate::JournalReader::scan_each`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) goes_on_with: Option<crate::JobId>,
+    /// The folders an earlier run of the job found there already, which keep their mode,
+    /// access list and times ([`crate::JobReport::were_there`]). `None` in the plan of a
+    /// job that has not run before: only then is every folder that is there the user's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) were_there: Option<Vec<VPath>>,
     /// In a resumed move, how the sources and copies looked just before
     /// they were found to be the same: the job need not read them again if
     /// they still look so. Never written to a journal, since another resume
@@ -500,6 +505,7 @@ impl Plan {
             drives: Default::default(),
             containers: Vec::new(),
             goes_on_with: None,
+            were_there: None,
             looks: Default::default(),
             began: None,
         }

@@ -174,6 +174,9 @@ pub enum JournalRecord {
     /// without comparing it ([`RecoveryReport::withdrawn`]). A new `Intent`
     /// of the step ends that.
     Withdrawing { step_index: u32 },
+    /// The folder `step_index` was to make was there already: the user's, which keeps its
+    /// mode, access list and times ([`Plan::were_there`]).
+    WasThere { step_index: u32 },
     /// A write to a drive that is not certain to have a journal failed, or a
     /// flush of it: no copy there is evidence enough to remove its source, in
     /// this job or another, until the drive is mounted again (`crate::drives`).
@@ -199,6 +202,7 @@ fn kinds(records: &[JournalRecord]) -> String {
             JournalRecord::Completion { .. } => "Completion",
             JournalRecord::Landed { .. } => "Landed",
             JournalRecord::Withdrawing { .. } => "Withdrawing",
+            JournalRecord::WasThere { .. } => "WasThere",
             JournalRecord::DriveFailed { .. } => "DriveFailed",
             JournalRecord::JobFinished { .. } => "JobFinished",
         })
@@ -1183,6 +1187,7 @@ impl JournalReader {
         let mut landed: Vec<crate::plan::Landing> = Vec::new();
         let mut withdrawn: Vec<u32> = Vec::new();
         let mut drives_failed = Vec::new();
+        let mut were_there = Vec::new();
 
         for record in &records[1..] {
             match record {
@@ -1209,6 +1214,13 @@ impl JournalReader {
                         step_index: *step_index,
                         dest: dest.clone(),
                     });
+                }
+                JournalRecord::WasThere { step_index } => {
+                    if let Some(crate::Step::CreateDir { dest, .. }) =
+                        plan.steps.get(*step_index as usize)
+                    {
+                        were_there.push(dest.clone());
+                    }
                 }
                 JournalRecord::DriveFailed { mount } => drives_failed.push(mount.clone()),
                 JournalRecord::JobFinished { outcome, .. } => {
@@ -1249,6 +1261,10 @@ impl JournalReader {
         landed.sort_by_key(|landing| landing.step_index);
         plan.landed = landed;
         plan.began = Some(*started_at);
+        if !were_there.is_empty() {
+            let all = plan.were_there.get_or_insert_default();
+            all.append(&mut were_there);
+        }
         plan.drives.failed.append(&mut drives_failed);
         // For every job of this process, a new one too.
         crate::drives::remember(&plan.drives.failed);

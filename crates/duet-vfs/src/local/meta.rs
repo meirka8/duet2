@@ -27,7 +27,8 @@
 //! 2. Owner and group; the group alone if the owner is refused (only root
 //!    gives files away). `chown(2)` also clears setuid, setgid and
 //!    `security.capability`, so everything of that kind comes after it.
-//! 3. Extended attributes, the access list last: it rewrites the mode's bits.
+//! 3. Extended attributes, the access list last: it rewrites the mode's bits. It is
+//!    set shut to all but the owner ([`AccessList::shut`]).
 //! 4. The mode as asked.
 //! 5. Times.
 //!
@@ -137,7 +138,7 @@ pub fn enrich(md: &mut Metadata, path: &Path, fields: ListFields) {
         md.xattrs = get_all_xattrs(path).ok();
     }
     if fields.contains(ListFields::ACL) {
-        md.acl = get_xattr_raw(path, ACL_ACCESS_XATTR).ok().flatten();
+        md.acl = access_list(path);
     }
     if fields.contains(ListFields::SELINUX) {
         md.selinux_label = get_xattr_raw(path, SELINUX_XATTR)
@@ -165,9 +166,17 @@ pub(super) fn access_list_in(
     }
     // (There is no `getxattrat` before Linux 6.13.)
     let folder = format!("/proc/self/fd/{}", folder.as_raw_fd());
-    get_xattr_raw(&Path::new(&folder).join(name), ACL_ACCESS_XATTR)
-        .ok()
-        .flatten()
+    access_list(&Path::new(&folder).join(name))
+}
+
+/// [`Metadata::acl`]: an error is not the same as none, which would open a copy to
+/// whom the list keeps out.
+fn access_list(path: &Path) -> Option<Vec<u8>> {
+    or_unknown(get_xattr_raw(path, ACL_ACCESS_XATTR))
+}
+
+fn or_unknown(list: rustix::io::Result<Option<Vec<u8>>>) -> Option<Vec<u8>> {
+    list.unwrap_or(Some(Vec::new()))
 }
 
 fn to_timespec(t: Timestamp) -> Timespec {
@@ -211,6 +220,17 @@ fn chmod_entry(at: &super::beneath::Loc, p: &VPath, mode: u32) -> Result<()> {
     let proc = format!("/proc/self/fd/{}", fd.as_raw_fd());
     fs::chmodat(fs::CWD, proc.as_str(), mode, AtFlags::empty())
         .map_err(|e| rustix_err("chmod", p, e))
+}
+
+/// `chmod`, without setuid, setgid and the sticky bit on a drive that refuses those
+/// (FAT does).
+fn chmod_or_less(mode: u32, chmod: impl Fn(u32) -> Result<()>) -> Result<()> {
+    match chmod(mode) {
+        Err(e) if e.kind() == duet_types::ErrorKind::Permission && mode & 0o7000 != 0 => {
+            chmod(mode & 0o777)
+        }
+        done => done,
+    }
 }
 
 #[cfg(test)]
@@ -282,6 +302,23 @@ impl AccessList {
         (group, self.of(Self::OTHER).unwrap_or(0))
     }
 
+    /// This list, letting in the owner only: the bits of a mode open it to the
+    /// others again.
+    fn shut(mut self) -> Self {
+        let has_mask = self.of(Self::MASK).is_some();
+        for (tag, rights, _) in &mut self.0 {
+            let is_shut = match *tag {
+                Self::MASK | Self::OTHER => true,
+                Self::GROUP_OBJ => !has_mask,
+                _ => false,
+            };
+            if is_shut {
+                *rights = 0;
+            }
+        }
+        self
+    }
+
     /// For an entry of another group: neither it nor everybody else, who the
     /// right group's members now are, has more than both were to have.
     fn of_another_group(mut self) -> Self {
@@ -319,39 +356,55 @@ struct Refused {
 }
 
 /// Makes `uid` and `gid` the owner and the group: the group alone if the owner is
-/// refused, as it is to everybody but root.
+/// refused, as it is to everybody but root. `chown` does it (`None` leaves one as it
+/// is), and `now` says whose the entry is. A yes is not believed if it `matters`:
+/// some drives say it and change nothing.
 fn give(
-    at: &super::beneath::Loc,
-    p: &VPath,
     uid: Option<u32>,
     gid: Option<u32>,
-) -> Result<Refused> {
-    let chown = |uid: Option<u32>| {
-        fs::chownat(
-            at.dirfd(),
-            at.name(),
-            uid.map(Uid::from_raw),
-            gid.map(Gid::from_raw),
-            AtFlags::SYMLINK_NOFOLLOW,
-        )
-    };
-    let mut done = chown(uid);
-    if done == Err(Errno::PERM) && uid.is_some() && gid.is_some() {
-        done = chown(None);
-    } else if done.is_ok() {
+    matters: bool,
+    chown: impl Fn(Option<u32>, Option<u32>) -> std::result::Result<(), Errno>,
+    now: impl Fn() -> std::result::Result<(u32, u32), Errno>,
+) -> std::result::Result<Refused, Errno> {
+    let mut done = chown(uid, gid);
+    if matches!(done, Err(e) if is_refusal(e)) && uid.is_some() && gid.is_some() {
+        done = chown(None, gid);
+    } else if done.is_ok() && !matters {
         return Ok(Refused::default());
     }
     match done {
-        // Not ours to give, or a filesystem without owners.
-        Ok(()) | Err(Errno::PERM | Errno::ROFS | Errno::NOTSUP | Errno::NOSYS) => {}
-        Err(e) => return Err(rustix_err("chownat", p, e)),
+        Err(e) if !is_refusal(e) => return Err(e),
+        _ => {}
     }
-    let now = fs::statat(at.dirfd(), at.name(), AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(|e| rustix_err("fstatat", p, e))?;
+    let (owner, group) = now()?;
     Ok(Refused {
-        owner: uid.is_some_and(|uid| uid != now.st_uid),
-        group: gid.is_some_and(|gid| gid != now.st_gid),
+        owner: uid.is_some_and(|uid| uid != owner),
+        group: gid.is_some_and(|gid| gid != group),
     })
+}
+
+/// Not ours to give, a filesystem without owners, or one that does not know this one:
+/// `EINVAL` from NFSv4 and in a container, `EOVERFLOW` where a mount maps them.
+fn is_refusal(e: Errno) -> bool {
+    matches!(
+        e,
+        Errno::PERM | Errno::ROFS | Errno::NOTSUP | Errno::NOSYS | Errno::INVAL | Errno::OVERFLOW
+    )
+}
+
+/// Whether it matters for `mode` whose the entry is: to the group's rights, those of a
+/// list, or who a program runs as.
+fn depends_on_the_owner(mode: u32, has_list: bool) -> bool {
+    has_list || mode & 0o6000 != 0 || (mode >> 3 ^ mode) & 0o7 != 0
+}
+
+/// `error` from taking the access list `name` away, unless there is none: some drives
+/// refuse to take away what they do not have.
+fn unless_none(path: &Path, name: &str, error: Errno) -> std::result::Result<(), Errno> {
+    match get_xattr_raw(path, name) {
+        Ok(None) if is_posix_acl(name) => Ok(()),
+        _ => Err(error),
+    }
 }
 
 /// [`set_meta`] of `p` acted on where `at` says (by path, or beneath a
@@ -377,7 +430,7 @@ pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatc
         false => mode,
     });
     if let Some(first) = first {
-        chmod_entry(at, p, first)?;
+        chmod_or_less(first, |mode| chmod_entry(at, p, mode))?;
     }
     // T-10.2.1 crash point: closed, and nothing else yet.
     crate::failpoint::hit("vfs.set_meta.phase_done", 1);
@@ -385,7 +438,19 @@ pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatc
     // 2. Owner and group.
     let refused = match (m.uid, m.gid) {
         (None, None) => Refused::default(),
-        (uid, gid) => give(at, p, uid, gid)?,
+        (uid, gid) => {
+            let (dir, name) = (at.dirfd(), at.name());
+            let chown = |uid: Option<u32>, gid: Option<u32>| {
+                let (uid, gid) = (uid.map(Uid::from_raw), gid.map(Gid::from_raw));
+                fs::chownat(dir, name, uid, gid, AtFlags::SYMLINK_NOFOLLOW)
+            };
+            let now = || {
+                let now = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                Ok((now.st_uid, now.st_gid))
+            };
+            let matters = asked.is_some_and(|mode| depends_on_the_owner(mode, list.is_some()));
+            give(uid, gid, matters, chown, now).map_err(|e| rustix_err("chownat", p, e))?
+        }
     };
     if refused.owner || refused.group {
         warnings.push("the owner or group could not be kept".to_string());
@@ -402,14 +467,29 @@ pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatc
         {
             let access = (name == ACL_ACCESS_XATTR).then(|| AccessList::parse(value));
             let mut cut = None;
-            if let Some(Some(list)) = access.as_ref().filter(|_| refused.group) {
-                let list = AccessList(list.0.clone()).of_another_group();
-                mode = mode.map(|mode| mode & !0o77 | list.bits());
+            if let Some(Some(list)) = &access {
+                let mut list = AccessList(list.0.clone());
+                if refused.group {
+                    list = list.of_another_group();
+                    mode = mode.map(|mode| mode & !0o77 | list.bits());
+                }
+                // btrfs, f2fs and tmpfs set the mode that goes with a list before the
+                // list: for a moment that alone would count.
+                if mode.is_some() {
+                    list = list.shut();
+                }
                 cut = Some(list.raw());
             }
             let value = cut.as_ref().unwrap_or(value);
-            if let Err(e) = fs::lsetxattr(&path, name.as_str(), value, XattrFlags::empty()) {
-                if e == Errno::NOTSUP || e == Errno::PERM {
+            // (One that could not be read: [`Metadata::acl`].)
+            let set = match access.is_some() && value.is_empty() {
+                true => Err(Errno::NOTSUP),
+                false => fs::lsetxattr(&path, name.as_str(), value, XattrFlags::empty()),
+            };
+            if let Err(e) = set {
+                // (`EINVAL`: a list that names somebody unknown to a container.)
+                let is_unknown = is_posix_acl(name) && e == Errno::INVAL;
+                if e == Errno::NOTSUP || e == Errno::PERM || is_unknown {
                     if let Some(list) = access {
                         // (One that was there is not to stand in for it.)
                         let _ = fs::lremovexattr(&path, name.as_str());
@@ -436,10 +516,15 @@ pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatc
             match fs::lremovexattr(&path, name.as_str()) {
                 // Not there, or a filesystem that has none.
                 Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => {}
-                Err(e) => return Err(rustix_err("lremovexattr", p, e)),
+                Err(e) => {
+                    unless_none(&path, name, e).map_err(|e| rustix_err("lremovexattr", p, e))?
+                }
             }
         }
     }
+
+    // T-10.2.1 crash point: the access list, shut.
+    crate::failpoint::hit("vfs.set_meta.list_set", 0);
 
     // 4. The mode as asked, or what is left of it.
     if let Some(mut mode) = mode {
@@ -454,7 +539,7 @@ pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatc
             }
         }
         if first != Some(mode) || list.is_some() {
-            chmod_entry(at, p, mode)?;
+            chmod_or_less(mode, |mode| chmod_entry(at, p, mode))?;
         }
     }
     // T-10.2.1 crash point: everything but the times.
@@ -867,6 +952,77 @@ mod tests {
         assert_eq!(mode_and_group(&path), (0o640, other.as_raw()));
     }
 
+    /// What the drive says to `chown` of the owner and group, and of the group alone;
+    /// whose the entry is then; and what is taken for refused.
+    #[test]
+    fn what_a_drive_says_of_the_owner_is_checked() {
+        use std::cell::RefCell;
+        let (yes, all) = (Ok(()), (1000, 100));
+        for (says, matters, is_now, refused, asked) in [
+            // (Not looked at: nothing depends on it.)
+            ([yes, yes], false, all, (false, false), 1),
+            ([yes, yes], true, all, (true, true), 1),
+            ([yes, yes], true, (0, 998), (false, false), 1),
+            ([Err(Errno::PERM), yes], true, (1000, 998), (true, false), 2),
+            (
+                [Err(Errno::INVAL), yes],
+                true,
+                (1000, 998),
+                (true, false),
+                2,
+            ),
+            ([Err(Errno::INVAL); 2], false, all, (true, true), 2),
+            ([Err(Errno::OVERFLOW); 2], true, all, (true, true), 2),
+            ([Err(Errno::INVAL); 2], true, (0, 998), (false, false), 2),
+        ] {
+            let calls = RefCell::new(Vec::new());
+            let chown = |uid: Option<u32>, gid| {
+                calls.borrow_mut().push((uid, gid));
+                says[usize::from(uid.is_none())]
+            };
+            let got = give(Some(0), Some(998), matters, chown, || Ok(is_now)).unwrap();
+            assert_eq!((got.owner, got.group), refused, "{says:?} {is_now:?}");
+            let expected = [(Some(0), Some(998)), (None, Some(998))];
+            assert_eq!(calls.into_inner(), expected[..asked], "{says:?}");
+        }
+        for says in [[Err(Errno::IO); 2], [Err(Errno::PERM), Err(Errno::IO)]] {
+            let chown = |uid: Option<u32>, _| says[usize::from(uid.is_none())];
+            let got = give(Some(0), Some(998), true, chown, || Ok(all));
+            assert_eq!(got.err(), Some(Errno::IO));
+        }
+        for (mode, has_list, matters) in [
+            (0o644, false, false),
+            (0o777, false, false),
+            (0o640, false, true),
+            (0o664, false, true),
+            (0o2755, false, true),
+            (0o4755, false, true),
+            (0o600, false, false),
+            (0o600, true, true),
+        ] {
+            assert_eq!(depends_on_the_owner(mode, has_list), matters, "{mode:o}");
+        }
+    }
+
+    /// Some drives refuse to take away a list that is not there.
+    #[test]
+    fn an_error_taking_away_a_list_counts_if_there_is_one() {
+        let dir = tmpfs_tempdir().unwrap_or_else(|| TempDir::new().unwrap());
+        let path = dir.path().join("it");
+        std::fs::write(&path, b"x").unwrap();
+        let refused = |name| unless_none(&path, name, Errno::PERM);
+        assert_eq!(refused(ACL_ACCESS_XATTR), Ok(()));
+        assert_eq!(refused("user.other"), Err(Errno::PERM));
+        if !stores_lists(dir.path()) {
+            return;
+        }
+        let raw = list(&[(1, 4)], 4, 4, 0).raw();
+        fs::lsetxattr(&path, ACL_ACCESS_XATTR, &raw, XattrFlags::empty()).unwrap();
+        assert_eq!(refused(ACL_ACCESS_XATTR), Err(Errno::PERM));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(refused(ACL_ACCESS_XATTR), Err(Errno::PERM));
+    }
+
     #[test]
     fn a_list_that_cannot_be_kept_lets_in_nobody_it_kept_out() {
         for (list, mode, left) in [
@@ -886,6 +1042,80 @@ mod tests {
         assert_eq!(AccessList::parse(&raw).unwrap().0, cut.0);
         assert!(AccessList::parse(&raw[..raw.len() - 1]).is_none());
         assert!(AccessList::parse(b"").is_none());
+    }
+
+    /// While it is set a list lets in nobody but the owner, and the mode as asked
+    /// makes it what it is to be, with a mask and without.
+    #[test]
+    fn a_list_is_shut_until_the_mode_is_set() {
+        let plain = |group, others| {
+            let nobody = u32::MAX;
+            AccessList(vec![
+                (1, 6, nobody),
+                (4, group, nobody),
+                (0x20, others, nobody),
+            ])
+        };
+        let named = list(&[(1, 7)], 4, 5, 4);
+        assert_eq!(
+            AccessList(named.0.clone()).shut().0,
+            list(&[(1, 7)], 4, 0, 0).0
+        );
+        assert_eq!(plain(4, 4).shut().0, plain(0, 0).0);
+        for list in [
+            list(&[(1, 7)], 4, 5, 4),
+            list(&[(1, 0)], 4, 4, 0),
+            plain(4, 0),
+        ] {
+            let dir = tmpfs_tempdir().unwrap_or_else(|| TempDir::new().unwrap());
+            if !stores_lists(dir.path()) {
+                return;
+            }
+            let path = dir.path().join("it");
+            std::fs::write(&path, b"x").unwrap();
+            let mode = 0o600 | list.bits();
+            let raw = list.raw();
+            let patch = MetaPatch {
+                set_xattrs: BTreeMap::from([(ACL_ACCESS_XATTR.to_string(), raw.clone())]),
+                ..MetaPatch::default().with_mode(mode)
+            };
+            set_meta(&vp(&dir, "it"), &patch).unwrap();
+            // (The kernel keeps one that says no more than a mode as that.)
+            let kept = list.of(AccessList::MASK).map(|_| raw);
+            assert_eq!(get_xattr_raw(&path, ACL_ACCESS_XATTR).unwrap(), kept);
+            assert_eq!(mode_and_group(&path).0, mode);
+        }
+    }
+
+    /// What is not known to have no list is closed to all but its owner.
+    #[test]
+    fn a_list_that_cannot_be_read_is_not_taken_for_none() {
+        assert_eq!(or_unknown(Ok(None)), None);
+        assert_eq!(or_unknown(Err(Errno::IO)), Some(Vec::new()));
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("it");
+        std::fs::write(&path, b"x").unwrap();
+        let mut patch = MetaPatch::default().with_mode(0o644);
+        let unknown = (ACL_ACCESS_XATTR.to_string(), Vec::new());
+        patch.set_xattrs.extend([unknown]);
+        set_meta(&vp(&dir, "it"), &patch).unwrap();
+        assert_eq!(mode_and_group(&path).0, 0o600);
+    }
+
+    #[test]
+    fn a_drive_without_setuid_gets_the_rest_of_the_mode() {
+        use duet_types::{ErrorKind, VfsError};
+        let refusing = |refused: u32, kind| {
+            move |mode: u32| match mode & refused {
+                0 => Ok(()),
+                _ => Err(Box::new(VfsError::new(kind, "no"))),
+            }
+        };
+        let no = ErrorKind::Permission;
+        assert!(chmod_or_less(0o4755, refusing(0o7000, no)).is_ok());
+        assert!(chmod_or_less(0o4755, refusing(0o7777, no)).is_err());
+        assert!(chmod_or_less(0o755, refusing(0o777, no)).is_err());
+        assert!(chmod_or_less(0o4755, refusing(0o7000, ErrorKind::Fatal)).is_err());
     }
 
     /// `false`, and a word about it, where access lists cannot be stored.

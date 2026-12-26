@@ -572,6 +572,7 @@ pub fn run_case(case: &str, small: &Path) {
         "copy_over_files_on_a_full_filesystem_then_cancel" => {
             cases::copy_over_files_on_a_full_filesystem_then_cancel(small)
         }
+        "a_group_nobody_knows_here_is_refused" => crate::private_files::unknown_group(small),
         "a_file_goes_to_its_own_drives_trash_and_back" => crate::drive_trash::own_trash(small),
         "a_link_goes_to_the_trash_of_the_drive_it_is_on" => {
             crate::linked_folder::trashes_a_link(small)

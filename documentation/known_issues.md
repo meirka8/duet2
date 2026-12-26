@@ -79,13 +79,23 @@ computer.
 
 **Copies of files and folders that not everybody may read** are for your eyes only
 until the job ends, or for good if Duet is killed and the job not resumed: the mode,
-group and access list are set after the last file. Cancelling a job sets them on what
-is finished, which can take a moment on a slow network drive; the other finished
-copies then keep the time they were made at.
+group and access list are set after the last file. Cancelling a job, or losing the
+drive with its sources, sets them on what is finished; the other finished copies then
+keep the time they were made at. That ends after 5 seconds, or when the job is
+cancelled a second time. Copies not reached stay closed; the job's report names them,
+and "Re-run" there sets them. A new folder that you may not write to can be written to
+after that, so that you can copy the rest into it.
+
+**A folder that is there already** keeps its own mode, access list and time when another
+of the same name is copied or moved over it; only what is in it is added. (A job that is
+resumed or run again takes a folder that it had not got to for its own if that has no
+access list and the very mode the job would have made it with.)
 
 **The group or access list of a copy cannot always be kept:** only a member of a group,
-or root, can give it a file, and many network drives take neither. The copy then allows to nobody but its owner what only that group was allowed, and the
-job's report names it among what was skipped, although it was copied. A copy does not
+or root, can give it a file, and many network drives take neither. The copy then allows
+to nobody but its owner what only that group was allowed, and the job's report (Ctrl+O)
+names it under "Open to fewer people". The same goes for a file whose access list the
+drive fails to read. A copy does not
 get the access list its new folder has for new files either, if the source has none:
 who shares a folder that way has to give the others access to what is copied into it.
 

@@ -267,7 +267,7 @@ impl JobReportDialogState {
     /// retry job itself (this app's own "dialog closes, operation proceeds
     /// in background" convention); on failure it stays open and says why.
     fn rerun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.planning.takes_enter(cx) || !has_anything_to_report(&self.report) {
+        if !self.planning.takes_enter(cx) || !has_anything_to_rerun(&self.report) {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
@@ -308,7 +308,12 @@ impl Focusable for JobReportDialogState {
 /// predicate for both `ops.queue.show_errors` and
 /// `ops.queue.retry_failed`. Skips count: `docs/commands.md`'s own title
 /// for the retry command is "re-run the failed/**skipped** items."
+/// So do copies that let in fewer people than their source (`JobReport::noted`).
 pub(crate) fn has_anything_to_report(report: &JobReport) -> bool {
+    has_anything_to_rerun(report) || !report.noted.is_empty()
+}
+
+fn has_anything_to_rerun(report: &JobReport) -> bool {
     !report.errors.is_empty() || !report.skipped.is_empty()
 }
 
@@ -319,11 +324,19 @@ pub(crate) fn has_anything_to_report(report: &JobReport) -> bool {
 fn report_title(kind: JobKind, report: &JobReport) -> String {
     let errors = report.errors.len();
     let skipped = report.skipped.len();
-    let counts = match (errors, skipped) {
-        (0, 0) => "nothing to report".to_string(),
-        (0, s) => format!("{s} skipped"),
-        (e, 0) => format!("{e} error{}", plural(e)),
-        (e, s) => format!("{e} error{}, {s} skipped", plural(e)),
+    let mut counts = Vec::new();
+    if errors > 0 {
+        counts.push(format!("{errors} error{}", plural(errors)));
+    }
+    if skipped > 0 {
+        counts.push(format!("{skipped} skipped"));
+    }
+    if !report.noted.is_empty() {
+        counts.push(format!("{} open to fewer people", report.noted.len()));
+    }
+    let counts = match counts.is_empty() {
+        true => "nothing to report".to_string(),
+        false => counts.join(", "),
     };
     format!("{} \u{2014} {counts}", describe_kind(kind))
 }
@@ -386,19 +399,23 @@ impl Render for JobReportDialogState {
                 )
             })
             .collect();
-        let skip_rows: Vec<_> = self
-            .report
-            .skipped
-            .iter()
-            .map(|entry| {
+        let rows = |entries: &[SkipEntry]| -> Vec<_> {
+            let row = |entry: &SkipEntry| {
                 report_row(
                     skip_path(entry),
                     entry.reason.clone(),
                     tokens.color.warning,
                     tokens.color.statusbar_fg,
                 )
-            })
-            .collect();
+            };
+            entries.iter().map(row).collect()
+        };
+        let skip_rows = rows(&self.report.skipped);
+        let noted_rows = rows(&self.report.noted);
+        let hint = match has_anything_to_rerun(&self.report) {
+            true => "Enter/R to re-run the failed and skipped items, Esc to close",
+            false => "Esc to close",
+        };
 
         div()
             .id("job-report-dialog")
@@ -429,13 +446,18 @@ impl Render for JobReportDialogState {
                     .when(!skip_rows.is_empty(), |this| {
                         this.child(section_heading("Skipped", tokens.color.statusbar_fg))
                     })
-                    .children(skip_rows),
+                    .children(skip_rows)
+                    .when(!noted_rows.is_empty(), |this| {
+                        let heading = "Open to fewer people";
+                        this.child(section_heading(heading, tokens.color.statusbar_fg))
+                    })
+                    .children(noted_rows),
             )
             .child(hint_or_preparing(
                 div()
                     .text_size(px(11.))
                     .text_color(tokens.color.statusbar_fg)
-                    .child("Enter/R to re-run the failed and skipped items, Esc to close"),
+                    .child(hint),
                 &self.planning,
                 "Preparing the new job\u{2026} (Esc cancels)",
                 tokens,
@@ -570,6 +592,25 @@ mod tests {
             report_title(JobKind::Copy, &JobReport::default()),
             "Copy \u{2014} nothing to report"
         );
+    }
+
+    #[test]
+    fn copies_open_to_fewer_people_are_named_and_not_run_again() {
+        let mut report = JobReport {
+            noted: vec![skip("/c", "Copied, but its access list could not be kept.")],
+            ..Default::default()
+        };
+        assert_eq!(
+            report_title(JobKind::Copy, &report),
+            "Copy \u{2014} 1 open to fewer people"
+        );
+        assert!(has_anything_to_report(&report) && !has_anything_to_rerun(&report));
+        report.skipped.push(skip("/d", "already there"));
+        assert_eq!(
+            report_title(JobKind::Copy, &report),
+            "Copy \u{2014} 1 skipped, 1 open to fewer people"
+        );
+        assert!(has_anything_to_rerun(&report));
     }
 
     // -- has_anything_to_report -------------------------------------------------

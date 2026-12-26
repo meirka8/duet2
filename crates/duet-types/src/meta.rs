@@ -133,6 +133,8 @@ pub struct Metadata {
     /// Raw POSIX ACL text, when requested and available. Structured ACL
     /// modelling is deferred to whichever later task actually consumes it;
     /// this crate just carries the bytes.
+    ///
+    /// Empty: there may be one, and it could not be read.
     pub acl: Option<Vec<u8>>,
     pub selinux_label: Option<String>,
     /// The entry's name is not valid UTF-8: the one it is listed under

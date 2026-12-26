@@ -3,7 +3,9 @@
 //! afterwards if the job is killed: a copy gets its mode after the last one is made.
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use duet_ops::{
     CancelToken, ConflictPolicy, ExecutionControl, JobEvent, JobId, JobKind, JobReport, Journal,
@@ -16,6 +18,7 @@ use crate::harness::{
     Backend, JOB, World, block_on, crash_at, pattern, resume, run_job, set_mtime, vp, write_file,
 };
 use crate::scenarios::Scenario;
+use crate::unmount::{Device, DeviceFs, MOUNT_MARKER, run_controlled};
 
 /// The modes of the sources, and which bits a copy may have before it has its own:
 /// it is not in the right group either until then.
@@ -262,6 +265,7 @@ fn data_safety_an_access_list_is_never_wider_than_the_sources() {
             "copy.before_publish",
             "the mode",
             "vfs.set_meta.phase_done@1",
+            "vfs.set_meta.list_set",
         ] {
             let what = format!("{backend:?} {point}");
             let world = World::new();
@@ -460,9 +464,354 @@ fn data_safety_a_copy_whose_group_is_refused_is_closed_and_reported() {
     let modes = names.map(|name| mode_of(&to.join(name)));
     assert_eq!(modes, [0o644, 0o600, 0o644], "{modes:?}");
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    let [entry] = &report.skipped[..] else {
-        panic!("{:?}", report.skipped);
+    assert_eq!(
+        noted(&report),
+        [(
+            to.join("team"),
+            "Copied, but it could not be given to its group (number 0). Only you can open the \
+             copy."
+        )]
+    );
+}
+
+/// What the report says of copies that let in fewer people than their source, which
+/// are neither skipped nor failed: a re-run has nothing to do.
+fn noted(report: &JobReport) -> Vec<(PathBuf, &str)> {
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    let noted = report.noted.iter();
+    noted
+        .map(|e| (PathBuf::from(e.path.inner().as_str()), &*e.reason))
+        .collect()
+}
+
+/// In a container most groups have no number of their own, and the kernel says
+/// `EINVAL`, not `EPERM`, to giving a file to one (as an NFSv4 server can): refused
+/// all the same.
+#[test]
+fn data_safety_a_group_nobody_knows_here_is_refused() {
+    crate::enospc::in_namespace("a_group_nobody_knows_here_is_refused");
+}
+
+pub fn unknown_group(drive: &Path) {
+    let (from, to) = (drive.join("from"), drive.join("to"));
+    std::fs::create_dir(&to).unwrap();
+    write_file(&from.join("in"), b"some");
+    // (User 1 is nobody here either.)
+    let list = list([6, 4, 0, 4, 0]);
+    let error = std::process::Command::new("chgrp")
+        .arg("998")
+        .arg(from.join("in"))
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&error.stderr).into_owned();
+    assert!(error.contains("Invalid argument"), "{error}");
+    set_mtime(&from.join("in"), 1_600_000_000);
+    set_mode(&from.join("in"), 0o640);
+    set_mode(&from, 0o750);
+    let state = drive.join("state");
+    std::fs::create_dir(&state).unwrap();
+    for (job, has_list) in [(JOB, false), (JOB + 1, true)] {
+        let to = to.join(job.to_string());
+        std::fs::create_dir(&to).unwrap();
+        let mut plan = planned(JobKind::Copy, &[&from], &to, PlanOptions::default());
+        for step in &mut plan.steps {
+            if let Step::SetMeta { patch, .. } = step {
+                patch.gid = Some(998);
+                if has_list {
+                    patch.set_xattrs.insert(LIST.into(), list.clone());
+                    patch.remove_xattrs.clear();
+                }
+            }
+        }
+        let report = run_job(Backend::Local.fs(), &state, job, JobKind::Copy, plan, 2);
+        let copy = to.join("from/in");
+        let modes = [mode_of(&to.join("from")), mode_of(&copy)];
+        assert_eq!(modes, [0o700, 0o600], "{has_list}");
+        let time = std::fs::metadata(&copy).unwrap().modified().unwrap();
+        let expected = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        assert_eq!(time, expected, "{has_list}");
+        let noted = noted(&report);
+        assert_eq!(noted.len(), 2, "{noted:?}");
+        let what = match has_list {
+            true => "its access list could not be kept",
+            false => "its group (number 998)",
+        };
+        for (_, reason) in noted {
+            assert!(reason.contains(what), "{reason}");
+            assert!(reason.ends_with("Only you can open the copy."), "{reason}");
+        }
+    }
+}
+
+/// `count` files that others than their owner may read, and a plan to copy them.
+fn shared_files(
+    fs: &DeviceFs,
+    world: &World,
+    kind: JobKind,
+    from: &Path,
+    count: usize,
+) -> (Vec<String>, Plan) {
+    let to = world.root.join("to");
+    std::fs::create_dir(&to).unwrap();
+    let names: Vec<_> = (0..count).map(|i| format!("{i:03}")).collect();
+    for name in &names {
+        write_file(&from.join(name), &pattern(1, 300));
+        set_mode(&from.join(name), 0o640);
+    }
+    let all: Vec<_> = names.iter().map(|name| vp(&from.join(name))).collect();
+    let (options, token) = (PlanOptions::default(), CancelToken::new());
+    let plan = match kind {
+        JobKind::Move => block_on(plan_move(fs, &all, &vp(&to), options, &token)),
+        _ => block_on(plan_copy(fs, &all, &vp(&to), options, &token)),
     };
-    assert_eq!(entry.path, vp(&to.join("team")));
-    assert!(entry.reason.contains("group (number 0) could not be kept"));
+    (names, plan.unwrap())
+}
+
+/// The drive with the sources goes away: what is copied by then is there, and stays
+/// closed to nobody who is to have it.
+#[test]
+fn data_safety_copies_whose_source_is_gone_are_not_left_closed() {
+    for (kind, is_cancelled) in [
+        (JobKind::Copy, false),
+        (JobKind::Copy, true),
+        (JobKind::Move, false),
+        (JobKind::Move, true),
+    ] {
+        let what = format!("{kind:?} {is_cancelled}");
+        let world = World::new();
+        let from = world.root.join(MOUNT_MARKER);
+        let fs = Arc::new(DeviceFs::new(Device::UnmountAfterPublishes(5)));
+        let (names, plan) = shared_files(&fs, &world, kind, &from, 20);
+        let control = ExecutionControl::new();
+        let mut copied = 0;
+        let cancel = control.clone();
+        let report = run_controlled(fs, &world, kind, plan, control, move |event| {
+            if matches!(event, JobEvent::StepCompleted { .. }) {
+                copied += 1;
+                if copied == 5 && is_cancelled {
+                    cancel.cancel();
+                }
+            }
+        });
+        let there = copies(&world.root.join("to"));
+        let there: Vec<_> = there.iter().filter(|f| !f.0.starts_with('.')).collect();
+        assert!(there.len() >= 5, "{what}: {there:?}");
+        // (One that was under way when the job was cancelled can be there already, and
+        // is offered for a resume.)
+        let left = world.scan(JOB);
+        let is_left = |name: &str| {
+            let left = left.iter();
+            let mut steps = left.flat_map(|l| {
+                l.incomplete_steps
+                    .iter()
+                    .map(|&i| &l.plan.steps[i as usize])
+            });
+            is_cancelled && steps.any(|step| {
+                matches!(step, Step::CopyFile { dest, .. } if dest.inner().file_name() == Some(name))
+            })
+        };
+        for (name, mode) in there {
+            assert!(*mode == 0o640 || is_left(name), "{what}: {name} {mode:o}");
+        }
+        for name in &names {
+            assert!(from.join(name).exists(), "{what}: {name}");
+        }
+        assert!(is_cancelled || !report.errors.is_empty(), "{what}");
+    }
+}
+
+/// Setting the modes of a cancelled job ends when it is cancelled again, and after a
+/// while, though a call does not return. What is left closed is in the report, a
+/// re-run opens it, and the job is over: it is not offered again.
+#[test]
+fn data_safety_what_a_cancelled_job_still_does_has_an_end() {
+    for is_cancelled_again in [true, false] {
+        let world = World::new();
+        let from = world.root.join("from");
+        let mut fs = DeviceFs::new(Device::Mounted);
+        let (names, plan) = shared_files(&fs, &world, JobKind::Copy, &from, 100);
+        let control = ExecutionControl::new();
+        let (cancel, calls) = (control.clone(), AtomicUsize::new(0));
+        // (Before what lets the call return: a runtime that goes waits for it.)
+        let runtime = crate::harness::build_runtime();
+        let (answers, answer) = std::sync::mpsc::channel::<()>();
+        let answer = std::sync::Mutex::new(answer);
+        let at_call = move |op: &str, _: &Path| {
+            match calls.fetch_add(usize::from(op == "set_meta"), Ordering::SeqCst) {
+                _ if op != "set_meta" => {}
+                // When all is copied.
+                0 => cancel.cancel(),
+                // One that is set after that.
+                3 => {
+                    if is_cancelled_again {
+                        cancel.cancel();
+                    }
+                    let _ = answer.lock().unwrap().recv();
+                }
+                _ => {}
+            }
+            None
+        };
+        fs.at_call = Some(Arc::new(at_call));
+        let journal = Journal::open(JobId(JOB), &world.state).unwrap();
+        let (events, _seen) = tokio::sync::mpsc::unbounded_channel();
+        let (id, kind, all) = (JobId(JOB), JobKind::Copy, plan.clone());
+        let job = execute(
+            Arc::new(fs),
+            id,
+            kind,
+            all,
+            journal,
+            1,
+            events,
+            control,
+            None,
+        );
+        let report = runtime.block_on(job);
+        let to = world.root.join("to");
+        let closed = names.iter().filter(|n| mode_of(&to.join(n)) != 0o640);
+        let closed: Vec<_> = closed.collect();
+        assert!((1..=97).contains(&closed.len()), "{}", closed.len());
+        for name in &closed {
+            assert_eq!(mode_of(&to.join(name)), 0o600, "{name}");
+        }
+        let why = match is_cancelled_again {
+            true => "the job was cancelled while it set the permissions",
+            false => "setting the permissions took over 5 s",
+        };
+        for error in &report.errors {
+            assert!(error.message.contains(why), "{}", error.message);
+        }
+        // (One that was under way can be done, but is not known to be.)
+        let is_named = |name: &str| {
+            let at = vp(&to.join(name));
+            report.errors.iter().any(|e| e.path.as_ref() == Some(&at))
+        };
+        assert!(closed.iter().all(|name| is_named(name)), "{report:?}");
+        assert!(world.scan(JOB).is_none_or(|left| !left.needs_attention()));
+        drop(answers);
+        drop(runtime);
+        let again = duet_ops::plan_from_report(&plan, &report);
+        let again = run_job(Backend::Local.fs(), &world.state, JOB + 1, kind, again, 2);
+        assert!(again.errors.is_empty(), "{:?}", again.errors);
+        for name in &names {
+            assert_eq!(mode_of(&to.join(name)), 0o640, "{name}");
+        }
+    }
+}
+
+/// A folder that files are added to is the user's: its mode, access list and time stay
+/// as they are, also if the job is killed and resumed.
+#[test]
+fn data_safety_a_folder_that_was_there_keeps_its_mode_and_list() {
+    for kind in [JobKind::Copy, JobKind::Move] {
+        for point in ["", "copy.before_publish", "the mode"] {
+            let what = format!("{kind:?} {point}");
+            let world = World::with_second_device();
+            let (d, to) = (world.root.join("d"), world.far().join("to"));
+            write_file(&d.join("sub/in"), b"some");
+            write_file(&d.join("new/in"), b"some");
+            for folder in [d.join("sub"), d.join("new"), d.clone()] {
+                set_mode(&folder, 0o755);
+            }
+            set_mode(&d.join("sub/in"), 0o640);
+            let there = [to.join("d/sub"), to.join("d")];
+            std::fs::create_dir_all(&there[0]).unwrap();
+            for folder in &there {
+                set_mode(folder, 0o750);
+                if !set_list(folder, LIST, list([7, 5, 0, 5, 0])) {
+                    return;
+                }
+            }
+            let of = |p: &Path| block_on(LocalFs.stat(&vp(p), false)).unwrap().acl;
+            let plan = planned(kind, &[&d], &to, PlanOptions::default());
+            let at = match point {
+                "the mode" => {
+                    let file = vp(&to.join("d/sub/in"));
+                    let of_file = |step: &Step| matches!(step, Step::SetMeta { target, .. } if *target == file);
+                    let step = plan.steps.iter().position(of_file).unwrap();
+                    format!("step.before_effect@{step}")
+                }
+                point => point.to_string(),
+            };
+            let scenario = Scenario::planned(kind, plan.clone());
+            match point {
+                "" => {
+                    let fs = Backend::Local.fs();
+                    let report = run_job(fs, &world.state, JOB, kind, plan, 2);
+                    assert!(report.errors.is_empty(), "{what}: {:?}", report.errors);
+                }
+                _ => {
+                    crash_at(&world, &scenario.spec(&world, Backend::Local), &at);
+                    resume(&world, Backend::Local, &world.scan(JOB).unwrap());
+                }
+            }
+            for folder in &there {
+                assert_eq!(mode_of(folder), 0o750, "{what}");
+                assert_eq!(of(folder), Some(list([7, 5, 0, 5, 0])), "{what}");
+            }
+            // What is new there is as its source.
+            assert_eq!(mode_of(&to.join("d/new")), 0o755, "{what}");
+            assert_eq!(mode_of(&to.join("d/sub/in")), 0o640, "{what}");
+        }
+    }
+}
+
+/// A cancelled copy of a folder that may not be written to can be made again into it.
+#[test]
+fn data_safety_a_cancelled_copy_of_a_read_only_folder_can_be_repeated() {
+    let world = World::new();
+    let (d, to) = (world.root.join("d"), world.root.join("to"));
+    for name in ["a", "b"] {
+        write_file(&d.join(name), b"some");
+    }
+    set_mode(&d, 0o550);
+    std::fs::create_dir(&to).unwrap();
+    let copy = || planned(JobKind::Copy, &[&d], &to, PlanOptions::default());
+    let is_first_folder =
+        |event: &JobEvent| matches!(event, JobEvent::StepCompleted { step_index: 0, .. });
+    run_and_cancel(&world, JobKind::Copy, copy(), is_first_folder);
+    if to.join("d").exists() {
+        assert_eq!(mode_of(&to.join("d")) & 0o200, 0o200);
+    }
+    let report = run_job(
+        Backend::Local.fs(),
+        &world.state,
+        JOB + 1,
+        JobKind::Copy,
+        copy(),
+        2,
+    );
+    set_mode(&d, 0o750);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(to.join("d/a").exists() && to.join("d/b").exists());
+}
+
+/// Where it is not known whether the source has an access list the copy is its
+/// owner's, and the report says so.
+#[test]
+fn data_safety_a_copy_is_closed_if_the_list_cannot_be_read() {
+    let world = World::new();
+    let (from, to) = (world.root.join("a"), world.root.join("to"));
+    write_file(&from, b"some");
+    set_mode(&from, 0o644);
+    std::fs::create_dir(&to).unwrap();
+    let mut plan = planned(JobKind::Copy, &[&from], &to, PlanOptions::default());
+    for step in &mut plan.steps {
+        if let Step::SetMeta { patch, .. } = step {
+            patch.set_xattrs.insert(LIST.into(), Vec::new());
+            patch.remove_xattrs.clear();
+        }
+    }
+    let fs = Backend::Local.fs();
+    let report = run_job(fs, &world.state, JOB, JobKind::Copy, plan, 2);
+    assert_eq!(mode_of(&to.join("a")), 0o600);
+    assert_eq!(
+        noted(&report),
+        [(
+            to.join("a"),
+            "Copied, but its access list could not be kept. Only you can open the copy."
+        )]
+    );
 }

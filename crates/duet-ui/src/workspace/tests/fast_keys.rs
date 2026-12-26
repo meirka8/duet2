@@ -1042,6 +1042,21 @@ fn a_job_that_skipped_items_is_summed_up_in_whole_words() {
     }
 }
 
+/// A job that did everything says nothing, unless a copy is open to fewer people.
+#[test]
+fn a_job_says_that_a_copy_is_open_to_fewer_people() {
+    let mut report = duet_ops::JobReport::default();
+    assert_eq!(summarize_job_finished(JobOutcome::Completed, &report), None);
+    report.noted.push(duet_ops::SkipEntry {
+        step_index: 0,
+        path: VPath::local(UnixPathBuf::new("/a").unwrap()),
+        reason: String::new(),
+    });
+    let (level, text) = summarize_job_finished(JobOutcome::Completed, &report).unwrap();
+    assert_eq!(level, NoticeLevel::Warning);
+    assert!(text.contains("1 item lets in fewer people"), "{text}");
+}
+
 /// The cursor's file goes and comes back in a second batch, as when a
 /// folder is emptied and copied again: F8 in between or after acts on that
 /// file, after a question, or on nothing. `replace`: the folder itself goes too.

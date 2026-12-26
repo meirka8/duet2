@@ -362,6 +362,12 @@ pub struct ExecutionControl(Arc<AtomicU8>, crate::Published);
 const RUNNING: u8 = 0;
 const PAUSED: u8 = 1;
 const CANCELLED: u8 = 2;
+/// Cancelled, and what is finished gets its mode.
+const CLOSING: u8 = 3;
+/// Cancelled again during that.
+const CUT_SHORT: u8 = 4;
+/// The same as `CLOSING` for a job that lost its source and was not cancelled.
+const CLOSING_UNCANCELLED: u8 = 5;
 
 /// A snapshot of [`ExecutionControl`]'s current state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,14 +407,40 @@ impl ExecutionControl {
             .compare_exchange(PAUSED, RUNNING, Ordering::Relaxed, Ordering::Relaxed);
     }
 
+    /// Ends the job. Called again while what the job finished gets its mode, it
+    /// ends that too.
     pub fn cancel(&self) {
-        self.0.store(CANCELLED, Ordering::Relaxed);
+        let next = |now| match now {
+            CLOSING | CUT_SHORT => Some(CUT_SHORT),
+            CLOSING_UNCANCELLED => Some(CLOSING),
+            _ => Some(CANCELLED),
+        };
+        let _ = self
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, next);
+    }
+
+    /// What is finished gets its mode from now on: a cancelled job that is cancelled
+    /// again leaves the rest ([`Self::is_cut_short`]).
+    fn begin_closing(&self) {
+        let next = |now| match now {
+            CANCELLED => Some(CLOSING),
+            RUNNING | PAUSED => Some(CLOSING_UNCANCELLED),
+            _ => None,
+        };
+        let _ = self
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, next);
+    }
+
+    fn is_cut_short(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == CUT_SHORT
     }
 
     pub fn state(&self) -> ControlState {
         match self.0.load(Ordering::Relaxed) {
             PAUSED => ControlState::Paused,
-            CANCELLED => ControlState::Cancelled,
+            CANCELLED | CLOSING | CUT_SHORT => ControlState::Cancelled,
             _ => ControlState::Running,
         }
     }
@@ -452,8 +484,7 @@ const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 struct ExecutorContext {
     fs: Arc<dyn FileSystem>,
     job_id: JobId,
-    /// It deletes, and a rename is one into the trash.
-    into_trash: bool,
+    kind: JobKind,
     journal: JournalHandle,
     control: ExecutionControl,
     counters: Arc<ProgressCounters>,
@@ -612,8 +643,8 @@ struct OwnOutputs {
     no_destination: std::sync::atomic::AtomicBool,
     /// Files where a folder of the job was to go, which the user chose to keep.
     kept: Mutex<HashSet<VPath>>,
-    /// The `CreateDir` steps whose folder was there already.
-    was_there: Mutex<HashSet<u32>>,
+    /// The folders of the job that were there before ([`finished::was_there`]).
+    were_there: Mutex<HashSet<VPath>>,
     /// Copies that somebody who may read the source cannot read, for the job's
     /// report ([`finished::closed_to_somebody`]).
     closed: Mutex<Vec<crate::job::SkipEntry>>,
@@ -2806,6 +2837,8 @@ async fn run_job(
             renamed: Vec::new(),
             landed: Vec::new(),
             no_destination: false,
+            noted: Vec::new(),
+            were_there: Vec::new(),
         };
         let _ = events.send(JobEvent::Finished {
             job_id,
@@ -2863,7 +2896,7 @@ async fn run_job(
     let ctx = ExecutorContext {
         fs,
         job_id,
-        into_trash: kind == JobKind::Delete { permanent: false },
+        kind,
         journal,
         control,
         counters: Arc::new(counters),
@@ -2876,7 +2909,10 @@ async fn run_job(
         sync_window,
         plan: Arc::clone(&plan),
         guard,
-        own: Arc::new(OwnOutputs::default()),
+        own: Arc::new(OwnOutputs {
+            were_there: Mutex::new(plan.were_there.iter().flatten().cloned().collect()),
+            ..OwnOutputs::default()
+        }),
         folders: Arc::new(Folders::of(&plan)),
         copies_at_once: concurrency,
         largest_copy: plan
@@ -2917,9 +2953,17 @@ async fn run_job(
         // A folder of the job is no longer on its drive: nothing more acts.
         // Every remaining step is reported, not dropped, so the report says
         // what was left undone and "re-run failed" brings it back.
+        // (But what is finished is not left closed because its source is gone.)
         if let Some(reason) = ctx.guard.halted() {
+            if ctx.guard.halted_only_for_a_source() {
+                finished::give_their_modes(&ctx, &plan, report).await;
+            }
             for (i, step) in plan.steps.iter().enumerate().skip(index) {
                 let step_index = i as u32;
+                let is_done = ctx.outcomes.lock().unwrap().contains_key(&step_index);
+                if is_done || finished::is_left_alone(&ctx, i) {
+                    continue;
+                }
                 ctx.counters.abandon(step);
                 // A step held back by a *skipped* prerequisite is that
                 // skip's consequence, not news (`StepRun::FollowsSkip`):
@@ -2950,6 +2994,11 @@ async fn run_job(
                 apply_outcome(report, step_index, step, outcome);
             }
             break;
+        }
+
+        if finished::is_left_alone(&ctx, index) {
+            index += 1;
+            continue;
         }
 
         // Collect a batch of consecutive copy-class steps starting here.
@@ -3010,6 +3059,14 @@ async fn run_job(
             }
             for (i, partial_name) in partials.into_iter().enumerate() {
                 let step_index = (index + i) as u32;
+                if finished::is_left_alone(&ctx, index + i) {
+                    // (Its folder was found in this window, after the `Intent`.)
+                    ctx.journal.append_nowait(JournalRecord::Completion {
+                        step_index,
+                        outcome: StepOutcome::Succeeded,
+                    });
+                    continue;
+                }
                 let step = &plan.steps[index + i];
                 match run_step(&ctx, step_index, step, Some(partial_name), None).await {
                     StepRun::Done(outcome) => apply_outcome(report, step_index, step, outcome),
@@ -3047,9 +3104,9 @@ async fn run_job(
         cancelled = !settle_what_no_file_settled(&ctx, &plan).await;
     }
     if cancelled {
-        finished::give_their_modes(&ctx, kind, &plan, report).await;
+        finished::give_their_modes(&ctx, &plan, report).await;
     }
-    report.skipped.append(&mut ctx.own.closed.lock().unwrap());
+    report.noted.append(&mut ctx.own.closed.lock().unwrap());
     for failure in std::mem::take(&mut *ctx.own.unconfirmed.lock().unwrap()) {
         if plan.steps[failure.step_index as usize].kind() == StepKind::Symlink {
             report.files_completed = report.files_completed.saturating_sub(1);
@@ -3082,6 +3139,7 @@ async fn run_job(
     ctx.control.published().settle();
     report.renamed = renamed_items(&plan, &ctx.outcomes.lock().unwrap());
     report.landed = ctx.own.landings();
+    report.were_there = ctx.own.were_there.lock().unwrap().iter().cloned().collect();
     report.no_destination = ctx.own.no_destination.load(Ordering::Relaxed);
 
     // Awaited: this is also what makes every fire-and-forget `Completion`
@@ -4187,7 +4245,7 @@ async fn dispatch_step(
             conflict,
             ..
         } => {
-            if ctx.into_trash {
+            if ctx.kind == (JobKind::Delete { permanent: false }) {
                 refuse_mounted_since(&*ctx.fs, source).await?;
             }
             rename_step(ctx, step_index, *conflict, source, dest).await
@@ -4308,7 +4366,7 @@ async fn create_dir_step(
         Err(e) if e.kind() == ErrorKind::Conflict => {
             let existing = ctx.fs.stat(dest, false).await?;
             if existing.is_dir() {
-                ctx.own.was_there.lock().unwrap().insert(step_index);
+                finished::was_there(ctx, step_index, dest, mode, &existing);
                 return Ok(StepAttempt::Done(StepOutcome::Succeeded));
             }
             // Whatever the policy: nothing can go below a file, nor elsewhere.
@@ -7117,6 +7175,11 @@ fn journal_failpoints(records: &[JournalRecord], moment: JournalMoment) {
             JournalRecord::Withdrawing { step_index } => (
                 "journal.withdrawing.before_write",
                 "journal.withdrawing.after_fsync",
+                u64::from(*step_index),
+            ),
+            JournalRecord::WasThere { step_index } => (
+                "journal.was_there.before_write",
+                "journal.was_there.after_fsync",
                 u64::from(*step_index),
             ),
             JournalRecord::DriveFailed { .. } => (
@@ -10495,7 +10558,7 @@ mod tests {
         let ctx = ExecutorContext {
             fs,
             job_id: JobIdT(1),
-            into_trash: false,
+            kind: JobKind::Copy,
             journal,
             control: control.clone(),
             counters: Arc::clone(&counters),
@@ -11051,7 +11114,7 @@ mod tests {
         let ctx = ExecutorContext {
             fs,
             job_id: JobIdT(1),
-            into_trash: false,
+            kind: JobKind::Copy,
             journal,
             control: control.clone(),
             counters: Arc::new(ProgressCounters::default()),
@@ -11295,7 +11358,7 @@ mod tests {
         let ctx = ExecutorContext {
             fs: Arc::new(LocalFs),
             job_id,
-            into_trash: false,
+            kind: JobKind::Copy,
             journal,
             control: ExecutionControl::new(),
             counters: Arc::new(ProgressCounters::default()),
@@ -13032,7 +13095,7 @@ mod tests {
         let ctx = ExecutorContext {
             fs,
             job_id: JobIdT(1),
-            into_trash: false,
+            kind: JobKind::Copy,
             journal,
             control: ExecutionControl::new(),
             counters: Arc::clone(&counters),

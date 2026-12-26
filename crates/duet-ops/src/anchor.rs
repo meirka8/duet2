@@ -326,6 +326,14 @@ struct Guarded {
     verified_at: AtomicU64,
 }
 
+/// Why the job was stopped.
+struct Halt {
+    reason: String,
+    /// Only a source is not where it was: what was copied is, and can still be
+    /// given its mode.
+    is_only_a_source: bool,
+}
+
 /// The executor's side of the anchors: see the module documentation.
 pub(crate) struct DeviceGuard {
     anchors: Vec<Guarded>,
@@ -342,7 +350,7 @@ pub(crate) struct DeviceGuard {
     /// this ([`DeviceGuard::forget_checks`]).
     fresh_after: AtomicU64,
     /// Set by the first mismatch; every later check fails with it.
-    halted: Mutex<Option<String>>,
+    halted: Mutex<Option<Halt>>,
     /// `halted.is_some()`, cheap enough to ask on every chunk of a copy.
     stopped: AtomicBool,
 }
@@ -378,20 +386,50 @@ impl DeviceGuard {
     }
 
     /// (Also after a panic: this is what stops the job then.)
-    fn reason(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+    fn reason(&self) -> std::sync::MutexGuard<'_, Option<Halt>> {
         self.halted.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Why the job was stopped, once it has been.
     pub(crate) fn halted(&self) -> Option<String> {
-        self.reason().clone()
+        self.reason().as_ref().map(|halt| halt.reason.clone())
+    }
+
+    /// The same, unless it was only for a source.
+    pub(crate) fn halted_for_more_than_a_source(&self) -> Option<String> {
+        let halt = self.reason();
+        let halt = halt.as_ref().filter(|halt| !halt.is_only_a_source);
+        halt.map(|halt| halt.reason.clone())
+    }
+
+    /// Whether a [`Step::SetMeta`] may still act, though nothing else may.
+    pub(crate) fn halted_only_for_a_source(&self) -> bool {
+        self.reason()
+            .as_ref()
+            .is_some_and(|halt| halt.is_only_a_source)
     }
 
     /// Stops the job for another reason: before its first step
     /// (`crate::executor::one_folder`), or because one panicked.
     pub(crate) fn stop(&self, reason: String) {
-        self.reason().get_or_insert(reason);
+        self.halt_for(reason, false);
         self.stopped.store(true, Ordering::Relaxed);
+    }
+
+    /// The reason that stays, and whether it is the first. (A source that is gone
+    /// does not hide that the destination is as well.)
+    fn halt_for(&self, reason: String, is_only_a_source: bool) -> (String, bool) {
+        let mut halted = self.reason();
+        let first = halted.is_none();
+        let stays = matches!(&*halted, Some(h) if !h.is_only_a_source || is_only_a_source);
+        if !stays {
+            *halted = Some(Halt {
+                reason: reason.clone(),
+                is_only_a_source,
+            });
+        }
+        let reason = halted.as_ref().map_or(reason, |halt| halt.reason.clone());
+        (reason, first)
     }
 
     /// Whether the job has been stopped: what a copy in flight asks between
@@ -415,7 +453,8 @@ impl DeviceGuard {
     /// Checks every anchor `step` touches -- its own paths and, for a gated
     /// step, those of the step it is gated on (`steps` is the plan's step
     /// list); a `Remove` also every destination anchor -- as fresh as the
-    /// step needs ([`Freshness`]).
+    /// step needs ([`Freshness`]). A `SetMeta` has nothing to do with the
+    /// source of what it completes, which may be gone by then.
     pub(crate) async fn check_step(
         &self,
         fs: &dyn FileSystem,
@@ -427,7 +466,17 @@ impl DeviceGuard {
         }
         let mut paths = step_paths(step);
         if let Some(dependency) = step.depends_on().and_then(|i| steps.get(i as usize)) {
-            paths.extend(step_paths(dependency));
+            match (step, dependency) {
+                (
+                    Step::SetMeta { .. },
+                    Step::CopyFile { dest, .. }
+                    | Step::Reflink { dest, .. }
+                    | Step::Rename { dest, .. }
+                    | Step::Verify { dest, .. }
+                    | Step::Link { dest, .. },
+                ) => paths.push(dest),
+                _ => paths.extend(step_paths(dependency)),
+            }
         }
         let mut indices = self.indices_of(&paths);
         if matches!(step, Step::Remove { .. }) {
@@ -437,7 +486,9 @@ impl DeviceGuard {
                 }
             }
         }
-        self.check_indices(fs, &indices, freshness_for(step)).await
+        let needs_sources = !matches!(step, Step::SetMeta { .. });
+        self.check_indices(fs, &indices, freshness_for(step), needs_sources)
+            .await
     }
 
     /// Checks the anchor each of `paths` is under (the nearest anchored
@@ -452,7 +503,7 @@ impl DeviceGuard {
             return Ok(());
         }
         let indices = self.indices_of(paths);
-        self.check_indices(fs, &indices, freshness).await
+        self.check_indices(fs, &indices, freshness, true).await
     }
 
     fn indices_of(&self, paths: &[&VPath]) -> Vec<usize> {
@@ -472,14 +523,23 @@ impl DeviceGuard {
         fs: &dyn FileSystem,
         indices: &[usize],
         freshness: Freshness,
+        needs_sources: bool,
     ) -> Result<()> {
-        if let Some(reason) = self.halted() {
-            return Err(halted_error(reason));
-        }
+        self.goes_on(needs_sources)?;
         for &index in indices {
             self.verify(fs, index, freshness).await?;
+            self.goes_on(needs_sources)?;
         }
         Ok(())
+    }
+
+    /// An error if the job was stopped, for a source only if that matters.
+    fn goes_on(&self, needs_sources: bool) -> Result<()> {
+        let halted = match needs_sources {
+            true => self.halted(),
+            false => self.halted_for_more_than_a_source(),
+        };
+        halted.map_or(Ok(()), |reason| Err(halted_error(reason)))
     }
 
     fn anchor_of(&self, path: &VPath) -> Option<usize> {
@@ -554,9 +614,6 @@ impl DeviceGuard {
                 return Err(self.halt(&guarded.anchor, Mismatch::Moved));
             }
         }
-        if let Some(reason) = self.halted() {
-            return Err(halted_error(reason));
-        }
         guarded.verified_at.fetch_max(started, Ordering::SeqCst);
         Ok(())
     }
@@ -582,13 +639,8 @@ impl DeviceGuard {
             ),
         };
         let reason = format!("{what}; the job was stopped and no further step was started");
-        let (reason, first) = {
-            let mut halted = self.reason();
-            let first = halted.is_none();
-            let reason = halted.get_or_insert(reason).clone();
-            self.stopped.store(true, Ordering::Relaxed);
-            (reason, first)
-        };
+        let (reason, first) = self.halt_for(reason, anchor.role == AnchorRole::Source);
+        self.stopped.store(true, Ordering::Relaxed);
         if first {
             // T-10.2.1 crash point: the guard has just stopped the job; the
             // step that found the mismatch has a durable `Intent`, nothing
@@ -919,6 +971,8 @@ mod tests {
             renamed: Vec::new(),
             landed: Vec::new(),
             no_destination: false,
+            noted: Vec::new(),
+            were_there: Vec::new(),
         };
         let rerun = plan_from_report(&plan, &report);
         assert_eq!(rerun.anchors.len(), 2);
@@ -987,6 +1041,69 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("the destination folder"), "{err}");
+    }
+
+    /// What was copied gets its mode though its source is gone, or on another drive,
+    /// and nothing else is done then; but not once the copy's own drive is gone.
+    #[tokio::test]
+    async fn a_copy_gets_its_mode_without_its_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        std::fs::create_dir(&dst).unwrap();
+        let dev = real_dev(tmp.path());
+        let copy = Step::CopyFile {
+            source: vp(&src.join("a")),
+            dest: vp(&dst.join("a")),
+            size: 1,
+            conflict: None,
+        };
+        let set_meta = Step::SetMeta {
+            target: vp(&dst.join("a")),
+            patch: Default::default(),
+            depends_on: Some(0),
+        };
+        let steps = [copy, set_meta];
+        let guard = |src_dev, dst_dev| {
+            DeviceGuard::new(&[
+                anchor(&dst, Some(dst_dev), false),
+                DeviceAnchor {
+                    role: AnchorRole::Source,
+                    ..anchor(&src, Some(src_dev), false)
+                },
+            ])
+        };
+        let gone = guard(dev, dev);
+        gone.check_step(&LocalFs, &steps[1], &steps).await.unwrap();
+
+        std::fs::create_dir(&src).unwrap();
+        let moved = guard(dev ^ 1, dev);
+        let copied = moved.check_step(&LocalFs, &steps[0], &steps).await;
+        assert!(copied.is_err());
+        assert!(moved.is_stopped() && moved.halted_only_for_a_source());
+        moved.check_step(&LocalFs, &steps[1], &steps).await.unwrap();
+        let copied = moved.check_step(&LocalFs, &steps[0], &steps).await;
+        assert!(copied.is_err());
+
+        // Both: the reason is the destination's from then on.
+        let both = guard(dev ^ 1, dev ^ 1);
+        let source = vp(&src.join("a"));
+        let paths = [&source];
+        let read = both.check_paths(&LocalFs, &paths, Freshness::Now);
+        assert!(read.await.is_err());
+        for _ in 0..2 {
+            let set = both.check_step(&LocalFs, &steps[1], &steps).await;
+            let error = set.unwrap_err().to_string();
+            assert!(error.contains("the destination folder"), "{error}");
+            assert!(!both.halted_only_for_a_source());
+        }
+        // Nor after a mistake, whatever came before.
+        let moved = guard(dev ^ 1, dev);
+        let read = moved.check_paths(&LocalFs, &paths, Freshness::Now);
+        assert!(read.await.is_err());
+        moved.stop("a mistake".to_string());
+        assert_eq!(moved.halted().as_deref(), Some("a mistake"));
+        let set = moved.check_step(&LocalFs, &steps[1], &steps).await;
+        assert!(set.is_err());
     }
 
     /// A source's folder that is gone fails that step only; it says nothing

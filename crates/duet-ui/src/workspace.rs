@@ -9117,6 +9117,18 @@ fn finished_with_skips(files: u64, skipped: usize) -> String {
     }
 }
 
+/// The toast of a job that did everything, but `noted` items of it let in fewer people
+/// than before (`JobReport::noted`).
+fn finished_with_notes(noted: usize) -> String {
+    match noted {
+        1 => "Finished, but 1 item lets in fewer people than its original. Ctrl+O shows why."
+            .to_string(),
+        n => format!(
+            "Finished, but {n} items let in fewer people than their originals. Ctrl+O shows why."
+        ),
+    }
+}
+
 /// Turns a finished T-5.2.1 copy/move job's outcome/report into one
 /// human-readable toast, for `Workspace::new`'s `QueueManager` event-
 /// consumer loop. A job that did everything asked gets none: the panels show
@@ -9129,6 +9141,10 @@ fn summarize_job_finished(
     report: &JobReport,
 ) -> Option<(NoticeLevel, String)> {
     match outcome {
+        JobOutcome::Completed if !report.noted.is_empty() => Some((
+            NoticeLevel::Warning,
+            finished_with_notes(report.noted.len()),
+        )),
         JobOutcome::Completed | JobOutcome::Cancelled => None,
         JobOutcome::CompletedWithSkips => Some((
             NoticeLevel::Warning,

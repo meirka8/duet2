@@ -143,7 +143,10 @@ pub fn plan_from_report(original: &Plan, report: &JobReport) -> Plan {
     include_consequences(original, &mut redo, &|_| report.no_destination);
 
     let copies = copies_of_ungated(original, &redo, &report.landed);
-    compare_before_removal(rebuild_subset(original, redo, &report.landed), &copies)
+    let mut plan = rebuild_subset(original, redo, &report.landed);
+    let were_there = plan.were_there.get_or_insert_default();
+    were_there.extend(report.were_there.iter().cloned());
+    compare_before_removal(plan, &copies)
 }
 
 /// The step the removal of a source waits for.
@@ -420,6 +423,7 @@ pub(crate) fn rebuild_subset(
     plan.claimed = claimed;
     plan.drives = crate::drives::Drives::of_the_rest(original);
     plan.containers = original.containers.clone();
+    plan.were_there = Some(original.were_there.clone().unwrap_or_default());
     plan
 }
 

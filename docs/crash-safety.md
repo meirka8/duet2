@@ -129,7 +129,7 @@ the swap `CopyFile` rows 5b to 5d apply.
 
 ## `SetMeta`
 
-Applies a `MetaPatch` to `target`. A patch of a mode and times sets them in that order. With an owner, a group or extended attributes in it, `target` is at no moment open to somebody whom the whole patch would not let in: first its mode is closed to what both the group and everybody else will have (nothing with an access list) and its owner can write, which the kernel asks for to set a `user.` attribute; then owner and group (the group alone if the owner is refused); extended attributes, the access list last; the mode as asked; times. If the group or the access list cannot be kept, the rights that depended on it are given to nobody but the owner and the job's report names the copy (`meta::a_group_that_cannot_be_kept_leaves_its_rights_to_nobody`, `meta::a_list_that_cannot_be_kept_lets_in_nobody_it_kept_out`). Unlike the previous kinds, this step is **not** a single syscall — it is genuinely multi-phase, so "mid-apply" is a real, not merely notional, state.
+Applies a `MetaPatch` to `target`. A patch of a mode and times sets them in that order. With an owner, a group or extended attributes in it, `target` is at no moment open to somebody whom the whole patch would not let in: first its mode is closed to what both the group and everybody else will have (nothing with an access list) and its owner can write, which the kernel asks for to set a `user.` attribute; then owner and group (the group alone if the owner is refused); extended attributes, the access list last and shut to all but the owner, as some filesystems (btrfs, f2fs, tmpfs) set the mode that goes with it a moment earlier; the mode as asked, which opens the list too; times. If the group or the access list cannot be kept, the rights that depended on it are given to nobody but the owner and the job's report names the copy, neither as skipped nor as failed (`JobReport::noted`). Refused is whatever the drive says that is no failure of its own (`EPERM`, but `EINVAL` from an NFSv4 server or in a container too), and a yes that changed nothing (`meta::what_a_drive_says_of_the_owner_is_checked`, `private_files::data_safety_a_group_nobody_knows_here_is_refused`, `meta::a_group_that_cannot_be_kept_leaves_its_rights_to_nobody`, `meta::a_list_that_cannot_be_kept_lets_in_nobody_it_kept_out`). Unlike the previous kinds, this step is **not** a single syscall — it is genuinely multi-phase, so "mid-apply" is a real, not merely notional, state.
 
 | # | Interruption point | Journal state observed | Invariant | Verifying test (T-10.2.1) |
 |---|---|---|---|---|
@@ -395,10 +395,20 @@ by the mode and access list of the source, and a new folder
 
 A job that is cancelled still runs the `SetMeta` of what it finished, if that is not as
 open yet as it is to be or its source was removed by the move already
-(`executor::finished`). They are journaled as always: killed in the middle of it, the
-job is offered for a resume. A folder that was there before is left alone
+(`executor::finished`). So does one that was stopped because the drive of its sources
+is gone: a `SetMeta` asks only for the copy's own drive. They are journaled as always:
+killed in the middle of it, the job is offered for a resume. Several run at once, a
+folder after what is in it. After 5 seconds in all, or a second cancel, the job ends,
+also if a call has not returned: those left are in the report as failed, and in the
+journal, so the job is not offered. A new folder that its owner may not write to can be
+written to after that, so that the copy can be made again. A folder that was there before is left alone: its
+`CreateDir` finds it and says so in the journal (`WasThere`), and no run, resume or re-run
+of the job changes its mode, access list or times
+(`private_files::data_safety_a_folder_that_was_there_keeps_its_mode_and_list`)
 (`private_files::data_safety_a_cancelled_job_leaves_no_finished_copy_closed`,
-`private_files::data_safety_what_a_cancelled_move_removed_has_its_times`).
+`private_files::data_safety_what_a_cancelled_move_removed_has_its_times`,
+`private_files::data_safety_copies_whose_source_is_gone_are_not_left_closed`,
+`private_files::data_safety_what_a_cancelled_job_still_does_has_an_end`).
 
 ## A source in an archive (not a step kind)
 
@@ -605,6 +615,7 @@ what the parent inspects is what the kernel kept.
 | Withdrawn: back under the partial's name, not removed | `copy.withdrawn@<step>` |
 | Renamed by link: linked; old name set aside; old name given back; scratch files made | `vfs.rename.linked`, `vfs.rename.set_aside`, `vfs.rename.given_back`, `vfs.rename.numbers` |
 | Mid-apply (`SetMeta`) | `vfs.set_meta.phase_done@<phase>` |
+| Mid-apply (`SetMeta`), the access list set and still shut | `vfs.set_meta.list_set` |
 | Mid-recursive-removal | `vfs.remove_recursive.unlinked#<n>` |
 | Mid-hash (`Verify`) | `verify.mid_hash` |
 | After the effect, before `Completion` | `step.after_effect@<step>` |
