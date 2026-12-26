@@ -353,6 +353,16 @@ pub fn run_job(
     )
 }
 
+/// As [`run_job`], but a job that waits for space is cancelled.
+pub fn run_job_cancelled_when_full(
+    fs: Arc<dyn FileSystem>,
+    state_dir: &Path,
+    kind: JobKind,
+    plan: Plan,
+) -> JobReport {
+    run_job_or(WhenFull::Cancel, fs, state_dir, JOB, kind, plan, 4)
+}
+
 fn run_job_or(
     when_full: WhenFull,
     fs: Arc<dyn FileSystem>,
