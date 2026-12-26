@@ -695,6 +695,10 @@ pub struct BufferedOnly {
     pub later: Arc<std::sync::Mutex<Vec<bool>>>,
     /// The drive keeps no times of birth.
     pub no_births: bool,
+    /// The kernel copies after all.
+    pub by_kernel: bool,
+    /// Called before each file is copied; may block.
+    pub before_copy: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for BufferedOnly {
@@ -704,6 +708,8 @@ impl Default for BufferedOnly {
             stick: false,
             later: Arc::default(),
             no_births: false,
+            by_kernel: false,
+            before_copy: None,
         }
     }
 }
@@ -762,10 +768,16 @@ impl FileSystem for BufferedOnly {
     }
     async fn server_side_copy(
         &self,
-        _from: &VPath,
-        _to: &VPath,
-        _on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
+        from: &VPath,
+        to: &VPath,
+        on_progress: &(dyn Fn(u64) -> bool + Send + Sync),
     ) -> VfsResult<CopyOutcome> {
+        if let Some(before_copy) = &self.before_copy {
+            before_copy();
+        }
+        if self.by_kernel {
+            return self.fs.server_side_copy(from, to, on_progress).await;
+        }
         Ok(CopyOutcome::Unsupported)
     }
     async fn sync(&self, p: &VPath) -> VfsResult<()> {
@@ -781,7 +793,11 @@ impl FileSystem for BufferedOnly {
         }
         self.fs.sync(p).await
     }
-    async fn entry_is_only_a_name(&self, _: &VPath) -> bool {
+    async fn entry_is_only_a_name(&self, dir: &VPath) -> bool {
+        if self.before_copy.is_some() {
+            // (On whatever drive the test made.)
+            return self.fs.entry_is_only_a_name(dir).await;
+        }
         !self.stick
     }
     async fn sync_fs(&self, p: &VPath) -> VfsResult<SyncFsOutcome> {

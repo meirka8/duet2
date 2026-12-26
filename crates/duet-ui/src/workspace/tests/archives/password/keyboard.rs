@@ -3,7 +3,7 @@
 //! keyboard goes back to where it was.
 
 use super::*;
-use crate::viewer::worker::{Unproven, check_gate};
+use crate::viewer::worker::{Unproven, check_gate, checking_gate};
 
 fn line(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> (String, usize) {
     workspace.read_with(vcx, |ws, cx| {
@@ -396,7 +396,8 @@ fn a_remembered_password_shows_no_noise(cx: &mut TestAppContext) {
 fn noise_found_out_late_goes_and_the_password_is_asked_for(cx: &mut TestAppContext) {
     with_workspace(cx, |workspace, vcx| {
         const LINE: &[u8] = b"The quick brown fox says 12345.\n";
-        let big = LINE.repeat((17 << 20) / LINE.len());
+        // (More than a chunk over what is read before anything is shown.)
+        let big = LINE.repeat((20 << 20) / LINE.len());
         let archive = weak_zip(&[
             ("a.txt", b"first file\n", "one", None),
             ("late.txt", &big, "two", Some("one")),
@@ -415,13 +416,32 @@ fn noise_found_out_late_goes_and_the_password_is_asked_for(cx: &mut TestAppConte
         wait_until(vcx, |vcx| {
             !is_asked(&workspace, vcx) && !viewer(vcx).read_with(vcx, |v, _| v.is_locked())
         });
-        // To the end of it.
+        // Its beginning is there without the end being looked at.
         wait_until(vcx, |vcx| {
-            vcx.simulate_keystrokes("ctrl-end");
-            is_asked(&workspace, vcx)
+            assert!(!is_asked(&workspace, vcx));
+            !viewed(&workspace, vcx).is_empty()
         });
+        vcx.simulate_keystrokes("ctrl-end");
+        wait_asked(&workspace, vcx);
         draw(vcx);
         assert!(viewed(&workspace, vcx).is_empty());
+        // The file was on screen: giving the password up leaves the viewer.
+        questions_take_keys(vcx);
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(!is_asked(&workspace, vcx));
+        let status = view_status(&workspace, vcx).expect("the viewer is open");
+        assert!(status.contains("Enter asks for the password"), "{status}");
+        vcx.simulate_keystrokes("enter");
+        wait_asked(&workspace, vcx);
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(view_status(&workspace, vcx).is_some());
+        // The next one is for the viewer.
+        vcx.simulate_keystrokes("escape");
+        assert!(workspace.read_with(vcx, |ws, _| ws.viewer.is_none()));
+        press_on(vcx, &table, "late.txt", "f3");
+        wait_asked(&workspace, vcx);
         give(vcx, "two");
         wait_until(vcx, |vcx| !viewed(&workspace, vcx).is_empty());
         assert!(viewed(&workspace, vcx)[0].starts_with("The quick brown fox"));
@@ -472,18 +492,125 @@ fn a_password_not_confirmed_yet_is_said_and_checked(cx: &mut TestAppContext) {
         let row = viewed(&workspace, vcx).swap_remove(0);
         assert!(row.contains("00 00 00 01 FF FF 80"), "{row}");
         assert_eq!(unproven(vcx), Some(Unproven::Checking));
+        // The line is there beside the keys.
+        draw(vcx);
+        let status = |vcx: &mut VisualTestContext| {
+            workspace.read_with(vcx, |ws, cx| {
+                ws.viewer.as_ref().unwrap().read(cx).drawn_status()
+            })
+        };
+        let (notice, keys) = status(vcx);
+        assert_eq!(notice, Unproven::Checking.message());
+        assert!(keys.starts_with("Esc close \u{b7} Ctrl+F find"), "{keys}");
+        vcx.simulate_resize(gpui::size(px(640.), px(420.)));
+        draw(vcx);
+        let (notice, fewer) = status(vcx);
+        assert_eq!(notice, Unproven::Checking.message());
+        assert!(fewer.len() < keys.len() && keys.starts_with(&fewer));
+
+        // In the quick view, which reads no more, it stays; and is whole.
+        vcx.simulate_keystrokes("escape");
+        press_on(vcx, &table, "big.bin", "ctrl-q");
+        let quick = |vcx: &mut VisualTestContext| {
+            workspace.read_with(vcx, |ws, cx| {
+                let viewer = ws.quick_view.as_ref()?.viewer.read(cx);
+                let is_shown = !viewer.visible_rows().is_empty();
+                is_shown.then(|| (viewer.unproven(), viewer.drawn_status().0))
+            })
+        };
+        let left = Some(Unproven::QuickView);
+        wait_until_live(vcx, |vcx| quick(vcx).is_some_and(|(why, _)| why == left));
+        draw(vcx);
+        assert_eq!(quick(vcx).unwrap().1, Unproven::QuickView.message());
+        vcx.simulate_keystrokes("ctrl-q");
+
+        press_on(vcx, &table, "big.bin", "f3");
+        wait_until(vcx, |vcx| unproven(vcx) == Some(Unproven::Checking));
         drop(held);
         wait_until(vcx, |vcx| unproven(vcx).is_none());
         assert!(!viewed(&workspace, vcx).is_empty());
         vcx.simulate_keystrokes("escape");
 
+        // It is not checked again as long as the archive is open.
+        let _held = listing_gate::hold(&check_gate("big.bin"));
+        press_on(vcx, &table, "big.bin", "f3");
+        wait_until(vcx, |vcx| !viewed(&workspace, vcx).is_empty());
+        assert_eq!(unproven(vcx), None);
+        vcx.simulate_keystrokes("escape");
         press_on(vcx, &table, "big.bin", "ctrl-q");
-        wait_until_live(vcx, |vcx| {
-            workspace.read_with(vcx, |ws, cx| {
-                let quick = ws.quick_view.as_ref().map(|q| q.viewer.read(cx).unproven());
-                quick.flatten() == Some(Unproven::QuickView)
-            })
+        wait_until_live(vcx, |vcx| quick(vcx).is_some());
+        draw(vcx);
+        assert_eq!(quick(vcx).unwrap(), (None, String::new()));
+        vcx.simulate_keystrokes("ctrl-q");
+
+        // Opened again it is another archive.
+        vcx.simulate_keystrokes("backspace");
+        wait_at(vcx, &table, &dir);
+        wait_all_closed(&workspace, vcx);
+        press_on(vcx, &table, "m.zip", "enter");
+        wait_at(vcx, &table, &dir.join("m.zip"));
+        press_on(vcx, &table, "big.bin", "f3");
+        wait_until(vcx, |vcx| unproven(vcx) == Some(Unproven::Checking));
+    });
+}
+
+/// Packed with so large a dictionary that there is memory for one decoder at a
+/// time: the check goes on with the view's, gives way when the view needs one,
+/// and is made in the end.
+#[gpui::test]
+fn a_password_is_checked_where_memory_is_short(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        // The check stops after half of it, which is further than what is
+        // read before anything is shown. (Over 64 MiB in all, the archive
+        // would be taken for a decompression bomb.)
+        let big = [0u8, 0, 0, 1, 0xff, 0xff, 0x80].repeat((40 << 20) / 7);
+        let (_dir, dir) = folder(&[(
+            "m.7z",
+            sevenz("two", &[("a.bin", &big[..20 << 20]), ("big.bin", &big)]),
+        )]);
+        let table = left_at(&workspace, vcx, &dir);
+        let format = duet_archive::sevenz::SevenZFormat {
+            decoder_memory: 1,
+            ..Default::default()
+        };
+        let limits = duet_archive::ArchiveLimits::DEFAULT;
+        let provider = duet_archive::ArchiveProvider::new(format, limits);
+        archives(&workspace, vcx)
+            .table()
+            .register_provider(Arc::new(provider))
+            .unwrap();
+        press_on(vcx, &table, "m.7z", "enter");
+        wait_asked(&workspace, vcx);
+        give(vcx, "two");
+        wait_at(vcx, &table, &dir.join("m.7z"));
+        let unproven = |vcx: &mut VisualTestContext| {
+            workspace.read_with(vcx, |ws, cx| ws.viewer.as_ref()?.read(cx).unproven())
+        };
+
+        // Only opened: the view keeps no memory from the check.
+        press_on(vcx, &table, "a.bin", "f3");
+        wait_until(vcx, |vcx| !viewed(&workspace, vcx).is_empty());
+        wait_until(vcx, |vcx| unproven(vcx) != Some(Unproven::Checking));
+        assert_eq!(unproven(vcx), None);
+        vcx.simulate_keystrokes("escape");
+
+        let held = listing_gate::hold(&checking_gate("big.bin"));
+        press_on(vcx, &table, "big.bin", "f3");
+        wait_until(vcx, |vcx| !viewed(&workspace, vcx).is_empty());
+        assert_eq!(unproven(vcx), Some(Unproven::Checking));
+        let start = viewed(&workspace, vcx);
+        std::thread::sleep(Duration::from_millis(500));
+        vcx.simulate_keystrokes("ctrl-end");
+        wait_until(vcx, |vcx| viewed(&workspace, vcx) != start);
+        let status = workspace.read_with(vcx, |ws, cx| {
+            let viewer = ws.viewer.as_ref().unwrap().read(cx);
+            viewer.status().map(str::to_string)
         });
+        assert_eq!((unproven(vcx), status), (Some(Unproven::Checking), None));
+        drop(held);
+        wait_until(vcx, |vcx| unproven(vcx) != Some(Unproven::Checking));
+        assert_eq!(unproven(vcx), None);
+        assert!(!viewed(&workspace, vcx).is_empty());
     });
 }
 
