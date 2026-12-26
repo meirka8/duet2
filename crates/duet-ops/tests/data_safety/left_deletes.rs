@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use duet_ops::{
     CancelToken, DeleteMode, JobId, JobKind, Journal, JournalReader, JournalRecord, NotAgain, Plan,
-    PlanOptions, RecoveryReport, TrashEntry, plan_delete, plan_from_report, plan_trash_purge,
+    PlanOptions, RecoveryReport, Step, TrashEntry, plan_delete, plan_from_report, plan_trash_purge,
     run_again,
 };
 use duet_vfs::{FileSystem as _, LocalFs};
@@ -509,8 +509,13 @@ pub fn unplugged(_: &Path) {
         assert!(prepare(&report).is_ok(), "{what}, back");
     }
 
-    // A drive that keeps no times of birth, and the folder is missing: it is the job's
-    // only as long as it was not unmounted.
+    // Only one of the two keeps times of birth.
+    let mut blind = crate::harness::BufferedOnly::default();
+    blind.no_births = true;
+    let prepare_blind = |report: &RecoveryReport| {
+        let journals = crate::harness::no_journals();
+        block_on(duet_ops::prepare_resume(&blind, report, journals))
+    };
     let without_births = |report: &RecoveryReport| {
         with_mounts(report, |mount| {
             // (None in memory.)
@@ -519,23 +524,66 @@ pub fn unplugged(_: &Path) {
             }
         })
     };
+    for (kind, target) in [(PERMANENT, &top), (TO_TRASH, &top), (TO_TRASH, &deep)] {
+        let report = left_by(kind, std::slice::from_ref(target), &world.root.join("data"));
+        assert!(prepare(&report).is_ok());
+        assert_waits_for_the_drive(&without_births(&report));
+        let resumed = prepare_blind(&report);
+        let waits = matches!(resumed, Err(duet_ops::ResumeError::Away { .. }));
+        assert!(waits, "{kind:?} {target:?}: {resumed:?}");
+        // Neither does: files are only taken from the drive while it stays mounted.
+        let report = without_births(&report);
+        assert!(prepare_blind(&report).is_ok(), "{kind:?} {target:?}");
+        let restarted = with_mounts(&report, |mount| mount["boot"] = "another".into());
+        unmount(&stick);
+        plug();
+        for report in [&report, &restarted] {
+            let resumed = prepare_blind(report);
+            let waits = matches!(resumed, Err(duet_ops::ResumeError::Away { .. }));
+            assert_eq!(waits, kind == TO_TRASH, "{kind:?} {target:?}: {resumed:?}");
+        }
+    }
+
+    // Through a link, after a restart, and the other stick was formatted since.
+    let to_stick = world.root.join("to-stick");
+    std::os::unix::fs::symlink(&stick, &to_stick).unwrap();
+    for kind in [PERMANENT, TO_TRASH] {
+        let report = left_by(kind, &[to_stick.join("photos/b")], &world.root.join("data"));
+        let restarted = with_mounts(&report, |mount| mount["boot"] = "another".into());
+        unmount(&stick);
+        bind(&other, &stick);
+        assert_waits_for_the_drive(&begun_at(&restarted, 1_000_000_000));
+        unmount(&stick);
+        plug();
+        assert!(prepare(&begun_at(&restarted, 1_000_000_000)).is_ok());
+    }
+
+    // A drive that keeps no times of birth, and the folder is missing: it is the job's
+    // only as long as it was not unmounted.
+    let named_blind = |report: &RecoveryReport| prepare_blind(report).unwrap().plan.steps.len();
+    let is_away = |report: &RecoveryReport| {
+        matches!(
+            prepare_blind(report),
+            Err(duet_ops::ResumeError::Away { .. })
+        )
+    };
     let report = left_by(PERMANENT, std::slice::from_ref(&deep), &world.root);
     let report = without_births(&report);
     let aside = drive.join("aside");
     std::fs::rename(drive.join("photos"), &aside).unwrap();
-    assert_eq!(named_only(&report).len(), 1);
+    assert_eq!(named_blind(&report), 1);
     unmount(&stick);
     plug();
-    assert_waits_for_the_drive(&report);
+    assert!(is_away(&report));
     std::fs::rename(&aside, drive.join("photos")).unwrap();
-    assert_eq!(named_only(&report).len(), 1);
+    assert_eq!(named_blind(&report), 1);
     // The empty folder it was mounted on says enough, also with more to tell elsewhere.
     let both = [top.clone(), elsewhere.clone()];
     let report = without_births(&left_by(PERMANENT, &both, &world.root));
     pull(true);
-    assert_waits_for_the_drive(&report);
+    assert!(is_away(&report));
     plug();
-    assert_eq!(named_only(&report).len(), 2);
+    assert_eq!(named_blind(&report), 2);
 
     // With the stick there, it is the user who deleted the folder.
     for is_old in [false, true] {
@@ -602,8 +650,18 @@ pub fn made_anew(_: &Path) {
                     }
                     let data = disk.path().join("data");
                     let report = left_by(kind, &targets, &data);
-                    // With the job's own mount there, nothing is gone.
-                    assert!(prepare(&report).is_ok(), "{what}");
+                    // With the job's own mount there, nothing is gone. Nor if the
+                    // kernel can't tell of that mount (its ids were small then).
+                    let of_old_linux = with_mounts(&report, |mount| {
+                        mount["id"] = 40.into();
+                    });
+                    for report in [&report, &of_old_linux] {
+                        let steps = prepare(report).expect(&what).plan.steps;
+                        let is_move = |step: &&Step| matches!(step, Step::Rename { .. });
+                        let moves = steps.iter().filter(is_move).count();
+                        let expected = if kind == TO_TRASH { targets.len() } else { 0 };
+                        assert_eq!(moves, expected, "{what}: {steps:?}");
+                    }
                     unmount(&place);
                     if is_mounted_again {
                         mount_memory(&place);
@@ -628,6 +686,9 @@ pub fn made_anew(_: &Path) {
                             assert_eq!(named.len(), targets.len(), "{what}: {named:?}");
                         }
                     } else {
+                        // Its job does not know that folder any more.
+                        let mut roots = resumed.plan.roots.iter();
+                        assert!(!roots.any(|root| real(&root.path).starts_with(&place)));
                         // It touches nothing there now, and says what is gone.
                         if is_mounted_again {
                             write_file(&targets[0], b"new");
@@ -682,6 +743,38 @@ pub fn made_anew(_: &Path) {
     assert_waits_for_the_drive(&begun_at(&report, made - 1));
     let named = named_only(&begun_at(&restarted, made - 1));
     assert_eq!(named.len(), 1, "{named:?}");
+    // A move to the trash takes nothing of it, and does not call the old one lost.
+    unmount(&place);
+    bind(&one, &place);
+    let report = left_by(
+        TO_TRASH,
+        &[place.join("build/x")],
+        &disk.path().join("data"),
+    );
+    unmount(&place);
+    bind(&two, &place);
+    let restarted = with_mounts(&report, |mount| mount["boot"] = "another".into());
+    let named = named_only(&begun_at(&restarted, made - 1));
+    let [(_, why)] = &named[..] else {
+        panic!("{named:?}");
+    };
+    assert!(why.starts_with("Another drive is there now"), "{why}");
+    // Only the trash was there: the file stays where it is.
+    write_file(&elsewhere, b"old");
+    for folder in ["files", "info"] {
+        std::fs::create_dir_all(one.join("data/Trash").join(folder)).unwrap();
+    }
+    unmount(&place);
+    bind(&one, &place);
+    let targets = std::slice::from_ref(&elsewhere);
+    let report = left_by(TO_TRASH, targets, &place.join("data"));
+    unmount(&place);
+    bind(&two, &place);
+    let restarted = with_mounts(&report, |mount| mount["boot"] = "another".into());
+    let named = named_only(&begun_at(&restarted, made - 1));
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert_eq!(named[0].0, elsewhere);
+    assert!(named[0].1.starts_with("Not moved: "), "{named:?}");
     unmount(&place);
 }
 

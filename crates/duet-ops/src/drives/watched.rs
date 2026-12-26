@@ -757,6 +757,29 @@ impl SyncHandle for WatchedHandle {
 mod tests {
     use super::*;
 
+    /// The methods declared after `header` in `source`.
+    fn methods_after(source: &str, header: &str) -> std::collections::BTreeSet<String> {
+        let body = &source[source.find(header).expect("the header")..];
+        let body = &body[..body.find("\n}\n").expect("the end of the block")];
+        let methods = body.lines().filter_map(|line| {
+            let line = line.strip_prefix("    ")?;
+            let line = line.strip_prefix("async ").unwrap_or(line);
+            let name = line.strip_prefix("fn ")?.split(['(', '<']).next()?;
+            Some(name.to_string())
+        });
+        methods.collect()
+    }
+
+    /// A method left to its provided body answers for no backend in particular.
+    #[test]
+    fn it_forwards_every_file_system_method() {
+        let of_trait = include_str!("../../../duet-vfs/src/fs.rs");
+        let wanted = methods_after(of_trait, "pub trait FileSystem");
+        assert!(wanted.len() > 20, "{wanted:?}");
+        let header = "impl<F> FileSystem for Watched<F>";
+        assert_eq!(methods_after(include_str!("watched.rs"), header), wanted);
+    }
+
     #[test]
     fn refusals_and_what_is_not_there_are_no_lost_writes() {
         for (call, errno, lost) in [

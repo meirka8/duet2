@@ -900,7 +900,7 @@ async fn roots_are_there(
             Some(_) => None,
         };
         let drive = match found {
-            Some(found) => unplugged::drive_of(fs, root, found, plan.began).await,
+            Some(found) => unplugged::drive_of(fs, report, root, found).await,
             None => Drive::There,
         };
         let away = match drive {

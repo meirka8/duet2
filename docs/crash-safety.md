@@ -173,12 +173,14 @@ also if only one of its folders is on that drive. It can always be discarded.
 Equal numbers prove nothing here: the next stick gets the device number of the one
 before, and the first folders on any drive have the same inode numbers. So the time of
 birth of the drive's top folder is compared also where the guard accepts the folder. If
-the filesystem keeps none, a missing folder is the user's doing only while the recorded
-mount is still there. What is made anew at every start is not waited for, since nobody
+only one of the two drives keeps such times, they are two. If neither does, a missing
+folder is the user's doing only while the recorded mount is still there, and a move to
+the trash takes nothing from the drive but then. What is made anew at every start is not waited for, since nobody
 can plug it in: what was only in memory (`RootMount::in_memory`: tmpfs, ramfs), and,
-outside those three folders, a filesystem made after the job began and since a restart
+outside those three folders (links followed), a filesystem made after the job began and since a restart
 (an encrypted or compressed `/tmp`, a live system). There a delete for good names what it
-had left, and a move to the trash skips it: what has the names now is something else. The job
+had left, and a move to the trash skips it: what has the names now is something else. The
+job that goes on after such a move does not have those folders among its roots. The job
 that names has no folders of its own to wait for (`Plan::roots` is empty). A move is not
 meant: its sources are compared with their copies.
 

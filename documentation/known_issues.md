@@ -1625,7 +1625,12 @@ compares that.)
   recognised again, so such a job can only be discarded, or lists that part as unknown.
   A drive that keeps no times of birth (NTFS through ntfs-3g, ext4 made with small
   inodes) can't be told from another one in its place that has the same folders. Nor can
-  a card written from the same image.
+  a card written from the same image. So a move to the trash that was interrupted on such
+  a drive can only be resumed as long as the drive was not unmounted since, nor the
+  computer restarted. After that, discard the job and choose the files again.
+  A disk that is mounted outside `/run/media`, `/media` and `/mnt` is given up if, after a
+  restart, another one is at its place that was formatted since: that is what an
+  encrypted `/tmp` looks like. Nothing on the other one is touched.
   A folder that is named may be half empty. After an
   emptying of the trash the `.trashinfo` of an item that had just been removed can be
   left there, and is named too.

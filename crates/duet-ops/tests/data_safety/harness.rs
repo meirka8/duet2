@@ -693,6 +693,8 @@ pub struct BufferedOnly {
     pub stick: bool,
     /// `WriteOpts::flushed_later` of each file written.
     pub later: Arc<std::sync::Mutex<Vec<bool>>>,
+    /// The drive keeps no times of birth.
+    pub no_births: bool,
 }
 
 impl Default for BufferedOnly {
@@ -701,6 +703,7 @@ impl Default for BufferedOnly {
             fs: Arc::new(LocalFs),
             stick: false,
             later: Arc::default(),
+            no_births: false,
         }
     }
 }
@@ -720,7 +723,11 @@ impl FileSystem for BufferedOnly {
         self.fs.read_dir(p, opts)
     }
     async fn stat(&self, p: &VPath, follow: bool) -> VfsResult<Metadata> {
-        self.fs.stat(p, follow).await
+        let mut meta = self.fs.stat(p, follow).await?;
+        if self.no_births {
+            meta.created = None;
+        }
+        Ok(meta)
     }
     async fn volume_stats(&self, p: &VPath) -> VfsResult<VolumeStats> {
         self.fs.volume_stats(p).await
