@@ -108,7 +108,9 @@ impl SettingsWriter {
     /// Starts the worker for `path`. `on_batch` is called on the worker
     /// thread with the first error of each failure streak, so the caller can
     /// surface it once, and with every clean batch, which ends the streak. And
-    /// with every [`ConfigError::Kept`], which is no part of that.
+    /// with every [`ConfigError::Kept`], which is no part of that, and every
+    /// batch that is dropped because of what is in the file
+    /// ([`ConfigError::is_a_broken_file`]).
     pub fn spawn(
         path: PathBuf,
         on_batch: impl Fn(Result<()>) + Send + 'static,
@@ -193,6 +195,12 @@ fn tell(errors: Vec<ConfigError>, failing: &mut bool, on_batch: &dyn Fn(Result<(
         on_batch(Err(err));
     }
     match errors.into_iter().next() {
+        // The user can do something about the file, and has to know of each
+        // change it costs.
+        Some(err) if err.is_a_broken_file() => {
+            on_batch(Err(err));
+            *failing = false;
+        }
         Some(err) if !*failing => {
             on_batch(Err(err));
             *failing = true;
@@ -502,7 +510,7 @@ mod tests {
     }
 
     /// A file that does not parse (a hand-edit typo) is never replaced;
-    /// the error is reported once; the changes made while it was broken
+    /// the error is reported for each change; the changes made while it was broken
     /// are dropped, so fixing the file by hand is not undone by them, and
     /// the next change after the fix is written.
     #[test]
@@ -518,7 +526,7 @@ mod tests {
         writer.send(SettingsPatch::new(&["panels", "orientation"], "stacked"));
         writer.flush();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
-        assert_eq!(errors.lock().unwrap().len(), 1, "reported once per streak");
+        assert_eq!(errors.lock().unwrap().len(), 2, "each dropped change");
 
         // The user fixes the file, choosing their own orientation.
         let fixed =
@@ -679,7 +687,7 @@ mod tests {
             writer.send(SettingsPatch::new(&["panels", "splitter_ratio"], 0.3));
             writer.flush();
         }
-        assert_eq!(*told.lock().unwrap(), [false, true]);
+        assert_eq!(*told.lock().unwrap(), [false, false, true]);
     }
 
     /// Whatever keeps it from being read, the file is not written.
@@ -713,7 +721,7 @@ mod tests {
             }
             mode(0o644).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), text, "{ix}");
-            assert_eq!(errors.lock().unwrap().len(), 1, "{ix}");
+            assert_eq!(errors.lock().unwrap().len(), 2, "{ix}: each change");
             let files = std::fs::read_dir(dir.path()).unwrap().count();
             assert_eq!(files, 1, "{ix}: and no copy beside it");
         }
@@ -915,14 +923,14 @@ mod tests {
         let text = "schema_version = 99\n[panels]\nshow_hidden = true\n";
         std::fs::write(&path, text).unwrap();
         let (writer, errors) = writer(&path);
-        writer.send(SettingsPatch::new(&["panels", "orientation"], "stacked"));
-        writer.flush();
+        for orientation in ["stacked", "side_by_side"] {
+            writer.send(SettingsPatch::new(&["panels", "orientation"], orientation));
+            writer.flush();
+        }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-        assert!(
-            errors.lock().unwrap()[0].contains("newer"),
-            "{:?}",
-            errors.lock().unwrap()
-        );
+        let errors = errors.lock().unwrap();
+        assert_eq!(errors.len(), 2, "each dropped change");
+        assert!(errors.iter().all(|e| e.contains("newer")), "{errors:?}");
     }
 
     #[test]

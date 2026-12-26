@@ -42,8 +42,12 @@
 
 use std::rc::Rc;
 
-use gpui::{App, Entity, InteractiveElement, MouseDownEvent, Window};
+use gpui::{
+    App, Entity, InteractiveElement, MouseDownEvent, ParentElement, Styled as _, Window, canvas,
+};
 use gpui_component::WindowExt as Upstream;
+
+use gpui_component::notification::Notification as Shown;
 
 use crate::toast::{self, Notification};
 
@@ -54,7 +58,10 @@ pub trait WindowExt {
     /// Shows `note`, in place of one with the same id.
     fn push_notification(&mut self, note: Notification, cx: &mut App);
     /// All there are, oldest first, shown or not.
-    fn notifications(&mut self, cx: &mut App) -> Rc<Vec<Entity<Notification>>>;
+    fn notifications(&mut self, cx: &mut App) -> Rc<Vec<Entity<Shown>>>;
+    /// Whether there is the one pushed with `Notification::id::<T>()`, shown or
+    /// not.
+    fn has_notification<T: 'static>(&mut self, cx: &mut App) -> bool;
     /// Takes down the one pushed with `Notification::id::<T>()`.
     fn remove_notification<T: 'static>(&mut self, cx: &mut App);
     /// Takes all of them down, read or not.
@@ -65,11 +72,15 @@ pub trait WindowExt {
 
 impl WindowExt for Window {
     fn push_notification(&mut self, note: Notification, cx: &mut App) {
-        Upstream::push_notification(self, toast::styled(note, cx), cx);
+        toast::push(note, self, cx);
     }
 
-    fn notifications(&mut self, cx: &mut App) -> Rc<Vec<Entity<Notification>>> {
+    fn notifications(&mut self, cx: &mut App) -> Rc<Vec<Entity<Shown>>> {
         Upstream::notifications(self, cx)
+    }
+
+    fn has_notification<T: 'static>(&mut self, cx: &mut App) -> bool {
+        toast::has::<T>(self, cx)
     }
 
     fn remove_notification<T: 'static>(&mut self, cx: &mut App) {
@@ -84,6 +95,20 @@ impl WindowExt for Window {
         toast::clear_drawn(self, cx);
     }
 }
+
+/// What notifications are never drawn over.
+pub trait ClearOfNotices: ParentElement + Sized {
+    /// Keeps this element, the card of a dialog, clear of them.
+    fn clear_of_notices(self) -> Self {
+        let here = canvas(
+            |bounds, window, cx| toast::note_dialog(bounds, window, cx),
+            |_, (), _, _| {},
+        );
+        self.child(here.absolute().inset_0())
+    }
+}
+
+impl<E: ParentElement> ClearOfNotices for E {}
 
 /// What a dialog closes on.
 pub trait ClickOutside: InteractiveElement {

@@ -85,7 +85,14 @@ impl SettingsNotice {
             .try_global::<Self>()
             .is_some_and(|was| was.started_without);
         let (what, folder) = (what(path, err), folder(path));
-        let text = if started_without {
+        let text = if matches!(err, ConfigError::NewerSchema { .. }) {
+            // (Nothing is wrong with it.)
+            format!(
+                "Change not saved, so it lasts only until Duet is closed: {} was written by a \
+                 newer Duet, and this one leaves the file as it is. It is in {folder}.",
+                name(path)
+            )
+        } else if started_without {
             format!(
                 "Change not saved: {what}. Fix the file, restart Duet, then make the change \
                  again. Duet is still using its default settings. The file is in {folder}."

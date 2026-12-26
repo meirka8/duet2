@@ -107,6 +107,78 @@ fn a_change_is_not_saved_over_a_mistake(cx: &mut TestAppContext) {
     });
 }
 
+/// Each change that is dropped says so: with the notice that is there, or with
+/// a new one if that was dismissed.
+fn dropped_changes(settings: &str, begins: &str, cx: &mut TestAppContext) {
+    with_configured_workspace(cx, Some(settings), |workspace, vcx, _| {
+        let change = |vcx: &mut VisualTestContext| {
+            workspace.update(vcx, |ws, cx| {
+                ws.toggle_panel_orientation(cx);
+                ws.settings_writer.as_ref().unwrap().flush();
+            });
+        };
+        let shown = |vcx: &mut VisualTestContext| {
+            let ids = |note: &Entity<_>| note.entity_id();
+            vcx.update(|window, cx| window.notifications(cx).iter().map(ids).collect::<Vec<_>>())
+        };
+        change(vcx);
+        let said = wait_to_be_told(&workspace, vcx);
+        assert!(said.starts_with(begins), "{said}");
+        let first = shown(vcx);
+        assert_eq!(first.len(), 1);
+        // It is still there.
+        change(vcx);
+        for _ in 0..10 {
+            vcx.run_until_parked();
+            draw(vcx);
+        }
+        assert_eq!(shown(vcx), first);
+        vcx.update(|window, cx| window.clear_drawn_notifications(cx));
+        vcx.run_until_parked();
+        draw(vcx);
+        assert_eq!(notices(vcx), 0);
+        told(&workspace, vcx);
+        change(vcx);
+        assert_eq!(wait_to_be_told(&workspace, vcx), said);
+        assert_eq!(notices(vcx), 1);
+    });
+}
+
+#[gpui::test]
+fn a_change_after_the_notice_was_dismissed_is_not_dropped_silently(cx: &mut TestAppContext) {
+    dropped_changes(WRONG, "Change not saved: settings.toml, line 4", cx);
+}
+
+/// Nothing is to be mended there.
+#[gpui::test]
+fn a_change_is_not_dropped_silently_for_a_newer_duet(cx: &mut TestAppContext) {
+    let begins = "Change not saved, so it lasts only until Duet is closed: settings.toml was \
+        written by a newer Duet, and this one leaves the file as it is. It is in ";
+    dropped_changes("schema_version = 99\n", begins, cx);
+}
+
+/// What keeps the file from being written is said until it is dismissed.
+#[gpui::test]
+fn a_change_that_cannot_be_written_is_said_for_good(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let settings = "schema_version = 1\n";
+    with_configured_workspace(cx, Some(settings), |workspace, vcx, _| {
+        let path = settings_path(&workspace, vcx);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        workspace.update(vcx, |ws, cx| ws.toggle_panel_orientation(cx));
+        let said = wait_to_be_told(&workspace, vcx);
+        assert!(said.ends_with("the file is read-only"), "{said}");
+        draw(vcx);
+        assert_eq!(notices(vcx), 1);
+        vcx.executor().advance_clock(toast::LASTS * 2);
+        for _ in 0..20 {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(notices(vcx), 1);
+    });
+}
+
 /// A width dragged in Duet does not take back one the user has typed into the
 /// file since it was read, nor their comments.
 #[gpui::test]

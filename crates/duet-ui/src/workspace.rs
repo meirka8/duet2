@@ -28,7 +28,7 @@ use duet_platform::clipboard::CutMarkerConvention;
 use duet_types::VPath;
 use duet_vfs::{FileSystem, LocalFs};
 use duet_widgets::{
-    layout::{ClickOutside as _, Root, TitleBar, WindowExt, h_flex, v_flex},
+    layout::{ClearOfNotices as _, ClickOutside as _, Root, TitleBar, WindowExt, h_flex, v_flex},
     list::{IndexPath, List, ListState},
     resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
     theme::{ActiveTheme as _, TokenPalette},
@@ -1334,6 +1334,8 @@ pub struct Workspace {
     pending_theme_notice: Option<Option<String>>,
     /// The same for [`SettingsNotice`].
     pending_settings_notice: Option<Option<String>>,
+    /// What it said last, unless it was taken away.
+    settings_notice_said: Option<String>,
     /// The same for [`Self::set_hotlist_notice`].
     pending_hotlist_notice: Option<Option<String>>,
     /// The same for [`Self::set_session_notice`].
@@ -1879,8 +1881,8 @@ impl Workspace {
             .clamp(SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO);
         // The app-wide writers (one per app, not per window, so windows
         // never race each other on the same file); a failed settings save
-        // is surfaced once as a notice (the loop below), which for a broken
-        // file is the one that is there until it is fixed. The change is
+        // is surfaced once as a notice (the loop below), and every one for a
+        // broken file, by the one that is there until it is fixed. The change is
         // then dropped, and the next one is written once the file is
         // fixed.
         let (settings_writer, state_writer, mut errors_rx) =
@@ -1914,7 +1916,10 @@ impl Workspace {
                         let (level, message) = match crate::settings_notice::kept_text(&why) {
                             Some(kept) => (NoticeLevel::WarningThatStays, kept),
                             None => (
-                                NoticeLevel::Warning,
+                                match why.is_saved() {
+                                    true => NoticeLevel::Warning,
+                                    false => NoticeLevel::WarningThatStays,
+                                },
                                 crate::settings_notice::not_saved_text(&path, &why),
                             ),
                         };
@@ -2349,6 +2354,7 @@ impl Workspace {
             crumbs: Default::default(),
             pending_theme_notice: None,
             pending_settings_notice: SettingsNotice::text(cx).map(Some),
+            settings_notice_said: None,
             pending_hotlist_notice: hotlist_notice.map(Some),
             pending_session_notice: None,
             hotlist_file,
@@ -7168,12 +7174,22 @@ impl Render for Workspace {
         }
         match self.pending_settings_notice.take() {
             Some(Some(message)) => {
-                #[cfg(test)]
-                self.told.push(message.clone());
-                let note = toast::warning(message).id::<SettingsFileNotice>();
-                window.push_notification(note.autohide(false), cx);
+                // (Every change that isn't saved says so: once if it is still
+                // there, again if it was dismissed.)
+                if self.settings_notice_said.as_ref() != Some(&message)
+                    || !window.has_notification::<SettingsFileNotice>(cx)
+                {
+                    #[cfg(test)]
+                    self.told.push(message.clone());
+                    self.settings_notice_said = Some(message.clone());
+                    let note = toast::warning_that_stays(message).id::<SettingsFileNotice>();
+                    window.push_notification(note, cx);
+                }
             }
-            Some(None) => window.remove_notification::<SettingsFileNotice>(cx),
+            Some(None) => {
+                self.settings_notice_said = None;
+                window.remove_notification::<SettingsFileNotice>(cx);
+            }
             None => {}
         }
         match self.pending_hotlist_notice.take() {
@@ -7468,7 +7484,8 @@ impl Render for Workspace {
                     .child(self.dual_pane(window, cx))
                     // Drawn over everything, dialogs and viewer included,
                     // but placed by the panels: above the command line and
-                    // the panels' footers, never over a field to type in.
+                    // the panels' footers. Never over a dialog and its
+                    // fields: there they fold into a line beside it.
                     .children(duet_widgets::toast::layer(window, cx)),
             )
             .child(self.command_line_row(cx))
@@ -7537,7 +7554,11 @@ impl Render for Workspace {
             })
             // On top: it comes by itself, over whatever is open.
             .when_some(self.conflict_dialog.clone(), |this, state| {
-                this.child(Layer::Conflict.over_all(conflict_dialog_overlay(&state, cx)))
+                this.child(Layer::Conflict.over_all(conflict_dialog_overlay(
+                    &state,
+                    window.viewport_size().height,
+                    cx,
+                )))
             })
     }
 }
@@ -7588,6 +7609,7 @@ fn search_dialog_overlay(
         .child(
             gpui::div()
                 .id("search-dialog-card")
+                .clear_of_notices()
                 .debug_selector(|| "search-dialog-card".into())
                 .occlude()
                 .overflow_hidden()
@@ -7673,6 +7695,7 @@ fn command_palette_overlay(
         .child(
             gpui::div()
                 .id("command-palette-card")
+                .clear_of_notices()
                 .debug_selector(|| "command-palette-card".into())
                 .occlude()
                 .w(px(560.))
@@ -7723,6 +7746,7 @@ fn open_with_overlay(
         .child(
             gpui::div()
                 .id("open-with-card")
+                .clear_of_notices()
                 .occlude()
                 .w(px(480.))
                 .bg(tokens.color.panel_bg_active)
@@ -7764,6 +7788,7 @@ fn hotlist_overlay(
             gpui::div()
                 .id("hotlist-card")
                 .debug_selector(|| "hotlist-card".into())
+                .clear_of_notices()
                 .key_context("HotlistOverlay")
                 .occlude()
                 .w(crate::hotlist::CARD_WIDTH)
@@ -7817,6 +7842,7 @@ fn copy_move_dialog_overlay(
         .child(
             gpui::div()
                 .id("copy-move-dialog-card")
+                .clear_of_notices()
                 .occlude()
                 .w(px(480.))
                 .bg(tokens.color.panel_bg_active)
@@ -7868,6 +7894,7 @@ fn delete_dialog_overlay(
         .child(
             gpui::div()
                 .id("delete-dialog-card")
+                .clear_of_notices()
                 .occlude()
                 .w(px(420.))
                 .bg(tokens.color.panel_bg_active)
@@ -7908,6 +7935,7 @@ fn mkdir_dialog_overlay(
         .child(
             gpui::div()
                 .id("mkdir-dialog-card")
+                .clear_of_notices()
                 .occlude()
                 .w(px(480.))
                 .bg(tokens.color.panel_bg_active)
@@ -7942,6 +7970,7 @@ fn password_dialog_overlay(
         .child(
             gpui::div()
                 .id("password-dialog-card")
+                .clear_of_notices()
                 .debug_selector(|| "password-dialog-card".into())
                 .occlude()
                 .w(px(480.))
@@ -8014,6 +8043,7 @@ fn rename_dialog_overlay(
         .child(
             gpui::div()
                 .id("rename-dialog-card")
+                .clear_of_notices()
                 .occlude()
                 .w(px(480.))
                 .bg(tokens.color.panel_bg_active)
@@ -8048,6 +8078,7 @@ fn link_dialog_overlay(
         .child(
             gpui::div()
                 .id("link-dialog-card")
+                .clear_of_notices()
                 .occlude()
                 .w(px(480.))
                 .bg(tokens.color.panel_bg_active)
@@ -8084,6 +8115,7 @@ fn attributes_dialog_overlay(
         .child(
             gpui::div()
                 .id("attributes-dialog-card")
+                .clear_of_notices()
                 .occlude()
                 .w(px(560.))
                 .bg(tokens.color.panel_bg_active)
@@ -8121,6 +8153,7 @@ fn recovery_dialog_overlay(
         .child(
             gpui::div()
                 .id("recovery-dialog-card")
+                .clear_of_notices()
                 .debug_selector(|| "recovery-dialog-card".into())
                 .occlude()
                 .w(px(560.))
@@ -8166,6 +8199,7 @@ fn trash_dialog_overlay(
         .child(
             gpui::div()
                 .id("trash-dialog-card")
+                .clear_of_notices()
                 .debug_selector(|| "trash-dialog-card".into())
                 .occlude()
                 .w(px(560.))
@@ -8207,6 +8241,7 @@ fn operation_manager_overlay(
         .child(
             gpui::div()
                 .id("operation-manager-card")
+                .clear_of_notices()
                 .debug_selector(|| "operation-manager-card".into())
                 .occlude()
                 .w(px(560.))
@@ -8279,6 +8314,7 @@ fn job_report_dialog_overlay(
         .child(
             gpui::div()
                 .id("job-report-dialog-card")
+                .clear_of_notices()
                 .occlude()
                 .w(px(560.))
                 .bg(tokens.color.panel_bg_active)
@@ -8314,8 +8350,11 @@ fn job_report_dialog_overlay(
 /// own root.
 fn conflict_dialog_overlay(
     state: &Entity<ConflictDialogState>,
+    viewport_height: Pixels,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
+    // Its keys are all in sight in the lowest window, but for long paths.
+    let top = if viewport_height < px(600.) { 48. } else { 96. };
     let tokens = TokenPalette::current(cx);
     gpui::div()
         .id("conflict-dialog-backdrop")
@@ -8325,13 +8364,18 @@ fn conflict_dialog_overlay(
         .flex()
         .items_start()
         .justify_center()
-        .pt(px(96.))
+        .pt(px(top))
         .bg(gpui::hsla(0., 0., 0., 0.5))
         .child(
             gpui::div()
                 .id("conflict-dialog-card")
+                .clear_of_notices()
+                .debug_selector(|| "conflict-dialog-card".into())
                 .occlude()
                 .w(px(600.))
+                .max_h(viewport_height - px(top + 8.))
+                .flex()
+                .flex_col()
                 .bg(tokens.color.panel_bg_active)
                 .border_1()
                 .border_color(tokens.color.border_focus)
@@ -9538,6 +9582,75 @@ mod tests {
         }
     }
 
+    /// Ends the saving of the session: quitting saves it once more, when the
+    /// test's folders are gone, and would make one of them again.
+    /// When dropped, while the folders are still there, also as a test fails.
+    struct NoMoreSaves {
+        cx: TestAppContext,
+        settings: Option<duet_config::SettingsWriter>,
+        state: Option<duet_config::SerialWriter>,
+    }
+
+    impl NoMoreSaves {
+        fn new(cx: &mut TestAppContext) -> Self {
+            let (settings, state) = cx.read(|cx| {
+                let saving = cx.global::<Persistence>();
+                (saving.settings.clone(), saving.state.clone())
+            });
+            Self {
+                cx: cx.clone(),
+                settings,
+                state,
+            }
+        }
+    }
+
+    impl Drop for NoMoreSaves {
+        fn drop(&mut self) {
+            // (One that fails may have done so in the middle of an update. There
+            // is no quitting after it.)
+            if !std::thread::panicking() {
+                self.cx.update(|cx| {
+                    for workspace in cx.global::<Persistence>().workspaces.clone() {
+                        let _ = workspace.update(cx, |ws, _| ws.session_path = None);
+                    }
+                });
+            }
+            let within = Duration::from_secs(10);
+            let (settings, state) = (self.settings.as_ref(), self.state.as_ref());
+            duet_config::writer::flush_all(settings, state, within);
+        }
+    }
+
+    /// What was still to be saved when a test failed doesn't bring back its
+    /// folders.
+    #[gpui::test]
+    fn a_test_that_fails_leaves_no_folder(cx: &mut TestAppContext) {
+        let seen = std::cell::RefCell::new(None);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_workspace(cx, |workspace, vcx| {
+                let folder = duet_config::paths::duet_state_dir().unwrap();
+                let (writer, file) = workspace.read_with(vcx, |ws, _| {
+                    (ws.state_writer.clone().unwrap(), ws.session_path.clone())
+                });
+                assert!(file.unwrap().starts_with(&folder));
+                *seen.borrow_mut() = Some((workspace, folder.clone()));
+                writer.send("late", move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    std::fs::create_dir_all(&folder).unwrap();
+                    Ok(())
+                });
+                panic!("as a test that fails");
+            });
+        }));
+        assert!(failed.is_err());
+        let (workspace, folder) = seen.take().unwrap();
+        // (This one quits.)
+        workspace.update(cx, |ws, _| ws.session_path = None);
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!folder.parent().unwrap().exists());
+    }
+
     fn with_configured_workspace_inner(
         cx: &mut TestAppContext,
         settings_toml: Option<&str>,
@@ -9608,7 +9721,9 @@ mod tests {
             ws.trash_mount_scan = MountScan::Explicit(Vec::new());
         });
 
+        let saves = NoMoreSaves::new(&mut vcx.cx.clone());
         f(workspace, vcx, data_dir.path());
+        drop(saves);
 
         // SAFETY: still serialized by ENV_LOCK.
         unsafe {
