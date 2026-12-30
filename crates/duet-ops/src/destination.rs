@@ -599,6 +599,8 @@ mod tests {
                 id,
                 boot: String::new(),
                 lent: false,
+                in_memory: false,
+                top: None,
             }),
             role: AnchorRole::Destination,
         };

@@ -661,7 +661,7 @@ pub fn run() {
         .expect("failed to start the core's Tokio runtime");
     let tokio_handle = tokio_rt.handle().clone();
     // Declared after the runtime, so dropped before it.
-    let _quit_icons = crate::svg_helper::QuitIcons(&crate::svg_helper::ICONS);
+    let quit_icons = crate::svg_helper::QuitIcons(&crate::svg_helper::ICONS);
 
     // T-6.1.1: the mount table archives are opened through. What a crashed
     // instance left of its temporary copies is removed now, this one's when
@@ -792,7 +792,15 @@ pub fn run() {
     if let Ok(tidying) = tidying {
         let _ = tidying.join();
     }
+    // A read from a drive that has gone away never ends, and dropping the
+    // runtime waits for all that it runs on its blocking threads.
+    drop(quit_icons);
+    tokio_rt.shutdown_timeout(QUIT_WITHIN);
 }
+
+/// How long Duet, whose windows are gone, waits for its last reads and
+/// writes when it ends. What a job had not finished by then is in its journal.
+const QUIT_WITHIN: Duration = Duration::from_secs(10);
 
 /// Diagnostics-only hook for the Wayland out-of-date swapchain freeze
 /// (ADR-007, `vendor/README.md`'s verification recipe): when
@@ -2229,7 +2237,9 @@ impl Workspace {
                             report,
                         } => {
                             let notice = summarize_job_finished(outcome, &report);
-                            if let Some((level, message)) = notice {
+                            if report.lists_what_is_left() {
+                                this.tell_what_is_left(job_id, &report, cx);
+                            } else if let Some((level, message)) = notice {
                                 this.push_pending_notice(level, message, cx);
                             }
                             this.request_panel_refresh_after_job();
@@ -6443,6 +6453,39 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The job that went on with an interrupted delete has ended: its report is the
+    /// list the user asked for in the dialog, if that still waits for it.
+    fn tell_what_is_left(&mut self, job: JobId, report: &JobReport, cx: &mut Context<Self>) {
+        let job = self.queue.job(job);
+        let asked = self.recovery_dialog.clone().zip(job);
+        let is_shown = asked
+            .is_some_and(|(dialog, job)| dialog.update(cx, |dialog, _| dialog.takes_the_list(job)));
+        if !is_shown {
+            self.push_what_is_left(report.skipped.len(), cx);
+        }
+    }
+
+    /// Opens the list of what an interrupted delete left. A job's question that is open
+    /// keeps the keyboard; a notice says then where the list is.
+    pub(crate) fn show_what_is_left(
+        &mut self,
+        job: duet_ops::Job,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.conflict_dialog.is_some() {
+            self.push_what_is_left(crate::recovery_dialog::items_left(&job), cx);
+        } else {
+            self.open_job_report_dialog(job, window, cx);
+        }
+    }
+
+    /// Says how many items an interrupted delete left, and where the list of them is.
+    pub(crate) fn push_what_is_left(&mut self, items: usize, cx: &mut Context<Self>) {
+        let message = what_is_left(items, self.recovery_dialog.is_some());
+        self.push_pending_notice(NoticeLevel::WarningThatStays, message, cx);
+    }
+
     /// The one close path with no live `Window` --
     /// `JobReportDialogState::rerun`'s async enqueue success callback.
     /// Mirrors `close_delete_dialog_deferred` exactly; see
@@ -7412,7 +7455,9 @@ impl Render for Workspace {
             .child(
                 gpui::div()
                     .flex_1()
-                    // Lower than the panels like to be, when stacked.
+                    // The panels, and the quick view with more rows than a
+                    // window made lower has room for, give way to the lines
+                    // below.
                     .min_h(px(0.))
                     .p_2()
                     .relative()
@@ -7477,11 +7522,11 @@ impl Render for Workspace {
             .when_some(self.operation_manager.clone(), |this, state| {
                 this.child(Layer::OperationManager.over_all(operation_manager_overlay(&state, cx)))
             })
-            .when_some(self.job_report_dialog.clone(), |this, state| {
-                this.child(Layer::JobReport.over_all(job_report_dialog_overlay(&state, cx)))
-            })
             .when_some(self.recovery_dialog.clone(), |this, state| {
                 this.child(Layer::Recovery.over_all(recovery_dialog_overlay(&state, cx)))
+            })
+            .when_some(self.job_report_dialog.clone(), |this, state| {
+                this.child(Layer::JobReport.over_all(job_report_dialog_overlay(&state, cx)))
             })
             .when_some(self.trash_dialog.clone(), |this, state| {
                 this.child(Layer::Trash.over_all(trash_dialog_overlay(&state, cx)))
@@ -8080,9 +8125,12 @@ fn recovery_dialog_overlay(
                 .rounded_md()
                 .child(state.clone())
                 .on_click_outside(cx.listener(|this, _event, window, cx| {
-                    // Nor is a click for it so early.
+                    // Nor is a click for it so early, or one on what lies over it: a
+                    // job's report or question. (Only the card's bounds are compared.)
+                    let is_covered =
+                        this.job_report_dialog.is_some() || this.conflict_dialog.is_some();
                     let list = this.recovery_dialog.as_ref();
-                    if list.is_some_and(|list| !list.read(cx).takes_no_key(cx)) {
+                    if !is_covered && list.is_some_and(|list| !list.read(cx).takes_no_key(cx)) {
                         this.close_recovery_dialog(window, cx);
                     }
                 })),
@@ -8688,11 +8736,31 @@ fn footer_line(long: SharedString, panel: Entity<Panel>) -> impl IntoElement {
         )
 }
 
-/// What the footer of `table` says in `width`, and whether it fits: `long`,
+/// What the footer of `table` says in `width`, and whether it fits:
+/// [`footer_text_of_list`], and which files are not in the list if there is room
+/// for that as well.
+fn footer_text(
+    long: SharedString,
+    table: &FileTable,
+    width: Pixels,
+    window: &Window,
+    cx: &App,
+) -> (SharedString, bool) {
+    let (text, fits) = footer_text_of_list(long, table, width, window, cx);
+    if let (true, Some(unfinished)) = (fits, table.unfinished_text()) {
+        let whole = SharedString::from(format!("{text} \u{b7} {unfinished}"));
+        if line_width(&whole, window) <= width {
+            return (whole, true);
+        }
+    }
+    (text, fits)
+}
+
+/// What the footer says of what is in the list of `table`: `long`,
 /// or the longest of the shorter forms there is room for. With nothing
 /// selected, a name its row has no room for comes before the counts: names
 /// that differ in the middle can be cut to the same.
-fn footer_text(
+fn footer_text_of_list(
     long: SharedString,
     table: &FileTable,
     width: Pixels,
@@ -9173,6 +9241,21 @@ fn finished_with_skips(files: u64, skipped: usize) -> String {
     }
 }
 
+/// After an interrupted delete was gone on with, where its report can't be opened.
+/// Ctrl+O does nothing while the list of interrupted jobs is open.
+fn what_is_left(items: usize, list_is_open: bool) -> String {
+    let (left, them) = match items {
+        1 => ("1 item is left".to_string(), "it"),
+        n => (format!("{n} items are left"), "them"),
+    };
+    let how = if list_is_open {
+        "close this list, then press Ctrl+O and Enter"
+    } else {
+        "press Ctrl+O, then Enter"
+    };
+    format!("Nothing more was deleted. {left}: {how}, to see {them}.")
+}
+
 /// Turns a finished T-5.2.1 copy/move job's outcome/report into one
 /// human-readable toast, for `Workspace::new`'s `QueueManager` event-
 /// consumer loop. A job that did everything asked gets none: the panels show
@@ -9298,6 +9381,7 @@ mod tests {
     mod second_press;
     mod stale_rows;
     mod the_same_file;
+    mod unfinished_files;
     mod while_planning;
 
     /// Marks the calling thread as the UI thread for both guards
@@ -9914,6 +9998,38 @@ mod tests {
                         table.read_with(vcx, |table, cx| panel_footer_text_as(form, table, cx));
                     assert_eq!(text.contains("free"), shown, "{text}");
                 }
+            }
+        });
+    }
+
+    /// A window made lower keeps its bottom lines beside the quick view, too,
+    /// which still has the rows of the higher one.
+    #[gpui::test]
+    fn a_lower_window_keeps_its_bottom_lines_beside_the_quick_view(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), "a line\n".repeat(500)).unwrap();
+            vcx.simulate_resize(gpui::size(px(1024.), px(900.)));
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let table = left_active_table(&workspace, vcx);
+            table.update(vcx, |t, cx| t.select_file_by_name("a.txt", cx));
+            vcx.simulate_keystrokes("ctrl-q");
+            wait_until_live(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, cx| {
+                    let quick = ws.quick_view.as_ref();
+                    quick.is_some_and(|quick| !quick.viewer.read(cx).visible_rows().is_empty())
+                })
+            });
+            for height in [900., 420.] {
+                vcx.simulate_resize(gpui::size(px(640.), px(height)));
+                let bottom = |vcx: &mut VisualTestContext, what: &'static str| {
+                    vcx.debug_bounds(what).expect("drawn").bottom()
+                };
+                let keys = bottom(vcx, "function-key-F1");
+                assert!(keys <= px(height) && keys > px(height - 8.), "{keys:?}");
+                let footer = bottom(vcx, "panel-footer-left");
+                let line = vcx.debug_bounds("cmdline-field").expect("drawn");
+                assert!(footer <= line.top(), "{height}: {footer:?} {line:?}");
             }
         });
     }
@@ -19525,6 +19641,7 @@ mod tests {
                 journal
                     .append(&JournalRecord::Completion {
                         step_index: 0,
+                        not_tried: false,
                         outcome: StepOutcome::Succeeded,
                     })
                     .unwrap();

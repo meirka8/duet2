@@ -58,6 +58,24 @@ pub fn close_written(file: impl Into<OwnedFd>) -> std::io::Result<()> {
     }
 }
 
+/// Asks the drive whether it kept what was written to `file` so far, without
+/// closing it: for one that has no name and is read back. A second descriptor of the
+/// same open file is closed, and drives are asked at every close. `shown`: where it
+/// is, or was.
+///
+/// # Errors
+/// As [`close_written`], and if there is no descriptor to spare. Some drives say it
+/// only once: whoever is told must not use what was written.
+pub(crate) fn kept_so_far(file: &std::fs::File, shown: &std::path::Path) -> std::io::Result<()> {
+    close_written(file.try_clone()?)?;
+    #[cfg(any(test, feature = "failpoints"))]
+    if let Ok(p) = duet_types::UnixPathBuf::from_os_lossy(shown.as_os_str()) {
+        crate::failpoint::late_error(&VPath::local(p))?;
+    }
+    let _ = shown;
+    Ok(())
+}
+
 /// [`close_written`] for the staged copy of `p`.
 pub(super) fn close_staged(file: impl Into<OwnedFd>, p: &VPath) -> Result<()> {
     let closed = close_written(file);
@@ -108,6 +126,34 @@ mod tests {
         };
         let e = close_written(gone).unwrap_err();
         assert_eq!(e.raw_os_error(), Some(libc::EBADF));
+    }
+
+    /// On the drive mounted at `DUET_TEST_DRIVE` (`scripts/data-safety-fuse.sh`):
+    /// a file that lost its name is asked about too, and stays open.
+    #[test]
+    #[ignore = "needs a FUSE driver: scripts/data-safety-fuse.sh"]
+    fn a_drive_is_asked_about_a_file_that_stays_open() {
+        use std::os::unix::fs::FileExt as _;
+        let Some(drive) = std::env::var_os("DUET_TEST_DRIVE") else {
+            eprintln!("skipped: DUET_TEST_DRIVE is not set");
+            return;
+        };
+        for (name, kept) in [("scratch-lost-EIO", false), ("scratch", true)] {
+            // (The folder's name tells the driver: libfuse gives a file that is open
+            // and removed another one.)
+            let folder = std::path::Path::new(&drive).join(name);
+            std::fs::create_dir(&folder).unwrap();
+            let at = folder.join("file");
+            let mut options = std::fs::File::options();
+            let file = options.read(true).write(true).create_new(true).open(&at);
+            let file = file.unwrap();
+            std::fs::remove_file(&at).unwrap();
+            file.write_all_at(b"content", 0).unwrap();
+            assert_eq!(kept_so_far(&file, &at).is_ok(), kept, "{name}");
+            file.write_all_at(b"more", 7).unwrap();
+            assert_eq!(kept_so_far(&file, &at).is_ok(), kept, "{name}");
+        }
+        eprintln!("open files were asked about on the given drive");
     }
 
     /// Of the file, and of nothing else: what is there stays.

@@ -301,6 +301,32 @@ impl DriveCheck {
         }
     }
 
+    /// Of the drive `at` is on by `table` alone, one with a journal.
+    #[cfg(test)]
+    pub(crate) fn in_a_table_for_tests(at: &str, table: &str) -> DriveCheck {
+        let ask = Ask {
+            has_name: &|_, _, _| true,
+            has_journal: &|_, _| true,
+            marks: &|_, _| [None, None],
+            is_link: &|_| Some(false),
+            home: None,
+        };
+        DriveCheck::in_table(
+            Path::new(at),
+            &mountinfo::parse_mountinfo(table.as_bytes()),
+            &ask,
+        )
+    }
+
+    /// Of a folder in memory.
+    #[cfg(test)]
+    pub(crate) fn for_tests_of_one_in_memory() -> DriveCheck {
+        DriveCheck {
+            kind: Kind::Memory,
+            ..DriveCheck::UNKNOWN
+        }
+    }
+
     /// The line of every tool, its device not filled in.
     #[doc(hidden)]
     pub fn all_commands_for_tests() -> Vec<String> {
@@ -621,6 +647,11 @@ impl DriveCheck {
             Kind::Memory => NOTHING_LEFT.to_string(),
             _ => format!("{request}: {}.", self.how()),
         }
+    }
+
+    /// Whether there is anything to check after a power cut.
+    pub(crate) fn is_needed_after_a_cut(&self) -> bool {
+        !matches!(self.kind, Kind::Own(_) | Kind::Memory)
     }
 
     /// The [`commands`](Self::commands), each on a line of its own, for the end

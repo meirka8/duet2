@@ -150,10 +150,11 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use duet_ops::{
-    AnchorRole, ConflictResolver, Discarded, DriveCheck, Interrupted, JobId, JobKind, NotTaken,
-    Plan, QueueManager, RecoveryReport, ResumeError, Step,
+    AnchorRole, ConflictResolver, Discarded, DriveCheck, Interrupted, Job, JobId, JobKind,
+    JobState, NotTaken, Plan, QueueManager, RecoveryReport, ResumeError, Step,
 };
 use duet_types::VPath;
 use duet_vfs::{FileSystem, LocalFs};
@@ -334,6 +335,9 @@ pub(crate) struct RecoveryDialogState {
     conflict_resolver: Arc<dyn ConflictResolver>,
     /// See [`Self::takes_no_key`].
     pause: Pause,
+    /// While the user waits for what is left of a delete: the job that was
+    /// interrupted, and who opens the report of the one that lists it.
+    wants_the_list: Option<(JobId, tokio::sync::oneshot::Sender<Job>)>,
 }
 
 impl RecoveryDialogState {
@@ -370,7 +374,15 @@ impl RecoveryDialogState {
             state_dir,
             conflict_resolver,
             pause: Pause::begun(),
+            wants_the_list: None,
         }
+    }
+
+    /// Whether the report of `job`, which has ended, is shown from here.
+    pub(crate) fn takes_the_list(&mut self, job: Job) -> bool {
+        let is_it = |(of, _): &mut (JobId, _)| job.plan.goes_on_with() == Some(*of);
+        let wanted = self.wants_the_list.take_if(is_it);
+        wanted.is_some_and(|(_, shows)| shows.send(job).is_ok())
     }
 
     /// Whether the user has had [`crate::pause::ENTER_HELD`] to see the job under the cursor,
@@ -494,11 +506,16 @@ impl RecoveryDialogState {
         if self.busy {
             return;
         }
-        let Some(job_id) = self.reports.get(self.cursor).map(|report| report.job_id) else {
+        let Some((job_id, kind)) = self.reports.get(self.cursor).map(|r| (r.job_id, r.kind)) else {
             return;
         };
         self.busy = true;
         self.refused = None;
+        let list = kind.deletes_for_good().then(|| {
+            let (shows, list) = tokio::sync::oneshot::channel();
+            self.wants_the_list = Some((job_id, shows));
+            list
+        });
         cx.notify();
 
         let state_dir = self.state_dir.clone();
@@ -520,7 +537,8 @@ impl RecoveryDialogState {
             let interrupted = match take(job_id, &state_dir).await {
                 Ok(interrupted) => interrupted,
                 Err(e) => {
-                    let _ = tx.send(not_taken(&e).map_err(Refusal::of_one_kept));
+                    let taken = not_taken(&e).map(Settled::with);
+                    let _ = tx.send(taken.map_err(Refusal::of_one_kept));
                     return;
                 }
             };
@@ -541,7 +559,7 @@ impl RecoveryDialogState {
                     "nothing left to resume: every interrupted step had already taken effect";
                 let resolved = interrupted
                     .resolve(reason)
-                    .map(|()| None)
+                    .map(|()| Settled::default())
                     .map_err(|e| not_resolved(&e).into());
                 let _ = tx.send(resolved);
                 return;
@@ -557,13 +575,16 @@ impl RecoveryDialogState {
             );
             // It can wait behind others for long: this dialog does not. (What
             // was left behind the resumed job reports itself.)
-            let _ = tx.send(Ok(None));
+            let _ = tx.send(Ok(Settled {
+                notice: None,
+                goes_on: true,
+            }));
             if let Ok(Err(e)) = closed.await {
                 let _ = later_tx.send(not_resolved(&e));
             }
         });
 
-        self.finish_action(job_id, rx, Some(later), window, cx);
+        self.finish_action(job_id, rx, Some(later), list, window, cx);
     }
 
     /// `D`: deletes every orphaned `.duet-partial-*` file the cursor
@@ -599,7 +620,8 @@ impl RecoveryDialogState {
             let interrupted = match take(job_id, &state_dir).await {
                 Ok(interrupted) => interrupted,
                 Err(e) => {
-                    let _ = tx.send(not_taken(&e).map_err(Refusal::of_one_kept));
+                    let taken = not_taken(&e).map(Settled::with);
+                    let _ = tx.send(taken.map_err(Refusal::of_one_kept));
                     return;
                 }
             };
@@ -613,12 +635,12 @@ impl RecoveryDialogState {
             };
             let resolved = interrupted
                 .resolve("discarded at startup recovery")
-                .map(|()| left_behind(&discarded, DriveCheck::of))
+                .map(|()| Settled::with(left_behind(&discarded, DriveCheck::of)))
                 .map_err(|e| not_resolved(&e).into());
             let _ = tx.send(resolved);
         });
 
-        self.finish_action(job_id, rx, None, window, cx);
+        self.finish_action(job_id, rx, None, None, window, cx);
     }
 
     /// The shared "await the tokio task, then reconcile GPUI state" half of
@@ -626,7 +648,8 @@ impl RecoveryDialogState {
     /// they differ only in what runs *before* this (enqueue-then-resolve
     /// versus delete-partials-then-resolve), never in how the outcome is
     /// folded back. `later`: a problem that shows only after the report has
-    /// left the dialog.
+    /// left the dialog. `list`: see [`Self::wants_the_list`]; the dialog waits for it
+    /// a moment ([`WAITS_FOR_THE_LIST`]), and what comes later is a notice.
     ///
     /// Uses `window.spawn`, not `cx.spawn` -- see the module doc comment's
     /// own section on why that gives [`Self::retire`] a live `&mut Window`
@@ -636,8 +659,9 @@ impl RecoveryDialogState {
     fn finish_action(
         &mut self,
         job_id: JobId,
-        rx: tokio::sync::oneshot::Receiver<Result<Option<Notice>, Refusal>>,
+        rx: tokio::sync::oneshot::Receiver<Result<Settled, Refusal>>,
         later: Option<tokio::sync::oneshot::Receiver<String>>,
+        list: Option<tokio::sync::oneshot::Receiver<Job>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -654,9 +678,12 @@ impl RecoveryDialogState {
                 let _ = workspace.update(cx, |workspace, cx| {
                     let is_open = workspace.shows_recovery_dialog(weak.entity_id());
                     let notice = match &outcome {
-                        Ok(Some(notice)) => notice.clone(),
+                        Ok(settled) => match &settled.notice {
+                            Some(notice) => notice.clone(),
+                            None => return,
+                        },
                         Err(refusal) if !is_open => refusal.without_the_dialog(),
-                        _ => return,
+                        Err(_) => return,
                     };
                     let Notice {
                         level,
@@ -665,10 +692,28 @@ impl RecoveryDialogState {
                     } = notice;
                     workspace.push_notice_with_commands(level, text, commands, cx);
                 });
-                let _ = weak.update_in(cx, |this, window, cx| {
+                let mut listed = None;
+                if let (Ok(Settled { goes_on: true, .. }), Some(list)) = (&outcome, list) {
+                    let waited = cx.background_executor().timer(WAITS_FOR_THE_LIST);
+                    listed = tokio::select! {
+                        biased;
+                        job = list => job.ok(),
+                        () = waited => None,
+                    };
+                }
+                let left = listed.as_ref().map(items_left);
+                let shown = weak.update_in(cx, |this, window, cx| {
                     this.busy = false;
+                    this.wants_the_list = None;
                     match outcome {
-                        Ok(_) => this.retire(job_id, window, cx),
+                        Ok(_) => {
+                            this.retire(job_id, window, cx);
+                            if let Some(job) = listed {
+                                let _ = workspace.update(cx, |workspace, cx| {
+                                    workspace.show_what_is_left(job, window, cx);
+                                });
+                            }
+                        }
                         Err(refusal) => {
                             this.refused = Some((job_id, refusal));
                             this.copied = false;
@@ -679,6 +724,12 @@ impl RecoveryDialogState {
                         }
                     }
                 });
+                // Closed with the list on its way.
+                if let (Err(_), Some(left)) = (shown, left) {
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        workspace.push_what_is_left(left, cx);
+                    });
+                }
                 if let Some(later) = later
                     && let Ok(problem) = later.await
                 {
@@ -724,8 +775,45 @@ impl Focusable for RecoveryDialogState {
     }
 }
 
+/// How long "Working…" is shown for the list of what a delete left. It is there at
+/// once, unless its job has to wait for others.
+const WAITS_FOR_THE_LIST: Duration = Duration::from_secs(2);
+
+/// What became of the job at the cursor, which leaves the list.
+#[derive(Default)]
+struct Settled {
+    notice: Option<Notice>,
+    /// Another job is queued, which goes on with it.
+    goes_on: bool,
+}
+
+impl Settled {
+    fn with(notice: Option<Notice>) -> Self {
+        let goes_on = false;
+        Self { notice, goes_on }
+    }
+}
+
+pub(crate) fn items_left(job: &Job) -> usize {
+    match &job.state {
+        JobState::Terminal { report, .. } => report.skipped.len(),
+        _ => 0,
+    }
+}
+
 fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
+}
+
+/// What the keys do for the report at the cursor.
+fn hint(deletes_for_good: bool) -> &'static str {
+    if deletes_for_good {
+        "Up/Down select \u{2022} Enter show what is left (deletes nothing) \u{2022} D discard \
+         without a list \u{2022} Space inspect \u{2022} Esc later"
+    } else {
+        "Up/Down select \u{2022} Enter resume \u{2022} D discard \u{2022} Space inspect \u{2022} \
+         Esc close (reappears next launch)"
+    }
 }
 
 /// One report's collapsed summary line: kind, job id (so a repeated kind
@@ -733,6 +821,16 @@ fn plural(count: usize) -> &'static str {
 /// attention. A free function so it's unit-testable without a GPUI
 /// harness, same reasoning as `job_report_dialog::report_title`.
 fn report_summary(report: &RecoveryReport) -> String {
+    if report.kind.deletes_for_good() {
+        let what = match report.kind {
+            JobKind::PurgeTrash => "Emptying the trash",
+            _ => "Permanent delete",
+        };
+        return format!(
+            "{what} (job #{}): stopped before it finished. Duet will not delete anything more.",
+            report.job_id.0
+        );
+    }
     let steps = report.incomplete_steps.len();
     let partials = report.orphaned_partials.len();
     // What the job had not finished when it died, beyond the steps caught
@@ -796,7 +894,7 @@ fn describe_incomplete_step(step: &Step) -> String {
 /// The plain absolute path, not `VPath`'s `file:///...` `Display` form --
 /// same choice `job_report_dialog::error_path`/`crate::link_dialog` already
 /// make for a line a user is scanning for a filename.
-fn path_str(p: &VPath) -> &str {
+pub(crate) fn path_str(p: &VPath) -> &str {
     p.inner().as_str()
 }
 
@@ -843,9 +941,8 @@ impl Render for RecoveryDialogState {
         let hint = if self.busy {
             "Working\u{2026}".to_string()
         } else {
-            "Up/Down select \u{2022} Enter resume \u{2022} D discard \u{2022} Space inspect \
-             \u{2022} Esc close (reappears next launch)"
-                .to_string()
+            let at_cursor = self.reports.get(self.cursor);
+            hint(at_cursor.is_some_and(|report| report.kind.deletes_for_good())).to_string()
         };
         let hint = match (has_commands, self.copied) {
             (false, _) => hint,
@@ -1268,6 +1365,9 @@ fn not_resumed(
         }
     };
     let there = |at: Option<&VPath>| at.map_or(DriveCheck::UNKNOWN, &check);
+    let mut roots = job.plan.roots.iter();
+    let destination = roots.find(|root| root.role == AnchorRole::Destination);
+    let destination = destination.map(|root| &root.path);
     match error {
         ResumeError::NeverAgain { role, error } => {
             let at = error.path().map(path_str).unwrap_or_default();
@@ -1286,14 +1386,71 @@ fn not_resumed(
                 is_offered_again: true,
             }
         }
-        ResumeError::Away { role, error } => checked(
-            format!(
-                "{} isn't there or isn't the same one ({error}). Is the drive connected? Nothing \
-                 was changed; you can resume later.",
-                folder_in(*role)
-            ),
+        ResumeError::UnknownDrive {
+            error,
+            of_an_older_duet,
+            ..
+        } => {
+            let at = error.path().map(path_str).unwrap_or_default();
+            let why = match of_an_older_duet {
+                true => format!(
+                    "Can't resume: an older version of Duet saved this job without noting which \
+                     drive {at} was on, so continuing isn't safe: it could take files from \
+                     another drive. Nothing was changed. Press D to discard this job."
+                ),
+                false => format!(
+                    "Can't resume: this drive doesn't record when it was formatted, and it was \
+                     unmounted or the computer restarted since, so Duet can't tell whether {at} \
+                     is still on the same drive. Nothing was changed. Press D to discard this \
+                     job, then choose the files again."
+                ),
+            };
+            checked(why, there(error.path()))
+        }
+        ResumeError::Away { role, error } => {
+            let folder = folder_in(*role);
+            let why = format!(
+                "{folder} isn't there or isn't the same one ({error}). Is the drive connected?"
+            );
+            // (The list of what is left says how to check the drive.)
+            if job.kind.deletes_for_good() {
+                return Refusal::of_one_kept(format!(
+                    "{why} Nothing more was deleted. Once it is back, Enter shows what is left. \
+                     Or press D to discard this job without that list."
+                ));
+            }
+            let then = "Nothing was changed. You can resume once it is back, or press D to \
+                        discard this job.";
             // (Whatever is there now is not it.)
-            DriveCheck::UNKNOWN,
+            checked(format!("{why} {then}"), DriveCheck::UNKNOWN)
+        }
+        ResumeError::Archive { archive, gone } => {
+            let archive = path_str(archive);
+            let why = match gone {
+                true => format!(
+                    "{archive} isn't there. If it's on a drive that isn't connected, connect it \
+                     and resume again"
+                ),
+                false => format!(
+                    "{archive} has changed since the job began, so its files could come from two \
+                     different versions"
+                ),
+            };
+            checked(
+                format!(
+                    "Can't resume: {why}. Nothing was changed. You can also discard the job \
+                     (files that were already copied stay)."
+                ),
+                there(destination),
+            )
+        }
+        ResumeError::Unopened { archive, error } => checked(
+            format!(
+                "The job wasn't resumed: Duet couldn't open {} ({error}). Nothing was changed; \
+                 you can resume later.",
+                path_str(archive)
+            ),
+            there(destination),
         ),
         ResumeError::Partial(error) => checked(
             format!(
@@ -1378,17 +1535,67 @@ mod tests {
                 role,
                 error: Box::new(error),
             };
-            let refusal = not_resumed(&report(JobKind::Copy, vec![], vec![]), &error, away);
-            let text = whole(&refusal);
-            assert!(text.starts_with(folder), "{text}");
-            assert!(text.contains("/mnt/stick"), "{text}");
-            assert!(
-                text.contains(
-                    "Nothing was changed; you can resume later. If the drive was unplugged or \
-                     lost power, check it for errors before that: unmount the drive everywhere"
+            let ends = [
+                (
+                    JobKind::Copy,
+                    "Nothing was changed. You can resume once it is back, or press D to \
+                     discard this job.",
                 ),
-                "{text}"
-            );
+                (
+                    JobKind::Delete { permanent: true },
+                    "Nothing more was deleted. Once it is back, Enter shows what is left. Or \
+                     press D to discard this job without that list.",
+                ),
+            ];
+            for (kind, end) in ends {
+                let refusal = not_resumed(&report(kind, vec![], vec![]), &error, away);
+                let text = whole(&refusal);
+                // What is left is listed first, with how to check its drive.
+                let end = match kind.deletes_for_good() {
+                    true => end.to_string(),
+                    false => format!(
+                        "{end} If the drive was unplugged or lost power, check it for errors before that: unmount the drive everywhere"
+                    ),
+                };
+                assert!(text.starts_with(folder), "{text}");
+                assert!(text.contains("/mnt/stick"), "{text}");
+                assert_eq!(refusal.commands.is_empty(), kind.deletes_for_good());
+                assert!(text.contains(&end), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_job_whose_drive_is_unknown_is_not_put_off_either() {
+        let error = |of_an_older_duet| {
+            let error = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, "refused: why")
+                .with_path(vpath("/mnt/stick/a"));
+            ResumeError::UnknownDrive {
+                role: AnchorRole::Source,
+                error: Box::new(error),
+                of_an_older_duet,
+            }
+        };
+        let job = report(JobKind::Delete { permanent: false }, vec![], vec![]);
+        let said = |older| not_resumed(&job, &error(older), away).before;
+        let check = " If the drive was unplugged or lost power, check it for errors before that: ";
+        for (older, why) in [
+            (
+                true,
+                "Can't resume: an older version of Duet saved this job without noting which drive \
+             /mnt/stick/a was on, so continuing isn't safe: it could take files from another \
+             drive. Nothing was changed. Press D to discard this job.",
+            ),
+            (
+                false,
+                "Can't resume: this drive doesn't record when it was formatted, and it was unmounted \
+             or the computer restarted since, so Duet can't tell whether /mnt/stick/a is still \
+             on the same drive. Nothing was changed. Press D to discard this job, then choose \
+             the files again.",
+            ),
+        ] {
+            let said = said(older);
+            assert!(said.starts_with(&format!("{why}{check}")), "{said}");
         }
     }
 
@@ -1761,6 +1968,25 @@ mod tests {
             report_summary(&r),
             "Create directory (job #1) \u{2014} 1 step interrupted"
         );
+    }
+
+    #[test]
+    fn report_summary_says_that_a_delete_goes_no_further() {
+        for (kind, goes_no_further) in [
+            (JobKind::Delete { permanent: true }, true),
+            (JobKind::PurgeTrash, true),
+            (JobKind::Delete { permanent: false }, false),
+            (JobKind::Move, false),
+        ] {
+            let text = report_summary(&report(kind, vec![0], Vec::new()));
+            let said = text.ends_with("Duet will not delete anything more.");
+            assert_eq!(said, goes_no_further, "{text}");
+            assert_eq!(kind.deletes_for_good(), goes_no_further, "{text}");
+        }
+        let text = report_summary(&report(JobKind::PurgeTrash, vec![0], Vec::new()));
+        assert!(text.starts_with("Emptying the trash (job #"), "{text}");
+        assert!(hint(true).contains("Enter show what is left (deletes nothing)"));
+        assert!(hint(false).contains("Enter resume"));
     }
 
     // -- describe_incomplete_step ---------------------------------------------

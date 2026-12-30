@@ -72,7 +72,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(any(test, feature = "failpoints"))]
 use std::path::Path;
 
-use duet_types::{ErrorKind, Result, VPath, VfsError};
+use duet_types::{ErrorKind, Result, Timestamp, VPath, VfsError};
 use duet_vfs::local::NeverKnownAgain;
 use duet_vfs::{FileSystem, ListOpts, RemoveKind};
 use futures_util::StreamExt;
@@ -90,7 +90,16 @@ use crate::job::{JobKind, JobOutcome};
 use crate::journal::Journal;
 use crate::journal::{Interrupted, RecoveryReport};
 use crate::plan::Plan;
+use crate::planner::{Passwords, left_out, unchecked};
 use crate::step::{Step, StepKind};
+use unplugged::{Drive, Found};
+
+mod archives;
+mod deletes;
+mod unplugged;
+
+pub use archives::pin_archives;
+pub(crate) use deletes::is_left_by_a_delete;
 
 /// Builds the "finish what was interrupted" plan for a `RecoveryReport`:
 /// every step named by `report.incomplete_steps`, cloned out of
@@ -145,6 +154,24 @@ pub enum ResumeError {
         role: AnchorRole,
         error: Box<VfsError>,
     },
+    /// Whether the drive that is there is the one the job, a move to the trash, was on
+    /// cannot be told, also not later: the drive does not say when it was formatted and
+    /// was unmounted since, or the job is of an older Duet, which did not note the drive
+    /// (`of_an_older_duet`). It can only be discarded. Nothing was touched.
+    UnknownDrive {
+        role: AnchorRole,
+        error: Box<VfsError>,
+        of_an_older_duet: bool,
+    },
+    /// An archive that the rest of the job is to be read from is another one by now
+    /// (it was changed or replaced), or is `gone`: deleted, moved, or on a drive
+    /// that is not connected. Nothing was touched.
+    Archive { archive: VPath, gone: bool },
+    /// Such an archive cannot be opened or listed. Nothing was touched.
+    Unopened {
+        archive: VPath,
+        error: Box<VfsError>,
+    },
     /// An orphaned partial could not be removed
     /// ([`discard_orphaned_partials`]). No step was run.
     Partial(Box<VfsError>),
@@ -169,8 +196,17 @@ impl std::fmt::Display for ResumeError {
         match self {
             ResumeError::Away { error, .. }
             | ResumeError::NeverAgain { error, .. }
+            | ResumeError::UnknownDrive { error, .. }
             | ResumeError::Partial(error)
+            | ResumeError::Unopened { error, .. }
             | ResumeError::Unseen { error, .. } => error.fmt(f),
+            ResumeError::Archive {
+                archive,
+                gone: true,
+            } => write!(f, "{archive} is not there"),
+            ResumeError::Archive { archive, .. } => {
+                write!(f, "{archive} is not the archive the job was copying from")
+            }
         }
     }
 }
@@ -186,7 +222,7 @@ pub async fn prepare_resume(
     state_dir: &Path,
 ) -> std::result::Result<ResumePlan, ResumeError> {
     let fs = watched(fs, report, tell(report, state_dir));
-    decide(&fs, report, None).await
+    decide(&fs, report, None, THE_INTERRUPTED).await
 }
 
 impl Interrupted {
@@ -199,6 +235,9 @@ impl Interrupted {
     /// This touches the filesystem (it removes the orphaned partials and
     /// `stat`s/reads the paths the dangling steps name), so it runs wherever
     /// the executor would -- never on a UI thread.
+    ///
+    /// `fs` has the archives the job reads from pinned ([`Self::pin`]), and is what
+    /// the resumed job is to run on.
     ///
     /// The caller still owns what comes after it: enqueueing
     /// [`ResumePlan::plan`] as a fresh job, which closes the interrupted one's
@@ -219,25 +258,25 @@ impl Interrupted {
     ) -> std::result::Result<ResumePlan, ResumeError> {
         let report = self.report();
         let fs = watched(fs, report, self.tell_of_drives());
-        decide(&fs, report, None).await
+        decide(&fs, report, None, THE_INTERRUPTED).await
     }
 
-    /// [`Interrupted::prepare_resume`] for a job the user had cancelled, which its
-    /// journal need not say. Only `failed`, the steps its report names, is done, and
+    /// [`Interrupted::prepare_resume`] for a job that is run again from its report. The
+    /// user may have cancelled it, which its journal need not say: then only `failed`, the steps its report names, is done, and
     /// what follows from them, under the same rules: nothing is made again over
     /// something new. (The journal alone would not do. Copies have their `Intent`
-    /// long before they begin.)
+    /// long before they begin.) `None`: all that is left, of one nobody cancelled.
     ///
     /// # Errors
     /// As there.
     pub(crate) async fn prepare_re_run(
         &self,
         fs: &dyn FileSystem,
-        failed: &BTreeSet<u32>,
+        failed: Option<&BTreeSet<u32>>,
     ) -> std::result::Result<ResumePlan, ResumeError> {
         let report = self.report();
         let fs = watched(fs, report, self.tell_of_drives());
-        decide(&fs, report, Some(failed)).await
+        decide(&fs, report, failed, "the job that is run again").await
     }
 
     /// Removes every scratch file the interrupted job left behind -- the whole
@@ -286,17 +325,31 @@ impl Interrupted {
     }
 }
 
-/// `only`: [`Interrupted::prepare_re_run`].
+/// What left a file there, to the user ([`left_there`]).
+const THE_INTERRUPTED: &str = "the interrupted job";
+
+/// `only`: [`Interrupted::prepare_re_run`]. `job`: see [`THE_INTERRUPTED`].
 async fn decide(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
     only: Option<&BTreeSet<u32>>,
+    job: &str,
 ) -> std::result::Result<ResumePlan, ResumeError> {
-    let report = &RecoveryReport {
-        plan: report.plan.clone().with_roots_as_numbered_now(fs).await,
+    // First: a folder in an archive that is gone is not there either.
+    let containers = archives::unchanged(fs, &report.plan, &archives::open_steps(report)).await?;
+    let mut plan = report.plan.clone().with_roots_as_numbered_now(fs).await;
+    plan.containers = containers;
+    let mut report = RecoveryReport {
+        plan,
         ..report.clone()
     };
-    roots_are_there(fs, report).await?;
+    // Also for a delete: with the drive back, more can be said of what it left.
+    let made_anew = roots_are_there(fs, &report).await?;
+    unplugged::leave_alone(&mut report, &made_anew);
+    let report = &report;
+    if report.kind.deletes_for_good() {
+        return Ok(deletes::decide(fs, report, only).await);
+    }
     let mut cleared = clear_up(fs, report).await.map_err(ResumeError::Partial)?;
     if let Some(partial) = cleared.left_alone.pop() {
         return Err(ResumeError::Partial(partial.why));
@@ -363,15 +416,19 @@ async fn decide(
             redo.insert(index);
         }
     }
-    let open: BTreeSet<u32> = [
-        &report.incomplete_steps,
-        &report.not_started_steps,
-        &report.unsuccessful_steps,
-    ]
-    .into_iter()
-    .flatten()
-    .copied()
-    .collect();
+    let open: BTreeSet<u32> = archives::open_steps(report).into_iter().collect();
+    // Files whose password is not known, or not any more: Duet keeps it only while
+    // it runs. As when a job is planned.
+    let mut passwords = Passwords::default();
+    let mut locked: BTreeMap<u32, &str> = BTreeMap::new();
+    for &index in &open {
+        if let Some(Step::CopyFile { source, .. }) = report.plan.steps.get(index as usize)
+            && fs.content_traits(source).encrypted
+            && let Some(why) = passwords.missing(fs, source).await
+        {
+            locked.insert(index, why);
+        }
+    }
     // The links and folders the job did finish: a job flushes those at its
     // very end (`executor::settle_what_no_file_settled`), which this one
     // never reached. One that a power cut took, or that cannot be flushed
@@ -623,12 +680,27 @@ async fn decide(
     // was put there or changed since, and the two cannot be told apart.
     let not_started: BTreeSet<u32> = report.not_started_steps.iter().copied().collect();
     let mut plan = report.plan.clone();
+    let mut still_to_set: BTreeMap<u32, VPath> = BTreeMap::new();
     for &index in &redo {
         let wanted = report.was_interrupted() || only.is_some_and(|only| only.contains(&index));
         let started = !(wanted && not_started.contains(&index));
         let Some(step) = plan.steps.get_mut(index as usize) else {
             continue;
         };
+        if let (Some(why), Some(source)) = (locked.get(&index), step.reads()) {
+            let source = source.clone();
+            let its = where_it_landed(&report.plan, &landed, index).filter(|_| started);
+            match its {
+                Some(copy) if may_be_its_copy(fs, &copy, report.plan.began).await => {
+                    *step = unchecked(&source, why);
+                    if let Some(at) = copy.written_path() {
+                        still_to_set.insert(index, at.clone());
+                    }
+                }
+                _ => *step = left_out(&source, why),
+            }
+            continue;
+        }
         if started && !kept.contains_key(&index) {
             // Free when it was chosen: what is there now, the rename made
             // (`duet_vfs`' `local::norepl` links it first).
@@ -681,6 +753,18 @@ async fn decide(
         }
     }
 
+    // Its mode and time need no password.
+    for step in &mut plan.steps {
+        if let Step::SetMeta {
+            target, depends_on, ..
+        } = step
+            && let Some(at) = depends_on.and_then(|copy| still_to_set.get(&copy))
+        {
+            *target = at.clone();
+            *depends_on = None;
+        }
+    }
+
     let redo_list: Vec<u32> = redo.iter().copied().collect();
     let copies = if report.kind == JobKind::Move {
         crate::rerun::copies_of_ungated(&plan, &redo, &[])
@@ -691,7 +775,7 @@ async fn decide(
     let mut plan = crate::rerun::compare_before_removal(rebuilt, &copies);
     plan.looks = looks;
     let left = cleared.left.into_iter();
-    plan.steps.extend(left.map(left_there));
+    plan.steps.extend(left.map(|path| left_there(path, job)));
     Ok(ResumePlan {
         plan,
         redo: redo_list,
@@ -700,12 +784,12 @@ async fn decide(
 }
 
 /// Says of `path` that it was neither removed nor renamed ([`Cleared::left`]).
-fn left_there(path: VPath) -> Step {
+fn left_there(path: VPath, job: &str) -> Step {
     let drive = crate::DriveCheck::of(&path);
     let check =
         drive.asked_for("If its drive was unplugged or lost power, check that for errors first");
     let reason = format!(
-        "left there by the interrupted job: it can be what another program saved in the \
+        "left there by {job}: it can be what another program saved in the \
          moment Duet renamed a file, so it was neither removed nor renamed. {check} Then look \
          at the file, and rename or delete it.{}",
         drive.below()
@@ -736,15 +820,20 @@ fn tell(report: &RecoveryReport, state_dir: &Path) -> crate::drives::Tell {
 
 /// `Err` unless the job's folders can be looked at and are the ones it was
 /// planned for: each one it writes into, and at least one of those its
-/// sources are in (the user may have deleted another since).
+/// sources are in (the user may have deleted another since). A delete waits for each
+/// whose drive is not plugged in ([`unplugged`]), or nobody could say any more what it
+/// left there: it does nothing but say that once it goes on.
 ///
 /// Of several that are not, one that may come back is reported before one
 /// that is lost for good: the user is told to give the job up only if no
 /// drive is worth waiting for.
+///
+/// `Ok`: the folders of a delete whose drive is made anew at every start. Nothing is
+/// to be done there.
 async fn roots_are_there(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
-) -> std::result::Result<(), ResumeError> {
+) -> std::result::Result<Vec<VPath>, ResumeError> {
     let plan = &report.plan;
     let wrong = |path: &VPath, kind, why: &str| {
         let message = format!("{}: {why}", path.inner().as_str());
@@ -775,9 +864,12 @@ async fn roots_are_there(
     }
     // The guard refuses every call below a root that is another folder.
     let guard = plan.confined(fs);
+    let deletes = matches!(report.kind, JobKind::Delete { .. } | JobKind::PurgeTrash);
     let mut sources = Vec::new();
+    let mut made_anew = Vec::new();
     for root in &plan.roots {
-        if out_of_reach(fs, &root.path) {
+        // (Archives are looked at before: `archives::unchanged`.)
+        if out_of_reach(fs, &root.path) || root.path.mount().parent().is_some() {
             continue;
         }
         let role = root.role;
@@ -817,12 +909,50 @@ async fn roots_are_there(
                 }
             }
         };
-        match (root.role, away) {
-            (AnchorRole::Destination, away) => problems.extend(away),
-            (AnchorRole::Source, away) => sources.push(away),
+        // (One that is lost for good is not worth keeping back what can be said of the
+        // others.)
+        let found = match &away {
+            _ if !deletes => None,
+            None => Some(Found::ItsNumbers),
+            Some(ResumeError::Away { error, .. }) if error.kind() == ErrorKind::NotFound => {
+                Some(Found::Missing)
+            }
+            Some(ResumeError::Away { .. }) => Some(Found::Another),
+            Some(_) => None,
+        };
+        let drive = match found {
+            Some(found) => unplugged::drive_of(fs, report, root, found).await,
+            None => Drive::There,
+        };
+        let away = match drive {
+            Drive::Unplugged => {
+                problems.push(away.unwrap_or_else(|| ResumeError::Away {
+                    role,
+                    error: wrong(&root.path, ErrorKind::Fatal, "another drive is there"),
+                }));
+                continue;
+            }
+            Drive::CannotTell => {
+                let why = "it can be the job's drive or another one";
+                problems.push(ResumeError::UnknownDrive {
+                    role,
+                    error: wrong(&root.path, ErrorKind::Fatal, why),
+                    of_an_older_duet: root.mount.is_none(),
+                });
+                continue;
+            }
+            Drive::MadeAnew => {
+                made_anew.push(root.path.clone());
+                None
+            }
+            Drive::There => away,
+        };
+        match root.role {
+            AnchorRole::Destination => problems.extend(away),
+            AnchorRole::Source => sources.push(away),
         }
     }
-    // Any other job may have removed the folder itself; one that is there and
+    // Another job than a copy may have removed the folder itself; one that is there and
     // refused is another matter.
     let copies = matches!(report.kind, JobKind::Copy | JobKind::Move);
     if sources.iter().all(Option::is_some) {
@@ -838,7 +968,7 @@ async fn roots_are_there(
     let first = problems.iter().position(may_come_back).unwrap_or(0);
     match problems.into_iter().nth(first) {
         Some(problem) => Err(problem),
-        None => Ok(()),
+        None => Ok(made_anew),
     }
 }
 
@@ -963,6 +1093,24 @@ fn conflict_of(step: &mut Step) -> Option<&mut Option<ConflictPolicy>> {
         | Step::Rename { conflict, .. } => Some(conflict),
         _ => None,
     }
+}
+
+/// Whether what is where `copy` writes can be what it made, of a source that
+/// cannot be read to compare them: a file of its size, written since the job
+/// began. (An older one is what the copy was to replace.)
+async fn may_be_its_copy(fs: &dyn FileSystem, copy: &Step, began: Option<Timestamp>) -> bool {
+    // FAT keeps every other second.
+    const ROUNDED: i64 = 2;
+    let (Some(at), Some(began)) = (copy.written_path(), began) else {
+        return false;
+    };
+    fs.stat(at, false).await.is_ok_and(|there| {
+        there.kind.is_file()
+            && there.size == copy.planned_bytes()
+            && there
+                .modified
+                .is_some_and(|time| time.secs + ROUNDED >= began.secs)
+    })
 }
 
 /// What is where a step writes.
@@ -1672,7 +1820,7 @@ pub fn orphaned_partial_path(
 
 #[cfg(test)]
 mod tests {
-    use duet_types::{MountId, Timestamp, UnixPathBuf};
+    use duet_types::{MountId, UnixPathBuf};
 
     use super::*;
     use crate::conflict::ConflictPolicy;
@@ -1951,6 +2099,8 @@ mod tests {
                 id: is.id + if dev == NONE { NO_MOUNT } else { 0 },
                 boot: boot.to_string(),
                 lent,
+                in_memory: false,
+                top: None,
             });
             match prepare_resume(&duet_vfs::LocalFs, &report, no_journals()).await {
                 Err(ResumeError::NeverAgain { role: of, error }) => {
@@ -1963,7 +2113,7 @@ mod tests {
             }
         };
         let (dst, src) = (AnchorRole::Destination, AnchorRole::Source);
-        let delete = JobKind::Delete { permanent: true };
+        let delete = JobKind::Delete { permanent: false };
         for (lent, dev, boot, given_up) in [
             (true, NONE, &*is.boot, true),
             (true, dev, "another boot", true),
@@ -2091,7 +2241,7 @@ mod tests {
     async fn a_resumed_delete_needs_its_folder_only_if_another_one_is_there() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut report = interrupted_copy(dir.path()).await;
-        report.kind = JobKind::Delete { permanent: true };
+        report.kind = JobKind::Delete { permanent: false };
         report.orphaned_partials.clear();
         report.plan.roots.remove(0);
         report.plan.steps = vec![Step::Remove {

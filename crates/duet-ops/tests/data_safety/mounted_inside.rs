@@ -295,6 +295,13 @@ fn a_drive_mounted_after_the_plan_was_made_is_not_emptied() {
     in_namespace("a_drive_mounted_after_the_plan_was_made_is_not_emptied");
 }
 
+#[track_caller]
+fn untouched(theirs: &Path) {
+    for precious in ["f", "deep/f"] {
+        assert_eq!(std::fs::read(theirs.join(precious)).unwrap(), b"precious");
+    }
+}
+
 pub fn meanwhile(small: &Path) {
     let theirs = small.join("theirs");
     write_file(&theirs.join("f"), b"precious");
@@ -352,7 +359,19 @@ pub fn meanwhile(small: &Path) {
                 crate::harness::crash_at(&world, &spec, POINT);
                 mount_on_one();
                 let left = world.scan(JOB).expect("an unfinished job");
-                resume(&world, Backend::Local, &left).report.unwrap()
+                let resumed = resume(&world, Backend::Local, &left).report.unwrap();
+                let named: Vec<_> = resumed
+                    .skipped
+                    .iter()
+                    .map(|s| crate::model::real(&s.path))
+                    .collect();
+                assert_eq!(named, std::slice::from_ref(&folder), "{resumed:?}");
+                assert!(resumed.errors.is_empty(), "{resumed:?}");
+                // The user chooses it again.
+                let plan = delete(&[&folder], DeleteMode::Permanent);
+                assert!(plan.is_err(), "{plan:?}");
+                untouched(&theirs);
+                continue;
             }
         };
         let [error] = &report.errors[..] else {
@@ -365,10 +384,7 @@ pub fn meanwhile(small: &Path) {
             _ => "Nothing on it was deleted, and nothing more from the folder",
         };
         assert!(error.message.contains(said), "{case}: {error:?}");
-        for precious in ["f", "deep/f"] {
-            let there = std::fs::read(theirs.join(precious)).unwrap();
-            assert_eq!(there, b"precious", "{case}");
-        }
+        untouched(&theirs);
         let left = subs
             .iter()
             .filter(|sub| folder.join(sub).join("f").exists());

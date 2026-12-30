@@ -96,6 +96,9 @@
 //! comment records from UAT. Closing the manager deliberately, up front,
 //! makes that unrepresentable; Escape here restores focus to the panel
 //! Ctrl+O was pressed in, and Ctrl+O reopens the list.
+//!
+//! Over the list of interrupted jobs it *is* stacked: the others there still want an
+//! answer. That list's own check for a click outside asks whether anything lies over it.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -103,7 +106,7 @@ use std::sync::Arc;
 
 use duet_ops::{
     ConflictResolver, DriveCheck, JobId, JobKind, JobReport, NotAgain, NotTaken, Plan,
-    QueueManager, SkipEntry, StepFailure, run_again,
+    QueueManager, ResumeError, SkipEntry, StepFailure, run_again,
 };
 use duet_vfs::{FileSystem, LocalFs};
 use duet_widgets::input::Escape;
@@ -340,7 +343,7 @@ impl JobReportDialogState {
         let work = async move {
             let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
             let again = run_again(&*fs, &plan, &report, &state_dir).await;
-            let again = again.map_err(|why| NotPrepared::new(not_again(&why)))?;
+            let again = again.map_err(|why| NotPrepared::new(not_again(kind, &why)))?;
             Ok::<_, NotPrepared>(Prepared {
                 kind,
                 plan: again.plan,
@@ -371,23 +374,42 @@ impl Focusable for JobReportDialogState {
 }
 
 /// Why nothing was run again.
-fn not_again(why: &NotAgain) -> String {
-    const LATER: &str = "Nothing was re-run. Duet offers to go on with this job the next time it \
-                         starts.";
+fn not_again(kind: JobKind, why: &NotAgain) -> String {
+    let later = match kind.deletes_for_good() {
+        true => {
+            "Nothing was re-run. Duet offers the list of what is left the next time it starts, and \
+             deletes nothing more."
+        }
+        false => "Nothing was re-run. Duet offers to go on with this job the next time it starts.",
+    };
     match why {
         NotAgain::NotTaken(NotTaken::Closed) => {
             "This job was already continued or discarded, so nothing was re-run.".to_string()
         }
-        NotAgain::NotTaken(why) => format!("This job can't be continued now: {why}. {LATER}"),
+        NotAgain::NotTaken(why) => format!("This job can't be continued now: {why}. {later}"),
+        // (The next start can't do it either.)
+        NotAgain::NotResumed(ResumeError::UnknownDrive { error, .. }) => {
+            let at = error.path().map(crate::recovery_dialog::path_str);
+            format!(
+                "This job can't be continued: Duet can't tell whether {} is still on the same \
+                 drive. Nothing was re-run. Choose the files again.",
+                at.unwrap_or("its folder")
+            )
+        }
         NotAgain::NotResumed(why) => {
             let why = crate::plain_errors::in_plain_words(&why.to_string(), None);
-            format!("This job can't be continued now: {why}. {LATER}")
+            format!("This job can't be continued now: {why}. {later}")
         }
         NotAgain::NeverBegan => "This job never began: nothing was changed, and there is nothing \
                                  to continue. Close this and start it again."
             .to_string(),
         NotAgain::AllDone => {
             "Everything this job still had to do turned out to be done. Nothing was re-run."
+                .to_string()
+        }
+        NotAgain::Cancelled => {
+            "You had cancelled this job, and nothing in it failed that could be \
+                                tried again. Nothing was re-run."
                 .to_string()
         }
         NotAgain::Nothing => {
@@ -649,6 +671,35 @@ mod tests {
     use duet_types::{ErrorKind, UnixPathBuf, VPath};
 
     use super::*;
+
+    #[test]
+    fn a_delete_that_cannot_be_gone_on_with_is_not_promised_to_be() {
+        for (kind, lists) in [
+            (JobKind::Delete { permanent: true }, true),
+            (JobKind::PurgeTrash, true),
+            (JobKind::Delete { permanent: false }, false),
+            (JobKind::Move, false),
+        ] {
+            let said = not_again(kind, &NotAgain::NotTaken(NotTaken::InUse));
+            assert_eq!(said.contains("the list of what is left"), lists, "{said}");
+            assert_eq!(said.contains("go on with this job"), !lists, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_job_whose_drive_is_unknown_is_not_offered_for_later() {
+        let error = duet_types::VfsError::new(ErrorKind::Fatal, "refused: why");
+        let why = NotAgain::NotResumed(ResumeError::UnknownDrive {
+            role: duet_ops::AnchorRole::Source,
+            error: Box::new(error.with_path(vpath("/mnt/stick/a"))),
+            of_an_older_duet: false,
+        });
+        assert_eq!(
+            not_again(JobKind::Delete { permanent: false }, &why),
+            "This job can't be continued: Duet can't tell whether /mnt/stick/a is still on the \
+             same drive. Nothing was re-run. Choose the files again."
+        );
+    }
 
     fn vpath(p: &str) -> VPath {
         VPath::local(UnixPathBuf::new(p).unwrap())

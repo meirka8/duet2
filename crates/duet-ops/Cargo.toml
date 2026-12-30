@@ -71,8 +71,6 @@ duet-ops = { path = ".", features = ["failpoints"] }
 # `MemFs`, standing in for a backend that serves archives.
 duet-vfs = { path = "../duet-vfs", features = ["test-backends"] }
 tempfile = "3.12"
-# Captures log output: no file name in it.
-tracing-subscriber.workspace = true
 # `privileged::`'s writeback-ENOSPC case reads files back past the page
 # cache (`posix_fadvise(DONTNEED)`) to see what the device really kept.
 rustix.workspace = true

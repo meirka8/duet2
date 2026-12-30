@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
+use duet_vfs::mount::{Waiting, set_out};
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
@@ -65,6 +66,8 @@ enum Slot {
     Some(Arc<MemberSpill>),
 }
 
+type Fetching<W> = JoinHandle<io::Result<Fetched<W>>>;
+
 struct Fetched<W> {
     worker: Option<W>,
     slot: Slot,
@@ -82,7 +85,8 @@ pub(crate) struct MemberStream<U: Unpack> {
     buf_start: u64,
     worker: Option<U::Worker>,
     slot: Slot,
-    task: Option<JoinHandle<io::Result<Fetched<U::Worker>>>>,
+    /// Counted once the stream is dropped, if its read does not end.
+    task: Option<(Fetching<U::Worker>, Waiting)>,
     cancel: Arc<AtomicBool>,
     /// A seek went back: the member is being read again (spill it).
     backward: bool,
@@ -107,7 +111,8 @@ impl<U: Unpack> MemberStream<U> {
         }
     }
 
-    fn start_fetch(&mut self) {
+    fn start_fetch(&mut self) -> io::Result<()> {
+        let (waiting, working) = set_out()?;
         let job = Job {
             member: self.member.clone(),
             worker: self.worker.take(),
@@ -119,7 +124,12 @@ impl<U: Unpack> MemberStream<U> {
             backward: self.backward,
             stepping_back: self.pos < self.buf_start,
         };
-        self.task = Some(self.member.handle().spawn_blocking(move || job.run()));
+        let task = self.member.handle().spawn_blocking(move || {
+            let _working = working;
+            job.run()
+        });
+        self.task = Some((task, waiting));
+        Ok(())
     }
 }
 
@@ -152,9 +162,14 @@ impl<U: Unpack> Job<U> {
         {
             self.slot = Slot::None;
         }
-        let data = match self.slot.clone() {
+        let spilled = match self.slot.clone() {
             Slot::Some(sp) => self.through_spill(&sp)?,
-            _ => {
+            _ => None,
+        };
+        let data = match spilled {
+            Some(data) => data,
+            None => {
+                self.slot = Slot::None;
                 if self.stepping_back {
                     let behind = self.pos.min(BEHIND as u64);
                     self.pos -= behind;
@@ -196,14 +211,16 @@ impl<U: Unpack> Job<U> {
     }
 
     /// Serves the fetch from the member's spill, unpacking into it from
-    /// where it ends if need be.
-    fn through_spill(&mut self, sp: &MemberSpill) -> io::Result<Vec<u8>> {
+    /// where it ends if need be. `None`: it cannot be read back.
+    fn through_spill(&mut self, sp: &MemberSpill) -> io::Result<Option<Vec<u8>>> {
         let (pos, end) = (self.pos, self.pos + self.n as u64);
         let mut data = vec![0u8; self.n];
         let mut filled = sp.filled();
         if pos < filled {
             let n = (filled.min(end) - pos) as usize;
-            sp.read(pos, &mut data[..n])?;
+            if !sp.read(pos, &mut data[..n]) {
+                return Ok(None);
+            }
         }
         while filled < end {
             let n = (end - filled).min(CHUNK as u64) as usize;
@@ -216,7 +233,7 @@ impl<U: Unpack> Job<U> {
             }
             filled = hi;
         }
-        Ok(data)
+        Ok(Some(data))
     }
 }
 
@@ -239,7 +256,7 @@ impl<U: Unpack> AsyncRead for MemberStream<U> {
                 this.pos += n as u64;
                 return Poll::Ready(Ok(()));
             }
-            if let Some(task) = this.task.as_mut() {
+            if let Some((task, _)) = this.task.as_mut() {
                 let joined = ready!(Pin::new(task).poll(cx));
                 this.task = None;
                 let fetched = joined
@@ -266,7 +283,7 @@ impl<U: Unpack> AsyncRead for MemberStream<U> {
                     "the archive is damaged: this file failed its check",
                 )));
             }
-            this.start_fetch();
+            this.start_fetch()?;
         }
     }
 }

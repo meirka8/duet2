@@ -56,23 +56,31 @@ impl ContainerStamp {
     /// sshfs), and there it follows a time that is put back.
     ///
     /// Another device number is `Perhaps` as well if all else is the same,
-    /// and that includes a ctime, whatever it is equal to, and a time of
-    /// birth: btrfs and LVM number their devices anew at every start of the
-    /// system.
+    /// the file's own number included: btrfs and LVM number their devices
+    /// anew at every start of the system, and so do network drives (sshfs,
+    /// NFS) at every mount, which know no time of birth and maybe no ctime.
     pub fn compare(&self, now: &Self) -> ContainerMatch {
         let what = |s: &Self| (s.size, s.modified, s.ino, s.created);
         if self.path != now.path || what(self) != what(now) {
             return ContainerMatch::Different;
         }
-        let unchanged = self.changed.is_some() && self.changed == now.changed;
-        let tells_a_rewrite = self.changed != self.modified;
-        match (self.dev == now.dev, unchanged) {
-            (true, true) if tells_a_rewrite => ContainerMatch::Same,
-            (true, _) => ContainerMatch::Perhaps,
-            (false, true) if self.ino.is_some() && self.created.is_some() => {
-                ContainerMatch::Perhaps
-            }
-            (false, _) => ContainerMatch::Different,
+        let ctime_is_equal = self.changed == now.changed;
+        let tells_a_rewrite = self.changed.is_some() && self.changed != self.modified;
+        match self.dev == now.dev {
+            true if ctime_is_equal && tells_a_rewrite => ContainerMatch::Same,
+            true => ContainerMatch::Perhaps,
+            false if ctime_is_equal && self.ino.is_some() => ContainerMatch::Perhaps,
+            false => ContainerMatch::Different,
+        }
+    }
+
+    /// [`Self::compare`] where a file's number is only lent (FAT, exFAT: it gets
+    /// another one after each mount): never [`ContainerMatch::Same`].
+    pub fn compare_unnumbered(&self, now: &Self) -> ContainerMatch {
+        let what = |s: &Self| (s.size, s.modified, s.created);
+        match self.path == now.path && what(self) == what(now) {
+            true => ContainerMatch::Perhaps,
+            false => ContainerMatch::Different,
         }
     }
 }
@@ -137,23 +145,83 @@ mod tests {
         };
         assert_eq!(fresh.compare(&restarted), Perhaps);
         assert_eq!(restarted.compare(&fresh), Perhaps);
-        // Without a ctime nothing vouches for it, and without a time of
-        // birth a number on another device says nothing.
+        // Without a ctime nothing vouches for it.
         let mute = ContainerStamp {
             changed: None,
             ..stamp()
         };
         assert_eq!(mute.compare(&mute), Perhaps);
-        let unborn = ContainerStamp {
-            created: None,
+        // Network drives after a restart: no time of birth, and sshfs has the
+        // modification time for a ctime, others none.
+        for changed in [stamp().changed, stamp().modified, None] {
+            let unborn = ContainerStamp {
+                created: None,
+                changed,
+                ..stamp()
+            };
+            let with = |change: fn(&mut ContainerStamp)| {
+                let mut now = ContainerStamp {
+                    dev: Some(9),
+                    ..unborn.clone()
+                };
+                change(&mut now);
+                (unborn.compare(&now), now.compare(&unborn))
+            };
+            assert_eq!(with(|_| {}), both(Perhaps));
+            for other in [
+                |s: &mut ContainerStamp| s.size = 11,
+                |s: &mut ContainerStamp| s.modified = Some(Timestamp::new(4, 6)),
+                |s: &mut ContainerStamp| s.ino = Some(3),
+                |s: &mut ContainerStamp| s.ino = None,
+                |s: &mut ContainerStamp| s.changed = Some(Timestamp::new(9, 0)),
+            ] {
+                assert_eq!(with(other), both(Different));
+            }
+        }
+        // Without a number of its own either, nothing is left to go by.
+        let numberless = ContainerStamp {
+            ino: None,
             ..stamp()
         };
         let elsewhere = ContainerStamp {
             dev: Some(9),
-            ..unborn.clone()
+            ..numberless.clone()
         };
-        assert_eq!(unborn.compare(&unborn), Same);
-        assert_eq!(unborn.compare(&elsewhere), Different);
+        assert_eq!(numberless.compare(&elsewhere), Different);
+    }
+
+    #[test]
+    fn without_numbers_it_is_never_certain() {
+        use ContainerMatch::*;
+        let was = stamp();
+        let now = ContainerStamp {
+            dev: Some(9),
+            ino: Some(9),
+            changed: None,
+            ..stamp()
+        };
+        assert_eq!(was.compare_unnumbered(&now), Perhaps);
+        assert_eq!(was.compare_unnumbered(&was), Perhaps);
+        for other in [
+            ContainerStamp {
+                size: 11,
+                ..stamp()
+            },
+            ContainerStamp {
+                modified: None,
+                ..stamp()
+            },
+            ContainerStamp {
+                created: None,
+                ..stamp()
+            },
+            ContainerStamp {
+                path: "file:///b.zip".parse().unwrap(),
+                ..stamp()
+            },
+        ] {
+            assert_eq!(was.compare_unnumbered(&other), Different);
+        }
     }
 
     #[test]
