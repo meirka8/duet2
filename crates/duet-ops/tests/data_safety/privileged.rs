@@ -659,7 +659,13 @@ fn dm_fat_the_check_does_nothing_while_the_drive_is_mounted() {
         // The one of a text that names no device, with the name filled in once.
         let nth = usize::from(kind == "exfat");
         let unfilled = by_link.commands().swap_remove(nth);
-        assert_eq!(&unfilled.replacen("/dev/…", &name, 1), named);
+        // Or bound to its UUID, if udev has noted that.
+        let uuid = uuid_of(&name);
+        let bound = duet_ops::DriveCheck::for_tests_with_uuid(kind, &name, &uuid).commands();
+        assert!(
+            &unfilled.replacen("/dev/…", &name, 1) == named || &bound[0] == named,
+            "{named}"
+        );
         let wrong = by_link.commands().swap_remove(1 - nth);
         let wrong = wrong.replacen("/dev/…", &name, 1);
         // What it is on, as a whole disk is what its partition is on.
@@ -715,6 +721,72 @@ fn dm_fat_the_check_does_nothing_while_the_drive_is_mounted() {
             // (Which has mounted it.)
             assert!(std::fs::read(&good).unwrap() == content, "{kind} {shell}");
         }
+    }
+}
+
+/// The UUID `blkid` reads from `device`.
+fn uuid_of(device: &str) -> String {
+    let said = Command::new("sudo")
+        .args(["-n", "blkid", "-p", "-o", "value", "-s", "UUID", device])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&said.stdout).trim().to_owned()
+}
+
+/// The line of a FAT or exFAT drive bound to its UUID, run with the name of another
+/// stick of the same kind: as when the drive is away and the next one plugged in gets
+/// its name. That one is refused and left as it is; its own line checks it.
+#[test]
+#[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
+fn dm_fat_the_line_of_a_drive_leaves_another_with_its_name_alone() {
+    for (kind, tool, made) in [
+        ("vfat", "fsck.fat", FlakeyFs::vfat as fn(u32) -> FlakeyFs),
+        ("exfat", "exfatprogs", FlakeyFs::exfat),
+    ] {
+        if !installed(&format!("mkfs.{kind}")) {
+            eprintln!("skipped: mkfs.{kind} is not installed");
+            continue;
+        }
+        let (mine, theirs) = (made(64), made(64));
+        let content = pattern(2, 1 << 20);
+        std::fs::write(theirs.mnt.join("theirs"), &content).unwrap();
+        let [mine_at, theirs_at] = [&mine, &theirs].map(|fs| format!("/dev/mapper/{}", fs.name));
+        let [mine_uuid, theirs_uuid] = [&mine_at, &theirs_at].map(|at| uuid_of(at));
+        assert!(
+            !mine_uuid.is_empty() && mine_uuid != theirs_uuid,
+            "{mine_uuid}"
+        );
+        for fs in [&mine, &theirs] {
+            device(&["bind-down", fs.mnt.to_str().unwrap()]);
+        }
+        let line = |uuid: &str| {
+            let check = duet_ops::DriveCheck::for_tests_with_uuid(kind, &theirs_at, uuid);
+            let [line] = &check.commands()[..] else {
+                panic!("{check:?}");
+            };
+            let ran = Command::new("sh").args(["-c", line]).output().unwrap();
+            let out = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            (out(&ran.stdout), out(&ran.stderr))
+        };
+        let image = |at: &str| {
+            let read = Command::new("sudo")
+                .args(["-n", "cat", at])
+                .output()
+                .unwrap();
+            assert!(read.status.success(), "{read:?}");
+            read.stdout
+        };
+        let before = image(&theirs_at);
+        let (said, why) = line(&mine_uuid);
+        assert_eq!(
+            said, "This is not it: another drive has its name now\n",
+            "{kind}: {why}"
+        );
+        assert!(image(&theirs_at) == before, "{kind}");
+        let (said, why) = line(&theirs_uuid);
+        assert!(said.contains(tool), "{kind}: {said}{why}");
+        device(&["flakey-mount", &theirs.name, theirs.mnt.to_str().unwrap()]);
+        assert!(std::fs::read(theirs.mnt.join("theirs")).unwrap() == content);
     }
 }
 

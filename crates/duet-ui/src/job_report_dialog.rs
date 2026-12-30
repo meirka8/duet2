@@ -539,17 +539,12 @@ impl Render for JobReportDialogState {
         crate::dialog_job::drawn(self, cx);
         let tokens = TokenPalette::current(cx);
         let title = report_title(self.kind, &self.report);
-        let hint = if self.to_check {
-            "After checking the drive, press R to re-run the failed and skipped items. \
-             PgUp/PgDn scroll, Esc closes."
-        } else {
-            "Enter/R to re-run the failed and skipped items, PgUp/PgDn to scroll, Esc to close"
-        };
-        let hint = match (self.commands.is_empty(), self.copied) {
-            (true, _) => hint.to_string(),
-            (false, false) => format!("C copies the commands. {hint}"),
-            (false, true) => format!("Commands copied. {hint}"),
-        };
+        let hint = hint_of(
+            self.to_check,
+            self.report.lists_what_is_left(),
+            !self.commands.is_empty(),
+            self.copied,
+        );
 
         let shown = |rows: &[Row], color| -> Vec<_> {
             let one = |(at, why): &Row| {
@@ -619,6 +614,30 @@ impl Render for JobReportDialogState {
                 cx.listener(|this, _: &ScrollReportDown, _, cx| this.scroll_by_pages(1., cx)),
             )
             .on_action(cx.listener(|this, _: &CloseJobReport, window, cx| this.cancel(window, cx)))
+    }
+}
+
+/// The keys of a report that `to_check`s a drive or not, that only `lists_what_is_left`
+/// by an interrupted delete or not (R runs none of that again: the user deletes it),
+/// with commands or not, `copied` already or not.
+fn hint_of(to_check: bool, lists_what_is_left: bool, commands: bool, copied: bool) -> String {
+    let hint = match (to_check, lists_what_is_left) {
+        (true, true) => {
+            "After checking the drive, delete these yourself. PgUp/PgDn scroll, Esc closes."
+        }
+        (false, true) => "Delete these yourself. PgUp/PgDn scroll, Esc closes.",
+        (true, false) => {
+            "After checking the drive, press R to re-run the failed and skipped items. \
+             PgUp/PgDn scroll, Esc closes."
+        }
+        (false, false) => {
+            "Enter/R to re-run the failed and skipped items, PgUp/PgDn to scroll, Esc to close"
+        }
+    };
+    match (commands, copied) {
+        (false, _) => hint.to_string(),
+        (true, false) => format!("C copies the commands. {hint}"),
+        (true, true) => format!("Commands copied. {hint}"),
     }
 }
 
@@ -699,6 +718,28 @@ mod tests {
             "This job can't be continued: Duet can't tell whether /mnt/stick/a is still on the \
              same drive. Nothing was re-run. Choose the files again."
         );
+    }
+
+    /// R runs nothing an interrupted delete left again: the report doesn't offer it.
+    #[test]
+    fn the_report_of_an_interrupted_delete_offers_no_r() {
+        assert_eq!(
+            hint_of(true, true, true, false),
+            "C copies the commands. After checking the drive, delete these yourself. PgUp/PgDn \
+             scroll, Esc closes."
+        );
+        assert_eq!(
+            hint_of(false, true, false, false),
+            "Delete these yourself. PgUp/PgDn scroll, Esc closes."
+        );
+        for (to_check, commands, copied) in [(true, true, true), (true, false, false)] {
+            let hint = hint_of(to_check, true, commands, copied);
+            assert!(!hint.contains('R') && !hint.contains("Enter"), "{hint}");
+        }
+        for to_check in [true, false] {
+            assert!(hint_of(to_check, false, false, false).contains("R to re-run"));
+        }
+        assert!(hint_of(true, false, true, true).starts_with("Commands copied. After checking"));
     }
 
     fn vpath(p: &str) -> VPath {

@@ -226,6 +226,9 @@ pub(crate) struct Refusal {
 /// How [`how_to_finish`] begins.
 const THEN_DISCARD: &str = "Then press D";
 
+/// How a refusal says to try once more, in the dialog.
+const ENTER_AGAIN: &str = "press Enter on the job again";
+
 /// Once in a refusal with commands.
 const IN_THE_TERMINAL: &str =
     "The terminal asks for your password and shows nothing as you type. Paste with Ctrl+Shift+V.";
@@ -260,6 +263,9 @@ impl Refusal {
             // Its `D` is not here.
             let there = "Then start Duet again, and in its list of interrupted operations press D";
             let after = self.after.replacen(THEN_DISCARD, there, 1);
+            let again = "start Duet again and press Enter on the job in its list of interrupted \
+                         operations";
+            let after = after.replacen(ENTER_AGAIN, again, 1);
             text = format!("{text}\n{after}");
         }
         if self.is_offered_again {
@@ -1346,21 +1352,31 @@ fn not_resumed(
     error: &ResumeError,
     check: impl Fn(&VPath) -> DriveCheck,
 ) -> Refusal {
-    let checked = |before: String, check: DriveCheck| {
+    // Why, then the check, then the one thing to do: that writes to the drive, and
+    // a discard removes files there.
+    let checked = |why: String, action: &str, check: DriveCheck| {
         let check = check.of_one_not_seen();
         let commands = check.commands();
-        let typed = match commands.is_empty() {
-            true => String::new(),
-            false => format!(" {IN_THE_TERMINAL}"),
+        let (mut steps, last) = numbered(&check);
+        let asked =
+            "If the drive was unplugged or lost power, check it for errors before you go on:";
+        let then = format!("Then {action}");
+        let (steps, after) = match steps.is_empty() {
+            true => (last, then),
+            false => {
+                if let Some(otherwise) = check.otherwise() {
+                    steps = format!("{steps} {otherwise}");
+                }
+                if !commands.is_empty() {
+                    steps = format!("{steps} {IN_THE_TERMINAL}");
+                }
+                (steps, format!("{last}\n\n{then}"))
+            }
         };
         Refusal {
-            before: format!(
-                "{before} If the drive was unplugged or lost power, check it for errors before \
-                 that: {}.{typed}",
-                check.how()
-            ),
+            before: format!("{why} Nothing was changed.\n\n{asked}\n{steps}"),
             commands,
-            after: String::new(),
+            after,
             is_offered_again: true,
         }
     };
@@ -1395,76 +1411,66 @@ fn not_resumed(
             let why = match of_an_older_duet {
                 true => format!(
                     "Can't resume: an older version of Duet saved this job without noting which \
-                     drive {at} was on, so continuing isn't safe: it could take files from \
-                     another drive. Nothing was changed. Press D to discard this job."
+                     drive {at} was on."
                 ),
-                false => format!(
-                    "Can't resume: this drive doesn't record when it was formatted, and it was \
-                     unmounted or the computer restarted since, so Duet can't tell whether {at} \
-                     is still on the same drive. Nothing was changed. Press D to discard this \
-                     job, then choose the files again."
-                ),
+                false => {
+                    format!(
+                        "Can't resume: Duet can't tell whether {at} is still on the same drive."
+                    )
+                }
             };
-            checked(why, there(error.path()))
+            let action = "press D to discard this job, and choose the files again.";
+            checked(why, action, there(error.path()))
         }
         ResumeError::Away { role, error } => {
             let folder = folder_in(*role);
-            let why = format!(
-                "{folder} isn't there or isn't the same one ({error}). Is the drive connected?"
-            );
             // (The list of what is left says how to check the drive.)
             if job.kind.deletes_for_good() {
                 return Refusal::of_one_kept(format!(
-                    "{why} Nothing more was deleted. Once it is back, Enter shows what is left. \
-                     Or press D to discard this job without that list."
+                    "{folder} isn't there or isn't the same one ({error}). Is the drive \
+                     connected? Nothing more was deleted. Once it is back, Enter shows what is \
+                     left. Or press D to discard this job without that list."
                 ));
             }
-            let then = "Nothing was changed. You can resume once it is back, or press D to \
-                        discard this job.";
+            let why = format!("{folder} isn't there or isn't the same one ({error}).");
+            let action = format!("connect the drive and {ENTER_AGAIN}, or press D to discard it.");
             // (Whatever is there now is not it.)
-            checked(format!("{why} {then}"), DriveCheck::UNKNOWN)
+            checked(why, &action, DriveCheck::UNKNOWN)
         }
         ResumeError::Archive { archive, gone } => {
             let archive = path_str(archive);
-            let why = match gone {
-                true => format!(
-                    "{archive} isn't there. If it's on a drive that isn't connected, connect it \
-                     and resume again"
+            let (why, action) = match gone {
+                true => (
+                    format!("Can't resume: {archive} isn't there."),
+                    format!("connect its drive or put the file back, and {ENTER_AGAIN}."),
                 ),
-                false => format!(
-                    "{archive} has changed since the job began, so its files could come from two \
-                     different versions"
+                false => (
+                    format!("Can't resume: {archive} has changed since the job began."),
+                    "press D to discard this job (copied files stay), and copy again with F5."
+                        .to_string(),
                 ),
             };
-            checked(
-                format!(
-                    "Can't resume: {why}. Nothing was changed. You can also discard the job \
-                     (files that were already copied stay)."
-                ),
-                there(destination),
-            )
+            checked(why, &action, there(destination))
         }
         ResumeError::Unopened { archive, error } => checked(
-            format!(
-                "The job wasn't resumed: Duet couldn't open {} ({error}). Nothing was changed; \
-                 you can resume later.",
-                path_str(archive)
-            ),
+            format!("Duet couldn't open {} ({error}).", path_str(archive)),
+            &format!("{ENTER_AGAIN}."),
             there(destination),
         ),
         ResumeError::Partial(error) => checked(
             format!(
-                "The job wasn't resumed: a partial file it left couldn't be removed ({error}). \
-                 You can try again later."
+                "The job wasn't resumed: a partial file it left couldn't be removed ({error})."
             ),
+            &format!("{ENTER_AGAIN}."),
             there(error.path()),
         ),
         ResumeError::Unseen { folder, error } => checked(
             format!(
                 "The job wasn't resumed: Duet couldn't look into {} for files that an unfinished \
-                 rename may have left there ({error}). You can try again later.",
+                 rename may have left there ({error}).",
                 path_str(folder)
             ),
+            &format!("{ENTER_AGAIN}."),
             there(Some(folder)),
         ),
     }
@@ -1538,8 +1544,9 @@ mod tests {
             let ends = [
                 (
                     JobKind::Copy,
-                    "Nothing was changed. You can resume once it is back, or press D to \
-                     discard this job.",
+                    "Nothing was changed.\n\nIf the drive was unplugged or lost power, check it \
+                     for errors before you go on:\n1. Plug the drive in if it isn't. Unmount the \
+                     drive everywhere",
                 ),
                 (
                     JobKind::Delete { permanent: true },
@@ -1551,16 +1558,15 @@ mod tests {
                 let refusal = not_resumed(&report(kind, vec![], vec![]), &error, away);
                 let text = whole(&refusal);
                 // What is left is listed first, with how to check its drive.
-                let end = match kind.deletes_for_good() {
-                    true => end.to_string(),
-                    false => format!(
-                        "{end} If the drive was unplugged or lost power, check it for errors before that: unmount the drive everywhere"
-                    ),
-                };
                 assert!(text.starts_with(folder), "{text}");
                 assert!(text.contains("/mnt/stick"), "{text}");
                 assert_eq!(refusal.commands.is_empty(), kind.deletes_for_good());
-                assert!(text.contains(&end), "{text}");
+                assert!(text.contains(end), "{text}");
+                if !kind.deletes_for_good() {
+                    let then = "Mount it again.\n\nThen connect the drive and press Enter on the \
+                                job again, or press D to discard it.";
+                    assert!(refusal.after.ends_with(then), "{text}");
+                }
             }
         }
     }
@@ -1577,25 +1583,127 @@ mod tests {
             }
         };
         let job = report(JobKind::Delete { permanent: false }, vec![], vec![]);
-        let said = |older| not_resumed(&job, &error(older), away).before;
-        let check = " If the drive was unplugged or lost power, check it for errors before that: ";
+        let said = |older| not_resumed(&job, &error(older), away);
+        let check = " Nothing was changed.\n\nIf the drive was unplugged or lost power, check it \
+                     for errors before you go on:\n1. ";
         for (older, why) in [
             (
                 true,
                 "Can't resume: an older version of Duet saved this job without noting which drive \
-             /mnt/stick/a was on, so continuing isn't safe: it could take files from another \
-             drive. Nothing was changed. Press D to discard this job.",
+                 /mnt/stick/a was on.",
             ),
             (
                 false,
-                "Can't resume: this drive doesn't record when it was formatted, and it was unmounted \
-             or the computer restarted since, so Duet can't tell whether /mnt/stick/a is still \
-             on the same drive. Nothing was changed. Press D to discard this job, then choose \
-             the files again.",
+                "Can't resume: Duet can't tell whether /mnt/stick/a is still on the same drive.",
             ),
         ] {
             let said = said(older);
-            assert!(said.starts_with(&format!("{why}{check}")), "{said}");
+            assert!(
+                said.before.starts_with(&format!("{why}{check}")),
+                "{said:?}"
+            );
+            let then = "\n\nThen press D to discard this job, and choose the files again.";
+            assert!(said.after.ends_with(then), "{said:?}");
+        }
+    }
+
+    /// Every refusal that asks for a check: why, that nothing was changed, the check as
+    /// numbered steps, and only then the one thing to do, which writes to the drive.
+    #[test]
+    fn a_refusal_says_why_then_the_check_then_what_to_do() {
+        let error = || {
+            let error = duet_types::VfsError::new(duet_types::ErrorKind::Fatal, "why");
+            Box::new(error.with_path(vpath("/mnt/stick/a")))
+        };
+        let role = AnchorRole::Destination;
+        let archive = || vpath("/mnt/stick/a.zip");
+        let enter = "Then press Enter on the job again.";
+        let older = |of_an_older_duet| ResumeError::UnknownDrive {
+            role,
+            error: error(),
+            of_an_older_duet,
+        };
+        for (refused, why, then) in [
+            (
+                older(true),
+                "Can't resume: an older version of Duet saved this job without noting which \
+                 drive /mnt/stick/a was on.",
+                "Then press D to discard this job, and choose the files again.",
+            ),
+            (
+                older(false),
+                "Can't resume: Duet can't tell whether /mnt/stick/a is still on the same drive.",
+                "Then press D to discard this job, and choose the files again.",
+            ),
+            (
+                ResumeError::Archive {
+                    archive: archive(),
+                    gone: false,
+                },
+                "Can't resume: /mnt/stick/a.zip has changed since the job began.",
+                "Then press D to discard this job (copied files stay), and copy again with F5.",
+            ),
+            (
+                ResumeError::Archive {
+                    archive: archive(),
+                    gone: true,
+                },
+                "Can't resume: /mnt/stick/a.zip isn't there.",
+                "Then connect its drive or put the file back, and press Enter on the job again.",
+            ),
+            (
+                ResumeError::Unopened {
+                    archive: archive(),
+                    error: error(),
+                },
+                "Duet couldn't open /mnt/stick/a.zip (",
+                enter,
+            ),
+            (
+                ResumeError::Away {
+                    role,
+                    error: error(),
+                },
+                "The destination folder isn't there or isn't the same one (",
+                "Then connect the drive and press Enter on the job again, or press D to discard \
+                 it.",
+            ),
+            (
+                ResumeError::Partial(error()),
+                "The job wasn't resumed: a partial file it left couldn't be removed (",
+                enter,
+            ),
+            (
+                ResumeError::Unseen {
+                    folder: vpath("/mnt/stick"),
+                    error: error(),
+                },
+                "The job wasn't resumed: Duet couldn't look into /mnt/stick for files",
+                enter,
+            ),
+        ] {
+            let job = report(JobKind::Copy, vec![], vec![]);
+            let refusal = not_resumed(&job, &refused, away);
+            let before = &refusal.before;
+            assert!(before.starts_with(why), "{before}");
+            let (said, check) = before.split_once("\n\n").unwrap();
+            assert!(said.ends_with(" Nothing was changed."), "{said}");
+            let asked = "If the drive was unplugged or lost power, check it for errors before you \
+                         go on:\n1. Plug the drive in if it isn't. Unmount the drive everywhere";
+            assert!(check.starts_with(asked), "{check}");
+            assert!(check.contains("\n2. In a terminal"), "{check}");
+            assert!(check.ends_with(IN_THE_TERMINAL), "{check}");
+            assert!(
+                !check.contains("press D") && !check.contains("Enter"),
+                "{check}"
+            );
+            assert_eq!(refusal.commands, DriveCheck::UNKNOWN.commands());
+            assert_eq!(refusal.after, format!("3. Mount it again.\n\n{then}"));
+            assert!(refusal.is_offered_again);
+            // Without the dialog its keys are said where they are.
+            let text = refusal.without_the_dialog().text;
+            assert!(!text.contains(ENTER_AGAIN), "{text}");
+            assert!(!text.contains(THEN_DISCARD), "{text}");
         }
     }
 

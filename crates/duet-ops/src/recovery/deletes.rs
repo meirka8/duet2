@@ -37,12 +37,7 @@ pub(crate) fn is_left_by_a_delete(reason: &str) -> bool {
 /// been a cut, after which a deletion can destroy another file: so `drive` is checked
 /// before that, unless it repairs itself.
 fn why_there(begin: &str, drive: &DriveCheck) -> String {
-    let (mut check, mut below) = (String::new(), String::new());
-    if drive.is_needed_after_a_cut() {
-        let request = "If its drive was unplugged or lost power, check that for errors first";
-        check = format!(" {}", drive.asked_for(request));
-        below = drive.below();
-    }
+    let (check, below) = checked(drive);
     match begin {
         PARTLY => format!(
             "{PARTLY} the job stopped in the middle of it. Duet doesn't go on by itself.{check} \
@@ -54,13 +49,33 @@ fn why_there(begin: &str, drive: &DriveCheck) -> String {
         ),
         NOTE => format!(
             "{NOTE} Another program may be using that name now, so Duet left the note \
-             there.{check} If none is, it can be deleted.{below}"
+             there.{check} If no other program uses it, it can be deleted.{below}"
         ),
         _ => format!(
             "{STILL_THERE} Duet doesn't go on deleting by itself after an interruption.{check} \
              Select it and delete it again if you don't need it.{below}"
         ),
     }
+}
+
+/// The sentence that asks for a check of `drive`, with a space before it, and its
+/// commands for the end of the text; both empty if it repairs itself.
+fn checked(drive: &DriveCheck) -> (String, String) {
+    if !drive.is_needed_after_a_cut() {
+        return (String::new(), String::new());
+    }
+    let request = "If its drive was unplugged or lost power, check that for errors first";
+    (format!(" {}", drive.asked_for(request)), drive.below())
+}
+
+/// Why an item may or may not be there, `why` it can't be told: its drive can be away,
+/// or another one in its place, so the check is that of a drive nothing is known of.
+fn cannot_tell(why: &str) -> String {
+    let (check, below) = checked(&DriveCheck::UNKNOWN);
+    format!(
+        "{CANNOT_TELL} ({why}). Duet won't delete it by itself.{check} Then look, and delete it \
+         if you don't need it.{below}"
+    )
 }
 
 /// Whether step `index` removes a `.trashinfo`, and the step that removes what it is
@@ -213,9 +228,7 @@ pub(super) async fn decide(
             Now::There if mode == RemoveMode::Recursive && is_open => still_there(PARTLY),
             Now::There if report.kind == JobKind::PurgeTrash => still_there(IN_THE_TRASH),
             Now::There => still_there(STILL_THERE),
-            Now::CannotTell(why) => format!(
-                "{CANNOT_TELL} ({why}). It doesn't go on deleting by itself after an interruption."
-            ),
+            Now::CannotTell(why) => cannot_tell(&why),
         };
         named.insert(index);
         redo.push(index);
@@ -259,5 +272,26 @@ mod tests {
             }
         }
         assert!(!is_left_by_a_delete("already there"));
+    }
+
+    /// What can't be seen is on a drive that can be away, or another one: that is
+    /// checked as one nothing is known of, before the user looks and deletes.
+    #[test]
+    fn what_cant_be_seen_is_deleted_after_the_check_of_any_drive() {
+        let said = cannot_tell("no access");
+        let check = DriveCheck::UNKNOWN;
+        assert!(
+            said.starts_with(
+                "Duet can't tell whether this is still there (no access). Duet won't delete it \
+                 by itself. If its drive was unplugged or lost power, check that for errors \
+                 first: unmount the drive everywhere"
+            ),
+            "{said}"
+        );
+        let look = "Then mount it again. Then look, and delete it if you don't need it.\n";
+        assert!(said.contains(look), "{said}");
+        assert_eq!(DriveCheck::commands_in(&said), check.commands());
+        assert!(DriveCheck::asked_for_until(&said) < said.find("Then look"));
+        assert!(is_left_by_a_delete(&said), "{said}");
     }
 }

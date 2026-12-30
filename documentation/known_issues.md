@@ -234,10 +234,16 @@ once. So a drive too damaged for `blkid` to tell its kind is refused as well; it
 has to be started by hand then. And they refuse a device that has others on it, as
 a whole disk has its partitions: `fsck.vfat` can take a FAT header from before the
 disk was partitioned for the drive, and then destroys the healthy partition.
+When Duet knows the UUID of the drive whose name it puts in the line, the line checks
+only the drive with that UUID, as `blkid` reads it from the drive: once the drive is
+away, the next stick plugged in can get its name, and that one is refused with "This
+is not it: another drive has its name now". Two drives with the same UUID (one copied
+from the other with `dd`) can't be told apart this way.
 
 They can't see five cases, so unmount the drive the plain way: after
 `umount -l` with a program still using the drive (close that program first), for an
-image file opened as two loop devices of which the other one is mounted, in a
+image file opened as two loop devices of which the other one is mounted (or a loop
+device opened on the drive itself and mounted), in a
 container or another mount namespace that still has it (or without `/proc`, from
 which `lsblk` knows what is mounted), and a drive that is mounted
 in the moment between the look and the check. The fifth is a disk with partitions the

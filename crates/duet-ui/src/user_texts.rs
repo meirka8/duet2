@@ -151,7 +151,9 @@ const NOT_AFTER_A_CUT: [&str; 5] = [
 /// Whether `text` advises to delete a file, and names no check before that. (Also
 /// `{check}` is one: what `DriveCheck::asked_for` says.)
 fn deletes_unchecked(text: &str) -> bool {
+    // (What Duet won't do is no advice.)
     let text = text.to_lowercase().replace("don't delete", "keep");
+    let text = text.replace("won't delete", "keeps");
     let advice = [
         "delete it",
         "delete them",
@@ -197,6 +199,7 @@ fn no_text_of_a_job_says_to_delete_leftovers_without_a_check() {
         "Delete it. If it was unplugged, check the drive first.",
         "Its checksum is wrong: delete it",
         "Don't delete it now; you can delete it later",
+        "Duet won't delete it by itself. Delete it if you don't need it.",
     ] {
         assert!(deletes_unchecked(bad), "{bad}");
     }
@@ -204,6 +207,7 @@ fn no_text_of_a_job_says_to_delete_leftovers_without_a_check() {
         "Check the drive before you delete it.",
         "It was kept. {check} Then delete it.",
         "Don't delete it yet.",
+        "Duet won't delete it by itself.{check} Then delete it.",
     ] {
         assert!(!deletes_unchecked(good), "{good}");
     }

@@ -126,17 +126,27 @@ struct Leads {
     answered: Condvar,
 }
 
+/// After so many looks in a row that found nothing at `HOME`, it names no folder
+/// ([`known_home`]). It is still looked for: it can be mounted later.
+const MISSING_AFTER: u32 = 3;
+
 enum Looked {
-    /// Not yet, or in vain: it may not be mounted yet.
-    Not,
-    Since(Instant),
+    /// Not yet, or in vain: it may not be mounted yet. `missing`: so many looks in a
+    /// row found nothing there.
+    Not {
+        missing: u32,
+    },
+    Since {
+        asked: Instant,
+        missing: u32,
+    },
     To(PathBuf),
 }
 
 impl Leads {
     const fn new() -> Leads {
         Leads {
-            to: Mutex::new(Looked::Not),
+            to: Mutex::new(Looked::Not { missing: 0 }),
             answered: Condvar::new(),
         }
     }
@@ -153,12 +163,18 @@ impl Leads {
         look: impl FnOnce(&Path) -> std::io::Result<PathBuf> + Send + 'static,
     ) {
         let mut to = self.to();
-        if !matches!(*to, Looked::Not) {
+        let Looked::Not { missing } = *to else {
             return;
-        }
+        };
         let at = at.to_path_buf();
         let looks = move || {
-            *self.to() = look(&at).map_or(Looked::Not, Looked::To);
+            *self.to() = match look(&at) {
+                Ok(real) => Looked::To(real),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Looked::Not {
+                    missing: missing.saturating_add(1),
+                },
+                Err(_) => Looked::Not { missing: 0 },
+            };
             self.answered.notify_all();
         };
         // (It has to wait for `to`.)
@@ -167,7 +183,10 @@ impl Leads {
             .spawn(looks)
             .is_ok()
         {
-            *to = Looked::Since(Instant::now());
+            *to = Looked::Since {
+                asked: Instant::now(),
+                missing,
+            };
         }
     }
 
@@ -176,13 +195,26 @@ impl Leads {
         let mut to = self.to();
         loop {
             let left = match &*to {
-                Looked::Not => return None,
+                Looked::Not { .. } => return None,
                 Looked::To(real) => return Some(real.clone()),
-                Looked::Since(asked) => within.checked_sub(asked.elapsed())?,
+                Looked::Since { asked, .. } => within.checked_sub(asked.elapsed())?,
             };
             let woken = self.answered.wait_timeout(to, left);
             to = woken.unwrap_or_else(PoisonError::into_inner).0;
         }
+    }
+
+    /// Where it leads, or that it names no folder: [`answer`](Self::answer), and
+    /// `Some(None)` once [`MISSING_AFTER`] looks in a row found nothing there.
+    fn known(&self, within: Duration) -> Option<Option<PathBuf>> {
+        if let Some(real) = self.answer(within) {
+            return Some(Some(real));
+        }
+        let missing = match &*self.to() {
+            Looked::Not { missing } | Looked::Since { missing, .. } => *missing,
+            Looked::To(real) => return Some(Some(real.clone())),
+        };
+        (missing >= MISSING_AFTER).then_some(None)
     }
 }
 
@@ -204,7 +236,7 @@ pub(super) fn home() -> Option<PathBuf> {
 /// be told now. Waits for it, but not for long.
 pub(super) fn known_home() -> Option<Option<PathBuf>> {
     match look_for_home() {
-        Some(_) => HOME.answer(ANSWERS_WITHIN).map(Some),
+        Some(_) => HOME.known(ANSWERS_WITHIN),
         None => Some(None),
     }
 }
@@ -220,11 +252,21 @@ pub(super) fn is_on_own_disk(at: &Path, home: Option<Option<PathBuf>>) -> bool {
 pub(super) fn is_the_systems(at: &Path, home: Option<&Path>) -> bool {
     let on = open(at).ok().and_then(|there| entry_of(&there));
     let table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
-    on.is_some_and(|on| holds_the_system(&mountinfo::parse_mountinfo(&table), &on, home))
+    let table = mountinfo::parse_mountinfo(&table);
+    on.is_some_and(|on| holds_the_system(&table, &on, home, &|| is_removable_mount(&on)))
 }
 
-/// The same of the mount `on`, by the table alone.
-pub(super) fn holds_the_system(table: &[MountEntry], on: &MountEntry, home: Option<&Path>) -> bool {
+/// The same of the mount `on`, by the table and `is_removable`, which says whether its
+/// drive can be taken out: one that is mounted only somewhere below a folder of the
+/// system (`/srv/stick`, `/opt/games`, `/var/lib/x`) is the system's if it can't. A
+/// stick there is unmounted for a check like any other, and restarting never checks
+/// it. Asked only for that.
+pub(super) fn holds_the_system(
+    table: &[MountEntry],
+    on: &MountEntry,
+    home: Option<&Path>,
+    is_removable: &dyn Fn() -> bool,
+) -> bool {
     // (The mounts of one btrfs have a device number each.)
     let is_it = |other: &MountEntry| {
         (other.dev_major, other.dev_minor) == (on.dev_major, on.dev_minor)
@@ -251,7 +293,8 @@ pub(super) fn holds_the_system(table: &[MountEntry], on: &MountEntry, home: Opti
             .iter()
             .chain(&SYSTEM_ITSELF)
             .any(|part| holds(Path::new(part)))
-        || (table.iter()).any(|entry| is_it(entry) && is_system(&entry.mount_point))
+        || ((table.iter()).any(|entry| is_it(entry) && is_system(&entry.mount_point))
+            && !is_removable())
 }
 
 /// Whether the drive `at` is on can be taken out, as far as the kernel says. (A disk
@@ -261,11 +304,17 @@ pub(super) fn is_removable(at: &Path) -> bool {
     is_removable_at(at, 0)
 }
 
+/// The same of the drive of the mount `on`.
+pub(super) fn is_removable_mount(on: &MountEntry) -> bool {
+    is_removable_of(on, 0)
+}
+
 fn is_removable_at(at: &Path, depth: u32) -> bool {
     let on = open(at).ok().and_then(|there| entry_of(&there));
-    let Some(on) = on else {
-        return false;
-    };
+    on.is_some_and(|on| is_removable_of(&on, depth))
+}
+
+fn is_removable_of(on: &MountEntry, depth: u32) -> bool {
     let sys = Path::new("/sys/dev/block");
     let of = |major, minor| {
         is_removable_in(
@@ -575,7 +624,7 @@ mod tests {
         let table = mountinfo::parse_mountinfo(table);
         let of = |at: &str, home: Option<&str>| {
             let on = mounted_at(&table, Path::new(at)).expect(at);
-            holds_the_system(&table, on, home.map(Path::new))
+            holds_the_system(&table, on, home.map(Path::new), &|| false)
         };
         for (at, expected) in [
             ("/", true),
@@ -619,8 +668,51 @@ mod tests {
             let on = mounted_at(&table, Path::new("/home")).unwrap();
             assert_eq!(is_another_computers(on), is_remote, "{home}");
             // (It cannot be unmounted all the same.)
-            assert!(holds_the_system(&table, on, Some(Path::new("/home/me"))));
+            assert!(holds_the_system(
+                &table,
+                on,
+                Some(Path::new("/home/me")),
+                &|| true
+            ));
         }
+    }
+
+    /// One mounted below a folder of the system is the system's only if it can't be
+    /// taken out: restarting the computer never checks a stick in `/srv/stick`. At such
+    /// a folder itself it is all the same.
+    #[test]
+    fn a_stick_below_a_folder_of_the_system_is_not_the_systems() {
+        let table = b"20 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+            21 20 8:17 / /srv/stick rw - vfat /dev/sdb1 rw\n\
+            22 20 8:33 / /opt/games rw - ext4 /dev/sdc1 rw\n\
+            23 20 8:49 / /var/lib/x rw - ext4 /dev/sdd1 rw\n\
+            24 20 8:65 / /srv rw - ext4 /dev/sde1 rw\n\
+            25 20 8:65 /sub /mnt/sub rw - ext4 /dev/sde1 rw\n\
+            26 20 8:81 / /data rw - ext4 /dev/sdf1 rw\n";
+        let table = mountinfo::parse_mountinfo(table);
+        let asked = std::cell::Cell::new(0);
+        for (at, home, fixed, removable) in [
+            ("/srv/stick", None, true, false),
+            ("/opt/games", None, true, false),
+            ("/var/lib/x", None, true, false),
+            ("/srv", None, true, true),
+            ("/mnt/sub", None, true, true),
+            ("/", None, true, true),
+            ("/data", Some("/data/me"), true, true),
+            ("/data", None, false, false),
+        ] {
+            for (is_removable, expected) in [(false, fixed), (true, removable)] {
+                let on = mounted_at(&table, Path::new(at)).expect(at);
+                let ask = || {
+                    asked.set(asked.get() + 1);
+                    is_removable
+                };
+                let holds = holds_the_system(&table, on, home.map(Path::new), &ask);
+                assert_eq!(holds, expected, "{at} {is_removable}");
+            }
+        }
+        // Only where it decides.
+        assert_eq!(asked.get(), 6);
     }
 
     #[test]
@@ -653,6 +745,29 @@ mod tests {
         // Known now.
         home.ask(&link, |_| panic!("asked again"));
         assert_eq!(home.answer(Duration::ZERO), Some(real));
+    }
+
+    /// `HOME` names a folder that isn't there, and doesn't come: after a few looks that
+    /// is the answer, and the drives are not taken for those of the user's folder.
+    #[test]
+    fn a_home_folder_that_is_never_there_is_none_after_a_few_looks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("real");
+        let home: &'static Leads = Box::leak(Box::new(Leads::new()));
+        let look = |at: &Path| std::fs::canonicalize(at);
+        for _ in 1..MISSING_AFTER {
+            home.ask(&real, look);
+            assert_eq!(home.known(LONG), None);
+        }
+        home.ask(&real, look);
+        assert_eq!(home.known(LONG), Some(None));
+        // Another error is no answer, and starts again.
+        home.ask(&real, |_| Err(std::io::Error::from_raw_os_error(libc::EIO)));
+        assert_eq!(home.known(LONG), None);
+        // It is still looked for.
+        std::fs::create_dir(&real).unwrap();
+        home.ask(&real, look);
+        assert_eq!(home.known(LONG), Some(Some(real)));
     }
 
     #[test]

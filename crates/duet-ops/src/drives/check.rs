@@ -34,6 +34,9 @@ pub struct DriveCheck {
     device: Option<String>,
     /// How to tell that this name is still that of the drive.
     marks: Option<String>,
+    /// The UUID of the drive with [`device`](Self::device), if that can be put in its
+    /// line: then the line checks only the drive with it ([`line`]).
+    uuid: Option<String>,
     /// The system runs from it, or the user's own files are on it: it cannot be
     /// unmounted, and is checked while the computer starts.
     is_the_systems: bool,
@@ -155,6 +158,8 @@ struct Ask<'a> {
     is_link: &'a dyn Fn(&Path) -> Option<bool>,
     /// The user's folder, without links.
     home: Option<&'a Path>,
+    /// Whether the drive of the mount can be taken out.
+    is_removable: &'a dyn Fn(&MountEntry) -> bool,
 }
 
 /// Where desktops and people mount what is plugged in. Without its drive, such a
@@ -181,6 +186,13 @@ fn is_plain(c: char) -> bool {
     c.is_ascii_alphanumeric() || "/-_.+".contains(c)
 }
 
+/// Whether `uuid` can be in a line as it is, also in a pattern of the shell: that of
+/// FAT and exFAT is `12AB-34CD`.
+fn is_a_plain_uuid(uuid: &str) -> bool {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    (1..=36).contains(&uuid.len()) && uuid.chars().all(is_plain)
+}
+
 /// The line that runs `tool` on `device`, for bash, zsh and fish alike.
 ///
 /// It looks first what kind of drive that is: with the name of another drive,
@@ -195,15 +207,41 @@ fn is_plain(c: char) -> bool {
 /// that of a drive to `blkid`, and `fsck.vfat` "repairs" the partitions with it: so
 /// the device has to be alone. If it fails (no such device, no block device) or is
 /// not installed, nothing is checked. What it does not see: `known_issues.md`.
-fn line(tool: Tool, device: &str) -> String {
+///
+/// With the `uuid` of the drive (a plain one) it runs only on the drive that has it,
+/// as `blkid -p` reads it from the drive: the name in the line goes to the next stick
+/// plugged in once this one is away, and `fsck.vfat -a -w` would "repair" that one.
+/// Another drive with that name is refused with words of its own.
+fn line(tool: Tool, device: &str, uuid: Option<&str>) -> String {
     let Tool { run, kind, called } = tool;
-    format!(
-        "sudo sh -c 't=$(blkid -p -o value -s TYPE \"$1\"); set -- \"$1\" $(lsblk -no PATH \
-         \"$1\"); m=$(lsblk -no MOUNTPOINT \"$1\") && \
-         case $t:$#:$m in *:*:*[![:space:]]*) echo Still mounted: unmount it first;; \
-         {kind}:2:*) {run} \"$1\";; {kind}:*) echo This is not it: lsblk shows others below it;; \
-         *) echo This is not {called} drive;; esac' sh {device}"
-    )
+    match uuid {
+        None => format!(
+            "sudo sh -c 't=$(blkid -p -o value -s TYPE \"$1\"); set -- \"$1\" $(lsblk -no PATH \
+             \"$1\"); m=$(lsblk -no MOUNTPOINT \"$1\") && \
+             case $t:$#:$m in *:*:*[![:space:]]*) echo Still mounted: unmount it first;; \
+             {kind}:2:*) {run} \"$1\";; {kind}:*) echo This is not it: lsblk shows others below it;; \
+             *) echo This is not {called} drive;; esac' sh {device}"
+        ),
+        Some(uuid) => format!(
+            "sudo sh -c 't=$(blkid -p -o value -s TYPE \"$1\"); u=$(blkid -p -o value -s UUID \
+             \"$1\"); set -- \"$1\" $(lsblk -no PATH \"$1\"); m=$(lsblk -no MOUNTPOINT \"$1\") && \
+             case $t:$u:$#:$m in *:*:*:*[![:space:]]*) echo Still mounted: unmount it first;; \
+             {kind}:{uuid}:2:*) {run} \"$1\";; {kind}:{uuid}:*) echo This is not it: lsblk shows \
+             others below it;; {kind}:*) echo This is not it: another drive has its name now;; \
+             *) echo This is not {called} drive;; esac' sh {device}"
+        ),
+    }
+}
+
+/// The UUID a line of [`line`] for `tool` is bound to, as it is written there; not
+/// checked.
+fn uuid_in(said: &str, tool: Tool) -> Option<&str> {
+    let before = format!(
+        "$t:$u:$#:$m in *:*:*:*[![:space:]]*) echo Still mounted: unmount it first;; {}:",
+        tool.kind
+    );
+    let (_, after) = said.split_once(&before)?;
+    after.split_once(':').map(|(uuid, _)| uuid)
 }
 
 impl DriveCheck {
@@ -272,6 +310,7 @@ impl DriveCheck {
             marks: &|major, minor| [device_label(major, minor), device_uuid(major, minor)],
             is_link: &is_a_link,
             home: home.as_deref(),
+            is_removable: &place::is_removable_mount,
         };
         DriveCheck::in_table(at, &mountinfo::parse_mountinfo(&table), &ask)
     }
@@ -281,6 +320,7 @@ impl DriveCheck {
         kind: Kind::Unknown,
         device: None,
         marks: None,
+        uuid: None,
         is_the_systems: false,
     };
 
@@ -296,8 +336,23 @@ impl DriveCheck {
         DriveCheck {
             kind: Kind::Fat,
             device: Some(device.to_string()),
-            marks: None,
-            is_the_systems: false,
+            ..DriveCheck::UNKNOWN
+        }
+    }
+
+    /// The same, of the drive with `uuid` there (the kind `kind`, "vfat" or "exfat").
+    #[doc(hidden)]
+    pub fn for_tests_with_uuid(kind: &str, device: &str, uuid: &str) -> DriveCheck {
+        let uuid = Some(uuid.to_string()).filter(|uuid| is_a_plain_uuid(uuid));
+        DriveCheck {
+            kind: if kind == "exfat" {
+                Kind::Exfat
+            } else {
+                Kind::Fat
+            },
+            marks: uuid.as_ref().map(|uuid| format!("the UUID {uuid}")),
+            uuid,
+            ..DriveCheck::for_tests(device)
         }
     }
 
@@ -310,6 +365,7 @@ impl DriveCheck {
             marks: &|_, _| [None, None],
             is_link: &|_| Some(false),
             home: None,
+            is_removable: &|_| false,
         };
         DriveCheck::in_table(
             Path::new(at),
@@ -332,7 +388,7 @@ impl DriveCheck {
     pub fn all_commands_for_tests() -> Vec<String> {
         let own = Fs::ALL.map(Fs::tool);
         let all = [FAT, EXFAT].into_iter().chain(own);
-        all.map(|tool| line(tool, NO_NAME)).collect()
+        all.map(|tool| line(tool, NO_NAME, None)).collect()
     }
 
     /// Of a drive the system runs from.
@@ -348,9 +404,7 @@ impl DriveCheck {
     /// Of a drive that was FAT or exFAT and may not be there now.
     pub const FAT_OR_EXFAT: DriveCheck = DriveCheck {
         kind: Kind::FatOrExfat,
-        device: None,
-        marks: None,
-        is_the_systems: false,
+        ..DriveCheck::UNKNOWN
     };
 
     /// The same for a drive that can be another one by now, or be away: names no
@@ -361,9 +415,7 @@ impl DriveCheck {
             Kind::Own(_) | Kind::PluggedIn(_) | Kind::Memory | Kind::Silent => DriveCheck::UNKNOWN,
             kind => DriveCheck {
                 kind,
-                device: None,
-                marks: None,
-                is_the_systems: false,
+                ..DriveCheck::UNKNOWN
             },
         }
     }
@@ -452,20 +504,21 @@ impl DriveCheck {
                 && source.chars().all(is_plain)
                 && (ask.has_name)(Path::new(source), major, minor)
         });
-        let marks = device.and_then(|_| {
-            let [label, uuid] = (ask.marks)(major, minor);
-            let label = label.map(|label| format!("the label “{label}”"));
-            let uuid = uuid.map(|uuid| format!("the UUID {uuid}"));
-            let marks = Vec::from_iter([label, uuid].into_iter().flatten());
-            (!marks.is_empty()).then(|| marks.join(" and "))
-        });
+        let [label, uuid] = device.map_or([None, None], |_| (ask.marks)(major, minor));
+        let bound = uuid.clone().filter(|uuid| is_a_plain_uuid(uuid));
+        let label = label.map(|label| format!("the label “{label}”"));
+        let uuid = uuid.map(|uuid| format!("the UUID {uuid}"));
+        let marks = Vec::from_iter([label, uuid].into_iter().flatten());
+        let marks = (!marks.is_empty()).then(|| marks.join(" and "));
+        let is_removable = || (ask.is_removable)(mount);
         DriveCheck {
             kind,
             device: device.map(str::to_owned),
             marks,
+            uuid: bound,
             // (An empty folder for a drive that is away is nothing of the system's.)
             is_the_systems: (plugged_in.is_none() || is_there)
-                && place::holds_the_system(table, mount, ask.home),
+                && place::holds_the_system(table, mount, ask.home, &is_removable),
         }
     }
 
@@ -485,20 +538,27 @@ impl DriveCheck {
             Kind::Of(fs, _) => &[fs.tool()],
             Kind::Ntfs | Kind::Remote | Kind::Own(_) | Kind::Memory => &[],
         };
-        tools.iter().map(|tool| line(*tool, device)).collect()
+        // (Only a named device has one.)
+        let uuid = self.device.as_ref().and(self.uuid.as_deref());
+        tools.iter().map(|tool| line(*tool, device, uuid)).collect()
     }
 
     /// The [`commands`](Self::commands) at the end of `text`, of a job's report
     /// ([`below`](Self::below)). A line that is not exactly one of them, for a
     /// device with a plain name, is none: a text can have names of files in it, and
-    /// this is what gets copied to a terminal.
+    /// this is what gets copied to a terminal. One bound to a UUID is one if the
+    /// device is named, and the UUID plain.
     pub fn commands_in(text: &str) -> Vec<&str> {
         let own = Fs::ALL.map(Fs::tool);
         let is_one = |said: &&str| {
             let device = said.rsplit(' ').next().unwrap_or_default();
             let is_named = device.starts_with("/dev/") && device.chars().all(is_plain);
-            (is_named || device == NO_NAME)
-                && ([FAT, EXFAT].into_iter().chain(own)).any(|tool| line(tool, device) == **said)
+            let bound = |tool| uuid_in(said, tool).filter(|uuid| is_named && is_a_plain_uuid(uuid));
+            let is_its = |tool| {
+                line(tool, device, None) == **said
+                    || bound(tool).is_some_and(|uuid| line(tool, device, Some(uuid)) == **said)
+            };
+            (is_named || device == NO_NAME) && ([FAT, EXFAT].into_iter().chain(own)).any(is_its)
         };
         let mut found: Vec<&str> = text.lines().rev().take_while(is_one).collect();
         found.reverse();
@@ -735,6 +795,7 @@ mod tests {
         marks: &|_, _| [None, None],
         is_link: &|_| Some(false),
         home: None,
+        is_removable: &|_| false,
     };
 
     /// A line of the table: mount `id` on `parent`, at `at`.
@@ -765,7 +826,7 @@ mod tests {
     }
 
     fn own(fs: Fs) -> String {
-        super::line(fs.tool(), "/dev/…")
+        super::line(fs.tool(), "/dev/…", None)
     }
 
     /// The line for FAT, for `device`.
@@ -849,9 +910,9 @@ mod tests {
                 }
                 let check = DriveCheck {
                     kind,
+                    uuid: device.as_ref().map(|_| "12AB-34CD".to_string()),
                     device,
-                    marks: None,
-                    is_the_systems: false,
+                    ..DriveCheck::UNKNOWN
                 };
                 let how = check.how();
                 let unmount = how.find("nmount the drive everywhere (don't eject it)");
@@ -1061,15 +1122,27 @@ mod tests {
             (Fs::Xfs.tool(), "xfs"),
             (Fs::F2fs.tool(), "f2fs"),
         ] {
-            let line = super::line(tool, "/dev/sdb1");
+            let line = super::line(tool, "/dev/sdb1", None);
             let run = format!(
                 ";; {kind}:2:*) {} \"$1\";; {kind}:*) echo This is not it: lsblk shows others \
                  below it;; *) echo This is not a",
                 tool.run
             );
             assert!(line.contains(&run), "{line}");
+            let bound = super::line(tool, "/dev/sdb1", Some("12AB-34CD"));
+            let run_bound = format!(
+                ";; {kind}:12AB-34CD:2:*) {} \"$1\";; {kind}:12AB-34CD:*) echo This is not it: \
+                 lsblk shows others below it;; {kind}:*) echo This is not it: another drive has \
+                 its name now;; *) echo This is not a",
+                tool.run
+            );
+            assert!(bound.contains(&run_bound), "{bound}");
+            assert_eq!(uuid_in(&bound, tool), Some("12AB-34CD"));
+            assert_eq!(uuid_in(&line, tool), None);
             let run = format!(" {} \"$1\"", tool.run);
-            assert_eq!(line.matches(&run).count(), 1, "{line}");
+            for line in [line, bound] {
+                assert_eq!(line.matches(&run).count(), 1, "{line}");
+            }
         }
     }
 
@@ -1088,14 +1161,31 @@ mod tests {
             Kind::Own(Fs::Ext),
         ] {
             let device = (kind != Kind::Unknown).then(|| "/dev/mapper/luks-1.2".to_string());
-            let check = DriveCheck {
-                kind,
-                device,
-                marks: None,
-                is_the_systems: false,
-            };
-            let text = format!("Check it for errors: {}.{}", check.how(), check.below());
-            assert_eq!(DriveCheck::commands_in(&text), check.commands());
+            for uuid in [None, Some("12AB-34CD".to_string())] {
+                let check = DriveCheck {
+                    kind,
+                    device: device.clone(),
+                    uuid,
+                    ..DriveCheck::UNKNOWN
+                };
+                let text = format!("Check it for errors: {}.{}", check.how(), check.below());
+                assert_eq!(DriveCheck::commands_in(&text), check.commands());
+            }
+        }
+        // Bound to a UUID: only with a named device and a plain UUID, exactly so.
+        let bound = |device: &str, uuid: &str| super::line(FAT, device, Some(uuid));
+        let named = bound("/dev/sdb1", "12AB-34CD");
+        assert_eq!(DriveCheck::commands_in(&named), [&*named]);
+        for bad in [
+            bound("/dev/…", "12AB-34CD"),
+            bound("/dev/sdb1", "12AB;reboot"),
+            bound("/dev/sdb1", "1*"),
+            bound("/dev/sdb1", ""),
+            bound("/dev/sdb1", "12AB-34CD").replace("vfat:*) echo", "*) echo"),
+            bound("/dev/sdb1", "12AB-34CD").replacen("12AB-34CD", "12AB-34CE", 1),
+            bound("/dev/sdb1", "12AB-34CD").replace("fsck.vfat -a -w", "mkfs.vfat"),
+        ] {
+            assert!(DriveCheck::commands_in(&bad).is_empty(), "{bad}");
         }
         let exfat = &*exfat("/dev/sdb1");
         let more =
@@ -1292,6 +1382,49 @@ mod tests {
         assert_eq!(told(None, None), "/dev/sdb1 is still this drive");
     }
 
+    /// The line of a named FAT or exFAT device is bound to its UUID when that is
+    /// known and plain, and is not without it.
+    #[test]
+    fn the_line_of_a_named_device_is_bound_to_its_uuid() {
+        let line_of = |kind: &str, uuid: Option<&str>| {
+            let ask = Ask {
+                marks: &|_, _| [Some("MY STICK".to_string()), uuid.map(str::to_owned)],
+                ..ANY
+            };
+            let stick = [line(30, 20, "/mnt/a", kind, "/dev/sdb1")];
+            let check = asked("/mnt/a/x", &stick, &ask);
+            let [line] = &check.commands()[..] else {
+                panic!("{check:?}");
+            };
+            assert!(check.clone().of_one_not_seen().uuid.is_none());
+            line.clone()
+        };
+        for (kind, tool) in [("vfat", FAT), ("exfat", EXFAT)] {
+            let bound = line_of(kind, Some("12AB-34CD"));
+            assert_eq!(bound, super::line(tool, "/dev/sdb1", Some("12AB-34CD")));
+            assert_eq!(line_of(kind, None), super::line(tool, "/dev/sdb1", None));
+            // One a shell could read more in is left out.
+            assert_eq!(
+                line_of(kind, Some("12AB 34CD")),
+                super::line(tool, "/dev/sdb1", None)
+            );
+        }
+        // Without a name there is nothing to bind it to.
+        let not_named = Ask {
+            has_name: &|_, _, _| false,
+            marks: &|_, _| [None, Some("12AB-34CD".to_string())],
+            ..ANY
+        };
+        let stick = [line(30, 20, "/mnt/a", "vfat", "/dev/sdb1")];
+        let check = asked("/mnt/a/x", &stick, &not_named);
+        assert_eq!(check.commands(), [fat("/dev/…")]);
+        let named = DriveCheck::for_tests_with_uuid("vfat", "/dev/sdb1", "12AB-34CD");
+        assert_eq!(
+            named.commands(),
+            [super::line(FAT, "/dev/sdb1", Some("12AB-34CD"))]
+        );
+    }
+
     /// The line as it is copied, with its name filled in once, in a shell each: only
     /// an answer of `lsblk` with nothing mounted in it starts the check. Stand-ins
     /// here, for every answer; real ones and real drives: `data_safety::privileged`.
@@ -1383,6 +1516,81 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&ran.stdout), other, "no blkid");
+    }
+
+    /// The line bound to a UUID, with stand-ins as above: it checks the drive with that
+    /// UUID, and refuses another one that has its name now, whatever it answers.
+    #[test]
+    fn the_line_bound_to_a_uuid_checks_only_that_drive() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let tool = |name: &str, script: &str| {
+            let tool = dir.path().join(name);
+            std::fs::write(&tool, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let shell = ["/bin/sh", "/usr/bin/sh"].map(Path::new);
+        let shell = shell.into_iter().find(|sh| sh.exists()).unwrap();
+        std::os::unix::fs::symlink(shell, dir.path().join("sh")).unwrap();
+        tool("sudo", "exec \"$@\"");
+        tool("fsck.vfat", "echo \"ran $*\"");
+        tool("fsck.exfat", "echo \"ran $*\"");
+        // (`blkid -p -o value -s WHAT device`.)
+        tool(
+            "blkid",
+            "[ \"$5\" = TYPE ] && echo \"$KIND\"; [ \"$5\" = UUID ] && echo \"$UUID\"; :",
+        );
+        tool(
+            "lsblk",
+            "[ \"$2\" = PATH ] && { echo /dev/x; [ -z \"$PARTS\" ] || echo /dev/x1; exit; }\n\
+             echo \"$MOUNTED\"",
+        );
+        let (still, checked) = ("Still mounted: unmount it first\n", "ran -a -w /dev/sdb1\n");
+        let another = "This is not it: another drive has its name now\n";
+        let below = "This is not it: lsblk shows others below it\n";
+        let other_kind = "This is not a vfat drive\n";
+        let bound = DriveCheck::for_tests_with_uuid("vfat", "/dev/sdb1", "12AB-34CD");
+        let [bound] = &bound.commands()[..] else {
+            panic!("{bound:?}");
+        };
+        let unbound = &DriveCheck::for_tests("/dev/sdb1").commands()[0];
+        let mut shells = 0;
+        for name in ["sh", "bash", "zsh", "fish"] {
+            let there = ["/bin", "/usr/bin"].map(|bin| Path::new(bin).join(name));
+            let Some(shell) = there.into_iter().find(|shell| shell.exists()) else {
+                continue;
+            };
+            shells += 1;
+            for (kind, uuid, parts, mounted, says, says_unbound) in [
+                ("vfat", "12AB-34CD", "", "", checked, checked),
+                // Another stick that has the name now.
+                ("vfat", "9999-0000", "", "", another, checked),
+                ("vfat", "12ab-34cd", "", "", another, checked),
+                ("vfat", "12AB-34CD0", "", "", another, checked),
+                ("vfat", "", "", "", another, checked),
+                ("vfat", "9999-0000", "", "/mnt/a", still, still),
+                ("vfat", "12AB-34CD", "", "/mnt/a", still, still),
+                ("vfat", "12AB-34CD", "yes", "", below, below),
+                ("exfat", "12AB-34CD", "", "", other_kind, other_kind),
+                ("", "12AB-34CD", "", "", other_kind, other_kind),
+            ] {
+                for (line, says) in [(bound, says), (unbound, says_unbound)] {
+                    let ran = std::process::Command::new(&shell)
+                        .args(["-c", line])
+                        .env("PATH", dir.path())
+                        .env("HOME", dir.path())
+                        .env("KIND", kind)
+                        .env("UUID", uuid)
+                        .env("PARTS", parts)
+                        .env("MOUNTED", mounted)
+                        .output()
+                        .unwrap();
+                    let said = String::from_utf8_lossy(&ran.stdout);
+                    assert_eq!(said, says, "{name} {kind} {uuid} {parts} {mounted}: {line}");
+                }
+            }
+        }
+        assert!(shells > 0);
     }
 
     #[test]
