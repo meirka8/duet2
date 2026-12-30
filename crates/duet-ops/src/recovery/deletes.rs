@@ -291,7 +291,8 @@ mod tests {
         let look = "Then mount it again. Then look, and delete it if you don't need it.\n";
         assert!(said.contains(look), "{said}");
         assert_eq!(DriveCheck::commands_in(&said), check.commands());
-        assert!(DriveCheck::asked_for_until(&said) < said.find("Then look"));
+        let asked = DriveCheck::asked_for_until(&said).unwrap();
+        assert!(asked < said.find("Then look").unwrap(), "{said}");
         assert!(is_left_by_a_delete(&said), "{said}");
     }
 }

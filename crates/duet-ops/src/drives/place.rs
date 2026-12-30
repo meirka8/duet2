@@ -5,7 +5,7 @@
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -304,38 +304,47 @@ pub(super) fn is_removable(at: &Path) -> bool {
     is_removable_at(at, 0)
 }
 
-/// The same of the drive of the mount `on`.
+/// Whether the drive of an image's file can be taken out, `depth` images deep.
+type Holds = dyn Fn(&Path, u32) -> bool;
+
+/// The same of the drive of the mount `on`, from what the kernel says alone: no other
+/// drive is asked, so it never waits for one ([`super::DriveCheck::of`]). An image is
+/// taken for not removable: its file can be on a share that does not answer.
 pub(super) fn is_removable_mount(on: &MountEntry) -> bool {
-    is_removable_of(on, 0)
+    is_removable_of(on, 0, None)
 }
 
 fn is_removable_at(at: &Path, depth: u32) -> bool {
     let on = open(at).ok().and_then(|there| entry_of(&there));
-    on.is_some_and(|on| is_removable_of(&on, depth))
+    let images: &Holds = &is_removable_at;
+    on.is_some_and(|on| is_removable_of(&on, depth, Some(images)))
 }
 
-fn is_removable_of(on: &MountEntry, depth: u32) -> bool {
+/// `images`: how to tell it of the file of an image; `None`: an image isn't.
+fn is_removable_of(on: &MountEntry, depth: u32, images: Option<&Holds>) -> bool {
     let sys = Path::new("/sys/dev/block");
-    let of = |major, minor| {
-        is_removable_in(
-            sys.join(format!("{major}:{minor}")),
-            depth,
-            &is_removable_at,
-        )
-    };
-    // A btrfs has no device in that table but the one it was mounted from.
-    let source = std::fs::metadata(&on.source).map(|meta| {
+    let of = |major, minor| is_removable_in(sys.join(format!("{major}:{minor}")), depth, images);
+    // A btrfs has no device in that table but the one it was mounted from. (Only a
+    // device: `server:/export` would be a path from the current folder, on any drive.)
+    let source = Path::new(&on.source);
+    let is_plain = |part| matches!(part, Component::RootDir | Component::Normal(_));
+    let is_a_device = source.starts_with("/dev") && source.components().all(is_plain);
+    let source = is_a_device
+        .then(|| std::fs::metadata(source))
+        .and_then(Result::ok);
+    let source = source.map(|meta| {
         use std::os::unix::fs::MetadataExt;
         meta.rdev()
     });
     of(on.dev_major, on.dev_minor)
-        || source.is_ok_and(|dev| dev != 0 && of(libc::major(dev), libc::minor(dev)))
+        || source.is_some_and(|dev| dev != 0 && of(libc::major(dev), libc::minor(dev)))
 }
 
 /// `device`: its folder in `/sys`, or a link to that. A partition is in its disk's; an
 /// encrypted one names what it is made of, and an image the file it is; `holds` says
-/// whether that one's drive can be taken out.
-fn is_removable_in(device: PathBuf, depth: u32, holds: &dyn Fn(&Path, u32) -> bool) -> bool {
+/// whether that one's drive can be taken out (`None`: an image is not looked into, and
+/// isn't).
+fn is_removable_in(device: PathBuf, depth: u32, holds: Option<&Holds>) -> bool {
     if depth > 8 {
         return false;
     }
@@ -365,6 +374,9 @@ fn is_removable_in(device: PathBuf, depth: u32, holds: &dyn Fn(&Path, u32) -> bo
         return true;
     }
     if let Some(image) = both().find_map(|at| std::fs::read(at.join("loop/backing_file")).ok()) {
+        let Some(holds) = holds else {
+            return false;
+        };
         use std::os::unix::ffi::OsStrExt;
         let image = Path::new(std::ffi::OsStr::from_bytes(image.trim_ascii_end()));
         // (One that can't be found any more says nothing.)
@@ -499,7 +511,7 @@ mod tests {
             .unwrap();
             at
         });
-        let holds = |file: &Path, _: u32| file.ends_with("card.img");
+        let holds: &Holds = &|file, _| file.ends_with("card.img");
         for (at, expected) in [
             (&sd, true),
             (&sd.join("part1"), true),
@@ -519,7 +531,16 @@ mod tests {
             (&on_card, true),
             (&sys.path().join("none"), false),
         ] {
-            assert_eq!(is_removable_in(at.clone(), 0, &holds), expected, "{at:?}");
+            assert_eq!(
+                is_removable_in(at.clone(), 0, Some(holds)),
+                expected,
+                "{at:?}"
+            );
+            // Where nothing may wait, an image is not looked into.
+            let is_image = at.starts_with(sys.path().join("devices/virtual"))
+                && at.to_string_lossy().contains(".img");
+            let unasked = is_removable_in(at.clone(), 0, None);
+            assert_eq!(unasked, expected && !is_image, "{at:?}");
         }
     }
 

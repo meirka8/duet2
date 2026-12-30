@@ -1353,8 +1353,8 @@ fn not_resumed(
     check: impl Fn(&VPath) -> DriveCheck,
 ) -> Refusal {
     // Why, then the check, then the one thing to do: that writes to the drive, and
-    // a discard removes files there.
-    let checked = |why: String, action: &str, check: DriveCheck| {
+    // a discard removes files there. `done`: what was changed.
+    let checked_after = |why: String, done: &str, action: &str, check: DriveCheck| {
         let check = check.of_one_not_seen();
         let commands = check.commands();
         let (mut steps, last) = numbered(&check);
@@ -1374,12 +1374,17 @@ fn not_resumed(
             }
         };
         Refusal {
-            before: format!("{why} Nothing was changed.\n\n{asked}\n{steps}"),
+            before: format!("{why} {done}\n\n{asked}\n{steps}"),
             commands,
             after,
             is_offered_again: true,
         }
     };
+    let checked = |why: String, action: &str, check: DriveCheck| {
+        checked_after(why, "Nothing was changed.", action, check)
+    };
+    // (`clear_up` has removed the partial files it could before these.)
+    let cleared = "Duet only removed partial files it had left.";
     let there = |at: Option<&VPath>| at.map_or(DriveCheck::UNKNOWN, &check);
     let mut roots = job.plan.roots.iter();
     let destination = roots.find(|root| root.role == AnchorRole::Destination);
@@ -1457,19 +1462,21 @@ fn not_resumed(
             &format!("{ENTER_AGAIN}."),
             there(destination),
         ),
-        ResumeError::Partial(error) => checked(
+        ResumeError::Partial(error) => checked_after(
             format!(
                 "The job wasn't resumed: a partial file it left couldn't be removed ({error})."
             ),
+            cleared,
             &format!("{ENTER_AGAIN}."),
             there(error.path()),
         ),
-        ResumeError::Unseen { folder, error } => checked(
+        ResumeError::Unseen { folder, error } => checked_after(
             format!(
                 "The job wasn't resumed: Duet couldn't look into {} for files that an unfinished \
                  rename may have left there ({error}).",
                 path_str(folder)
             ),
+            cleared,
             &format!("{ENTER_AGAIN}."),
             there(Some(folder)),
         ),
@@ -1687,7 +1694,14 @@ mod tests {
             let before = &refusal.before;
             assert!(before.starts_with(why), "{before}");
             let (said, check) = before.split_once("\n\n").unwrap();
-            assert!(said.ends_with(" Nothing was changed."), "{said}");
+            // Partial files were removed before these.
+            let done = match refused {
+                ResumeError::Partial(_) | ResumeError::Unseen { .. } => {
+                    " Duet only removed partial files it had left."
+                }
+                _ => " Nothing was changed.",
+            };
+            assert!(said.ends_with(done), "{said}");
             let asked = "If the drive was unplugged or lost power, check it for errors before you \
                          go on:\n1. Plug the drive in if it isn't. Unmount the drive everywhere";
             assert!(check.starts_with(asked), "{check}");

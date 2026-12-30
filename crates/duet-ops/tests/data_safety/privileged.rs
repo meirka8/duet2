@@ -659,13 +659,18 @@ fn dm_fat_the_check_does_nothing_while_the_drive_is_mounted() {
         // The one of a text that names no device, with the name filled in once.
         let nth = usize::from(kind == "exfat");
         let unfilled = by_link.commands().swap_remove(nth);
-        // Or bound to its UUID, if udev has noted that.
+        // Bound to its UUID if udev has noted that, as `DriveCheck` reads it.
         let uuid = uuid_of(&name);
-        let bound = duet_ops::DriveCheck::for_tests_with_uuid(kind, &name, &uuid).commands();
-        assert!(
-            &unfilled.replacen("/dev/…", &name, 1) == named || &bound[0] == named,
-            "{named}"
-        );
+        let noted = Path::new("/dev/disk/by-uuid").join(&uuid);
+        let is_noted = !uuid.is_empty()
+            && std::fs::canonicalize(&noted).ok() == std::fs::canonicalize(&name).ok();
+        let expected = match is_noted {
+            true => {
+                duet_ops::DriveCheck::for_tests_with_uuid(kind, &name, &uuid).commands()[0].clone()
+            }
+            false => unfilled.replacen("/dev/…", &name, 1),
+        };
+        assert_eq!(named, &expected, "udev has the UUID: {is_noted}");
         let wrong = by_link.commands().swap_remove(1 - nth);
         let wrong = wrong.replacen("/dev/…", &name, 1);
         // What it is on, as a whole disk is what its partition is on.
