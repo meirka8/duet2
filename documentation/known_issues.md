@@ -122,6 +122,71 @@ drive was mounted. The resume can then call the job done, and a program that
 opens the file by name is told that there is none. The file is there; `chkdsk`
 is to mend the index. Run it on such a drive first, before resuming.
 
+**Finished files that `ntfs3` loses by itself.** NTFS keeps the names of a
+folder in an index (a B-tree) that the driver rewrites in place, with no
+journal and no order of writes. When the drive fails while files are added to
+a folder (pulled out, a loose cable, a failing stick), files that were already
+finished there can be gone after the next mount: copied, flushed, renamed into
+place, the drive and the folder flushed, and reported as done. In virtual
+machines this happened now and then in CI's two-job test, and a script that
+does the same without Duet lost names in the same way. While the drive stays
+mounted nothing shows it: it lists and reads what the kernel still has in
+memory. Since 2026-12-31 a job that wrote to a drive without a certain journal
+(NTFS, FAT, exFAT, `ext2`, `ext4` without one) and saw a write there fail,
+or that wrote to such a drive that had failed before and was not mounted
+again, names in its report, under "Files to check", every file, link and
+renamed entry it had made in its folders there, with what each was copied
+from; a notice that stays says how many. The report asks to check the drive,
+unplug it and mount it again, and then to compare each file with its source
+before relying on it or deleting the originals. A copy whose source is on the
+same drive is said to be no proof: both can be damaged. A copy's sources are
+kept anyway; a move keeps its sources from the failure on, and a file whose
+source it had removed before is said to be the only copy. That a change of
+metadata failed afterwards (FAT remounts itself read-only) does not take a
+file off the list. Still open:
+
+- the files are named only in the report of the job that ran when the drive
+  failed. If Duet was killed before that report, or the job was resumed after
+  a restart, the files finished before are not named (the recovery list does
+  not know them);
+- files another job finished there earlier, which had ended before the
+  failure, are not named either;
+- a move that removed a source before the failure was noticed has no other
+  copy if the driver lost that file. Moving to NTFS with `ntfs3` keeps this
+  risk; copy, check and then delete the originals instead;
+- folders are not listed, only what is in them; but a folder moved whole by
+  one rename (a move within the drive) is listed by itself, not what is in it;
+- only folders of this computer's own filesystems are looked at: a remote
+  or an archive written to is not;
+- a failure noted on a drive that could not be told puts in question only the
+  folders whose drive cannot be told either, not every drive without a
+  journal (a move is more careful and keeps its sources everywhere then). Those
+  rows say that the drive could not be told apart;
+- a drive that had failed before the job is not found if its folder cannot be
+  told which drive it is on any more, or has gone: as when Duet decides whether
+  to replace a file there.
+- a failure noted without a drive id (when the table of mounts could not be
+  read) no longer puts the files of a known drive in question: the price of
+  not putting every drive without a journal in question for any failure;
+- another partition of the same stick, or a disk image on it mounted as a loop
+  device, counts as another drive: a copy from there is offered as a source to
+  compare with, though the failure can have damaged it too;
+- so does an archive on the drive that failed: its members have no device of
+  their own to compare, and a file copied out of it is offered as a source to
+  compare with;
+- the list of files to check shows the first 200, the only copies first, and
+  then each other folder with how many there are; `L` copies the whole list
+  (`C` only the commands that check the drive).
+
+**To close this out:** amend the reports of jobs that finished earlier in this
+process when their drive fails later; stop cloning every finished job's report
+in each snapshot of the queue (`QueueManager::snapshot`, once a frame while the
+operation manager is open), which a long list of files to check makes dearer; on drives without a certain journal, set
+the deferred metadata and make the final flush of a move before its sources
+are removed, so that a failure there keeps them; name the files of a job
+killed before its report (the journal has its finished steps and the
+`DriveFailed` record).
+
 **Sources that stay although nothing is wrong.** Two rules keep them on a
 drive that is not certain to have a journal, because Duet cannot tell:
 

@@ -18,7 +18,7 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use duet_ops::{
     CancelToken, ConflictPolicy, Durability, ExecutionControl, JobEvent, JobId, JobKind, JobReport,
-    Journal, JournalRecord, Plan, PlanOptions, plan_copy, plan_from_report, plan_move,
+    Journal, JournalRecord, Plan, PlanOptions, Step, plan_copy, plan_from_report, plan_move,
 };
 use duet_types::{Caps, MetaPatch, Metadata, Result as VfsResult, VPath, VfsError};
 use duet_vfs::{
@@ -32,8 +32,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWrite;
 
 use crate::harness::{
-    Backend, ChildSpec, JOB, RESUME_JOB, World, block_on, crash_at, resume, run_job, run_to_end,
-    vp, write_file,
+    Backend, ChildSpec, JOB, RESUME_JOB, World, block_on, crash_at, resume, run_job,
+    run_job_cancelled_when_full, run_to_end, vp, write_file,
 };
 use crate::model::{check_no_content_lost, read_journal, real};
 
@@ -188,6 +188,11 @@ pub struct DriveFs {
     panics_at: Option<&'static str>,
     /// Every flush of the whole drive panics; how often it did.
     whole_flush_panics: Option<Arc<AtomicU64>>,
+    /// Once the drive has failed, every change of metadata on it is refused, as
+    /// by FAT remounted read-only.
+    meta_fails_after_failure: bool,
+    /// Once the drive has failed, which drive a source is on cannot be told.
+    sources_unknown_after_failure: bool,
 }
 
 fn on_drive(p: &VPath) -> bool {
@@ -218,6 +223,8 @@ impl DriveFs {
             replaced: Mutex::default(),
             panics_at: None,
             whole_flush_panics: None,
+            meta_fails_after_failure: false,
+            sources_unknown_after_failure: false,
         }
     }
 
@@ -418,6 +425,11 @@ impl FileSystem for DriveFs {
         LocalFs.symlink(target, link_path).await
     }
     async fn set_meta(&self, p: &VPath, m: &MetaPatch) -> VfsResult<()> {
+        if self.meta_fails_after_failure && on_drive(p) && self.faults.failed.load(Ordering::SeqCst)
+        {
+            let e = std::io::Error::from_raw_os_error(libc::EROFS);
+            return Err(Box::new(VfsError::from_io(e).with_path(p.clone())));
+        }
         LocalFs.set_meta(p, m).await
     }
     fn watch(&self, p: &VPath) -> VfsResult<BoxStream<'_, ChangeEvent>> {
@@ -502,6 +514,14 @@ impl FileSystem for DriveFs {
         self.drive.journal || !on_drive(p)
     }
     async fn device_of(&self, p: &VPath) -> VfsResult<DeviceIdentity> {
+        if self.sources_unknown_after_failure
+            && !on_drive(p)
+            && p.to_string().contains("/src")
+            && self.faults.failed.load(Ordering::SeqCst)
+        {
+            let e = std::io::Error::from_raw_os_error(libc::EIO);
+            return Err(Box::new(VfsError::from_io(e).with_path(p.clone())));
+        }
         if on_drive(p)
             && let Some((errno, from)) = self.drive.dead
             && self.faults.asked.fetch_add(1, Ordering::SeqCst) + 1 >= from
@@ -880,6 +900,434 @@ fn a_file_that_could_not_be_written_is_no_copy_on_a_drive_with_a_journal_either(
         }
     }
     assert!(files > 2, "{files} files, {others} others");
+}
+
+/// What a job finished on a drive without a journal, before a write to it failed,
+/// can be lost there all the same (NTFS rewrites a folder's index in place): its
+/// report names each of them whose own step is not among its errors, with what to
+/// compare it with, and asks for a check first. A move that had removed the source
+/// says that this is the only copy. Also when every change of metadata fails
+/// afterwards (FAT remounted read-only): that is no reason to leave a file out. On
+/// a drive with a journal, or one that did not fail, nothing is named.
+#[test]
+fn what_a_job_had_finished_when_its_drive_failed_is_in_question() {
+    let (mut cases, mut only_copies, mut meta_failed) = (0, 0, 0);
+    for (n, kind) in [JobKind::Copy, JobKind::Move].into_iter().enumerate() {
+        for (journal, meta_fails) in [(false, false), (false, true), (true, false)] {
+            for failing in 1.. {
+                let what = format!(
+                    "{kind:?}, journal: {journal}, metadata fails: {meta_fails}, flush {failing} \
+                     fails"
+                );
+                let moved = Moved::new();
+                let drive = Drive {
+                    mounted: 300_000
+                        + failing * 2
+                        + n as u64 * 10_000
+                        + u64::from(journal) * 20_000
+                        + u64::from(meta_fails) * 40_000,
+                    failing: Some(failing),
+                    journal,
+                    ..Drive::new()
+                };
+                let plan = plan_of(&moved, kind, drive);
+                let mut fs = DriveFs::new(drive);
+                fs.meta_fails_after_failure = meta_fails;
+                let fs = Arc::new(fs);
+                let shared = Arc::clone(&fs) as Arc<dyn FileSystem>;
+                let report = run_job(shared, &moved.world.state, JOB, kind, plan.clone(), 1);
+                let failed = fs.faults.failed.load(Ordering::SeqCst);
+                if !failed {
+                    assert!(failing > 3, "{what}: {report:?}");
+                    assert!(report.in_question.is_empty(), "{what}: {report:?}");
+                    break;
+                }
+                cases += 1;
+                if journal {
+                    assert!(report.in_question.is_empty(), "{what}: {report:?}");
+                    continue;
+                }
+                let of_meta = |e: &duet_ops::StepFailure| {
+                    matches!(plan.steps[e.step_index as usize], Step::SetMeta { .. })
+                };
+                meta_failed += usize::from(meta_fails && report.errors.iter().any(of_meta));
+                only_copies += is_named_in_question(&moved, kind, &plan, &report, &what);
+            }
+        }
+    }
+    assert!(cases > 9, "{cases}");
+    assert!(
+        only_copies > 0,
+        "no move had removed a source before the failure"
+    );
+    assert!(
+        meta_failed > 3,
+        "{meta_failed} jobs whose metadata could not be set"
+    );
+}
+
+fn plan_of(moved: &Moved, kind: JobKind, drive: Drive) -> Plan {
+    let healthy = Drive {
+        failing: None,
+        ..drive
+    };
+    match kind {
+        JobKind::Copy => {
+            let from = [vp(&moved.world.root.join("src"))];
+            let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+            let sound = DriveFs::new(healthy);
+            block_on(plan_copy(&sound, &from, &moved.to, options, &cancel)).unwrap()
+        }
+        _ => moved.plan(healthy),
+    }
+}
+
+/// Each file there that the job made is an error of the step that made it, or in
+/// question. Returns how many are said to be the only copy.
+fn is_named_in_question(
+    moved: &Moved,
+    kind: JobKind,
+    plan: &Plan,
+    report: &JobReport,
+    what: &str,
+) -> usize {
+    let to = real(&moved.to).join("src");
+    // Of the steps that make an entry, not of those that set its metadata.
+    let errors: Vec<&VPath> = (report.errors.iter())
+        .filter(|e| {
+            let step = plan.steps.get(e.step_index as usize);
+            step.is_some_and(|step| step.written_path().is_some())
+        })
+        .filter_map(|e| e.path.as_ref())
+        .collect();
+    let (mut named, mut only_copies) = (0, 0);
+    for name in NAMES.into_iter().filter(|name| *name != "d/empty folder") {
+        let at = vp(&to.join(name));
+        if to.join(name).symlink_metadata().is_err() || errors.contains(&&at) {
+            continue;
+        }
+        let entry = report.in_question.iter().find(|entry| entry.path == at);
+        let entry = entry.unwrap_or_else(|| panic!("{what}: {at} is not named: {report:?}"));
+        named += 1;
+        let reason = report.reason_of(entry);
+        assert!(
+            duet_ops::DriveCheck::is_asked_for_in(reason),
+            "{what}: {entry:?}"
+        );
+        let source = moved.world.root.join("src").join(name);
+        let is_there = source.symlink_metadata().is_ok();
+        match (&entry.source, name) {
+            (None, "d/link") => assert!(reason.starts_with("Check that it is there once")),
+            (None, _) => {
+                assert_eq!(kind, JobKind::Move, "{what}: {entry:?}");
+                assert!(!is_there, "{what}: {entry:?}");
+                assert!(
+                    reason.starts_with("Moved here: this is the only copy."),
+                    "{reason}"
+                );
+                only_copies += 1;
+            }
+            (Some(from), _) => {
+                assert_eq!(*from, vp(&source), "{what}: {entry:?}");
+                assert!(is_there, "{what}: {entry:?}");
+                assert!(
+                    reason.starts_with("Compare with its source once"),
+                    "{reason}"
+                );
+            }
+        }
+    }
+    for entry in &report.in_question {
+        assert!(!errors.contains(&&entry.path), "{what}: {entry:?}");
+    }
+    assert_eq!(named, report.in_question.len(), "{what}: {report:?}");
+    // One check for the drive: one text for each way the sources went.
+    assert!(report.in_question_reasons.len() <= 3, "{what}: {report:?}");
+    only_copies
+}
+
+/// A job cancelled after the failure names what it had finished as well.
+#[test]
+fn a_job_cancelled_after_its_drive_failed_names_what_it_had_finished() {
+    let mut told = 0;
+    for failing in [8, 16, 24] {
+        let what = format!("flush {failing} fails, then the drive says it is full");
+        let moved = Moved::new();
+        let many = moved.world.root.join("src/many");
+        for i in 0..40 {
+            write_file(&many.join(format!("f{i:02}")), &[i as u8; 3000]);
+        }
+        let drive = Drive {
+            mounted: 360_000 + failing * 2,
+            failing: Some(failing),
+            full: Some(Full {
+                to: To::Write,
+                since_the_failure: true,
+                free: 0,
+                inodes: None,
+                errno: libc::ENOSPC,
+            }),
+            ..Drive::new()
+        };
+        // One at a time, so that some are done before the failure.
+        let from = [vp(&moved.world.root.join("src"))];
+        let options = PlanOptions {
+            durability: Durability::PerFile,
+            ..PlanOptions::default()
+        };
+        let sound = DriveFs::new(Drive {
+            failing: None,
+            ..drive
+        });
+        let cancel = CancelToken::new();
+        let plan = block_on(plan_copy(&sound, &from, &moved.to, options, &cancel)).unwrap();
+        let fs = Arc::new(DriveFs::new(drive));
+        let shared = Arc::clone(&fs) as Arc<dyn FileSystem>;
+        let report = run_job_cancelled_when_full(shared, &moved.world.state, JobKind::Copy, plan);
+        assert!(
+            fs.faults.failed.load(Ordering::SeqCst),
+            "{what}: {report:?}"
+        );
+        assert!(report.was_cancelled, "{what}: {report:?}");
+        let errors: Vec<&VPath> = report
+            .errors
+            .iter()
+            .filter_map(|e| e.path.as_ref())
+            .collect();
+        let to = real(&moved.to).join("src/many");
+        for i in 0..40 {
+            let at = vp(&to.join(format!("f{i:02}")));
+            if real(&at).exists() && !errors.contains(&&at) {
+                let named = report.in_question.iter().any(|entry| entry.path == at);
+                assert!(named, "{what}: {at} is not named: {report:?}");
+                told += 1;
+            }
+        }
+    }
+    assert!(told > 0, "no job was cancelled with files to check");
+}
+
+/// Files moved within the drive by a rename are in question as well, and each is
+/// the only copy.
+#[test]
+fn what_a_rename_moved_on_a_drive_that_failed_is_in_question() {
+    let world = World::with_second_device();
+    let on = world.far().join(MARKER);
+    let names = ["a", "b", "c", "d"];
+    for name in names {
+        write_file(&on.join("from").join(name), name.as_bytes());
+    }
+    std::fs::create_dir(on.join("to")).unwrap();
+    let drive = Drive {
+        mounted: 370_000,
+        failing: Some(3),
+        fails: Fails::Rename,
+        ..Drive::new()
+    };
+    let sound = DriveFs::new(Drive {
+        failing: None,
+        ..drive
+    });
+    let from = names.map(|name| vp(&on.join("from").join(name)));
+    let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+    let plan = block_on(plan_move(
+        &sound,
+        &from,
+        &vp(&on.join("to")),
+        options,
+        &cancel,
+    ))
+    .unwrap();
+    assert!(
+        plan.steps
+            .iter()
+            .all(|step| matches!(step, Step::Rename { .. })),
+        "{plan:?}"
+    );
+    let fs = Arc::new(DriveFs::new(drive));
+    let shared = Arc::clone(&fs) as Arc<dyn FileSystem>;
+    let report = run_job(shared, &world.state, JOB, JobKind::Move, plan, 1);
+    assert!(fs.faults.failed.load(Ordering::SeqCst), "{report:?}");
+    let moved: Vec<VPath> = (names.iter())
+        .map(|name| vp(&on.join("to").join(name)))
+        .filter(|at| real(at).exists())
+        .collect();
+    assert!(!moved.is_empty() && moved.len() < names.len(), "{report:?}");
+    for at in &moved {
+        let entry = report.in_question.iter().find(|entry| entry.path == *at);
+        let entry = entry.unwrap_or_else(|| panic!("{at} is not named: {report:?}"));
+        assert_eq!(entry.source, None, "{entry:?}");
+        assert!(
+            report
+                .reason_of(entry)
+                .starts_with("Moved here: this is the only copy.")
+        );
+    }
+    assert_eq!(report.in_question.len(), moved.len(), "{report:?}");
+}
+
+/// A copy within the drive that failed: its source is no proof, since the drive
+/// can have lost or damaged it as well.
+#[test]
+fn a_copy_within_a_drive_that_failed_does_not_offer_its_source_as_proof() {
+    let mut named = 0;
+    for failing in [6, 10, 14, 18, 22] {
+        let world = World::with_second_device();
+        let on = world.far().join(MARKER);
+        for i in 0..8 {
+            write_file(&on.join(format!("from/f{i}")), &[i as u8; 5000]);
+        }
+        std::fs::create_dir(on.join("to")).unwrap();
+        let drive = Drive {
+            mounted: 380_000 + failing,
+            failing: Some(failing),
+            ..Drive::new()
+        };
+        let sound = DriveFs::new(Drive {
+            failing: None,
+            ..drive
+        });
+        let options = PlanOptions {
+            durability: Durability::PerFile,
+            ..PlanOptions::default()
+        };
+        let (from, cancel) = ([vp(&on.join("from"))], CancelToken::new());
+        let to = vp(&on.join("to"));
+        let plan = block_on(plan_copy(&sound, &from, &to, options, &cancel)).unwrap();
+        let fs = Arc::new(DriveFs::new(drive));
+        let shared = Arc::clone(&fs) as Arc<dyn FileSystem>;
+        let report = run_job(shared, &world.state, JOB, JobKind::Copy, plan, 1);
+        if !fs.faults.failed.load(Ordering::SeqCst) {
+            break;
+        }
+        for entry in &report.in_question {
+            named += 1;
+            assert!(entry.source.is_some(), "{entry:?}");
+            let reason = report.reason_of(entry);
+            assert!(
+                reason.starts_with("Its source is on the same drive and can be lost or damaged"),
+                "{reason}"
+            );
+        }
+    }
+    assert!(named > 0, "nothing was done before the failure");
+}
+
+/// A copy whose source's drive cannot be told after the failure: it may be on
+/// the drive that failed, so it is no proof either.
+#[test]
+fn a_copy_whose_source_drive_cannot_be_told_does_not_offer_it_as_proof() {
+    let mut named = 0;
+    for failing in [6, 10, 14, 18, 22] {
+        let moved = Moved::new();
+        let drive = Drive {
+            mounted: 390_000 + failing,
+            failing: Some(failing),
+            ..Drive::new()
+        };
+        let sound = DriveFs::new(Drive {
+            failing: None,
+            ..drive
+        });
+        let options = PlanOptions {
+            durability: Durability::PerFile,
+            ..PlanOptions::default()
+        };
+        let (from, cancel) = ([vp(&moved.world.root.join("src"))], CancelToken::new());
+        let plan = block_on(plan_copy(&sound, &from, &moved.to, options, &cancel)).unwrap();
+        let mut fs = DriveFs::new(drive);
+        fs.sources_unknown_after_failure = true;
+        let fs = Arc::new(fs);
+        let shared = Arc::clone(&fs) as Arc<dyn FileSystem>;
+        let report = run_job(shared, &moved.world.state, JOB, JobKind::Copy, plan, 1);
+        if !fs.faults.failed.load(Ordering::SeqCst) {
+            break;
+        }
+        for entry in report
+            .in_question
+            .iter()
+            .filter(|entry| entry.source.is_some())
+        {
+            named += 1;
+            let reason = report.reason_of(entry);
+            assert!(
+                reason.starts_with("Duet could not tell whether its source is on the same drive"),
+                "{reason}"
+            );
+        }
+    }
+    assert!(named > 0, "nothing was done before the failure");
+}
+
+/// A drive that failed before the job, and was not mounted again since, puts
+/// what the job finishes there in question as well, until it is mounted again:
+/// also what lands under another name, by the name it got, and a second name of
+/// a file, with the source of that name.
+#[test]
+fn what_a_job_finishes_on_a_drive_that_had_failed_is_in_question() {
+    let moved = Moved::new();
+    let drive = Drive {
+        mounted: 340_000,
+        failing: Some(1),
+        ..Drive::new()
+    };
+    let from = [vp(&moved.world.root.join("src"))];
+    let copy = |drive: Drive, job: u64, into: &str, conflict: ConflictPolicy| {
+        let to = real(&moved.to).join(into);
+        let _ = std::fs::create_dir(&to);
+        let options = PlanOptions {
+            default_conflict: conflict,
+            ..PlanOptions::default()
+        };
+        let cancel = CancelToken::new();
+        let sound = DriveFs::new(Drive {
+            failing: None,
+            ..drive
+        });
+        let plan = block_on(plan_copy(&sound, &from, &vp(&to), options, &cancel)).unwrap();
+        let fs = Arc::new(DriveFs::new(drive));
+        let shared = Arc::clone(&fs) as Arc<dyn FileSystem>;
+        let report = run_job(shared, &moved.world.state, job, JobKind::Copy, plan, 1);
+        (report, fs.faults.failed.load(Ordering::SeqCst))
+    };
+    let (first, failed) = copy(drive, JOB, "first", ConflictPolicy::Skip);
+    assert!(failed, "{first:?}");
+    let healthy = Drive {
+        failing: None,
+        ..drive
+    };
+    let (second, _) = copy(healthy, RESUME_JOB, "second", ConflictPolicy::Skip);
+    assert!(second.errors.is_empty(), "{second:?}");
+    // Every file, the link and the second name too.
+    assert_eq!(second.in_question.len(), NAMES.len() - 1, "{second:?}");
+    let second_name = real(&moved.to).join("second/src/e/hard too");
+    let entry = second
+        .in_question
+        .iter()
+        .find(|entry| real(&entry.path) == second_name);
+    let entry = entry.unwrap_or_else(|| panic!("{second:?}"));
+    let original = moved.world.root.join("src/e/hard too");
+    assert_eq!(entry.source, Some(vp(&original)), "{entry:?}");
+
+    // Once more into the same folder: each lands beside the first.
+    let (again, _) = copy(healthy, 989, "second", ConflictPolicy::AutoRename);
+    assert!(again.errors.is_empty(), "{again:?}");
+    assert!(!again.landed.is_empty(), "{again:?}");
+    assert_eq!(again.in_question.len(), NAMES.len() - 1, "{again:?}");
+    for entry in &again.in_question {
+        assert!(real(&entry.path).symlink_metadata().is_ok(), "{entry:?}");
+        let earlier = second
+            .in_question
+            .iter()
+            .any(|earlier| earlier.path == entry.path);
+        assert!(
+            !earlier,
+            "{entry:?} is named by the name it was planned under"
+        );
+    }
+
+    let (third, _) = copy(healthy.mounted_again(), 990, "third", ConflictPolicy::Skip);
+    assert!(third.in_question.is_empty(), "{third:?}");
 }
 
 /// Duet was closed (killed, or crashed) in between: the journal knows.

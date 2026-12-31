@@ -756,6 +756,8 @@ fn fail_job(
         let control = entry.control.as_ref();
         let report = JobReport {
             was_cancelled: control.is_some_and(|c| c.state() == crate::ControlState::Cancelled),
+            in_question: Vec::new(),
+            in_question_reasons: Vec::new(),
             started_at,
             left_open,
             finished_at: Some(now),

@@ -9306,14 +9306,28 @@ fn what_is_left(items: usize, list_is_open: bool) -> String {
 /// human-readable toast, for `Workspace::new`'s `QueueManager` event-
 /// consumer loop. A job that did everything asked gets none: the panels show
 /// the result, and the operation manager keeps the record. Neither does
-/// `Cancelled` -- the user asked for it. Every other `JobEvent` variant is ignored by
+/// `Cancelled` -- the user asked for it. Unless files it finished are in
+/// question (`JobReport::in_question`): nothing else would say so. Every other `JobEvent` variant is ignored by
 /// that loop entirely; a live progress UI (T-5.2.2) is a separate, later
 /// task this one deliberately doesn't attempt.
 fn summarize_job_finished(
     outcome: JobOutcome,
     report: &JobReport,
 ) -> Option<(NoticeLevel, String)> {
-    match outcome {
+    // Each of them was done, so nothing else would say it.
+    let in_question = match report.in_question.len() {
+        0 => None,
+        1 => Some(
+            "A write to a drive failed. 1 file already written to it may be lost: press Ctrl+O, \
+             select the job, then Enter, to see it."
+                .to_string(),
+        ),
+        n => Some(format!(
+            "A write to a drive failed. {n} files already written to it may be lost: press \
+             Ctrl+O, select the job, then Enter, to see them."
+        )),
+    };
+    let notice = match outcome {
         JobOutcome::Completed | JobOutcome::Cancelled => None,
         JobOutcome::CompletedWithSkips => Some((
             NoticeLevel::Warning,
@@ -9331,6 +9345,17 @@ fn summarize_job_finished(
                 String::new()
             };
             Some((NoticeLevel::Error, format!("Failed: {first}{suffix}")))
+        }
+    };
+    // First, and staying until it is read: what follows can end in commands.
+    match (notice, in_question) {
+        (notice, None) => notice,
+        (None, Some(lost)) => Some((NoticeLevel::WarningThatStays, lost)),
+        (Some((NoticeLevel::Error, said)), Some(lost)) => {
+            Some((NoticeLevel::Error, format!("{lost} {said}")))
+        }
+        (Some((_, said)), Some(lost)) => {
+            Some((NoticeLevel::WarningThatStays, format!("{lost} {said}")))
         }
     }
 }
@@ -9807,6 +9832,55 @@ mod tests {
         let both = notice().unwrap();
         assert!(both.starts_with(&drives), "{both}");
         assert!(both.contains("Move the file away"), "{both}");
+    }
+
+    /// Files a job finished that a failing drive may have lost are told of, also
+    /// when nothing else would be.
+    #[test]
+    fn a_job_with_files_in_question_is_told_of() {
+        let at = VPath::local(UnixPathBuf::new("/m/a").unwrap());
+        let mut report = JobReport {
+            in_question: vec![duet_ops::InQuestion {
+                step_index: 0,
+                path: at,
+                source: None,
+                reason: 0,
+            }],
+            in_question_reasons: vec!["why".to_string()],
+            ..JobReport::default()
+        };
+        let one = "A write to a drive failed. 1 file already written to it may be lost: press \
+                   Ctrl+O, select the job, then Enter, to see it.";
+        for outcome in [JobOutcome::Completed, JobOutcome::Cancelled] {
+            let told = super::summarize_job_finished(outcome, &report);
+            assert_eq!(told, Some((NoticeLevel::WarningThatStays, one.to_string())));
+        }
+        report.skipped.push(duet_ops::SkipEntry {
+            step_index: 1,
+            path: VPath::local(UnixPathBuf::new("/m/b").unwrap()),
+            reason: "there".to_string(),
+        });
+        let (level, said) =
+            super::summarize_job_finished(JobOutcome::CompletedWithSkips, &report).unwrap();
+        assert_eq!(level, NoticeLevel::WarningThatStays);
+        assert_eq!(said, format!("{one} Finished, but 1 item was skipped."));
+        report.errors.push(duet_ops::StepFailure {
+            step_index: 2,
+            path: None,
+            kind: duet_types::ErrorKind::Fatal,
+            message: "boom".to_string(),
+        });
+        let (level, said) = super::summarize_job_finished(JobOutcome::Failed, &report).unwrap();
+        assert_eq!(level, NoticeLevel::Error);
+        assert!(said.starts_with(one), "{said}");
+        report.in_question.push(report.in_question[0].clone());
+        let (_, said) = super::summarize_job_finished(JobOutcome::Failed, &report).unwrap();
+        assert!(
+            said.starts_with("A write to a drive failed. 2 files already"),
+            "{said}"
+        );
+        let (report, ok) = (JobReport::default(), JobOutcome::Completed);
+        assert_eq!(super::summarize_job_finished(ok, &report), None);
     }
 
     #[test]

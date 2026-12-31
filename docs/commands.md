@@ -193,7 +193,7 @@ Total entries: **317**, across 23 categories. Every id named in `design.md` §9.
 | ops.queue.reorder_down | Move a queued job down in priority | Operations queue | `ops_manager && job.queued` | FR-OPS-02 |
 | ops.queue.retry_failed | Re-run the failed/skipped items of a job | Operations queue | `ops_manager && job.has_errors` | |
 | ops.queue.remove_completed | Clear completed jobs from the manager | Operations queue | `ops_manager` | |
-| ops.queue.show_errors | Show the error/skip report for a job | Operations queue | `ops_manager && job.has_errors` | |
+| ops.queue.show_errors | Show the error/skip report for a job, also one with only files to check | Operations queue | `ops_manager && job.has_errors` | |
 | ops.queue.toggle_tray | Toggle the operation tray | Operations queue | `app` | FR-OPS-02 |
 | ops.recovery_resume | Resume an interrupted operation found at startup | Operations queue | `startup.has_interrupted_jobs` | FR-OPS-07 |
 | ops.recovery_discard | Discard an interrupted operation's partial files | Operations queue | `startup.has_interrupted_jobs` | FR-OPS-07 |
