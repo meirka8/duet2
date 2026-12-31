@@ -280,6 +280,25 @@ top folder that takes no more names, and there waiting is right.
 **To close this out:** let the user fail the one step from the notice, or skip
 it, instead of only resuming or cancelling.
 
+## T-5.1.10: an error ext4 finds during a write may get the wrong advice
+
+**Found during:** CI, 2026-12-31 (the privileged test of a damaged ext4 drive).
+
+**Behavior:** Duet tells a damaged ext4 drive by the count of errors the kernel
+shows for it (`/sys/fs/ext4/<device>/errors_count`). On a drive with a journal
+that keeps going after an error (the default), the kernel writes that count a
+moment after the error, from a thread of its own. If ext4 finds the damage in
+the very write that failed, Duet can look before the count is there, and then
+says to unmount the drive and mount it again instead of to check it with
+`fsck`. Errors found before are counted long before. Only the advice is
+different: what Duet refuses, retries or keeps does not depend on it.
+
+**Why deferred:** no attribute of the kernel shows the error at once; the fix
+is to look a second time.
+
+**To close this out:** when a write has failed, look at the count again after
+a tenth of a second before choosing the advice.
+
 ## FR-NAV-13: quick-search does not exit when the panel loses window focus
 
 **Found during:** T-4.3.3 (quick search / quick filter), UAT.

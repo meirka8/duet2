@@ -3304,6 +3304,20 @@ fn fat_a_folder_that_took_the_place_of_the_one_shown_is_not_filled() {
     }
 }
 
+/// Whether `mnt` is known to be damaged within ten seconds. With a journal (and
+/// errors=continue), ext4 writes the count of its errors into the superblock,
+/// where `errors_count` reads it, from a worker thread a moment after the error.
+fn is_damaged_soon(mnt: &Path) -> bool {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !duet_vfs::local::is_damaged(mnt) {
+        if Instant::now() > until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
 /// The kernel counts what it finds wrong in an ext4 filesystem.
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
@@ -3311,7 +3325,7 @@ fn an_ext4_drive_with_errors_is_known_to_be_damaged() {
     let fs = LoopFs::new(16);
     assert!(!duet_vfs::local::is_damaged(&fs.mnt));
     device(&["ext4-error", fs.mnt.to_str().unwrap()]);
-    assert!(duet_vfs::local::is_damaged(&fs.mnt));
+    assert!(is_damaged_soon(&fs.mnt));
 }
 
 /// So is one behind the device mapper (LVM, LUKS).
@@ -3321,5 +3335,5 @@ fn an_ext4_drive_behind_the_device_mapper_is_known_to_be_damaged() {
     let fs = FlakeyFs::new(16);
     assert!(!duet_vfs::local::is_damaged(&fs.mnt));
     device(&["ext4-error", fs.mnt.to_str().unwrap()]);
-    assert!(duet_vfs::local::is_damaged(&fs.mnt));
+    assert!(is_damaged_soon(&fs.mnt));
 }
