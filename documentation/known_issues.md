@@ -134,12 +134,17 @@ mounted nothing shows it: it lists and reads what the kernel still has in
 memory. Since 2026-12-31 a job that wrote to a drive without a certain journal
 (NTFS, FAT, exFAT, `ext2`, `ext4` without one) and saw a write there fail,
 or that wrote to such a drive that had failed before and was not mounted
-again, names in its report, under "In question", every file it had finished
-in its folders there, with what each was copied from. The report asks to check
-the drive, unplug it and mount it again, and then to compare them with their
-sources before relying on them or deleting the originals. A copy's sources are
+again, names in its report, under "Files to check", every file, link and
+renamed entry it had made in its folders there, with what each was copied
+from; a notice that stays says how many. The report asks to check the drive,
+unplug it and mount it again, and then to compare each file with its source
+before relying on it or deleting the originals. A copy whose source is on the
+same drive is said to be no proof: both can be damaged. A copy's sources are
 kept anyway; a move keeps its sources from the failure on, and a file whose
-source it had removed before is said to be the only copy. Still open:
+source it had removed before is said to be the only copy. That a change of
+metadata failed afterwards (FAT remounts itself read-only) does not take a
+file off the list. Only the first 200 files are listed, then how many more
+there are. Still open:
 
 - the files are named only in the report of the job that ran when the drive
   failed. If Duet was killed before that report, or the job was resumed after
@@ -150,7 +155,24 @@ source it had removed before is said to be the only copy. Still open:
 - a move that removed a source before the failure was noticed has no other
   copy if the driver lost that file. Moving to NTFS with `ntfs3` keeps this
   risk; copy, check and then delete the originals instead;
-- folders are not listed, only what is in them.
+- folders are not listed, only what is in them; but a folder moved whole by
+  one rename (a move within the drive) is listed by itself, not what is in it;
+- only folders of this computer's own filesystems are looked at: a remote
+  or an archive written to is not;
+- a failure noted on a drive that could not be told puts in question only the
+  folders whose drive cannot be told either, not every drive without a
+  journal (a move is more careful and keeps its sources everywhere then). Those
+  rows say that the drive could not be told apart;
+- a drive that had failed before the job is not found if its folder cannot be
+  told which drive it is on any more, or has gone: as when Duet decides whether
+  to replace a file there.
+
+**To close this out:** amend the reports of jobs that finished earlier in this
+process when their drive fails later; on drives without a certain journal, set
+the deferred metadata and make the final flush of a move before its sources
+are removed, so that a failure there keeps them; name the files of a job
+killed before its report (the journal has its finished steps and the
+`DriveFailed` record).
 
 **Sources that stay although nothing is wrong.** Two rules keep them on a
 drive that is not certain to have a journal, because Duet cannot tell:

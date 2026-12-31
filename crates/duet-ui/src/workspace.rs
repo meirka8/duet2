@@ -9317,9 +9317,14 @@ fn summarize_job_finished(
     // Each of them was done, so nothing else would say it.
     let in_question = match report.in_question.len() {
         0 => None,
-        1 => Some("1 file it finished may be lost: Ctrl+O, then Enter, shows which".to_string()),
+        1 => Some(
+            "A write to a drive failed. 1 file already written to it may be lost: press Ctrl+O, \
+             select the job, then Enter, to see it."
+                .to_string(),
+        ),
         n => Some(format!(
-            "{n} files it finished may be lost: Ctrl+O, then Enter, shows which"
+            "A write to a drive failed. {n} files already written to it may be lost: press \
+             Ctrl+O, select the job, then Enter, to see them."
         )),
     };
     let notice = match outcome {
@@ -9342,15 +9347,15 @@ fn summarize_job_finished(
             Some((NoticeLevel::Error, format!("Failed: {first}{suffix}")))
         }
     };
+    // First, and staying until it is read: what follows can end in commands.
     match (notice, in_question) {
         (notice, None) => notice,
-        (None, Some(lost)) => Some((
-            NoticeLevel::Warning,
-            format!("A write to the drive failed. {lost}."),
-        )),
-        (Some((level, said)), Some(lost)) => {
-            let said = said.strip_suffix('.').unwrap_or(&said);
-            Some((level, format!("{said}. {lost}.")))
+        (None, Some(lost)) => Some((NoticeLevel::WarningThatStays, lost)),
+        (Some((NoticeLevel::Error, said)), Some(lost)) => {
+            Some((NoticeLevel::Error, format!("{lost} {said}")))
+        }
+        (Some((_, said)), Some(lost)) => {
+            Some((NoticeLevel::WarningThatStays, format!("{lost} {said}")))
         }
     }
 }
@@ -9839,33 +9844,43 @@ mod tests {
                 step_index: 0,
                 path: at,
                 source: None,
-                reason: "why".to_string(),
+                reason: 0,
             }],
+            in_question_reasons: vec!["why".to_string()],
             ..JobReport::default()
         };
+        let one = "A write to a drive failed. 1 file already written to it may be lost: press \
+                   Ctrl+O, select the job, then Enter, to see it.";
         for outcome in [JobOutcome::Completed, JobOutcome::Cancelled] {
-            let (level, said) = super::summarize_job_finished(outcome, &report).unwrap();
-            assert_eq!(level, NoticeLevel::Warning);
-            assert!(said.contains("1 file it finished may be lost"), "{said}");
+            let told = super::summarize_job_finished(outcome, &report);
+            assert_eq!(told, Some((NoticeLevel::WarningThatStays, one.to_string())));
         }
         report.skipped.push(duet_ops::SkipEntry {
             step_index: 1,
             path: VPath::local(UnixPathBuf::new("/m/b").unwrap()),
             reason: "there".to_string(),
         });
-        let (_, said) =
+        let (level, said) =
             super::summarize_job_finished(JobOutcome::CompletedWithSkips, &report).unwrap();
+        assert_eq!(level, NoticeLevel::WarningThatStays);
+        assert_eq!(said, format!("{one} Finished, but 1 item was skipped."));
+        report.errors.push(duet_ops::StepFailure {
+            step_index: 2,
+            path: None,
+            kind: duet_types::ErrorKind::Fatal,
+            message: "boom".to_string(),
+        });
+        let (level, said) = super::summarize_job_finished(JobOutcome::Failed, &report).unwrap();
+        assert_eq!(level, NoticeLevel::Error);
+        assert!(said.starts_with(one), "{said}");
+        report.in_question.push(report.in_question[0].clone());
+        let (_, said) = super::summarize_job_finished(JobOutcome::Failed, &report).unwrap();
         assert!(
-            said.ends_with(
-                "1 item was skipped. 1 file it finished may be lost: Ctrl+O, then Enter, shows which."
-            ),
+            said.starts_with("A write to a drive failed. 2 files already"),
             "{said}"
         );
-        report.in_question.clear();
-        assert_eq!(
-            super::summarize_job_finished(JobOutcome::Completed, &report),
-            None
-        );
+        let (report, ok) = (JobReport::default(), JobOutcome::Completed);
+        assert_eq!(super::summarize_job_finished(ok, &report), None);
     }
 
     #[test]

@@ -555,65 +555,135 @@ pub(crate) async fn is_broken(fs: &dyn FileSystem, folder: &VPath) -> bool {
     }
 }
 
-/// Whether anything can be in question for [`is_in_question`] with this `since`:
+/// Whether anything can be in question for [`Doubts`] with this `since`:
 /// without a failure since, or one before that is still believed, nothing is. No
 /// drive is asked.
-pub(crate) fn may_be_in_question(since: Moment) -> bool {
+fn may_be_in_question(since: Moment) -> bool {
     now() != since || !failed(|failed| failed.broken.is_empty())
 }
 
-/// Whether what a job finished in `folder` can have been lost there although
-/// every flush of it succeeded, for a job that began at `since` ([`now`]): its
-/// drive is not certain to keep a journal, and a write to it failed during the
-/// job, or had failed before and it has not been mounted again since (module
-/// docs). Such a drive rewrites what it keeps of a folder in place, and
-/// what was there before can be lost with what was being written (NTFS: the
-/// index of the folder). Running out of space loses nothing.
-pub(crate) async fn is_in_question(fs: &dyn FileSystem, folder: &VPath, since: Moment) -> bool {
-    if !may_be_in_question(since) || fs.journal_is_certain(folder).await {
-        return false;
+/// Whether a write to the drive `dev` failed after `since`. Unlike
+/// [`failed_since`], one that could not be told counts only for a drive that
+/// cannot be told either: what a job finished on a known drive is not put in
+/// question by every failure anywhere. `None`: it can be any.
+fn failed_on_since(dev: Option<u64>, since: Moment) -> bool {
+    failed(|failed| {
+        (failed.last.iter()).any(|(on, at)| *at > since && (dev.is_none() || *on == dev))
+    })
+}
+
+/// Which drive the files [`Doubts::of`] puts in question are on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum OnDrive {
+    /// This one (`st_dev`).
+    Known(u64),
+    /// One that cannot be told: a failure on any drive counts for it.
+    Unknown,
+}
+
+/// Which folders hold what a job can have lost although every flush of it
+/// succeeded, for a job that began at `since` ([`now`]): their drive is not
+/// certain to keep a journal, and a write to it failed during the job, or had
+/// failed before and it has not been mounted again since (module docs). Such a
+/// drive rewrites what it keeps of a folder in place, and what was there before
+/// can be lost with what was being written (NTFS: the index of the folder).
+/// Running out of space loses nothing. Each drive is looked at once.
+pub(crate) struct Doubts {
+    since: Moment,
+    /// By mount, what [`Self::of`] found.
+    known: Vec<(Mount, Option<OnDrive>)>,
+}
+
+impl Doubts {
+    /// `None` if nothing can be in question ([`may_be_in_question`]).
+    pub(crate) fn since(since: Moment) -> Option<Doubts> {
+        may_be_in_question(since).then(|| Doubts {
+            since,
+            known: Vec::new(),
+        })
     }
-    let mount = Mount::of(fs, folder).await;
-    // (One that cannot be told can be the one that failed.)
-    let dev = mount.as_ref().and_then(|mount| mount.dev);
-    if failed_since(dev, since) {
-        return true;
-    }
-    match mount {
-        Some(now) if now.dev.is_some() => is_known_broken(&now),
-        _ => false,
+
+    /// Whether what the job finished in `folder` is in question, and on which
+    /// drive. Only folders of this computer's own filesystems: what is on a remote
+    /// or in an archive is that backend's to keep. A folder whose drive cannot be
+    /// told is in question if any write failed meanwhile; one whose drive had
+    /// failed before the job cannot be found then (as for [`is_broken`]).
+    pub(crate) async fn of(&mut self, fs: &dyn FileSystem, folder: &VPath) -> Option<OnDrive> {
+        duet_vfs::local::local_path(folder).ok()?;
+        let mount = Mount::of(fs, folder)
+            .await
+            .filter(|mount| mount.dev.is_some());
+        let Some(mount) = mount else {
+            let is = !fs.journal_is_certain(folder).await && failed_on_since(None, self.since);
+            return is.then_some(OnDrive::Unknown);
+        };
+        if let Some((_, on)) = self.known.iter().find(|(known, _)| *known == mount) {
+            return *on;
+        }
+        let dev = mount.dev.expect("filtered");
+        let is = !fs.journal_is_certain(folder).await
+            && (failed_on_since(Some(dev), self.since) || is_known_broken(&mount));
+        let on = is.then_some(OnDrive::Known(dev));
+        self.known.push((mount, on));
+        on
     }
 }
 
-/// What became of what a file [`is_in_question`] was made from.
+/// What became of what a file in question was made from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Source {
-    /// Where it was: a copy.
+    /// Where it was, on another drive: a copy.
     Kept,
+    /// Where it was, on the same drive, which can have lost it as well.
+    OnTheSameDrive,
     /// Moved: the drive has the only one.
     Gone,
     /// Nothing to compare it with (a link the job made).
     None,
 }
 
-/// Why a file a job finished in `folder` is [`is_in_question`], for its
-/// [`crate::JobReport::in_question`]: the same words for every file of a drive
-/// whose source went the same way.
-pub(crate) async fn why_in_question(folder: &VPath, source: Source) -> String {
-    let check = DriveCheck::of_a_failing(folder).await;
-    let then = match source {
-        Source::Kept => "Compare it with what it was copied from once you have checked the drive",
-        Source::Gone => {
-            "It was moved here, so the drive has the only copy. Look whether it is there and \
-             whole once you have checked the drive"
+/// What to do about a file a job finished in `folder` that is in question, for
+/// its [`crate::JobReport::in_question`]: the same words for every file of a
+/// drive whose source went the same way, so that one check of the drive does
+/// for all of them. Why they are in question the report says once
+/// ([`crate::JobReport::in_question`]). Of a drive that cannot be told, the
+/// check is asked of the drive of this folder.
+pub(crate) async fn why_in_question(folder: &VPath, on: OnDrive, source: Source) -> String {
+    in_question_text(&DriveCheck::of_a_failing(folder).await, on, source)
+}
+
+/// The texts [`why_in_question`] has with `check`, for a file copied from another
+/// drive, from the same drive, moved, and a link; and the first of those for a
+/// drive that cannot be told. For the tests of whoever shows them.
+#[doc(hidden)]
+pub fn in_question_texts_for_tests(check: &DriveCheck) -> [String; 5] {
+    let known = OnDrive::Known(1);
+    [
+        in_question_text(check, known, Source::Kept),
+        in_question_text(check, known, Source::OnTheSameDrive),
+        in_question_text(check, known, Source::Gone),
+        in_question_text(check, known, Source::None),
+        in_question_text(check, OnDrive::Unknown, Source::Kept),
+    ]
+}
+
+fn in_question_text(check: &DriveCheck, on: OnDrive, source: Source) -> String {
+    let unknown = match on {
+        OnDrive::Known(_) => "",
+        OnDrive::Unknown => {
+            "A write failed on a drive Duet could not tell apart, and it can have been this one. "
         }
-        Source::None => "Look whether it is there once you have checked the drive",
+    };
+    let what = match source {
+        Source::Kept => "Compare with its source",
+        Source::OnTheSameDrive => {
+            "Its source is on the same drive and can be lost or damaged as well. Check both"
+        }
+        Source::Gone => "Moved here: this is the only copy. Check that it is there and whole",
+        Source::None => "Check that it is there",
     };
     format!(
-        "in question: a write to the drive it is on failed since the drive was mounted, and the \
-         drive keeps no journal. A file that was finished there can be lost with what was \
-         written after it in the same folder, and until the drive is mounted again it shows \
-         what is still in memory. {then} for errors: {}.{}",
+        "{unknown}{what} once you have checked the drive for errors: {}.{}",
         check.how_after_a_failure(),
         check.below()
     )
@@ -878,6 +948,24 @@ mod tests {
             std::slice::from_ref(&learned)
         );
         assert!(failed(|failed| !failed.unwritten.contains(&learned)));
+    }
+
+    /// A failure on a drive that could not be told puts in question only what is
+    /// on a drive that cannot be told either; one on a known drive that drive.
+    #[test]
+    fn a_failure_on_an_unknown_drive_puts_no_known_one_in_question() {
+        let (one, other) = (Some(0x5e5e_0000_0107), Some(0x5e5e_0000_0108));
+        let before = now();
+        assert!(!failed_on_since(None, before) && Doubts::since(before).is_none());
+        failed_now(None);
+        assert!(failed_on_since(None, before));
+        assert!(!failed_on_since(one, before));
+        // (A move is more careful: there it can be any.)
+        assert!(failed_since(one, before));
+        failed_now(one);
+        assert!(failed_on_since(one, before));
+        assert!(!failed_on_since(other, before));
+        assert!(Doubts::since(before).is_some());
     }
 
     /// One without an id is not taken for the next that has one: it can still

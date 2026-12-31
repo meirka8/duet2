@@ -375,17 +375,24 @@ files (flushed, renamed, the drive and the folder flushed) were gone after the
 next mount when the device failed while later files were written to the same
 folder; a script without Duet lost names the same way. Nothing the drive
 answers while it is mounted tells which. So when a job ends -- also cancelled
--- every file, link and rename it finished in a folder of a drive that is not
-certain to keep a journal, and that a write to failed since the job began
-(`drives::failed_since`, whoever was told) or that had failed before and was
-not mounted again, is named in `JobReport::in_question`, with its source if
-the job left it there; those among the report's errors are not
-(`executor::in_question`). The report asks to check the drive and mount it
-again, and then to compare each with its source; a moved one whose source was
-removed is said to be the only copy. Those are not run again by "re-run
-failed". Folders are not named (their files are). A drive that only said it
-was full puts nothing in question. Nothing is written for this and no record
-is added: the journal format is unchanged.
+-- every file, link and renamed entry it made in a folder of this computer's
+own filesystems whose drive is not certain to keep a journal, and that a write
+to failed since the job began (whoever was told) or that had failed before and
+was not mounted again, is named in `JobReport::in_question` ("Files to check"),
+with its source if the job left it there (`drives::Doubts`,
+`executor::in_question`). Those whose own step (or its comparison) is among the
+report's errors are not; a failed change of metadata on the same path does not
+take one out. The report asks to check the drive and mount it again, and then
+to compare each with its source; a copy whose source is on the same drive is
+said to be no proof, and a moved one whose source was removed to be the only
+copy. Each such text is in the report once (`in_question_reasons`). Those are
+not run again by "re-run failed". Folders are not named (their files are),
+except one moved whole by a rename, which is named instead of its contents. A
+drive that only said it was full puts nothing in question. A failure on a
+drive that could not be told counts only for folders whose drive cannot be told
+either, and a drive that had failed before the job is not found from such a
+folder (`documentation/known_issues.md`). Nothing is written for this and no
+record is added: the journal format is unchanged.
 
 | Interruption point | Journal state | On-disk state / invariant satisfied | Verifying test |
 |---|---|---|---|
@@ -396,7 +403,7 @@ is added: the journal format is unchanged.
 | The resumed job's `JobStarted` is fsync'd, the interrupted job's journal is not closed (`Journal::resolve`) | Both open; the new one's `JobStarted` names the interrupted job (`Plan::goes_on_with`) | Only the new one is offered: a second resume of the old one could put old content over what was changed since. | `queue::tests::an_interrupted_job_is_offered_until_its_resume_has_begun` |
 | A further place of a failed drive has appeared, and Duet ends before `failed-drives.<boot>` is fsync'd | `DriveFailed` with the ids known before | If the drive is still mounted in the first place at the next start, the further one is learned then. If not, the further one is trusted (`documentation/known_issues.md`). | (none) |
 | The same, and the file is fsync'd | The same, and the file with all ids | Known in every place at the next start, also if the first is gone: no source is removed. | `drives::learned::tests::what_was_learned_is_read_again_in_this_boot_only`, `privileged::dm_flakey_a_failed_drive_is_known_under_a_mount_made_since` |
-| The job ends after a write to the drive failed (or on a drive that had failed and was not mounted again) | As for the steps; `JobFinished` | Every file the job finished in a folder there that is not among the report's errors is in `JobReport::in_question`, with what to compare it with; every source not removed yet is there (above). On a drive with a certain journal none is. | `drives::what_a_job_had_finished_when_its_drive_failed_is_in_question`, `drives::what_a_job_finishes_on_a_drive_that_had_failed_is_in_question`, `privileged::two_jobs::dm_error_two_jobs_on_an_ntfs_drive_that_goes_say_what_is_damaged` |
+| The job ends after a write to the drive failed (or on a drive that had failed and was not mounted again) | As for the steps; `JobFinished` | Every file the job finished in a folder there that is not among the report's errors is in `JobReport::in_question`, with what to compare it with; every source not removed yet is there (above). On a drive with a certain journal none is. | `drives::what_a_job_had_finished_when_its_drive_failed_is_in_question`, `drives::what_a_job_finishes_on_a_drive_that_had_failed_is_in_question`, `drives::a_job_cancelled_after_its_drive_failed_names_what_it_had_finished`, `drives::what_a_rename_moved_on_a_drive_that_failed_is_in_question`, `drives::a_copy_within_a_drive_that_failed_does_not_offer_its_source_as_proof`, `privileged::two_jobs::dm_error_two_jobs_on_an_ntfs_drive_that_goes_say_what_is_damaged` |
 | The same, and Duet is killed before the report | `DriveFailed`, steps as far as they got, no `JobFinished` | Nothing is lost by the kill, but nobody is told of the files in question: the recovery list does not name them, and a resumed job names only those it finishes itself. **Not covered** (`documentation/known_issues.md`). | (none) |
 | Killed or cut anywhere, the drive mounted again before the resume | As for the step | Finished copies count as done and missing ones are made; no source is removed. The resume's own journal still has the first job's mounts, so its re-run does the same. | `drives::a_resume_on_a_drive_mounted_again_finishes_the_copies_and_keeps_the_sources`, `privileged::dm_flakey_a_move_resumed_after_a_cut_and_cut_again_loses_no_file` |
 

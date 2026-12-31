@@ -213,12 +213,24 @@ pub struct JobReport {
     /// in place, and the kernel's driver has been seen to lose files that were
     /// finished, flushed and renamed when the drive failed while more were
     /// written to the same folder. Not an error -- each of them was done -- and
-    /// not run again (`crate::run_again`): the user compares them first. Those
-    /// that are among `errors` are not here. Absent from reports serialized
-    /// before the field existed, and ignored by a Duet from before it.
+    /// not run again (`crate::run_again`): the user checks them first
+    /// ([`IN_QUESTION_WHY`] says why, once). Those whose own step is among
+    /// `errors` are not here; an error of a later step about the same file (its
+    /// metadata) does not take it out. Absent from reports serialized before the
+    /// field existed, and ignored by a Duet from before it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub in_question: Vec<InQuestion>,
+    /// What to do about them, each text once: a drive has thousands of files
+    /// that one check of it does for ([`InQuestion::reason`]). With
+    /// `in_question`, or absent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_question_reasons: Vec<String>,
 }
+
+/// Why the files of [`JobReport::in_question`] are there, for whoever shows them.
+pub const IN_QUESTION_WHY: &str = "A write to the drive failed, and it keeps no journal. Files \
+     already finished in the same folders can be lost. Until it has been checked and mounted \
+     again, it can still show them as fine.";
 
 impl JobReport {
     /// Whether all it has to say is what an interrupted delete left
@@ -228,6 +240,15 @@ impl JobReport {
         self.errors.is_empty()
             && !self.skipped.is_empty()
             && skipped.all(|skip| crate::recovery::is_left_by_a_delete(&skip.reason))
+    }
+
+    /// What to do about `entry`, one of [`Self::in_question`]; empty if this
+    /// report does not have it.
+    pub fn reason_of(&self, entry: &InQuestion) -> &str {
+        let reasons = &self.in_question_reasons;
+        reasons
+            .get(entry.reason as usize)
+            .map_or("", String::as_str)
     }
 }
 
@@ -256,9 +277,9 @@ pub struct InQuestion {
     /// compares the two. `None`: moved, so that only the drive has it now, or
     /// not known (a symlink).
     pub source: Option<VPath>,
-    /// What to show, the same for every file of a drive (one check of it does
-    /// for all of them).
-    pub reason: String,
+    /// What to do about it: the index of the text in
+    /// [`JobReport::in_question_reasons`] ([`JobReport::reason_of`]).
+    pub reason: u32,
 }
 
 /// One step a [`ConflictPolicy`](crate::ConflictPolicy) caused to be
@@ -320,16 +341,23 @@ mod tests {
                 step_index: 0,
                 path: at.clone(),
                 source: Some(at),
-                reason: "why".to_string(),
+                reason: 0,
             }],
+            in_question_reasons: vec!["why".to_string()],
             ..JobReport::default()
         };
         let json = serde_json::to_string(&report).unwrap();
         let older: Older = serde_json::from_str(&json).expect("an older Duet reads it");
         assert_eq!(older.files_completed, 1);
         assert!(older.errors.is_empty());
-        assert_eq!(serde_json::from_str::<JobReport>(&json).unwrap(), report);
+        let again = serde_json::from_str::<JobReport>(&json).unwrap();
+        assert_eq!(again, report);
+        assert_eq!(again.reason_of(&again.in_question[0]), "why");
         let plain = serde_json::to_string(&JobReport::default()).unwrap();
         assert!(!plain.contains("in_question"), "{plain}");
+        // One that names a text it does not have shows none.
+        let mut broken = report;
+        broken.in_question_reasons.clear();
+        assert_eq!(broken.reason_of(&broken.in_question[0]), "");
     }
 }

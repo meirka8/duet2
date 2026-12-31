@@ -2837,6 +2837,7 @@ async fn run_job(
             left_open: Some(plan.goes_on_with.unwrap_or(journal_id)),
             was_cancelled: control.state() == ControlState::Cancelled,
             in_question: Vec::new(),
+            in_question_reasons: Vec::new(),
         };
         let _ = events.send(JobEvent::Finished {
             job_id,
@@ -3084,7 +3085,7 @@ async fn run_job(
         report.errors.push(failure);
     }
     // Also of a job that was cancelled: what it finished is there.
-    report.in_question =
+    (report.in_question, report.in_question_reasons) =
         in_question::finished_in_question(&ctx, &plan, began, &report.errors).await;
 
     // Abort *and await*: `abort()` alone returns before the sampler has

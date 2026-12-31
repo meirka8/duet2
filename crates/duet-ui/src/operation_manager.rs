@@ -1807,6 +1807,35 @@ mod tests {
         assert_eq!(controls_hint(&completed()), "");
     }
 
+    /// A report with nothing but files to check is opened, and they are counted.
+    #[test]
+    fn files_to_check_are_counted_and_offer_the_report() {
+        let at = VPath::local(duet_types::UnixPathBuf::new("/m/a").unwrap());
+        let entry = duet_ops::InQuestion {
+            step_index: 0,
+            path: at,
+            source: None,
+            reason: 0,
+        };
+        let report = duet_ops::JobReport {
+            files_completed: 2,
+            in_question: vec![entry.clone(), entry],
+            in_question_reasons: vec!["why".to_string()],
+            ..duet_ops::JobReport::default()
+        };
+        for (outcome, line) in [
+            (JobOutcome::Completed, "2 file(s), 0 B, 2 to check."),
+            (JobOutcome::Cancelled, "Cancelled, 2 to check."),
+        ] {
+            let state = JobState::Terminal {
+                outcome,
+                report: report.clone(),
+            };
+            assert_eq!(controls_hint(&state), "Enter report");
+            assert_eq!(progress_line(&job(1, JobKind::Copy, state), None), line);
+        }
+    }
+
     // -- progress_line -------------------------------------------------------
 
     #[test]
