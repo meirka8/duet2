@@ -72,6 +72,14 @@ const LONG: &str = "settings.toml, line 3, column 16: invalid boolean, expected 
     Duet is using its default settings and leaves the file as it is. Fix it, then restart \
     Duet. The file is in /home/somebody/with/a/long/name/config/duet.";
 
+/// `note` with all of [`LONG`] as its content, as high as that needs: a content of
+/// its own does not scroll, so that it takes the room a text would before it is
+/// given less. (A text alone shares the room with the others and scrolls; then
+/// two of them fit into the smallest window, and none waits.)
+fn tall(note: toast::Notification) -> toast::Notification {
+    note.content(|_, _, _| gpui::div().text_sm().child(LONG).into_any_element())
+}
+
 /// One that waits for room keeps its five seconds, also if it was drawn before
 /// for a part of them.
 #[gpui::test]
@@ -99,13 +107,13 @@ fn a_notice_goes_only_after_it_was_drawn_for_its_time(cx: &mut TestAppContext) {
             draw(vcx);
             vcx.update(|window, cx| window.notifications(cx).len())
         };
-        push(vcx, vec![toast::warning(LONG), toast::error(LONG)]);
+        push(vcx, vec![tall(toast::warning("")), tall(toast::error(""))]);
         assert_eq!(after(vcx, 10.), 2);
         vcx.simulate_keystrokes("escape");
         draw(vcx);
         assert_eq!(after(vcx, 3.), 1);
         // Another takes its place.
-        push(vcx, vec![toast::error(LONG)]);
+        push(vcx, vec![tall(toast::error(""))]);
         assert_eq!(after(vcx, 10.), 2);
         vcx.simulate_keystrokes("escape");
         draw(vcx);
@@ -121,7 +129,7 @@ fn a_notice_as_high_as_the_window_is_not_covered(cx: &mut TestAppContext) {
         vcx.simulate_resize(gpui::size(px(640.), px(300.)));
         vcx.update(|window, cx| {
             for _ in 0..2 {
-                window.push_notification(toast::error(LONG), cx);
+                window.push_notification(tall(toast::error("")), cx);
             }
         });
         draw(vcx);
