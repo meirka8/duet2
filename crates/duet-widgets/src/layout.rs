@@ -57,8 +57,10 @@ pub trait WindowExt {
     fn notifications(&mut self, cx: &mut App) -> Rc<Vec<Entity<Notification>>>;
     /// Takes down the one pushed with `Notification::id::<T>()`.
     fn remove_notification<T: 'static>(&mut self, cx: &mut App);
-    /// Takes all of them down.
+    /// Takes all of them down, read or not.
     fn clear_notifications(&mut self, cx: &mut App);
+    /// Takes down those that are drawn; the ones there was no room for come next.
+    fn clear_drawn_notifications(&mut self, cx: &mut App);
 }
 
 impl WindowExt for Window {
@@ -76,6 +78,10 @@ impl WindowExt for Window {
 
     fn clear_notifications(&mut self, cx: &mut App) {
         Upstream::clear_notifications(self, cx);
+    }
+
+    fn clear_drawn_notifications(&mut self, cx: &mut App) {
+        toast::clear_drawn(self, cx);
     }
 }
 
