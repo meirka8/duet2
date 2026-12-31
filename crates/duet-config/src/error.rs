@@ -176,6 +176,18 @@ pub enum ConfigError {
         source: std::io::Error,
     },
 
+    /// Another program changed the file at the moment it was written, and a file
+    /// that is, or may be, that program's is under another name now.
+    #[error("another program changed {path} at the same moment; a version of it is in {kept}")]
+    Kept {
+        /// The file that was to be written.
+        path: PathBuf,
+        /// The one that was left.
+        kept: PathBuf,
+        /// Whether what was to be written is in place.
+        is_saved: bool,
+    },
+
     /// The file is not the one that was read any more (or is there by now, and
     /// was not), so what was made of the older text was not written.
     #[error("{path} was changed since it was read; not written")]
@@ -191,6 +203,20 @@ pub enum ConfigError {
 }
 
 impl ConfigError {
+    /// Whether what was to be saved is in the file all the same.
+    pub fn is_saved(&self) -> bool {
+        match self {
+            Self::NotSynced { .. } => true,
+            Self::Kept { is_saved, .. } => *is_saved,
+            _ => false,
+        }
+    }
+
+    /// Whether the user has to look at a file that was left ([`Self::Kept`]).
+    pub fn is_about_a_kept_file(&self) -> bool {
+        matches!(self, Self::Kept { .. })
+    }
+
     /// Whether there is no such file.
     pub fn is_missing(&self) -> bool {
         matches!(self, Self::Read { source, .. }
