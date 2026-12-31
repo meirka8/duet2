@@ -87,6 +87,16 @@ set -euo pipefail
 
 die() { echo "data-safety-device: $*" >&2; exit 1; }
 
+# A partition's node appears through udev a moment after `losetup --partscan`.
+wait_for_parts() {
+    loop=$1; shift
+    udevadm settle --timeout=10 2>/dev/null || true
+    for part in "$@"; do
+        for _ in $(seq 50); do [ -b "$loop$part" ] && break; sleep 0.1; done
+        [ -b "$loop$part" ] || die "no $loop$part after the partition scan"
+    done
+}
+
 [ "$(id -u)" -eq 0 ] || die "must run as root (the suite calls it through 'sudo -n')"
 
 owner_uid="${SUDO_UID:-0}"
@@ -333,6 +343,7 @@ partitioned-up)
     loopdev=$(losetup --find --show --partscan "$image")
     mkdir -p "$state_dir"
     echo "$loopdev" > "$state_dir/$name"
+    wait_for_parts "$loopdev" p1
     "mkfs.$kind" $force "${loopdev}p1" >/dev/null 2>&1 || die "mkfs.$kind failed"
     sync "$loopdev" "${loopdev}p1"
     ;;
@@ -346,6 +357,7 @@ partitioned-raid-up)
     for n in $(seq 127 -1 100); do [ -e "/sys/block/md$n" ] || break; done
     mkdir -p "$state_dir"
     echo "$loopdev /dev/md$n" > "$state_dir/$name"
+    wait_for_parts "$loopdev" p1 p2
     mdadm --create "/dev/md$n" --run --assume-clean --level 1 --metadata 1.0 --bitmap none \
         -n 2 "${loopdev}p1" "${loopdev}p2" >&2 || die "mdadm failed"
     mkfs.vfat "/dev/md$n" >/dev/null || die "mkfs.vfat failed"

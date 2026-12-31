@@ -450,9 +450,14 @@ fn data_safety_a_killed_copy_is_finished_by_a_resume() {
 /// The resume is killed as well.
 #[test]
 fn data_safety_a_killed_resume_is_finished_by_another() {
+    // `copy.mid_write` is met only by the one file of more than one read
+    // (`f05`), so the resume is killed there only after a first kill that
+    // certainly leaves that file to do: at `copy.awaiting_entry_sync` other
+    // publish slots may already have given it its name.
     for (first, second) in [
         ("copy.mid_write", "copy.before_publish"),
-        ("copy.awaiting_entry_sync", "copy.mid_write"),
+        ("copy.mid_write", "copy.mid_write"),
+        ("copy.awaiting_entry_sync", "copy.before_publish"),
         ("copy.data_synced", "vfs.set_meta.phase_done"),
         ("copy.before_publish#5", "step.after_effect#9"),
     ] {
