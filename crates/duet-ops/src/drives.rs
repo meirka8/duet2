@@ -656,8 +656,9 @@ pub(crate) async fn why_in_question(folder: &VPath, on: OnDrive, source: Source)
 }
 
 /// The texts [`why_in_question`] has with `check`, for a file copied from another
-/// drive, from the same drive, from one that could not be told, moved, and a link; and the first of those for a
-/// drive that cannot be told. For the tests of whoever shows them.
+/// drive, from the same drive, from one that could not be told, moved, and a
+/// link; and the first of those for a drive that cannot be told. For the tests
+/// of whoever shows them.
 #[doc(hidden)]
 pub fn in_question_texts_for_tests(check: &DriveCheck) -> [String; 6] {
     let known = OnDrive::Known(1);

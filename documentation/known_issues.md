@@ -171,8 +171,12 @@ file off the list. Still open:
 - another partition of the same stick, or a disk image on it mounted as a loop
   device, counts as another drive: a copy from there is offered as a source to
   compare with, though the failure can have damaged it too;
+- so does an archive on the drive that failed: its members have no device of
+  their own to compare, and a file copied out of it is offered as a source to
+  compare with;
 - the list of files to check shows the first 200, the only copies first, and
-  then each other folder with how many there are; `C` copies the whole list.
+  then each other folder with how many there are; `L` copies the whole list
+  (`C` only the commands that check the drive).
 
 **To close this out:** amend the reports of jobs that finished earlier in this
 process when their drive fails later; stop cloning every finished job's report

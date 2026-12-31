@@ -40,8 +40,12 @@
 //!   dialog in this crate where Enter means "do the thing" -- unless a
 //!   reason says to check the drive first: then only `R` does.
 //! - **C** copies the commands with which the reasons say to check a drive, as
-//!   in `crate::recovery_dialog`, and the whole list of files to check, which is
-//!   listed only in part beyond a few hundred.
+//!   in `crate::recovery_dialog`: nothing else, since they are pasted into a
+//!   terminal.
+//! - **L** copies the whole list of files to check, which is shown only in part
+//!   beyond a few hundred: each file on a line of its own, with its source, under
+//!   what to do about it. Never together with the commands: a name can be
+//!   anything, and the files are on a drive that failed.
 //! - **PgUp** and **PgDn** scroll, as there.
 //! - **Escape** closes, like every sibling overlay.
 //!
@@ -137,6 +141,7 @@ actions!(
         RerunFailedItems,
         RerunOnEnter,
         CopyCheckCommands,
+        CopyFilesToCheck,
         ScrollReportUp,
         ScrollReportDown,
         CloseJobReport
@@ -152,6 +157,7 @@ pub(crate) fn bind_job_report_dialog_keys(cx: &mut App) {
         KeyBinding::new("r", RerunFailedItems, Some("JobReport")),
         KeyBinding::new("enter", RerunOnEnter, Some("JobReport")),
         KeyBinding::new("c", CopyCheckCommands, Some("JobReport")),
+        KeyBinding::new("l", CopyFilesToCheck, Some("JobReport")),
         KeyBinding::new("pageup", ScrollReportUp, Some("JobReport")),
         KeyBinding::new("pagedown", ScrollReportDown, Some("JobReport")),
         KeyBinding::new("escape", CloseJobReport, Some("JobReport")),
@@ -179,11 +185,10 @@ pub(crate) struct JobReportDialogState {
     rows: [Vec<Row>; 3],
     /// [`asks_for_a_check`] of it.
     to_check: bool,
-    /// What `C` copies ([`copied_text`]).
+    /// [`commands_of`] it, one on each line: what `C` copies.
     commands: String,
-    /// Whether there are [`commands_of`] it.
-    has_commands: bool,
-    copied: bool,
+    /// What was copied last.
+    copied: Option<Copied>,
     scroll: ScrollHandle,
     focus_handle: FocusHandle,
     /// The Enter that opened this can come twice, and the list of jobs may
@@ -241,9 +246,8 @@ impl JobReportDialogState {
             plan,
             rows: rows(&report),
             to_check: asks_for_a_check(&report),
-            commands: copied_text(&report),
-            has_commands: !commands_of(&report).is_empty(),
-            copied: false,
+            commands: commands_of(&report).join("\n"),
+            copied: None,
             scroll: ScrollHandle::new(),
             report,
             focus_handle,
@@ -314,7 +318,17 @@ impl JobReportDialogState {
     fn copy_commands(&mut self, cx: &mut Context<Self>) {
         if self.is_an_answer(cx) && !self.commands.is_empty() {
             crate::clipboard::write_text(cx, self.commands.clone());
-            self.copied = true;
+            self.copied = Some(Copied::Commands);
+            cx.notify();
+        }
+    }
+
+    /// `L`. The list is made only now: it can have a line for every file of a
+    /// drive.
+    fn copy_files_to_check(&mut self, cx: &mut Context<Self>) {
+        if self.is_an_answer(cx) && !self.report.in_question.is_empty() {
+            crate::clipboard::write_text(cx, to_check_list(&self.report));
+            self.copied = Some(Copied::List);
             cx.notify();
         }
     }
@@ -580,15 +594,13 @@ fn to_check_in_order(report: &JobReport) -> Vec<&InQuestion> {
 }
 
 /// The whole list of files to check, by what to do about them, each of those
-/// once: for `C`, as nothing else shows all of them.
+/// once, without the commands that come with it: for `L`, as nothing else shows
+/// all of them. Each file is on a line of its own, whatever its name.
 fn to_check_list(report: &JobReport) -> String {
     let mut by_reason: Vec<(u32, Vec<String>)> = Vec::new();
     for entry in to_check_in_order(report) {
-        let line = format!("  {}", in_question_path(entry));
-        match by_reason
-            .iter_mut()
-            .find(|(reason, _)| *reason == entry.reason)
-        {
+        let line = format!("  {}", listed_path(entry));
+        match (by_reason.iter_mut()).find(|(reason, _)| *reason == entry.reason) {
             Some((_, lines)) => lines.push(line),
             None => by_reason.push((entry.reason, vec![line])),
         }
@@ -596,23 +608,29 @@ fn to_check_list(report: &JobReport) -> String {
     let reasons = &report.in_question_reasons;
     let groups = by_reason.into_iter().map(|(reason, lines)| {
         let why = reasons.get(reason as usize).map_or("", String::as_str);
-        format!("{}\n{}", why.trim_end(), lines.join("\n"))
+        // (The commands of the check are on the lines after it.)
+        let why = why.lines().next().unwrap_or_default().trim_end();
+        format!("{why}\n{}", lines.join("\n"))
     });
-    Vec::from_iter(groups).join("\n\n")
+    let groups = Vec::from_iter(groups).join("\n\n");
+    format!("Files to check:\n\n{groups}\n")
 }
 
-/// What `C` copies: the commands that check the drives, and the list of files to
-/// check.
-fn copied_text(report: &JobReport) -> String {
-    let commands = commands_of(report).join("\n");
-    match report.in_question.is_empty() {
-        true => commands,
-        false => {
-            let list = format!("Files to check:\n\n{}", to_check_list(report));
-            Vec::from_iter([commands, list].into_iter().filter(|part| !part.is_empty()))
-                .join("\n\n")
-        }
+/// [`in_question_path`], written out so that it is one line, whatever is in the
+/// names.
+fn listed_path(entry: &InQuestion) -> String {
+    let shown = |p| crate::location::escape_for_display(crate::recovery_dialog::path_str(p));
+    match &entry.source {
+        Some(source) => format!("{} (from {})", shown(&entry.path), shown(source)),
+        None => shown(&entry.path).into_owned(),
     }
+}
+
+/// What was copied last.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Copied {
+    Commands,
+    List,
 }
 
 fn plural(count: usize) -> &'static str {
@@ -676,10 +694,10 @@ impl Render for JobReportDialogState {
                 self.to_check,
                 self.report.lists_what_is_left(),
                 !self.report.in_question.is_empty(),
-                self.has_commands,
+                !self.commands.is_empty(),
                 self.copied,
             ),
-            false => only_in_question_hint(self.has_commands, self.copied),
+            false => only_in_question_hint(!self.commands.is_empty(), self.copied),
         };
 
         let shown = |rows: &[Row], color| -> Vec<_> {
@@ -759,6 +777,9 @@ impl Render for JobReportDialogState {
                 }
             }))
             .on_action(cx.listener(|this, _: &CopyCheckCommands, _, cx| this.copy_commands(cx)))
+            .on_action(
+                cx.listener(|this, _: &CopyFilesToCheck, _, cx| this.copy_files_to_check(cx)),
+            )
             .on_action(cx.listener(|this, _: &ScrollReportUp, _, cx| this.scroll_by_pages(-1., cx)))
             .on_action(
                 cx.listener(|this, _: &ScrollReportDown, _, cx| this.scroll_by_pages(1., cx)),
@@ -775,7 +796,7 @@ fn hint_of(
     lists_what_is_left: bool,
     files_to_check: bool,
     commands: bool,
-    copied: bool,
+    copied: Option<Copied>,
 ) -> String {
     let hint = match (to_check, lists_what_is_left) {
         // (They ask for a check of the drive.)
@@ -799,22 +820,26 @@ fn hint_of(
     with_copy(hint, commands, files_to_check, copied)
 }
 
-/// `hint` with what `C` copies: the `commands`, the `list` of files to check.
-fn with_copy(hint: &str, commands: bool, list: bool, copied: bool) -> String {
-    match (commands, list, copied) {
-        (false, false, _) => hint.to_string(),
-        (true, false, false) => format!("C copies the commands. {hint}"),
-        (true, false, true) => format!("Commands copied. {hint}"),
-        (false, true, false) => format!("C copies the list of files to check. {hint}"),
-        (true, true, false) => {
-            format!("C copies the commands and the list of files to check. {hint}")
+/// `hint` with what `C` copies (the `commands`) and `L` (the `list` of files to
+/// check), and what was `copied`; the other key stays in sight.
+fn with_copy(hint: &str, commands: bool, list: bool, copied: Option<Copied>) -> String {
+    let keys = match (commands, list, copied) {
+        (false, false, _) => return hint.to_string(),
+        (true, true, None) => "C copies the commands, L the list of files to check.",
+        (true, false, None) => "C copies the commands.",
+        (false, true, None) => "L copies the list of files to check.",
+        (true, true, Some(Copied::Commands)) => {
+            "Commands copied. L copies the list of files to check."
         }
-        (_, true, true) => format!("Copied. {hint}"),
-    }
+        (true, true, Some(Copied::List)) => "List copied. C copies the commands.",
+        (_, _, Some(Copied::Commands)) => "Commands copied.",
+        (_, _, Some(Copied::List)) => "List copied.",
+    };
+    format!("{keys} {hint}")
 }
 
 /// The keys of a report that has nothing but files to check: R would do nothing.
-fn only_in_question_hint(commands: bool, copied: bool) -> String {
+fn only_in_question_hint(commands: bool, copied: Option<Copied>) -> String {
     let hint = "After checking the drive, check the listed files as each one says. PgUp/PgDn \
                 scroll, Esc closes.";
     with_copy(hint, commands, true, copied)
@@ -903,23 +928,25 @@ mod tests {
     #[test]
     fn the_report_of_an_interrupted_delete_offers_no_r() {
         assert_eq!(
-            hint_of(true, true, false, true, false),
+            hint_of(true, true, false, true, None),
             "C copies the commands. After checking the drive, delete these yourself. PgUp/PgDn \
              scroll, Esc closes."
         );
         assert_eq!(
-            hint_of(false, true, false, false, false),
+            hint_of(false, true, false, false, None),
             "Delete these yourself. PgUp/PgDn scroll, Esc closes."
         );
-        for (to_check, commands, copied) in [(true, true, true), (true, false, false)] {
+        let commands_copied = Some(Copied::Commands);
+        for (to_check, commands, copied) in [(true, true, commands_copied), (true, false, None)] {
             let hint = hint_of(to_check, true, false, commands, copied);
             assert!(!hint.contains('R') && !hint.contains("Enter"), "{hint}");
         }
         for to_check in [true, false] {
-            assert!(hint_of(to_check, false, false, false, false).contains("R to re-run"));
+            assert!(hint_of(to_check, false, false, false, None).contains("R to re-run"));
         }
         assert!(
-            hint_of(true, false, false, true, true).starts_with("Commands copied. After checking")
+            hint_of(true, false, false, true, Some(Copied::Commands))
+                .starts_with("Commands copied. After checking")
         );
     }
 
@@ -1122,17 +1149,30 @@ mod tests {
         );
         assert!(has_anything_to_run_again(&report));
         assert_eq!(
-            hint_of(true, false, true, false, false),
-            "C copies the list of files to check. After checking the drive, check the listed \
+            hint_of(true, false, true, false, None),
+            "L copies the list of files to check. After checking the drive, check the listed \
              files as each one says, then press R to re-run the failed and skipped items (R does \
              not redo the files to check). PgUp/PgDn scroll, Esc closes."
         );
-        assert!(
-            hint_of(true, false, true, true, false)
-                .starts_with("C copies the commands and the list of files to check. After")
+        let starts = |copied, start: &str| {
+            let hint = hint_of(true, false, true, true, copied);
+            assert!(hint.starts_with(start), "{hint}");
+        };
+        starts(
+            None,
+            "C copies the commands, L the list of files to check. After",
         );
-        assert!(hint_of(true, false, true, true, true).starts_with("Copied. After"));
-        assert!(only_in_question_hint(false, false).starts_with("C copies the list of files"));
+        starts(
+            Some(Copied::Commands),
+            "Commands copied. L copies the list of files to check.",
+        );
+        starts(
+            Some(Copied::List),
+            "List copied. C copies the commands. After",
+        );
+        let only = only_in_question_hint(false, Some(Copied::List));
+        assert!(only.starts_with("List copied. After checking"), "{only}");
+        assert!(only_in_question_hint(false, None).starts_with("L copies the list of files"));
     }
 
     fn to_check(path: &str, source: Option<&str>, reason: u32) -> duet_ops::InQuestion {
@@ -1146,7 +1186,7 @@ mod tests {
 
     /// Beyond what is listed, each folder of the others is, with how many there
     /// are; and beyond those how many folders. The only copies are listed first,
-    /// and `C` copies all of them.
+    /// and `L` copies all of them; `C` only the commands.
     #[test]
     fn files_to_check_beyond_the_list_are_counted_by_folder() {
         let mut in_question = Vec::new();
@@ -1161,9 +1201,11 @@ mod tests {
         }
         in_question.push(to_check("/m/only/1", None, 1));
         in_question.push(to_check("/m/only/2", None, 1));
+        let check = DriveCheck::for_tests("/dev/sdb1");
+        let [copied, _, _, moved, ..] = duet_ops::in_question_texts_for_tests(&check);
         let report = JobReport {
             in_question,
-            in_question_reasons: vec!["copied".to_string(), "moved".to_string()],
+            in_question_reasons: vec![copied.clone(), moved.clone()],
             ..Default::default()
         };
         let [_, _, rows] = rows(&report);
@@ -1184,13 +1226,47 @@ mod tests {
             rows.last().unwrap().1,
             "and 4 more folders with files to check"
         );
-        let all = copied_text(&report);
-        assert!(all.starts_with("Files to check:\n\nmoved\n  /m/only/1\n  /m/only/2\n\ncopied\n"));
+        // The commands only.
+        assert_eq!(commands_of(&report), [check.commands().concat()]);
+        assert!(!commands_of(&report)[0].contains("/m/"));
+        let all = to_check_list(&report);
+        let first = |text: &str| text.lines().next().unwrap().to_string();
+        let start = format!(
+            "Files to check:\n\n{}\n  /m/only/1\n  /m/only/2\n\n{}\n",
+            first(&moved),
+            first(&copied)
+        );
+        assert!(all.starts_with(&start), "{all}");
+        // Not the commands of the check.
+        for command in check.commands() {
+            assert!(!all.contains(command.as_str()), "{all}");
+        }
         assert_eq!(
             all.lines().filter(|line| line.starts_with("  /m/")).count(),
             report.in_question.len()
         );
         assert!(all.contains("  /m/f51/x (from /s/x)"), "{all}");
+    }
+
+    /// A name can be anything: in the list each file is one line all the same.
+    #[test]
+    fn a_name_with_a_line_break_stays_on_its_line_in_the_list() {
+        let report = JobReport {
+            in_question: vec![
+                to_check("/m/a\nrm -rf ~; b", Some("/s/x\ny"), 0),
+                to_check("/m/c", None, 0),
+            ],
+            in_question_reasons: vec!["Check that it is there".to_string()],
+            ..Default::default()
+        };
+        let all = to_check_list(&report);
+        let lines: Vec<&str> = all.lines().filter(|line| line.starts_with("  ")).collect();
+        assert_eq!(lines.len(), 2, "{all}");
+        assert!(lines.iter().all(|line| !line.contains("\nrm")));
+        assert!(
+            lines.iter().any(|line| line.contains("rm -rf ~; b")),
+            "{all}"
+        );
     }
 
     // -- row text ----------------------------------------------------------------
