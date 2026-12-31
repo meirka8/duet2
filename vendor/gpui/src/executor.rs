@@ -410,10 +410,11 @@ impl BackgroundExecutor {
     }
 
     // DUET PATCH (drains that end)
-    /// in tests, whether the last `run_until_parked` left something for later.
+    /// in tests, how many tasks the last `run_until_parked` left for later, of
+    /// the main thread and others.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn drain_was_cut(&self) -> bool {
-        self.dispatcher.as_test().unwrap().drain_was_cut()
+    pub fn held_back(&self) -> (usize, usize) {
+        self.dispatcher.as_test().unwrap().held_back()
     }
 
     // DUET PATCH (drains that end)

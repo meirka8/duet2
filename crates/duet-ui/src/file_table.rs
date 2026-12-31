@@ -92,6 +92,7 @@ use crate::live_refresh::{
 };
 use crate::location::{LocalAction, PanelLocation, escape_for_display, require_local};
 use crate::own_removals::{OwnJobs, OwnRemovals};
+use crate::pause::Pause;
 use crate::settings_notice::SettingsNotice;
 use crate::tree_view::{EnterHandler, TreeView};
 use crate::view_mode::{
@@ -4233,6 +4234,10 @@ pub struct FileTable {
     /// `location` could not be listed, so there are no rows: the
     /// footer's word on it, until a listing succeeds.
     unlisted: Option<&'static str>,
+    /// No program is started before the user saw the files of the folder the
+    /// tab went to, nor by the second half of the press that started one.
+    /// (Going into folders does not wait.)
+    launch_pause: Pause,
 }
 
 /// A tab's live refresh (T-3.2.5, `panels.auto_refresh`): see
@@ -5007,6 +5012,7 @@ impl FileTable {
             branch_cross_filesystems: settings.branch_cross_filesystems,
             branch_max_entries: settings.branch_max_entries,
             dir_size_queue: None,
+            launch_pause: Pause::default(),
             live: LiveState {
                 enabled: settings.auto_refresh,
                 window: Some(window.window_handle()),
@@ -7781,6 +7787,7 @@ impl FileTable {
             let back = self.list_mode;
             self.set_view_mode(back, cx);
         }
+        self.launch_pause = Pause::begun();
         self.unlisted = None;
         self.live.denied = None;
         self.live.listing = None;
@@ -7838,8 +7845,7 @@ impl FileTable {
             };
             self.accept_cursor(cx);
             self.navigate_to(target, History::Push, NextCursor::First, window, cx);
-        } else if !duet_widgets::compat::key_is_held(cx) {
-            // (Held down, it would start a program many times.)
+        } else {
             self.open_cursor_file(window, cx);
         }
     }
@@ -7899,12 +7905,19 @@ impl FileTable {
         if self.tell_lossy_names(true, window, cx) {
             return;
         }
-        if kind == EntryKind::Directory || self.enter_named_archive(&name, mode, window, cx) {
+        if kind == EntryKind::Directory {
+            return;
+        }
+        let may_start = self.launch_pause.takes_a_press(cx);
+        if self.enter_named_archive(&name, mode, may_start, window, cx) {
             return;
         }
         let Some(dir) = require_local(&self.location, LocalAction::Open, window, cx) else {
             return;
         };
+        if !may_start {
+            return;
+        }
         self.accept_cursor(cx);
         let target = OpenTarget {
             path: dir.join(&name),
@@ -7923,6 +7936,9 @@ impl FileTable {
             return;
         }
         if self.tell_marks_left_out(window, cx) {
+            return;
+        }
+        if !self.launch_pause.takes_a_press(cx) {
             return;
         }
         let targets = self.open_targets(cx);
@@ -7963,6 +7979,8 @@ impl FileTable {
         if targets.is_empty() {
             return;
         }
+        self.launch_pause = Pause::begun();
+        cx.notify();
         let overrides = LaunchSettings::overrides(cx);
         let source = launcher::TablesSource::current(cx);
         let archives = crate::archives::Archives::current(&self.tokio_handle, cx);
@@ -8208,6 +8226,10 @@ impl Focusable for FileTable {
 
 impl Render for FileTable {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Not before the rows are there.
+        if !self.state.read(cx).delegate().awaiting_listing() {
+            Pause::drawn(self, |this| &mut this.launch_pause, cx);
+        }
         // T-4.2.6: rows listed before the icon tables finished loading get
         // their icons on the first frame after (a flag check per frame,
         // one pass over the rows once).

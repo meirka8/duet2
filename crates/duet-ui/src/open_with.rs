@@ -163,6 +163,11 @@ impl ListDelegate for OpenWithDelegate {
         window: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) {
+        // The Enter or the click that brought this list up may come twice.
+        let was_seen = (self.workspace.upgrade()).is_some_and(|ws| ws.read(cx).saw_open_with(cx));
+        if !was_seen || duet_widgets::compat::key_is_held(cx) {
+            return;
+        }
         let Some(choice) = self.selected.and_then(|ix| self.choices.get(ix)) else {
             return;
         };

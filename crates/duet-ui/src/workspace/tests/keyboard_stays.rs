@@ -296,6 +296,7 @@ fn no_key_leaves_a_dialog(cx: &mut TestAppContext) {
 /// nowhere, and the line goes on where it was once that is answered.
 #[gpui::test]
 fn a_question_that_comes_while_a_command_is_typed(cx: &mut TestAppContext) {
+    count_no_draws();
     with_policy(cx, "always", |workspace, vcx| {
         let dir = folder();
         at(&workspace, vcx, dir.path(), "a");
@@ -309,10 +310,10 @@ fn a_question_that_comes_while_a_command_is_typed(cx: &mut TestAppContext) {
         assert!(workspace.read_with(vcx, |ws, _| ws.conflict_dialog.is_some()));
         vcx.executor().advance_clock(Duration::from_millis(310));
         vcx.simulate_keystrokes("escape");
-        // At once, but for Enter: that would be for the question too.
-        vcx.simulate_keystrokes("enter");
+        // At once, but for Enter and Esc: they would be for the question too.
+        vcx.simulate_keystrokes("enter escape");
         vcx.simulate_input("OF");
-        vcx.simulate_keystrokes("enter");
+        vcx.simulate_keystrokes("enter escape");
         assert_eq!(command_line(&workspace, vcx), "touch PROOF");
         give_it_time(vcx, Duration::from_millis(50));
         assert!(!dir.path().join("PROOF").exists());
