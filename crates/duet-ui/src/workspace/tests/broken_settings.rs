@@ -133,7 +133,7 @@ fn dropped_changes(settings: &str, begins: &str, cx: &mut TestAppContext) {
             draw(vcx);
         }
         assert_eq!(shown(vcx), first);
-        vcx.update(|window, cx| window.clear_drawn_notifications(cx));
+        vcx.update(|window, cx| window.dismiss_notifications(cx));
         vcx.run_until_parked();
         draw(vcx);
         assert_eq!(notices(vcx), 0);

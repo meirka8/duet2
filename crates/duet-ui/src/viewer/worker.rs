@@ -20,12 +20,13 @@
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
 
-use crate::archives::{PROOF, PasswordNeed};
+use crate::archives::{Archives, PROOF, PasswordNeed};
 use crate::svg_helper::Refusal;
 
 use super::hex::{self, HexLayout, HexRow};
@@ -33,7 +34,9 @@ use super::image::Decoded;
 use super::index::{self, LineIndex};
 use super::search::{self, SearchSpec};
 use super::source::{
-    ByteSource, CHUNK, FileSource, StopSignal, ViewFile, password_need, read_error_text,
+    ByteSource, CHUNK, FileSource, Leave, RestState, StopSignal, ViewFile, is_left,
+    is_out_of_memory, page_error_text, password_need, read_error_text, search_error_text,
+    unread_text,
 };
 use super::text::{self, Detected, HEAD_BYTES, Page, Pager, Position, TextEncoding, Walker};
 
@@ -60,6 +63,8 @@ pub(crate) enum Anchor {
 #[derive(Debug)]
 pub(crate) enum Request {
     TextPage {
+        /// Counts the pages asked for.
+        id: u64,
         anchor: Anchor,
         rows: usize,
         /// `None`: no wrapping.
@@ -68,6 +73,7 @@ pub(crate) enum Request {
         highlight: Option<Range<u64>>,
     },
     HexPage {
+        id: u64,
         first_row: u64,
         rows: usize,
         layout: HexLayout,
@@ -91,6 +97,8 @@ pub(crate) enum Reply {
         mime: Option<&'static str>,
     },
     Text {
+        /// Of the request.
+        id: u64,
         page: Page,
         encoding: TextEncoding,
         /// 0-based line of the top row, when indexed.
@@ -98,9 +106,15 @@ pub(crate) enum Reply {
         total_lines: Option<u64>,
     },
     Hex {
+        id: u64,
         rows: Vec<HexRow>,
         first_row: u64,
         row_count: u64,
+    },
+    /// The page asked for can't be shown, and why. What is shown stays.
+    NoPage {
+        id: u64,
+        why: String,
     },
     Image {
         image: Arc<RenderImage>,
@@ -117,6 +131,9 @@ pub(crate) enum Reply {
     /// What is shown may be the noise a wrong password makes. `None`: the
     /// file was read to its end, and the password fits.
     Unproven(Option<Unproven>),
+    /// Its lines can't be counted, as the file can't be read to its end: what
+    /// to say for as long as it is shown.
+    Unread(String),
     /// The file cannot be read without a password, or without another one.
     Locked(PasswordNeed),
     /// Human-readable; the viewer shows it in its status line.
@@ -135,6 +152,8 @@ pub(crate) enum Unproven {
     TooBig,
     /// The rest could not be read, for another reason than the password.
     Unread,
+    /// Others use the memory it takes to unpack it.
+    NoMemory,
 }
 
 /// The largest file that is read to its end only to see whether its password
@@ -156,33 +175,29 @@ impl Unproven {
 
     pub(crate) fn message(self) -> &'static str {
         match self {
-            Unproven::Checking => {
-                "Password not confirmed yet: the rest of the file is being checked."
-            }
-            Unproven::QuickView => {
-                "Password not confirmed: the quick view reads only a part of the file."
-            }
+            Unproven::Checking => "Password not confirmed yet: checking the file\u{2026}",
+            // The pane is narrow; F3 says more.
+            Unproven::QuickView => "Password not confirmed",
             Unproven::TooBig => "Password not confirmed: files over 1 GiB are not checked.",
+            Unproven::NoMemory => {
+                "Password not confirmed: not enough memory to check the file now."
+            }
             Unproven::Unread => "Password not confirmed: the file can\u{2019}t be read to its end.",
         }
     }
 }
 
-/// Reads `file` to its end, which says whether its password fits. On a stream
-/// of its own: the view's would have to come back from there.
-fn check(file: &ViewFile, stopped: &StopSignal, stop: &AtomicBool) -> std::io::Result<()> {
-    #[cfg(test)]
-    if let ViewFile::Archived { runtime, .. } = file {
-        runtime.block_on(crate::file_table::listing_gate::pass(&check_gate(
-            &file.name(),
-        )));
-    }
-    let mut src = FileSource::open(file, stopped)?;
+/// Reads `src` to its end, which says whether its password fits.
+fn check(src: &mut FileSource, stopped: &AtomicBool) -> std::io::Result<()> {
     let mut at = 0;
-    while at < src.len() && !stop.load(Ordering::Relaxed) {
+    while at < src.len() && !stopped.load(Ordering::Relaxed) {
         match src.read(at, CHUNK as usize)? {
             read if read.is_empty() => break,
             read => at += read.len() as u64,
+        }
+        #[cfg(test)]
+        if at >= src.len() / 2 {
+            let _ = src.wait_for(&checking_gate(&src.name()));
         }
     }
     Ok(())
@@ -194,13 +209,47 @@ pub(crate) fn check_gate(name: &str) -> std::path::PathBuf {
     std::path::Path::new("\0check").join(name)
 }
 
+/// Held, one stops after the first half, for as long as it may go on.
+#[cfg(test)]
+pub(crate) fn checking_gate(name: &str) -> std::path::PathBuf {
+    std::path::Path::new("\0checking").join(name)
+}
+
+/// Held, no page is read that is not at the beginning of a file of this name.
+#[cfg(test)]
+pub(crate) fn page_gate(name: &str) -> std::path::PathBuf {
+    std::path::Path::new("\0page").join(name)
+}
+
 /// What a read to the end of `file` says about its password.
 fn verdict(file: &ViewFile, read: std::io::Result<()>) -> Reply {
     match read {
         Ok(()) => Reply::Unproven(None),
         Err(e) if password_need(file, &e).is_some() => failed(file, &e),
+        Err(e) if is_out_of_memory(&e) => Reply::Unproven(Some(Unproven::NoMemory)),
         Err(_) => Reply::Unproven(Some(Unproven::Unread)),
     }
+}
+
+fn count_lines(
+    src: &mut FileSource,
+    enc: TextEncoding,
+    index: &Mutex<LineIndex>,
+    state: &RestState,
+    replies: &ReplySender,
+) -> std::io::Result<()> {
+    let mut last_report = Instant::now();
+    let report = || {
+        if last_report.elapsed() >= Duration::from_millis(100) {
+            last_report = Instant::now();
+            let index = index.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = replies.send(Reply::IndexProgress {
+                fraction: index.progress(),
+                complete: false,
+            });
+        }
+    };
+    index::build(src, enc, index, &state.stopped, report)
 }
 
 /// The entity's end: dropping it ends both blocking tasks.
@@ -209,6 +258,7 @@ pub(crate) struct WorkerHandle {
     stop: Arc<AtomicBool>,
     /// Dropping it ends a read of a slow archive ([`StopSignal`]).
     _reading: tokio::sync::watch::Sender<()>,
+    first_wanted: tokio::sync::watch::Sender<u64>,
     /// Set to abandon the search in flight (Esc).
     pub(crate) search_cancel: Arc<AtomicBool>,
     /// Whether the picture is wanted: from the last request for it until
@@ -229,6 +279,12 @@ impl WorkerHandle {
         }
         let _ = self.requests.send(request);
     }
+
+    /// Nobody waits for a page before the one with this id: one that is being
+    /// read ends ([`Leave`]).
+    pub(crate) fn leave_pages_before(&self, id: u64) {
+        self.first_wanted.send_replace(id);
+    }
 }
 
 impl Drop for WorkerHandle {
@@ -243,18 +299,26 @@ pub(crate) type ReplySender = tokio::sync::mpsc::UnboundedSender<Reply>;
 /// Opens `file` on its own thread and serves requests until the handle
 /// is dropped. `build_index`: scan the file for line numbers in the
 /// background (the F3 viewer); the quick view passes `false` so a large
-/// file under the cursor costs one page, not a full read.
-pub(crate) fn spawn(file: ViewFile, replies: ReplySender, build_index: bool) -> WorkerHandle {
+/// file under the cursor costs one page, not a full read. `archives`: whose
+/// passwords read it, if it is in one.
+pub(crate) fn spawn(
+    file: ViewFile,
+    archives: Option<Archives>,
+    replies: ReplySender,
+    build_index: bool,
+) -> WorkerHandle {
     let (tx, rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let search_cancel = Arc::new(AtomicBool::new(false));
     let (reading, stopped) = tokio::sync::watch::channel(());
+    let (first_wanted, first_wanted_page) = tokio::sync::watch::channel(0);
     let image_wanted = Arc::new(AtomicBool::new(false));
     #[cfg_attr(not(test), allow(unused_mut))]
     let mut handle = WorkerHandle {
         requests: tx,
         stop: stop.clone(),
         _reading: reading,
+        first_wanted,
         search_cancel: search_cancel.clone(),
         image_wanted: image_wanted.clone(),
         #[cfg(test)]
@@ -265,11 +329,13 @@ pub(crate) fn spawn(file: ViewFile, replies: ReplySender, build_index: bool) -> 
         .spawn(move || {
             serve(
                 file,
+                archives,
                 stopped,
                 rx,
                 replies,
                 Signals {
                     stop,
+                    first_wanted_page,
                     search_cancel,
                     image_wanted,
                 },
@@ -318,7 +384,10 @@ struct Worker {
     src: FileSource,
     detected: Detected,
     index: Option<Arc<Mutex<LineIndex>>>,
+    /// Whether the password is to be checked by reading the file to its end.
+    is_checked: bool,
     replies: ReplySender,
+    first_wanted_page: tokio::sync::watch::Receiver<u64>,
     search_cancel: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     image_wanted: Arc<AtomicBool>,
@@ -334,6 +403,7 @@ type DrawSvg = Box<dyn Fn(&[u8], &dyn Fn() -> bool) -> Result<Decoded, Refusal>>
 /// What the view tells a worker while it is busy.
 struct Signals {
     stop: Arc<AtomicBool>,
+    first_wanted_page: tokio::sync::watch::Receiver<u64>,
     search_cancel: Arc<AtomicBool>,
     image_wanted: Arc<AtomicBool>,
 }
@@ -346,8 +416,14 @@ fn failed(file: &ViewFile, e: &std::io::Error) -> Reply {
     }
 }
 
+/// So long after the view needed the file for itself the rest of it is read
+/// again, from its beginning; twice as long the next time, and so on.
+const REST_AGAIN_AFTER: Duration = Duration::from_secs(2);
+const REST_AGAIN_AT_MOST: Duration = Duration::from_secs(60);
+
 fn serve(
     file: ViewFile,
+    archives: Option<Archives>,
     stopped: StopSignal,
     rx: mpsc::Receiver<Request>,
     replies: ReplySender,
@@ -356,10 +432,11 @@ fn serve(
 ) {
     let Signals {
         stop,
+        first_wanted_page,
         search_cancel,
         image_wanted,
     } = signals;
-    let mut src = match FileSource::open(&file, &stopped) {
+    let mut src = match FileSource::open(&file, &stopped, archives) {
         Ok(src) => src,
         Err(e) => {
             let _ = replies.send(failed(&file, &e));
@@ -375,7 +452,8 @@ fn serve(
     };
     // Shown only once a password is known to fit, where that costs no more
     // than when it is asked for: what a wrong one makes of the file is noise.
-    if file.may_be_noise() {
+    let may_be_noise = file.may_be_noise() && !src.is_confirmed();
+    if may_be_noise {
         let end = src.len().min(PROOF);
         let mut at = head.len() as u64;
         while at < end {
@@ -406,87 +484,14 @@ fn serve(
     // The line index, for text that is worth counting.
     let is_image = mime.is_some_and(|m| m.starts_with("image/"));
     let is_counted = build_index && !detected.binary && !is_image;
-    let unproven = file
-        .may_be_noise()
+    let unproven = may_be_noise
         .then(|| Unproven::of(len, !build_index, is_counted))
         .flatten();
     if unproven.is_some() {
         // Before whoever finds out more.
         let _ = replies.send(Reply::Unproven(unproven));
     }
-    if unproven == Some(Unproven::Checking) && !is_counted {
-        let (file, stopped) = (file.clone(), stopped.clone());
-        let (replies, stop) = (replies.clone(), stop.clone());
-        let unread = replies.clone();
-        let checker = std::thread::Builder::new()
-            .name("duet-viewer-check".to_string())
-            .spawn(move || {
-                let read = check(&file, &stopped, &stop);
-                if !stop.load(Ordering::Relaxed) {
-                    let _ = replies.send(verdict(&file, read));
-                }
-            });
-        if let Err(e) = checker {
-            tracing::error!(target: "duet_ui::viewer", error = %e, "check thread failed to start");
-            let _ = unread.send(Reply::Unproven(Some(Unproven::Unread)));
-        }
-    }
-    let index = is_counted.then(|| {
-        let index = Arc::new(Mutex::new(LineIndex::new(detected.bom, len)));
-        let builder_index = index.clone();
-        let builder_file = file.clone();
-        let builder_stopped = stopped.clone();
-        let builder_replies = replies.clone();
-        let builder_stop = stop.clone();
-        let enc = detected.encoding;
-        let builder = std::thread::Builder::new()
-            .name("duet-viewer-index".to_string())
-            .spawn(move || {
-                #[cfg(test)]
-                if let (Some(_), ViewFile::Archived { runtime, .. }) = (unproven, &builder_file) {
-                    runtime.block_on(crate::file_table::listing_gate::pass(&check_gate(
-                        &builder_file.name(),
-                    )));
-                }
-                let mut last_report = Instant::now();
-                let report = || {
-                    if last_report.elapsed() >= Duration::from_millis(100) {
-                        last_report = Instant::now();
-                        let fraction = builder_index
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .progress();
-                        let _ = builder_replies.send(Reply::IndexProgress {
-                            fraction,
-                            complete: false,
-                        });
-                    }
-                };
-                let result =
-                    FileSource::open(&builder_file, &builder_stopped).and_then(|mut src| {
-                        index::build(&mut src, enc, &builder_index, &builder_stop, report)
-                    });
-                if builder_stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                if result.is_ok() {
-                    let _ = builder_replies.send(Reply::IndexProgress {
-                        fraction: 1.0,
-                        complete: true,
-                    });
-                }
-                if unproven.is_some() {
-                    let _ = builder_replies.send(verdict(&builder_file, result));
-                }
-            });
-        if let Err(e) = builder {
-            tracing::error!(target: "duet_ui::viewer", error = %e, "index thread failed to start");
-            if unproven.is_some() {
-                let _ = replies.send(Reply::Unproven(Some(Unproven::Unread)));
-            }
-        }
-        index
-    });
+    let index = is_counted.then(|| Arc::new(Mutex::new(LineIndex::new(detected.bom, len))));
 
     let mut worker = Worker {
         svg_by_name: std::path::Path::new(&file.name())
@@ -496,14 +501,33 @@ fn serve(
         src,
         detected,
         index,
+        is_checked: unproven == Some(Unproven::Checking),
         replies,
+        first_wanted_page,
         search_cancel,
         stop: stop.clone(),
         image_wanted,
         image_answer: None,
         draw_svg: Box::new(crate::svg_helper::draw),
     };
-    while let Ok(first) = rx.recv() {
+    worker.read_the_rest();
+    let mut again_after = REST_AGAIN_AFTER;
+    loop {
+        let first = match worker.src.rest_is_due() {
+            false => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            true => rx.recv_timeout(again_after),
+        };
+        let first = match first {
+            Ok(first) => first,
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {
+                if worker.src.rest_gave_way() {
+                    again_after = (again_after * 2).min(REST_AGAIN_AT_MOST);
+                    worker.read_the_rest();
+                }
+                continue;
+            }
+        };
         if stop.load(Ordering::Relaxed) {
             return;
         }
@@ -534,7 +558,96 @@ fn serve(
     }
 }
 
+/// The end of the thread that reads the rest, however it comes: sets
+/// [`RestState::ended`] when dropped, and says that the file wasn't read if it
+/// didn't come to its regular end.
+struct Ending {
+    state: Arc<RestState>,
+    /// What to say then.
+    otherwise: Option<(ReplySender, Reply)>,
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        self.state.ended.store(true, Ordering::Relaxed);
+        if let Some((replies, reply)) = self.otherwise.take()
+            && !self.state.stopped.load(Ordering::Relaxed)
+        {
+            let _ = replies.send(reply);
+        }
+    }
+}
+
 impl Worker {
+    /// Reads the file to its end on another thread, if its lines are to be
+    /// counted or its password is to be checked.
+    fn read_the_rest(&mut self) {
+        let (index, is_checked) = (self.index.clone(), self.is_checked);
+        if index.is_none() && !is_checked {
+            return;
+        }
+        if let Some(index) = &index {
+            // Not where one that gave way had got to.
+            let fresh = LineIndex::new(self.detected.bom, self.src.len());
+            *index.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+            let _ = self.replies.send(Reply::IndexProgress {
+                fraction: 0.0,
+                complete: false,
+            });
+        }
+        let (src, state) = self.src.for_the_rest();
+        let (file, replies) = (self.file.clone(), self.replies.clone());
+        let enc = self.detected.encoding;
+        let otherwise = match is_checked {
+            true => Reply::Unproven(Some(Unproven::Unread)),
+            false => Reply::Unread("The file can\u{2019}t be read to its end.".to_string()),
+        };
+        let ending = Ending {
+            state: state.clone(),
+            otherwise: Some((self.replies.clone(), otherwise)),
+        };
+        let name = match index {
+            Some(_) => "duet-viewer-index",
+            None => "duet-viewer-check",
+        };
+        let reader = std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                // `src` and its memory go first.
+                let mut ending = ending;
+                let mut src = src;
+                #[cfg(test)]
+                if is_checked {
+                    let _ = src.wait_for(&check_gate(&src.name()));
+                }
+                let read = match &index {
+                    Some(index) => count_lines(&mut src, enc, index, &state, &replies),
+                    None => check(&mut src, &state.stopped),
+                };
+                if state.stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                if index.is_some() && read.is_ok() {
+                    let _ = replies.send(Reply::IndexProgress {
+                        fraction: 1.0,
+                        complete: true,
+                    });
+                }
+                if is_checked {
+                    if read.is_ok() {
+                        src.confirm();
+                    }
+                    let _ = replies.send(verdict(&file, read));
+                } else if let Err(e) = read {
+                    let _ = replies.send(Reply::Unread(unread_text(&e)));
+                }
+                ending.otherwise = None;
+            });
+        if let Err(e) = reader {
+            tracing::error!(target: "duet_ui::viewer", error = %e, "{name} thread failed to start");
+        }
+    }
+
     fn pager(&self, encoding: Option<TextEncoding>) -> Pager {
         let mut pager = Pager::new(self.detected);
         if let Some(enc) = encoding
@@ -550,21 +663,58 @@ impl Worker {
 
     /// `None`: nobody waits for an answer.
     fn handle(&mut self, request: Request) -> Option<Reply> {
-        let result = match request {
+        let page = match &request {
+            Request::TextPage { id, .. } | Request::HexPage { id, .. } => Some(*id),
+            Request::Image | Request::Search { .. } => None,
+        };
+        self.src.leave = page.map(|page| Leave {
+            page,
+            first_wanted: self.first_wanted_page.clone(),
+        });
+        let result = self.answer(request);
+        self.src.leave = None;
+        match (result, page) {
+            (Ok(reply), _) => reply,
+            (Err(e), Some(_)) if is_left(&e) => None,
+            (Err(e), page) => Some(match (password_need(&self.file, &e), page) {
+                (Some(need), _) => Reply::Locked(need),
+                (None, Some(id)) => Reply::NoPage {
+                    id,
+                    why: page_error_text(&e),
+                },
+                (None, None) => Reply::Error(search_error_text(&e)),
+            }),
+        }
+    }
+
+    fn answer(&mut self, request: Request) -> std::io::Result<Option<Reply>> {
+        #[cfg(test)]
+        if !matches!(
+            request,
             Request::TextPage {
+                anchor: Anchor::Start | Anchor::At(Position { row_start: 0, .. }),
+                ..
+            } | Request::HexPage { first_row: 0, .. }
+        ) {
+            self.src.wait_for(&page_gate(&self.src.name()))?;
+        }
+        match request {
+            Request::TextPage {
+                id,
                 anchor,
                 rows,
                 cols,
                 encoding,
                 highlight,
-            } => self.text_page(anchor, rows, cols, encoding, highlight),
+            } => self.text_page(id, anchor, rows, cols, encoding, highlight),
             Request::HexPage {
+                id,
                 first_row,
                 rows,
                 layout,
                 highlight,
-            } => self.hex_page(first_row, rows, layout, highlight),
-            Request::Image => return self.image(),
+            } => self.hex_page(id, first_row, rows, layout, highlight),
+            Request::Image => return Ok(self.image()),
             Request::Search {
                 query,
                 from,
@@ -572,12 +722,13 @@ impl Worker {
                 fold_case,
                 encoding,
             } => self.search(&query, from, backward, fold_case, encoding),
-        };
-        Some(result.unwrap_or_else(|e| failed(&self.file, &e)))
+        }
+        .map(Some)
     }
 
     fn text_page(
         &mut self,
+        id: u64,
         anchor: Anchor,
         rows: usize,
         cols: Option<usize>,
@@ -605,21 +756,19 @@ impl Worker {
             Anchor::Line(_) => match line_offset.flatten() {
                 Some(offset) => walker.position_at(offset)?,
                 None => {
-                    return Ok(Reply::Error(
-                        "That line isn't indexed yet (or doesn't exist)".to_string(),
-                    ));
+                    return Ok(Reply::NoPage {
+                        id,
+                        why: "That line isn't indexed yet (or doesn't exist)".to_string(),
+                    });
                 }
             },
             Anchor::Percent(pct) => {
                 let offset = ((len as f64) * (pct.clamp(0.0, 100.0) / 100.0)) as u64;
-                let pos = walker.position_at(offset.min(len.saturating_sub(1)))?;
-                let floor = walker.end_top(rows)?;
-                pos.min(floor)
+                walker.position_at(offset.min(len.saturating_sub(1)))?
             }
         };
         // Clamp a stale `At`/`Scroll` position after a resize.
-        let floor = walker.end_top(rows)?;
-        let top = if top > floor { floor } else { top };
+        let top = walker.held_back(top, rows)?;
         let page = walker.page(top, rows)?;
         let (line, total_lines) = match &self.index {
             Some(index) => {
@@ -637,6 +786,7 @@ impl Worker {
             None => (None, None),
         };
         Ok(Reply::Text {
+            id,
             page,
             encoding: pager.enc,
             line,
@@ -664,6 +814,7 @@ impl Worker {
 
     fn hex_page(
         &mut self,
+        id: u64,
         first_row: u64,
         rows: usize,
         layout: HexLayout,
@@ -674,6 +825,7 @@ impl Worker {
         let first_row = first_row.min(floor);
         let rows = hex::rows(&mut self.src, layout, first_row, rows, highlight)?;
         Ok(Reply::Hex {
+            id,
             rows,
             first_row,
             row_count,
@@ -807,7 +959,7 @@ mod tests {
     fn open(rt: &tokio::runtime::Runtime, path: &Path) -> (WorkerHandle, UnboundedReceiver<Reply>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let _ = rt;
-        let handle = spawn(ViewFile::Local(path.to_path_buf()), tx, true);
+        let handle = spawn(ViewFile::Local(path.to_path_buf()), None, tx, true);
         (handle, rx)
     }
 
@@ -837,6 +989,7 @@ mod tests {
 
     fn page(anchor: Anchor, rows: usize, cols: Option<usize>) -> Request {
         Request::TextPage {
+            id: 0,
             anchor,
             rows,
             cols,
@@ -864,6 +1017,22 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
+    }
+
+    /// A check that has no memory is no word about the file or the password.
+    #[test]
+    fn a_check_without_memory_says_so() {
+        let file = ViewFile::Local("/a".into());
+        let said = |err| match verdict(&file, Err(err)) {
+            Reply::Unproven(why) => why,
+            _ => panic!("no word about the check"),
+        };
+        let vfs = duet_types::VfsError::new(duet_types::ErrorKind::Memory, "all in use");
+        assert_eq!(said(std::io::Error::other(vfs)), Some(Unproven::NoMemory));
+        let own = std::io::ErrorKind::OutOfMemory.into();
+        assert_eq!(said(own), Some(Unproven::NoMemory));
+        let other = std::io::ErrorKind::InvalidData.into();
+        assert_eq!(said(other), Some(Unproven::Unread));
     }
 
     #[test]
@@ -935,6 +1104,7 @@ mod tests {
         assert_eq!(text_rows(recv(&rt, &mut rx, 5)), ["line", " 1", "line"]);
 
         handle.send(Request::HexPage {
+            id: 0,
             first_row: 0,
             rows: 2,
             layout: HexLayout {
@@ -949,6 +1119,7 @@ mod tests {
                 rows,
                 first_row,
                 row_count,
+                ..
             } => {
                 assert_eq!(first_row, 0);
                 assert_eq!(row_count, (body.len() as u64).div_ceil(16));
@@ -1000,6 +1171,43 @@ mod tests {
             Reply::Image { width, height, .. } => assert_eq!((width, height), (3, 2)),
             Reply::Error(e) => panic!("{e}"),
             _ => panic!("expected an image"),
+        }
+    }
+
+    /// Also if the thread that checks the password panics, it is said that it
+    /// isn't confirmed; not if it was told to end, or said more itself.
+    #[test]
+    fn a_check_that_ends_without_a_verdict_is_said() {
+        // Also of a file without a password, whose lines were counted.
+        let cases = [(false, false), (true, false), (false, true)];
+        for (n, (is_stopped, has_verdict)) in cases.into_iter().cycle().take(6).enumerate() {
+            let is_checked = n < 3;
+            let otherwise = match is_checked {
+                true => Reply::Unproven(Some(Unproven::Unread)),
+                false => Reply::Unread("why".to_string()),
+            };
+            let (replies, mut said) = tokio::sync::mpsc::unbounded_channel();
+            let state = Arc::new(RestState::default());
+            let ending = Ending {
+                state: state.clone(),
+                otherwise: Some((replies, otherwise)),
+            };
+            state.stopped.store(is_stopped, Ordering::Relaxed);
+            let thread = std::thread::spawn(move || {
+                let mut ending = ending;
+                if has_verdict {
+                    ending.otherwise = None;
+                }
+                panic!("as a decoder with a mistake in it");
+            });
+            assert!(thread.join().is_err());
+            assert!(state.ended.load(Ordering::Relaxed));
+            let is_said = match said.try_recv() {
+                Ok(Reply::Unproven(Some(Unproven::Unread))) => is_checked,
+                Ok(Reply::Unread(why)) => !is_checked && why == "why",
+                _ => false,
+            };
+            assert_eq!(is_said, !is_stopped && !has_verdict);
         }
     }
 
@@ -1135,12 +1343,15 @@ mod tests {
             src: FileSource::open(
                 &ViewFile::Local(path.clone()),
                 &tokio::sync::watch::channel(()).1,
+                None,
             )
             .unwrap(),
             file: ViewFile::Local(path),
             detected: text::detect(b""),
+            is_checked: false,
             index: None,
             replies: tokio::sync::mpsc::unbounded_channel().0,
+            first_wanted_page: tokio::sync::watch::channel(0).1,
             search_cancel: Arc::default(),
             stop: Arc::default(),
             image_wanted: Arc::new(AtomicBool::new(true)),
@@ -1336,6 +1547,7 @@ mod tests {
         let search_in = search_started.elapsed();
         assert_eq!(hit.start, needle_at);
         handle.send(Request::TextPage {
+            id: 0,
             anchor: Anchor::Offset(hit.start),
             rows: 30,
             cols: None,

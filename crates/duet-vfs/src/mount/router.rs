@@ -507,6 +507,13 @@ impl FileSystem for Vfs {
         lease.fs().numbers_are_lent(&p).await
     }
 
+    async fn is_in_memory(&self, p: &VPath) -> bool {
+        let Ok((p, lease)) = self.lease(p).await else {
+            return false;
+        };
+        lease.fs().is_in_memory(&p).await
+    }
+
     async fn file_identity(&self, p: &VPath) -> Result<Option<crate::FileIdentity>> {
         let (p, lease) = self.lease(p).await?;
         let p = &p;

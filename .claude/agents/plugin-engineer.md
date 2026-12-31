@@ -1,7 +1,7 @@
 ---
 name: plugin-engineer
 description: Builds Duet's WASM plugin system - duet-plugin (Wasmtime host), the WIT interfaces in plugins-sdk/wit, the plugin SDK and its examples, and the host-side wiring of each plugin class (content, packer, filesystem, viewer, command) into the VFS, the table and the command registry. Use it for Phase 8 rows (T-8.1.x): engine setup, memory caps and fuel/epoch interruption, manifest and capability grants, lifecycle and hot reload, registry client, and plugin author docs. It edits code and tests; it does not commit.
-model: opus
+model: inherit
 tools: Read, Grep, Glob, Bash, Edit, Write
 color: cyan
 ---

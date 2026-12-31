@@ -122,6 +122,71 @@ drive was mounted. The resume can then call the job done, and a program that
 opens the file by name is told that there is none. The file is there; `chkdsk`
 is to mend the index. Run it on such a drive first, before resuming.
 
+**Finished files that `ntfs3` loses by itself.** NTFS keeps the names of a
+folder in an index (a B-tree) that the driver rewrites in place, with no
+journal and no order of writes. When the drive fails while files are added to
+a folder (pulled out, a loose cable, a failing stick), files that were already
+finished there can be gone after the next mount: copied, flushed, renamed into
+place, the drive and the folder flushed, and reported as done. In virtual
+machines this happened now and then in CI's two-job test, and a script that
+does the same without Duet lost names in the same way. While the drive stays
+mounted nothing shows it: it lists and reads what the kernel still has in
+memory. Since 2026-12-31 a job that wrote to a drive without a certain journal
+(NTFS, FAT, exFAT, `ext2`, `ext4` without one) and saw a write there fail,
+or that wrote to such a drive that had failed before and was not mounted
+again, names in its report, under "Files to check", every file, link and
+renamed entry it had made in its folders there, with what each was copied
+from; a notice that stays says how many. The report asks to check the drive,
+unplug it and mount it again, and then to compare each file with its source
+before relying on it or deleting the originals. A copy whose source is on the
+same drive is said to be no proof: both can be damaged. A copy's sources are
+kept anyway; a move keeps its sources from the failure on, and a file whose
+source it had removed before is said to be the only copy. That a change of
+metadata failed afterwards (FAT remounts itself read-only) does not take a
+file off the list. Still open:
+
+- the files are named only in the report of the job that ran when the drive
+  failed. If Duet was killed before that report, or the job was resumed after
+  a restart, the files finished before are not named (the recovery list does
+  not know them);
+- files another job finished there earlier, which had ended before the
+  failure, are not named either;
+- a move that removed a source before the failure was noticed has no other
+  copy if the driver lost that file. Moving to NTFS with `ntfs3` keeps this
+  risk; copy, check and then delete the originals instead;
+- folders are not listed, only what is in them; but a folder moved whole by
+  one rename (a move within the drive) is listed by itself, not what is in it;
+- only folders of this computer's own filesystems are looked at: a remote
+  or an archive written to is not;
+- a failure noted on a drive that could not be told puts in question only the
+  folders whose drive cannot be told either, not every drive without a
+  journal (a move is more careful and keeps its sources everywhere then). Those
+  rows say that the drive could not be told apart;
+- a drive that had failed before the job is not found if its folder cannot be
+  told which drive it is on any more, or has gone: as when Duet decides whether
+  to replace a file there.
+- a failure noted without a drive id (when the table of mounts could not be
+  read) no longer puts the files of a known drive in question: the price of
+  not putting every drive without a journal in question for any failure;
+- another partition of the same stick, or a disk image on it mounted as a loop
+  device, counts as another drive: a copy from there is offered as a source to
+  compare with, though the failure can have damaged it too;
+- so does an archive on the drive that failed: its members have no device of
+  their own to compare, and a file copied out of it is offered as a source to
+  compare with;
+- the list of files to check shows the first 200, the only copies first, and
+  then each other folder with how many there are; `L` copies the whole list
+  (`C` only the commands that check the drive).
+
+**To close this out:** amend the reports of jobs that finished earlier in this
+process when their drive fails later; stop cloning every finished job's report
+in each snapshot of the queue (`QueueManager::snapshot`, once a frame while the
+operation manager is open), which a long list of files to check makes dearer; on drives without a certain journal, set
+the deferred metadata and make the final flush of a move before its sources
+are removed, so that a failure there keeps them; name the files of a job
+killed before its report (the journal has its finished steps and the
+`DriveFailed` record).
+
 **Sources that stay although nothing is wrong.** Two rules keep them on a
 drive that is not certain to have a journal, because Duet cannot tell:
 
@@ -143,9 +208,9 @@ drive that is not certain to have a journal, because Duet cannot tell:
   copies and keeps all sources, and so does every one of a job started by an
   earlier version, or before Linux 6.8. After a cut the drive's list of used
   blocks can be out of date, and new files are then written over finished
-  ones. Check the drive (`fsck`, `chkdsk`), then start the move again: a new
-  move is not held up. (It does not know of the cut, so without the check it
-  can meet the same damage.)
+  ones. Check the drive, then start the move again: a new move is not held up
+  and does not know of the cut. See "a drive that was cut off has to be
+  checked before it is used again".
 
 An `ext4` whose journal is on another drive, and any drive in a sandbox that
 hides `/proc/fs/jbd2`, count as without one. On a drive with a journal only
@@ -164,7 +229,8 @@ And when a FAT or exFAT drive is pulled out during a copy or move, a file
 that had just got its final name can be unreadable when the drive comes
 back. The job reports that file as failed and its source is still there.
 Duet removes such a file when the drive still answers; on one that is gone
-it cannot, and the report says a damaged file may be left.
+it cannot, and the report says a damaged file may be left. Check the drive
+before you delete that file.
 
 A *rename* on a FAT drive, or a move within one, is not flushed at all:
 pulled out within about half a minute, the file can have its old name, or
@@ -193,6 +259,102 @@ others.
 **To close this out:** for renames within a drive, flush at the end of the
 job where `FileSystem::entry_is_only_a_name` is false. For FUSE and network
 drives: say in the report when a drive could not be asked.
+
+## FR-OPS-07: a drive that was cut off has to be checked before it is used again
+
+**Found during:** the power-cut test for "keep the old file", 2026-12-26 (Linux
+6.18, FAT32, exFAT and `ntfs3` in a virtual machine, cut after every write).
+
+**Behavior:** FAT, exFAT, NTFS and other drives without a journal can be left
+inconsistent when they lose power or are pulled out while Duet (or any program)
+writes to them:
+
+- on FAT32 a finished copy and the unfinished file it was made from
+  (`.duet-partial-…`) can be two names for the same data. Deleting the unfinished
+  one frees the data of the finished one, and the next file is written over it;
+- on FAT32 and exFAT data in use can count as free. A new copy or move is then
+  partly written over other files, or is damaged when one of those is deleted.
+
+Files were lost for good when a move was cut off, the job discarded, the move
+started again and the unfinished files deleted: the second move had reported
+success and removed its sources. On exFAT, and on a nearly full FAT32 drive, the
+second move alone was enough in some runs. None was lost when the drive was
+checked first.
+
+**What to do,** before anything is copied to such a drive or deleted from it: keep
+the originals, unmount the drive everywhere it is mounted (don't eject it: the
+check needs its device), check it, and mount it again.
+`lsblk -o PATH,SIZE,FSTYPE,LABEL,MOUNTPOINTS` shows its kind and its device; look
+each time, as the name changes when a drive is plugged in again. Find it by the
+label, or by the size if it has none (not a line with others below it: that is a
+whole disk); the partition the computer starts from is often `vfat`
+too. If in doubt, don't run the check.
+**`fsck.vfat` doesn't notice that a drive is mounted** and then destroys healthy
+files on it. The lines below only say "Still mounted" then, also if something on the
+drive is mounted: a partition of a whole disk, an opened LUKS drive, a RAID. They
+look after the password was typed. If `lsblk` fails or is not installed, they check
+nothing. They also run on a drive of their own kind only:
+`xfs_repair` with the name of another drive can overwrite a healthy one that was XFS
+once. So a drive too damaged for `blkid` to tell its kind is refused as well; its tool
+has to be started by hand then. And they refuse a device that has others on it, as
+a whole disk has its partitions: `fsck.vfat` can take a FAT header from before the
+disk was partitioned for the drive, and then destroys the healthy partition.
+When Duet knows the UUID of the drive whose name it puts in the line, the line checks
+only the drive with that UUID, as `blkid` reads it from the drive: once the drive is
+away, the next stick plugged in can get its name, and that one is refused with "This
+is not it: another drive has its name now". Two drives with the same UUID (one copied
+from the other with `dd`) can't be told apart this way.
+
+They can't see five cases, so unmount the drive the plain way: after
+`umount -l` with a program still using the drive (close that program first), for an
+image file opened as two loop devices of which the other one is mounted (or a loop
+device opened on the drive itself and mounted), in a
+container or another mount namespace that still has it (or without `/proc`, from
+which `lsblk` knows what is mounted), and a drive that is mounted
+in the moment between the look and the check. The fifth is a disk with partitions the
+system doesn't know of (partitioned a moment ago, or an image attached without its
+partitions, `losetup` without `-P`): it looks like a drive without partitions. If you
+have just partitioned the drive, unplug it and plug it back first.
+
+A drive that the system runs from, or that has your own files (`/home`), can't be
+unmounted. For one that failed a write Duet says to copy what can't be replaced to
+another drive and restart the computer, and only if the failure comes back to run the line from a live system. Most systems check `ext4`
+while they start (not if the sixth field in `/etc/fstab` is 0); btrfs and XFS are not
+checked then.
+
+Run the line again until it reports no more errors: one run of `fsck.vfat -a` left a
+damaged folder after 3 of 500 power cuts, and the kernel then makes the drive
+read-only.
+
+| Drive | Check |
+|---|---|
+| FAT, FAT32 | `sudo sh -c 't=$(blkid -p -o value -s TYPE "$1"); set -- "$1" $(lsblk -no PATH "$1"); m=$(lsblk -no MOUNTPOINT "$1") && case $t:$#:$m in *:*:*[![:space:]]*) echo Still mounted: unmount it first;; vfat:2:*) fsck.vfat -a -w "$1";; vfat:*) echo This is not it: lsblk shows others below it;; *) echo This is not a vfat drive;; esac' sh /dev/…` |
+| exFAT | `sudo sh -c 't=$(blkid -p -o value -s TYPE "$1"); set -- "$1" $(lsblk -no PATH "$1"); m=$(lsblk -no MOUNTPOINT "$1") && case $t:$#:$m in *:*:*[![:space:]]*) echo Still mounted: unmount it first;; exfat:2:*) fsck.exfat -y "$1";; exfat:*) echo This is not it: lsblk shows others below it;; *) echo This is not an exfat drive;; esac' sh /dev/…` |
+| `ext2`, `ext4` made without a journal | `sudo sh -c 't=$(blkid -p -o value -s TYPE "$1"); set -- "$1" $(lsblk -no PATH "$1"); m=$(lsblk -no MOUNTPOINT "$1") && case $t:$#:$m in *:*:*[![:space:]]*) echo Still mounted: unmount it first;; ext[234]:2:*) e2fsck -f "$1";; ext[234]:*) echo This is not it: lsblk shows others below it;; *) echo This is not an ext2, ext3 or ext4 drive;; esac' sh /dev/…` |
+| btrfs, XFS, F2FS that failed a write | the same with that kind (`btrfs`, `xfs`, `f2fs`), and `btrfs check` (it only reports: copy your files to another drive if there are errors), `xfs_repair` (never with `-L`) or `fsck.f2fs -f` |
+| NTFS | in Windows: `chkdsk X: /f` |
+
+**The check itself can empty a finished file:** of two names for the same data
+`fsck.vfat` cuts off the second it comes to, and that can be the finished copy. So
+keep the originals after the check too, and compare the files the job had copied or
+replaced with them. Unfinished files can be deleted once the finished ones match
+their originals.
+
+Duet's texts say so since 2026-12-26; before, the notice after a discard advised
+deleting the unfinished files. **But Duet does not hold up a new job** on such a
+drive, and on NTFS and `ext2` a resume still copies to the drive and removes the
+unfinished files by itself, without a check (it keeps the sources of a move). A
+network drive has to be checked on the computer it is connected to. The command in
+a text names the device only if there is no doubt which one it is, and never when a
+resume is refused, or for unfinished files whose folder a discard could not find.
+A path that leads through a symlink, or is not there any more, gets the general
+advice, also if it is on one of the computer's own disks: Duet doesn't follow it to
+find the drive. If the link is on a network drive, the text speaks of that drive's
+computer, though the link can lead to a stick in this one: check the stick here.
+
+**To close this out:** remember the cut, also after a discard, and ask before the
+next job writes to that drive; touch nothing there in a resume or discard before
+it was checked.
 
 ## FR-OPS-07: files already replaced when a drive fails a flush are gone
 
@@ -251,7 +413,8 @@ ext4 without a journal, after failed writes).
 **Behavior:** a drive in trouble can answer a write with "no space left"
 (`ENOSPC`) while it has plenty. If Duet knows of a failed write there, and the
 drive shows enough free bytes, the step fails and the report says to unmount
-the drive and mount it again. The job still pauses as for a full drive if
+the drive, check it and mount it again (or, if the system runs from it, to restart the
+computer). The job still pauses as for a full drive if
 
 - Duet doesn't know of a failure: the "no space" is the first sign, or the
   drive keeps a journal, which Duet does not list as failed. The notice says
@@ -279,6 +442,25 @@ top folder that takes no more names, and there waiting is right.
 
 **To close this out:** let the user fail the one step from the notice, or skip
 it, instead of only resuming or cancelling.
+
+## T-5.1.10: an error ext4 finds during a write may get the wrong advice
+
+**Found during:** CI, 2026-12-31 (the privileged test of a damaged ext4 drive).
+
+**Behavior:** Duet tells a damaged ext4 drive by the count of errors the kernel
+shows for it (`/sys/fs/ext4/<device>/errors_count`). On a drive with a journal
+that keeps going after an error (the default), the kernel writes that count a
+moment after the error, from a thread of its own. If ext4 finds the damage in
+the very write that failed, Duet can look before the count is there, and then
+says to unmount the drive and mount it again instead of to check it with
+`fsck`. Errors found before are counted long before. Only the advice is
+different: what Duet refuses, retries or keeps does not depend on it.
+
+**Why deferred:** no attribute of the kernel shows the error at once; the fix
+is to look a second time.
+
+**To close this out:** when a write has failed, look at the count again after
+a tenth of a second before choosing the advice.
 
 ## FR-NAV-13: quick-search does not exit when the panel loses window focus
 
@@ -676,7 +858,10 @@ cursor shows a label with its name, not a listing or an entry count.
 (4) The preview inherits the viewer's own gaps (encoding fallback, wrap
 by characters, no image zoom). (5) In the Tree view (Ctrl+F10) the
 cursor lives in the tree widget, which the preview does not observe;
-it follows the table's last cursor instead.
+it follows the table's last cursor instead. (6) Esc closes the preview only
+from inside it (Tab goes there); in the file panel Esc is the panel's own,
+and Ctrl+Q closes the preview from both. Its bottom line names the keys that
+work where the keyboard is. Not compared hands-on with Total Commander.
 
 **Root cause:** scope. Persisting the mode needs a per-panel field in the
 session model; a directory preview needs a listing off the UI thread,
@@ -1171,7 +1356,8 @@ keeps its source. What is left:
     what it left unfinished is to be overwritten; "Overwrite" for all would
     replace files it had left alone. An interrupted
     job can be discarded; a partial file it left is then
-    not removed, but named. This goes for jobs in the drive's top folder too.
+    not removed, but named. Check the drive before you delete that file or copy
+    anew. This goes for jobs in the drive's top folder too.
     Duet does not look at a drive's own id (volume ID) yet, which could tell.
   - A job in the journal of an older Duet has no mount recorded and is
     refused on such a drive, for good. (The same is said of one that was on
@@ -1382,12 +1568,15 @@ its last step; the sources stayed. Now:
   plainly as well. Two files without one are never taken for the same.
 - **If a driver's numbers stop telling files apart** after Duet looked at the
   scratch files, or a file has no number any more, the first file moved there
-  keeps both names, and the step fails saying so. Delete the old name by hand.
+  keeps both names, and the step fails saying so. Delete the old name by hand; if
+  the drive was unplugged or lost power, check it first (see "a drive that was cut
+  off has to be checked").
   The files after it are renamed plainly.
 - **Killed right after the link**, a file being moved has both names, whole
   under each. Two hard links that were there before the job look exactly the
   same, so neither a resumed job nor "discard" removes one: the resumed job
-  skips the item and reports it. Delete the old name by hand. The same goes
+  skips the item and reports it. Check the drive (see "a drive that was cut off has
+  to be checked"), then delete the old name by hand. The same goes
   for a file that was being given another name ("Rename automatically"); there
   the report says that the two are one file. Killed any later, a resume finds
   the item done.
@@ -1585,7 +1774,9 @@ the step then succeeds, or the job is cancelled, and it still cannot be
 removed: then nothing names it. After write errors on the drive
 a discard can say that nothing is left, and a partial file is there all the
 same (12 of 40 discards on FAT, Linux 6.18). It is marked (`.duet-partial-*`), never under a real
-name, and holds a copy of its source or the beginning of one; nothing is lost. But the
+name, and holds a copy of its source or the beginning of one; nothing is lost.
+(If the device was cut off, check it before you delete such a file: see "a drive
+that was cut off has to be checked before it is used again".) But the
 job has finished (with an error), so its journal no longer lists the
 file as an orphan and no later recovery pass offers to discard it.
 
@@ -1632,12 +1823,51 @@ compares that.)
   of an earlier session's that had the same number.
 - **An interrupted permanent delete is not finished by Duet.** Since 2026-12-26 it
   deletes nothing more, whether it is resumed or run again, nor does an interrupted
-  emptying of the trash: what has the old names by then can be new. "Resume" ends with
-  the list of what is left, and the user has to select it and delete it again. Until
-  the recovery dialog offers to go there, that list is only in the job's report,
-  which is gone once Duet closes. A folder that is named may be half empty. After an
+  emptying of the trash: what has the old names by then can be new. “Resume” deletes
+  nothing; the job's report then lists what is left, and the user has to select it and
+  delete it again. That list is gone once Duet closes. If one of the drives it deleted
+  from is not connected, "Resume" is refused until it is; a FAT or exFAT stick is never
+  recognised again, so such a job can only be discarded, or lists that part as unknown.
+  A drive that keeps no times of birth (NTFS through ntfs-3g, ext4 made with small
+  inodes) can't be told from another one in its place that has the same folders. Nor can
+  a card written from the same image. So a move to the trash that was interrupted on such
+  a drive can only be resumed as long as the drive was not unmounted since, nor the
+  computer restarted. After that, discard the job and choose the files again.
+  A disk that is mounted outside `/run/media`, `/media` and `/mnt` is given up if, after a
+  restart, another one is at its place that was formatted since: that is what an
+  encrypted `/tmp` looks like. Nothing on the other one is touched.
+  A folder that is named may be half empty. After an
   emptying of the trash the `.trashinfo` of an item that had just been removed can be
   left there, and is named too.
+- **An interrupted delete from an older version of Duet goes by names.** Its record does
+  not say what its folders were mounted at. It waits for a missing folder below
+  `/run/media`, `/media` or `/mnt`, but its list is shown, and the job closed, if another
+  drive is mounted at that place, if the drive was mounted elsewhere (`/data`, through a
+  link or a bind mount) or at `/mnt` itself, or was mounted inside another drive.
+  An interrupted move to the trash could take a file from another drive, so it is only
+  continued as follows:
+  - Records from 24 December 2026 on have the time the file's folder was made. If the
+    folder that is there now was made at that time, the job goes on; if at another, or if
+    the drive there keeps no such times, it is refused until the right one is connected.
+  - If the record has no such time (an earlier one, or of a drive that keeps none), it is
+    refused on a drive that can be taken out, also if it is the right one:
+    below those three folders, on USB, a card in a reader, one that the kernel calls
+    removable, and an image or encrypted drive on one of these.
+  - **Not covered:** without those times, a drive that is mounted elsewhere and that the
+    kernel does not call removable goes by its numbers, and another one can have the same:
+    SATA or NVMe disks changed while the computer runs, network folders, and some FUSE
+    drives. Discard such a job if another disk is there now.
+
+  A job that is refused stays in the list until you discard it.
+  Discarding and choosing the files again is always right.
+- **A copy or move that is resumed can take another drive for its own.** If Duet was
+  interrupted, and another stick is plugged in at the same place, it usually has the
+  device number of the first, and a folder in the same position the same inode number.
+  Duet then goes on there: the rest of the files is written to that stick, or read from
+  it. A move compares each file with its copy before it removes it. Before resuming, make
+  sure that the right drive is connected. (Not on FAT and exFAT, where a drive that was
+  unplugged is always refused; an interrupted delete looks at when the drive was
+  formatted as well.)
 - **A delete that waits does not compare the files with those chosen.** The dialog
   does, right before the job is queued, but the job's `Remove` steps have only paths.
   A file that another program puts under the same name while the job waits in the
@@ -1690,8 +1920,8 @@ interrupted job had begun or finished
 - **A damaged copy is reported, not repaired.** A FAT memory stick pulled
   out during a move can leave an empty or damaged file under a final name.
   It cannot be told from a file the user put there, so both it and the
-  source are kept; the user deletes the damaged one and moves the file
-  again.
+  source are kept. Check the drive for errors first, then delete the damaged
+  one and move the file again.
 - **After a reboot some jobs cannot be resumed.** If the drive got another
   device number, its folder is recognised by inode number and time of
   birth. A journal from before 2026-12-24 and a filesystem that keeps no
@@ -3290,13 +3520,36 @@ second half; writing 7z is B13.
   third one waits, and the dialog says that it is being checked.
 - **A password for a file over 16 MiB may turn out wrong later.** Duet reads
   up to 16 MiB before it says that a password fits, and before the viewer
-  shows an encrypted file, so F3 on one takes a moment longer each time. A wrong ZipCrypto one
-  that passes the quick check (1 in 256), or a 7z one with no small file to
-  try it on, shows garbage at first. The viewer says in its bottom line that
-  the password is not confirmed yet, and reads on to the end of the file by
-  itself; a wrong one is then found out, the garbage goes, and it asks again.
-  A file over 1 GiB is read to its end only if it is text (whose lines are
-  counted), and the quick view reads no file further: the line stays there.
+  shows an encrypted file, so the first F3 on one takes a moment longer. A
+  wrong ZipCrypto one that passes the quick check (1 in 256), or a 7z one with
+  no small file to try it on, shows garbage at first. The viewer says in its
+  bottom line that the password is not confirmed yet, and reads on to the end
+  of the file by itself; a wrong one is then found out, the garbage goes, and
+  it asks again. A file over 1 GiB is read to its end only if it is text (whose
+  lines are counted), and the quick view reads no file further: there the line
+  stays, beside the keys. A file read to its end is remembered for as long as
+  its archive stays open; opened again, the file is checked again. On a network
+  mount that reads up to 1 GiB over the network for one F3, until the viewer is
+  closed. Moving about in the file does not interrupt that, except as below. If
+  other work has the memory it takes to unpack the file, the line says so and
+  the file is not checked before the next F3. With a very large dictionary
+  (7-Zip's highest levels) there is memory for one reader at a time: moving to
+  another place in the file interrupts the check, which begins again 2 seconds
+  later at the earliest, and a jump in the file takes a second longer
+  meanwhile.
+- **A jump far into a large packed file takes as long as unpacking it up to
+  there.** The viewer says "Going to the end…" meanwhile, and another key takes
+  the place of the jump at once; the same jump made again then begins anew.
+  Page Down and the arrows do not end one another: a key held down would
+  never get anywhere.
+- **Damage further on in a file is found only when that part is read.** F3 on a
+  text in an archive shows the first page before the rest is read. While its
+  lines are counted the whole file is read, and the viewer then says in its
+  bottom line that it is damaged or cut short. The quick view counts no lines,
+  and of a file that is no text, without a password, only the part shown is
+  read: there nothing is said until you get there ("That part can’t be read"; the
+  page shown stays), and of a file that is stored
+  without compression in a zip not even then, if you jump to its end.
 - **Files compressed with Deflate, Deflate64, Brotli or LZ4 do not open.**
   They are listed, and opening one names the method. 7-Zip uses these in a
   7z only when told to (Brotli and LZ4 come from modified versions). The

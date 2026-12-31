@@ -216,6 +216,8 @@ impl QueueManager {
         events: mpsc::UnboundedSender<JobEvent>,
         runtime: Handle,
     ) -> Self {
+        // Known by the time a drive fails.
+        crate::drives::look_for_home();
         QueueManager {
             state: Arc::new(Mutex::new(QueueState {
                 next_id: first_id(),
@@ -754,6 +756,8 @@ fn fail_job(
         let control = entry.control.as_ref();
         let report = JobReport {
             was_cancelled: control.is_some_and(|c| c.state() == crate::ControlState::Cancelled),
+            in_question: Vec::new(),
+            in_question_reasons: Vec::new(),
             started_at,
             left_open,
             finished_at: Some(now),

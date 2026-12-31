@@ -1148,6 +1148,299 @@ fn viewed(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) -> Vec<Str
     })
 }
 
+/// `zip` of a file `name` with `text`, packed.
+fn deflated(name: &str, text: &[u8]) -> Vec<u8> {
+    let level = flate2::Compression::fast();
+    let mut packer = flate2::write::DeflateEncoder::new(Vec::new(), level);
+    packer.write_all(text).unwrap();
+    let packed = packer.finish().unwrap();
+    let mut crc = flate2::Crc::new();
+    crc.update(text);
+    let mut out = zip(&[(name, &packed)]);
+    let directory = 30 + name.len() + packed.len();
+    // The method, the checksum and the size of the text, twice.
+    for at in [8, directory + 10] {
+        out[at..at + 2].copy_from_slice(&8u16.to_le_bytes());
+        out[at + 6..at + 10].copy_from_slice(&crc.sum().to_le_bytes());
+        out[at + 14..at + 18].copy_from_slice(&(text.len() as u32).to_le_bytes());
+    }
+    out
+}
+
+/// While a jump far into a packed file is under way it is said where to, and
+/// another key takes its place at once; the lines counted meanwhile, or another
+/// size, don't. One pressed before the file is open is made when it is.
+#[gpui::test]
+fn a_jump_in_a_packed_file_waits_for_it_and_gives_way_to_another(cx: &mut TestAppContext) {
+    use crate::file_table::listing_gate;
+    use crate::viewer::worker::page_gate;
+    let text: String = (0..400_000).map(|n| format!("line {n}\n")).collect();
+    let (_dir, dir) = folder(&[("a.zip", deflated("jump.txt", text.as_bytes()))]);
+    with_workspace(cx, |workspace, vcx| {
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "a.zip", "enter");
+        wait_at(vcx, &table, &dir.join("a.zip"));
+        let last = |vcx: &mut VisualTestContext| {
+            viewed(&workspace, vcx).last().cloned().unwrap_or_default()
+        };
+        let first = |vcx: &mut VisualTestContext| {
+            viewed(&workspace, vcx).first().cloned().unwrap_or_default()
+        };
+        press_on(vcx, &table, "jump.txt", "f3");
+        vcx.simulate_keystrokes("ctrl-end");
+        wait_until(vcx, |vcx| last(vcx) == "line 399999");
+        let viewer = workspace.read_with(vcx, |ws, _| ws.viewer.clone().unwrap());
+        let notice = |vcx: &mut VisualTestContext| {
+            draw(vcx);
+            viewer.read_with(vcx, |viewer, _| viewer.drawn_status().0)
+        };
+        vcx.simulate_keystrokes("ctrl-home");
+        wait_until(vcx, |vcx| first(vcx) == "line 0");
+        wait_until(vcx, |vcx| {
+            viewer.read_with(vcx, |viewer, _| !viewer.is_counting())
+        });
+        assert_eq!(notice(vcx), "");
+
+        let held = listing_gate::hold(&page_gate("jump.txt"));
+        vcx.simulate_keystrokes("ctrl-end");
+        assert_eq!(notice(vcx), "", "not said of a short wait");
+        wait_until_live(vcx, |vcx| notice(vcx) == "Going to the end\u{2026}");
+        assert_eq!(first(vcx), "line 0");
+        // At once, though the page at the end is still not there.
+        vcx.simulate_keystrokes("ctrl-home");
+        wait_until(vcx, |vcx| notice(vcx).is_empty());
+        assert_eq!(first(vcx), "line 0");
+
+        vcx.simulate_keystrokes("ctrl-end");
+        viewer.update(vcx, |viewer, cx| {
+            use crate::viewer::worker::Reply;
+            let (fraction, complete) = (1.0, true);
+            viewer.on_reply(Reply::IndexProgress { fraction, complete }, cx);
+        });
+        vcx.simulate_resize(gpui::size(px(700.), px(500.)));
+        wait_until_live(vcx, |vcx| notice(vcx) == "Going to the end\u{2026}");
+        drop(held);
+        wait_until(vcx, |vcx| last(vcx) == "line 399999");
+        // (It was asked for once more, for the other size.)
+        wait_until(vcx, |vcx| notice(vcx).is_empty());
+    });
+}
+
+/// A step to the next row that is asked for once more, for another size of the
+/// window, goes no further for a page that came meanwhile.
+#[gpui::test]
+fn a_step_asked_for_twice_is_one_step(cx: &mut TestAppContext) {
+    use crate::file_table::listing_gate;
+    use crate::viewer::text::{Page, Position};
+    use crate::viewer::worker::{Reply, page_gate};
+    let text: String = (0..1000).map(|n| format!("line {n}\n")).collect();
+    let (_dir, dir) = folder(&[("a.zip", zip(&[("step.txt", text.as_bytes())]))]);
+    with_workspace(cx, |workspace, vcx| {
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "a.zip", "enter");
+        wait_at(vcx, &table, &dir.join("a.zip"));
+        press_on(vcx, &table, "step.txt", "f3");
+        wait_until(vcx, |vcx| !viewed(&workspace, vcx).is_empty());
+        let viewer = workspace.read_with(vcx, |ws, _| ws.viewer.clone().unwrap());
+        let under_way = |vcx: &mut VisualTestContext| {
+            viewer.read_with(vcx, |viewer, _| viewer.page_under_way())
+        };
+        wait_until(vcx, |vcx| {
+            under_way(vcx).is_none() && !viewer.read_with(vcx, |viewer, _| viewer.is_counting())
+        });
+        for mode in ["ctrl-1", "ctrl-2"] {
+            vcx.simulate_keystrokes(mode);
+            wait_until(vcx, |vcx| under_way(vcx).is_none());
+            let rows = viewed(&workspace, vcx);
+            let held = listing_gate::hold(&page_gate("step.txt"));
+            // Both from the first row, as none of them came yet.
+            vcx.simulate_keystrokes("down down");
+            let second = under_way(vcx).unwrap();
+            viewer.update(vcx, |viewer, cx| {
+                let id = second - 1;
+                viewer.on_reply(
+                    match mode {
+                        "ctrl-1" => Reply::Text {
+                            id,
+                            page: Page {
+                                rows: Vec::new(),
+                                top: Position {
+                                    row_start: 7,
+                                    piece: 0,
+                                },
+                                at_start: false,
+                                at_end: false,
+                            },
+                            encoding: viewer.encoding().unwrap(),
+                            line: None,
+                            total_lines: None,
+                        },
+                        _ => Reply::Hex {
+                            id,
+                            rows: Vec::new(),
+                            first_row: 1,
+                            row_count: 500,
+                        },
+                    },
+                    cx,
+                );
+            });
+            let width = if mode == "ctrl-1" { 700. } else { 720. };
+            vcx.simulate_resize(gpui::size(px(width), px(500.)));
+            draw(vcx);
+            assert!(under_way(vcx) > Some(second), "it was asked for again");
+            drop(held);
+            wait_until(vcx, |vcx| under_way(vcx).is_none());
+            assert_eq!(viewed(&workspace, vcx)[0], rows[1], "{mode}");
+            vcx.simulate_keystrokes("ctrl-home");
+            wait_until(vcx, |vcx| viewed(&workspace, vcx).first() == rows.first());
+        }
+    });
+}
+
+/// A key pressed before the file is open is for nothing if that is a picture,
+/// or is shown as one: nothing waits for it, and the text begins at the top.
+#[gpui::test]
+fn a_jump_kept_for_a_picture_is_dropped(cx: &mut TestAppContext) {
+    let mut png = std::io::Cursor::new(Vec::new());
+    let noise = |x: u32, y: u32| {
+        let n = (x * 7919 + y * 104_729).wrapping_mul(2_654_435_761);
+        image::Rgba([(n >> 8) as u8, (n >> 16) as u8, (n >> 24) as u8, 255])
+    };
+    image::RgbaImage::from_fn(200, 200, noise)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let text: String = (0..1000).map(|n| format!("line {n}\n")).collect();
+    let (_dir, dir) = folder(&[("a.txt", text.into_bytes()), ("pic.png", png.into_inner())]);
+    with_workspace(cx, |workspace, vcx| {
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "a.txt", "f3");
+        wait_until(vcx, |vcx| !viewed(&workspace, vcx).is_empty());
+        let viewer = workspace.read_with(vcx, |ws, _| ws.viewer.clone().unwrap());
+        for (name, to_it) in [("pic.png", "view.next_file"), ("a.txt", "view.prev_file")] {
+            // In one go, so that the file can't be open before the key.
+            viewer.update_in(vcx, |viewer, window, cx| {
+                viewer.run_command(to_it, window, cx);
+                viewer.go(crate::viewer::Move::End, cx);
+                if name == "a.txt" {
+                    viewer.run_command("view.mode_image", window, cx);
+                }
+            });
+            // Shown, or it is said why not.
+            wait_until(vcx, |vcx| {
+                viewer.read_with(vcx, |viewer, _| {
+                    viewer.has_image() || viewer.status().is_some()
+                })
+            });
+            vcx.background_executor
+                .advance_clock(Duration::from_secs(1));
+            draw(vcx);
+            let (notice, _) = viewer.read_with(vcx, |viewer, _| viewer.drawn_status());
+            assert!(!notice.starts_with("Going"), "{name}: {notice}");
+            vcx.simulate_keystrokes("ctrl-1");
+            wait_until(vcx, |vcx| {
+                !viewed(&workspace, vcx).is_empty()
+                    && viewer.read_with(vcx, |viewer, _| viewer.page_under_way().is_none())
+            });
+            let at = viewer.read_with(vcx, |viewer, _| viewer.current_offset());
+            assert_eq!(at, 0, "{name}");
+            viewer.update_in(vcx, |viewer, window, cx| {
+                viewer.run_command("view.mode_auto", window, cx);
+            });
+        }
+    });
+}
+
+/// A text that is damaged further on shows its first page, and says for as long
+/// as it is shown that the rest can't be read, beside the keys.
+#[gpui::test]
+fn a_text_that_is_damaged_further_on_says_so(cx: &mut TestAppContext) {
+    use crate::viewer::worker::{Reply, Unproven};
+    const SAYS: &str = "The file can\u{2019}t be read to its end: it is damaged or cut short.";
+    let text: String = (0..400_000).map(|n| format!("line {n}\n")).collect();
+    let whole = deflated("a.txt", text.as_bytes());
+    let damaged = |mut archive: Vec<u8>| {
+        let at = archive.len() * 9 / 10;
+        archive[at] ^= 0xff;
+        archive
+    };
+    let (_dir, dir) = folder(&[
+        ("packed.zip", damaged(whole.clone())),
+        ("stored.zip", damaged(zip(&[("a.txt", text.as_bytes())]))),
+        ("whole.zip", whole),
+    ]);
+    with_workspace(cx, |workspace, vcx| {
+        let table = left_at(&workspace, vcx, &dir);
+        let viewer = |vcx: &mut VisualTestContext| {
+            workspace.read_with(vcx, |ws, _| ws.viewer.clone().unwrap())
+        };
+        let position = |vcx: &mut VisualTestContext| {
+            let viewer = viewer(vcx);
+            viewer.read_with(vcx, |viewer, _| viewer.position_text())
+        };
+        for name in ["packed.zip", "stored.zip", "whole.zip"] {
+            press_on(vcx, &table, name, "enter");
+            wait_at(vcx, &table, &dir.join(name));
+            press_on(vcx, &table, "a.txt", "f3");
+            wait_until(vcx, |vcx| !viewed(&workspace, vcx).is_empty());
+            wait_until(vcx, |vcx| !position(vcx).contains("indexing"));
+            draw(vcx);
+            assert_eq!(viewed(&workspace, vcx)[0], "line 0", "{name}");
+            let (notice, keys) = viewer(vcx).read_with(vcx, |viewer, _| viewer.drawn_status());
+            assert!(keys.starts_with("Esc close"), "{name}: {keys}");
+            if name == "whole.zip" {
+                assert_eq!(notice, "");
+                wait_until(vcx, |vcx| position(vcx) == "Line 1 of 400,000 \u{b7} 0%");
+                // Nor is it counted on when a password can't be checked.
+                viewer(vcx).update(vcx, |viewer, cx| {
+                    let (fraction, complete) = (0.5, false);
+                    viewer.on_reply(Reply::IndexProgress { fraction, complete }, cx);
+                    viewer.on_reply(Reply::Unproven(Some(Unproven::Checking)), cx);
+                    assert!(viewer.is_counting());
+                    viewer.on_reply(Reply::Unproven(Some(Unproven::Unread)), cx);
+                    assert!(!viewer.is_counting());
+                    // Counted once more, it isn't known yet that it can't be.
+                    viewer.on_reply(Reply::Unproven(None), cx);
+                    viewer.on_reply(Reply::Unread(SAYS.to_string()), cx);
+                });
+                draw(vcx);
+                let notice = |vcx: &mut VisualTestContext| {
+                    viewer(vcx).read_with(vcx, |viewer, _| viewer.drawn_status().0)
+                };
+                assert_eq!(notice(vcx), SAYS);
+                viewer(vcx).update(vcx, |viewer, cx| {
+                    let (fraction, complete) = (0.0, false);
+                    viewer.on_reply(Reply::IndexProgress { fraction, complete }, cx);
+                });
+                draw(vcx);
+                assert_eq!(notice(vcx), "");
+            } else {
+                assert_eq!(notice, SAYS, "{name}");
+                assert_eq!(position(vcx), "Line 1 \u{b7} 0%", "{name}");
+            }
+            if name == "packed.zip" {
+                // The end can't be shown: that is said until a page is there.
+                let notice = |vcx: &mut VisualTestContext| {
+                    draw(vcx);
+                    viewer(vcx).read_with(vcx, |viewer, _| viewer.drawn_status().0)
+                };
+                vcx.simulate_keystrokes("ctrl-end");
+                wait_until(vcx, |vcx| notice(vcx) != SAYS);
+                assert_eq!(
+                    notice(vcx),
+                    "That part can\u{2019}t be read: the file is damaged or cut short."
+                );
+                assert_eq!(viewed(&workspace, vcx)[0], "line 0");
+                vcx.simulate_keystrokes("ctrl-home");
+                wait_until(vcx, |vcx| notice(vcx) == SAYS);
+            }
+            vcx.simulate_keystrokes("escape");
+            vcx.simulate_keystrokes("backspace");
+            wait_at(vcx, &table, &dir);
+        }
+    });
+}
+
 #[gpui::test]
 fn f3_and_ctrl_q_show_files_inside_an_archive(cx: &mut TestAppContext) {
     with_workspace(cx, |workspace, vcx| {

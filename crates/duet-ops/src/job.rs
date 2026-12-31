@@ -71,6 +71,15 @@ pub enum JobKind {
     PurgeTrash,
 }
 
+impl JobKind {
+    /// Whether it removes for good what the user chose. Once interrupted, such a job
+    /// deletes nothing more: gone on with, it lists what is left
+    /// ([`JobReport::lists_what_is_left`]).
+    pub fn deletes_for_good(self) -> bool {
+        matches!(self, Self::Delete { permanent: true } | Self::PurgeTrash)
+    }
+}
+
 /// A queued job: a `Plan` plus its current lifecycle state and queue
 /// position. This is the type a queue manager (T-5.1.13) lists, reorders,
 /// and drives pause/resume/cancel through.
@@ -92,6 +101,9 @@ pub struct Job {
 }
 
 /// A [`Job`]'s lifecycle state.
+// (A queue holds a few dozen of them, each in a `Job` with its plan: boxing the
+// report would change every match on it for a few hundred bytes.)
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum JobState {
     /// Waiting in the queue; not yet planning or running.
@@ -194,6 +206,50 @@ pub struct JobReport {
     /// wanted any more ([`crate::run_again`]).
     #[serde(default)]
     pub was_cancelled: bool,
+    /// What the job finished on a drive that is not certain to keep a journal
+    /// and that a write to failed during the job, or had failed before and was
+    /// not mounted again since ([`crate::drives`]): such a drive can have lost
+    /// it although every flush of it succeeded. NTFS rewrites a folder's index
+    /// in place, and the kernel's driver has been seen to lose files that were
+    /// finished, flushed and renamed when the drive failed while more were
+    /// written to the same folder. Not an error -- each of them was done -- and
+    /// not run again (`crate::run_again`): the user checks them first
+    /// ([`IN_QUESTION_WHY`] says why, once). Those whose own step is among
+    /// `errors` are not here; an error of a later step about the same file (its
+    /// metadata) does not take it out. Absent from reports serialized before the
+    /// field existed, and ignored by a Duet from before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_question: Vec<InQuestion>,
+    /// What to do about them, each text once: a drive has thousands of files
+    /// that one check of it does for ([`InQuestion::reason`]). With
+    /// `in_question`, or absent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_question_reasons: Vec<String>,
+}
+
+/// Why the files of [`JobReport::in_question`] are there, for whoever shows them.
+pub const IN_QUESTION_WHY: &str = "A write to the drive failed, and it keeps no journal. Files \
+     already finished in folders the job wrote to there can be lost. Until it has been checked \
+     and mounted again, it can still show them as fine.";
+
+impl JobReport {
+    /// Whether all it has to say is what an interrupted delete left
+    /// ([`JobKind::deletes_for_good`]).
+    pub fn lists_what_is_left(&self) -> bool {
+        let mut skipped = self.skipped.iter();
+        self.errors.is_empty()
+            && !self.skipped.is_empty()
+            && skipped.all(|skip| crate::recovery::is_left_by_a_delete(&skip.reason))
+    }
+
+    /// What to do about `entry`, one of [`Self::in_question`]; empty if this
+    /// report does not have it.
+    pub fn reason_of(&self, entry: &InQuestion) -> &str {
+        let reasons = &self.in_question_reasons;
+        reasons
+            .get(entry.reason as usize)
+            .map_or("", String::as_str)
+    }
 }
 
 /// One item of a finished job that was carried over under another name
@@ -207,6 +263,23 @@ pub struct RenamedEntry {
     /// What to show, e.g. "/p/b/mod.rs was copied as "mod (2).rs":
     /// another item in this job is also named "mod.rs"".
     pub reason: String,
+}
+
+/// One file a job finished that may not be on its drive any more -- see
+/// [`JobReport::in_question`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InQuestion {
+    /// The step that made it.
+    pub step_index: u32,
+    /// Where it is, under the name it got.
+    pub path: VPath,
+    /// What it was made from, if the job left that where it was: the user
+    /// compares the two. `None`: moved, so that only the drive has it now, or
+    /// not known (a symlink).
+    pub source: Option<VPath>,
+    /// What to do about it: the index of the text in
+    /// [`JobReport::in_question_reasons`] ([`JobReport::reason_of`]).
+    pub reason: u32,
 }
 
 /// One step a [`ConflictPolicy`](crate::ConflictPolicy) caused to be
@@ -249,5 +322,42 @@ mod tests {
         let report: JobReport = serde_json::from_str(json).expect("an old report still loads");
         assert_eq!(report.files_completed, 3);
         assert!(report.renamed.is_empty() && report.landed.is_empty());
+        assert!(report.in_question.is_empty());
+    }
+
+    /// A report with files in question loads in a Duet from before them, which
+    /// knows nothing of the field, and one without them is written as before.
+    #[test]
+    fn files_in_question_are_a_field_an_older_duet_ignores() {
+        #[derive(Deserialize)]
+        struct Older {
+            files_completed: u64,
+            errors: Vec<StepFailure>,
+        }
+        let at = VPath::local(duet_types::UnixPathBuf::new("/mnt/stick/a").unwrap());
+        let report = JobReport {
+            files_completed: 1,
+            in_question: vec![InQuestion {
+                step_index: 0,
+                path: at.clone(),
+                source: Some(at),
+                reason: 0,
+            }],
+            in_question_reasons: vec!["why".to_string()],
+            ..JobReport::default()
+        };
+        let json = serde_json::to_string(&report).unwrap();
+        let older: Older = serde_json::from_str(&json).expect("an older Duet reads it");
+        assert_eq!(older.files_completed, 1);
+        assert!(older.errors.is_empty());
+        let again = serde_json::from_str::<JobReport>(&json).unwrap();
+        assert_eq!(again, report);
+        assert_eq!(again.reason_of(&again.in_question[0]), "why");
+        let plain = serde_json::to_string(&JobReport::default()).unwrap();
+        assert!(!plain.contains("in_question"), "{plain}");
+        // One that names a text it does not have shows none.
+        let mut broken = report;
+        broken.in_question_reasons.clear();
+        assert_eq!(broken.reason_of(&broken.in_question[0]), "");
     }
 }
