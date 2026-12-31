@@ -340,6 +340,7 @@ mod finished;
 pub use finished::{PERMISSIONS_NOT_SET, is_left_closed};
 mod folders;
 mod in_order;
+mod in_question;
 mod its_archive;
 pub(crate) mod one_folder;
 mod panicked;
@@ -1078,15 +1079,27 @@ async fn not_given_up(ctx: &ExecutorContext, step_index: u32, dest: &VPath) -> O
         return None;
     }
     ctx.own.left_alone.lock().unwrap().insert(step_index);
-    let mend = drives::Mend::of(&folder).await.said();
-    let mend = mend.replacen(" it", " the drive", 1);
-    let not_given_up = format!("{NOT_GIVEN_UP}. {mend}, then try again");
     Some(StepAttempt::Refused(StepFailure {
         step_index,
         path: Some(dest.clone()),
         kind: ErrorKind::Fatal,
-        message: not_given_up,
+        message: why_not_given_up(&folder).await,
     }))
+}
+
+async fn why_not_given_up(folder: &VPath) -> String {
+    not_given_up_until(&drives::DriveCheck::of_a_failing(folder).await)
+}
+
+/// Mounted again a drive takes writes as if nothing had been, so it is checked first.
+fn not_given_up_until(check: &drives::DriveCheck) -> String {
+    format!(
+        "not replaced, and what was there is still there: a write to this drive failed before, so \
+         the new one could be lost. Before you copy or delete anything there, check it for errors: \
+         {}. Then try again.{}",
+        check.how_after_a_failure(),
+        check.below()
+    )
 }
 
 /// Whether `step_index`, about to replace what is at `dest`, has to
@@ -1147,9 +1160,6 @@ async fn enter_group(
     }
     Ok(None)
 }
-
-const NOT_GIVEN_UP: &str = "not replaced, and what was there is still there: a write to this \
-     drive failed before, so the new one could be lost";
 
 /// The turn a replace of `dest` holds ([`replace_turn`]).
 enum Turn<'a> {
@@ -1565,6 +1575,7 @@ fn made_but_not_on_disk(ctx: &ExecutorContext, step_index: u32, at: VPath, e: &V
     // Made durable, like every other one, by the records after it.
     ctx.journal.append_nowait(JournalRecord::Completion {
         step_index,
+        not_tried: false,
         outcome,
         made: None,
     });
@@ -1849,10 +1860,14 @@ async fn claimed_index(ctx: &ExecutorContext) -> &ClaimedIndex {
 /// output (`owned`): never overwritten, whatever the policy.
 fn own_output_conflict(dest: &VPath, owned: &VPath) -> Box<VfsError> {
     let message = if owned == dest {
+        let drive = drives::DriveCheck::of(dest);
+        let check =
+            drive.asked_for("If the drive was unplugged or lost power, check it for errors first");
         format!(
             "{dest} was already written by this job, from another item with the same name (or \
-             from this one, just before the job was interrupted); it was not overwritten. \
-             Compare the two, then rename one and carry this one over again, or delete one"
+             from this one, just before the job was interrupted); it was not overwritten. {check} \
+             Then compare the two, and rename one and carry this one over again, or delete one{}",
+            drive.below()
         )
     } else {
         format!(
@@ -2766,6 +2781,7 @@ pub async fn execute(
 ) -> JobReport {
     // (Not always the job's: `Journal::create`.)
     let journal_id = journal.job_id();
+    let goes_on_with = plan.goes_on_with;
     let journal = JournalHandle::spawn(journal);
     let mut report = JobReport::default();
     let job = run_job(
@@ -2785,7 +2801,22 @@ pub async fn execute(
     if let Err(panic) = std::panic::AssertUnwindSafe(job).catch_unwind().await {
         let what = panicked::what(&*panic);
         drop(panic);
-        panicked::end_job(job_id, what, &journal, &events, &control, &mut report).await;
+        // (Not on record yet: the one it goes on with still is.)
+        let left_open = match report.started_at {
+            Some(_) => journal_id,
+            None => goes_on_with.unwrap_or(journal_id),
+        };
+        panicked::end_job(
+            job_id,
+            kind,
+            what,
+            &journal,
+            &events,
+            &control,
+            &mut report,
+            left_open,
+        )
+        .await;
     }
     report
 }
@@ -2807,6 +2838,8 @@ async fn run_job(
     report: &mut JobReport,
 ) {
     let started_at = Timestamp::from(SystemTime::now());
+    // A write that fails from here on puts what the job finishes in question.
+    let began = crate::drives::now();
     // For the journal, so that whoever goes on with the job knows.
     let mut plan = plan;
     let began_on = plan.drives.began_on.clone();
@@ -2836,12 +2869,13 @@ async fn run_job(
             bytes_completed: 0,
             skipped: Vec::new(),
             errors: vec![StepFailure {
-                step_index: 0,
+                step_index: u32::MAX,
                 path: None,
                 kind: e.kind(),
                 message: format!("couldn't write the job's record: {e}"),
             }],
-            started_at: Some(started_at),
+            // Without one it never ran.
+            started_at: None,
             finished_at: Some(finished_at),
             renamed: Vec::new(),
             landed: Vec::new(),
@@ -2849,6 +2883,11 @@ async fn run_job(
             noted: Vec::new(),
             folders: Default::default(),
             remarks: Vec::new(),
+            // The record can be there all the same.
+            left_open: Some(plan.goes_on_with.unwrap_or(journal_id)),
+            was_cancelled: control.state() == ControlState::Cancelled,
+            in_question: Vec::new(),
+            in_question_reasons: Vec::new(),
         };
         let _ = events.send(JobEvent::Finished {
             job_id,
@@ -3079,6 +3118,7 @@ async fn run_job(
                     // (Its folder was found in this window, after the `Intent`.)
                     ctx.journal.append_nowait(JournalRecord::Completion {
                         step_index,
+                        not_tried: false,
                         outcome: StepOutcome::Succeeded,
                         made: None,
                     });
@@ -3130,6 +3170,9 @@ async fn run_job(
         }
         report.errors.push(failure);
     }
+    // Also of a job that was cancelled: what it finished is there.
+    (report.in_question, report.in_question_reasons) =
+        in_question::finished_in_question(&ctx, &plan, began, &report.errors).await;
 
     // Abort *and await*: `abort()` alone returns before the sampler has
     // actually stopped, and a sampler already past its interval wait
@@ -3153,6 +3196,7 @@ async fn run_job(
     };
     let finished_at = Timestamp::from(SystemTime::now());
     report.finished_at = Some(finished_at);
+    report.was_cancelled = cancelled || ctx.control.state() == ControlState::Cancelled;
     ctx.control.published().settle();
     report.renamed = renamed_items(&plan, &ctx.outcomes.lock().unwrap());
     report.landed = ctx.own.landings();
@@ -3166,8 +3210,9 @@ async fn run_job(
     // Not written after a panic: what the step left is for a resume to look at,
     // as after a crash. (A job the user cancelled is over all the same; the
     // step's own `Intent` is still offered.)
-    let is_over = cancelled || !ctx.own.broken.load(Ordering::Relaxed);
-    if is_over
+    let is_broken = ctx.own.broken.load(Ordering::Relaxed);
+    report.left_open = is_broken.then_some(journal_id);
+    if (cancelled || !is_broken)
         && let Err(e) = ctx
             .journal
             .append(JournalRecord::JobFinished {
@@ -3176,8 +3221,9 @@ async fn run_job(
             })
             .await
     {
+        report.left_open = Some(journal_id);
         report.errors.push(StepFailure {
-            step_index: plan.steps.len() as u32,
+            step_index: u32::MAX,
             path: None,
             kind: e.kind(),
             message: format!("couldn't write the job's record: {e}"),
@@ -3306,6 +3352,7 @@ async fn run_batch(
             stage: Arc::clone(&stage),
             publish: Arc::clone(&publish),
             held: Mutex::new(None),
+            publishing: Mutex::new(None),
             turn,
             participant: participants.next(),
         };
@@ -3361,8 +3408,23 @@ struct CopyLane {
     stage: Arc<Semaphore>,
     publish: Arc<Semaphore>,
     held: Mutex<Option<OwnedSemaphorePermit>>,
+    /// [`PublishSlot`]'s.
+    publishing: Mutex<Option<OwnedSemaphorePermit>>,
     turn: Option<in_order::Turn>,
     participant: Option<Participant>,
+}
+
+/// The `publish` slot of a lane, given back when this goes. Not by a panic: the
+/// next copy would have it, and ask or replace something, before the job has
+/// stopped. Then it goes with the lane.
+struct PublishSlot<'a>(&'a CopyLane);
+
+impl Drop for PublishSlot<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.0.publishing.lock().unwrap().take();
+        }
+    }
 }
 
 impl CopyLane {
@@ -3385,6 +3447,14 @@ impl CopyLane {
 
     fn release_stage(&self) {
         self.held.lock().unwrap().take();
+    }
+
+    /// Holds a publish slot, waiting for one.
+    async fn hold_publish(&self) -> PublishSlot<'_> {
+        let permit = Arc::clone(&self.publish).acquire_owned().await;
+        let permit = permit.expect("semaphore never closed");
+        *self.publishing.lock().unwrap() = Some(permit);
+        PublishSlot(self)
     }
 
     /// The source is read: the next member of its archive can be.
@@ -3476,6 +3546,9 @@ async fn run_step_with_retry(
     // data-safety suite, T-10.2.1). So they are remembered here and
     // removed again before each new attempt and once the step is decided.
     let mut abandoned_partials: Vec<String> = Vec::new();
+    // No list shows the files of the attempts, until the step is decided: one
+    // that is still there then is for the user to find.
+    let mut in_use = Vec::new();
     // Whether an `Intent` for this step is durable (journaled by the
     // caller's window or by an earlier attempt): a step the device guard
     // stops then gets its `Completion`, so the journal does not show it
@@ -3501,10 +3574,14 @@ async fn run_step_with_retry(
             // follows a skipped prerequisite is recorded, not reported.
             let follows_skip = ctx.own.no_destination.load(Ordering::Relaxed)
                 || dependency_block_reason(ctx, step).is_some_and(|blocked| blocked.follows_skip);
+            let was_tried = intent_durable && journaled_intent.is_none();
+            let not_tried = !was_tried && !follows_skip;
             let outcome = if follows_skip {
                 StepOutcome::Skipped {
                     reason: format!("not attempted: {reason}"),
                 }
+            } else if was_tried {
+                not_done(step_index, step, format!("stopped: {reason}"))
             } else {
                 not_attempted(step_index, step, &reason)
             };
@@ -3515,6 +3592,7 @@ async fn run_step_with_retry(
             if intent_durable {
                 let completion = JournalRecord::Completion {
                     step_index,
+                    not_tried,
                     outcome: outcome.clone(),
                     made: None,
                 };
@@ -3566,6 +3644,7 @@ async fn run_step_with_retry(
                 partial_name
             }
         };
+        in_use.extend(partial_name.as_deref().map(duet_vfs::unfinished::in_use));
         let _ = ctx.events.send(JobEvent::StepStarted {
             job_id: ctx.job_id,
             step_index,
@@ -3653,10 +3732,12 @@ async fn run_step_with_retry(
                         // freed helps.
                         let mut free = String::new();
                         duet_types::write_byte_count(&mut free, room.bytes);
-                        let mend = room.mend.said();
                         let message = format!(
                             "{e}. But the drive shows {free} free, and a write to it failed \
-                             before: it can no longer tell what is free. {mend}, then try again"
+                             before: it can no longer tell what is free. Before you copy or \
+                             delete anything there, check it for errors: {}. Then try again.{}",
+                            room.check.how_after_a_failure(),
+                            room.check.below()
                         );
                         StepOutcome::Failed(StepFailure {
                             step_index,
@@ -3752,6 +3833,7 @@ async fn run_step_with_retry(
 
         let completion = JournalRecord::Completion {
             step_index,
+            not_tried: false,
             outcome: outcome.clone(),
             made: folders::made_by(ctx, step),
         };
@@ -3846,7 +3928,13 @@ async fn say_if_still_staged(ctx: &ExecutorContext, step: &Step, name: &str) -> 
     };
     match ctx.fs.remove(&path, RemoveKind::File).await {
         Err(e) if e.kind() != ErrorKind::NotFound && ctx.fs.stat(&path, false).await.is_ok() => {
-            format!(". An unfinished copy is still there and can be deleted: {path} ({e})")
+            // (Its removal failed just now, twice.)
+            let drive = drives::DriveCheck::of(&path).of_a_failed_one();
+            let check = drive.asked_for("Check its drive for errors before you delete it");
+            format!(
+                ". An unfinished copy is still there: {path} ({e}). {check}{}",
+                drive.below()
+            )
         }
         _ => String::new(),
     }
@@ -3893,11 +3981,15 @@ async fn remove_abandoned_partials(ctx: &ExecutorContext, step: &Step, names: &m
 /// The outcome of a step the device guard kept from running: failed, with
 /// the reason the job was stopped.
 fn not_attempted(step_index: u32, step: &Step, reason: &str) -> StepOutcome {
+    not_done(step_index, step, format!("not attempted: {reason}"))
+}
+
+fn not_done(step_index: u32, step: &Step, message: String) -> StepOutcome {
     StepOutcome::Failed(StepFailure {
         step_index,
         path: step_primary_path(step),
         kind: ErrorKind::Fatal,
-        message: format!("not attempted: {reason}"),
+        message,
     })
 }
 
@@ -4265,6 +4357,7 @@ async fn dispatch_step(
             conflict,
             ..
         } => {
+            // One into the trash.
             if ctx.kind == (JobKind::Delete { permanent: false }) {
                 refuse_mounted_since(&*ctx.fs, source).await?;
             }
@@ -5523,13 +5616,16 @@ where
     // free, and what has it now is somebody else's.)
     match ctx.fs.remove(&partial, RemoveKind::File).await {
         Err(e) if e.kind() != ErrorKind::NotFound && ctx.fs.stat(&partial, false).await.is_ok() => {
+            let drive = drives::DriveCheck::of(&partial).of_a_failed_one();
+            let check = drive.asked_for("Check its drive for errors before you delete it");
             Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {
                 step_index,
                 path: Some(dest.clone()),
                 kind: e.kind(),
                 message: format!(
-                    "{dest} is the link it should be, but its scratch name is still there too \
-                     and can be deleted: {partial} ({e})"
+                    "{dest} is the link it should be, but its scratch name is still there too: \
+                     {partial} ({e}). {check}{}",
+                    drive.below()
                 ),
             })))
         }
@@ -6515,12 +6611,7 @@ async fn copy_file_step(
                 coming.began(began);
             }
         }
-        publish_slot = Some(
-            Arc::clone(&lane.publish)
-                .acquire_owned()
-                .await
-                .expect("semaphore never closed"),
-        );
+        publish_slot = Some(lane.hold_publish().await);
     }
 
     // The destination folder must still be on its drive now, after the
@@ -6758,9 +6849,12 @@ async fn withdraw(
         return format!("{at} was written but its directory entry could not be made durable: {e}");
     }
     let unconfirmed = || {
+        let check = drives::DriveCheck::of(at).of_a_failed_one();
         format!(
-            "{at} was written but could not be confirmed to be on disk; a damaged file may be \
-             left under that name: {e}"
+            "{at} was written but could not be confirmed to be on disk: {e}. A damaged file may \
+             be left under that name. Check the drive for errors before you delete it: {}{}",
+            check.how(),
+            check.below()
         )
     };
     let Some(written) = written else {
@@ -6803,11 +6897,17 @@ async fn withdraw(
         Some(Ok(())) => {
             format!("{at} could not be confirmed to be on disk and was removed again: {e}")
         }
-        Some(Err(why)) => format!(
-            "{at} was written but could not be confirmed to be on disk: {e}. What was under that \
+        Some(Err(why)) => {
+            let check = drives::DriveCheck::of(partial).of_a_failed_one();
+            format!(
+                "{at} was written but could not be confirmed to be on disk: {e}. What was under that \
              name is now called {partial} ({why}). It is a copy that may be damaged, or a file \
-             another program put there: look at it, then rename or delete it."
-        ),
+             another program put there. Check the drive for errors first: {}. Then look at the \
+             file, and rename or delete it.{}",
+                check.how(),
+                check.below()
+            )
+        }
         None => unconfirmed(),
     }
 }
@@ -7099,7 +7199,18 @@ impl JournalHandle {
     async fn let_go(&self) {
         let (done, when_done) = oneshot::channel();
         if self.tx.send(JournalMessage::LetGo(done)).is_ok() {
-            let _ = when_done.await;
+            self.answer(when_done).await;
+        }
+    }
+
+    /// The writer's answer to a message, or `None` if it panicked. One sent just
+    /// then can stay in the channel, with its reply's sender, for as long as this
+    /// handle is there: `reply` alone would wait for ever.
+    async fn answer<T>(&self, reply: oneshot::Receiver<T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            answer = reply => answer.ok(),
+            () = self.tx.closed() => None,
         }
     }
 
@@ -7140,12 +7251,12 @@ impl JournalHandle {
         self.tx
             .send(JournalMessage::Write((last, Some(reply_tx))))
             .map_err(|_| writer_gone())?;
-        reply_rx.await.map_err(|_| {
-            Box::new(VfsError::new(
+        self.answer(reply_rx).await.unwrap_or_else(|| {
+            Err(Box::new(VfsError::new(
                 ErrorKind::Fatal,
                 "journal writer task dropped its reply channel",
-            ))
-        })?
+            )))
+        })
     }
 
     /// Queues `record` without waiting for it: it rides in the next batch
@@ -7903,6 +8014,39 @@ mod tests {
         async fn journal_is_certain(&self, p: &VPath) -> bool {
             LocalFs.journal_is_certain(p).await
         }
+    }
+
+    /// Found by the review: a record sent while the writer panics stays in the channel,
+    /// and the job waited for its answer for ever.
+    #[tokio::test]
+    async fn a_message_the_journal_never_reads_is_not_waited_for() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let journal = JournalHandle { tx };
+        let append = tokio::spawn({
+            let journal = journal.clone();
+            async move {
+                journal
+                    .append(JournalRecord::Withdrawing { step_index: 0 })
+                    .await
+            }
+        });
+        let let_go = tokio::spawn({
+            let journal = journal.clone();
+            async move { journal.let_go().await }
+        });
+        while rx.len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        // It takes no more, and what is in it stays there.
+        rx.close();
+        let soon = Duration::from_secs(20);
+        let appended = tokio::time::timeout(soon, append).await.expect("it waits");
+        assert_eq!(appended.unwrap().unwrap_err().kind(), ErrorKind::Fatal);
+        tokio::time::timeout(soon, let_go)
+            .await
+            .expect("it waits")
+            .unwrap();
+        assert_eq!(rx.len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11284,6 +11428,32 @@ mod tests {
         );
     }
 
+    /// Found by a review: a fifth copy asked where four may at once. It had the slot
+    /// of one that had just panicked, before the job was stopped.
+    #[tokio::test]
+    async fn a_panic_keeps_the_publish_slot_until_its_lane_is_gone() {
+        let publish = Arc::new(Semaphore::new(1));
+        let lane = CopyLane {
+            stage: Arc::new(Semaphore::new(1)),
+            publish: Arc::clone(&publish),
+            held: Mutex::new(None),
+            publishing: Mutex::new(None),
+            turn: None,
+            participant: None,
+        };
+        drop(lane.hold_publish().await);
+        assert_eq!(publish.available_permits(), 1);
+        let panics = async {
+            let _slot = lane.hold_publish().await;
+            panic!("a mistake");
+        };
+        let panics = std::panic::AssertUnwindSafe(panics).catch_unwind();
+        assert!(panics.await.is_err());
+        assert_eq!(publish.available_permits(), 0);
+        drop(lane);
+        assert_eq!(publish.available_permits(), 1);
+    }
+
     #[tokio::test]
     async fn rename_step_overwrite_replaces_the_destination() {
         let dir = TempDir::new().unwrap();
@@ -12794,6 +12964,63 @@ mod tests {
         assert!(report.errors.is_empty(), "{:?}", report.errors);
     }
 
+    /// While the user is asked, the copy that waits for the answer is in no
+    /// list; whatever became of it, it would be in one afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_that_waits_for_an_answer_is_in_use_until_then() {
+        #[derive(Default)]
+        struct Sees {
+            dir: PathBuf,
+            seen: Mutex<Vec<(String, bool)>>,
+        }
+        impl ConflictResolver for Sees {
+            fn resolve(&self, _: &ConflictPrompt) -> ConflictResolution {
+                for entry in std::fs::read_dir(&self.dir).unwrap() {
+                    let name = entry.unwrap().file_name().into_string().unwrap();
+                    let is_in_use = duet_vfs::unfinished::is_in_use(&name);
+                    self.seen.lock().unwrap().push((name, is_in_use));
+                }
+                ConflictResolution::once(ConflictPolicy::Overwrite)
+            }
+        }
+        let (src, dst) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let state = TempDir::new().unwrap();
+        std::fs::write(src.path().join("a"), b"new").unwrap();
+        let into = dst.path().join(src.path().file_name().unwrap());
+        std::fs::create_dir(&into).unwrap();
+        std::fs::write(into.join("a"), b"old").unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFs);
+        let plan = plan_tree_copy(&*fs, src.path(), dst.path()).await;
+        let resolver = Arc::new(Sees {
+            dir: into.clone(),
+            ..Sees::default()
+        });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let report = execute(
+            fs,
+            JobIdT(1),
+            JobKind::Copy,
+            plan,
+            Journal::open(JobIdT(1), state.path()).unwrap(),
+            1,
+            tx,
+            ExecutionControl::new(),
+            Some(Arc::clone(&resolver) as Arc<dyn ConflictResolver>),
+        )
+        .await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(std::fs::read(into.join("a")).unwrap(), b"new");
+        let mut seen = resolver.seen.lock().unwrap().clone();
+        seen.sort();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(
+            seen[0].0.starts_with(".duet-partial-") && seen[0].1,
+            "{seen:?}"
+        );
+        assert_eq!(seen[1], ("a".to_string(), false));
+        assert!(!duet_vfs::unfinished::is_in_use(&seen[0].0));
+    }
+
     /// Dropping the sampler's guard -- what happens when a worker panic
     /// unwinds through `execute` -- stops the sampler; it does not go on
     /// sending samples for a job that is gone.
@@ -13570,6 +13797,116 @@ mod tests {
         assert_eq!(std::fs::read(dst.path().join("big.bin")).unwrap(), b"old");
     }
 
+    /// On a drive that failed a write nothing is tried again without a check, also on
+    /// one of the computer's own: none repairs that by itself.
+    #[test]
+    fn a_replace_after_a_failed_write_asks_for_a_check_first() {
+        let table = "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+                     21 20 8:17 / /run/media/me/disk rw - ext4 /dev/sdb1 rw\n\
+                     22 20 8:33 / /run/media/me/stick rw - vfat /dev/sdc1 rw\n\
+                     23 20 8:49 / /data rw - xfs /dev/sdd1 rw\n";
+        for (at, restarts) in [
+            ("/etc", true),
+            ("/run/media/me/disk/a", false),
+            ("/run/media/me/stick/a", false),
+            ("/data/a", false),
+        ] {
+            let check = drives::DriveCheck::in_a_table_for_tests(at, table).of_a_failed_one();
+            let said = not_given_up_until(&check);
+            let asked = said.find("check it for errors: ");
+            assert!(
+                asked.is_some() && asked < said.find("Then try again."),
+                "{said}"
+            );
+            assert_eq!(drives::DriveCheck::commands_in(&said).len(), 1, "{said}");
+            // The system runs from it.
+            assert_eq!(said.contains("Restart the computer"), restarts, "{said}");
+            assert_eq!(said.contains("unplug"), !restarts, "{said}");
+            if restarts {
+                continue;
+            }
+            assert!(
+                said.contains("check it for errors: unmount the drive"),
+                "{said}"
+            );
+            // Pulled out first, and mounted only then.
+            let last = "Then unplug a USB drive, plug it back and mount it. Then try";
+            assert!(said.contains(last), "{said}");
+        }
+    }
+
+    /// The same of the drive a folder really is on.
+    #[tokio::test]
+    async fn a_replace_that_is_refused_says_how_to_check_its_own_drive() {
+        let dir = TempDir::new().unwrap();
+        let folder = vpath_for(dir.path());
+        let check = drives::DriveCheck::of_a_failing(&folder).await;
+        assert_eq!(why_not_given_up(&folder).await, not_given_up_until(&check));
+    }
+
+    /// The drive just failed a removal: that is not said to repair itself, though
+    /// here it is one of the computer's own.
+    fn asks_for_a_check(message: &str) {
+        let asked = "Check its drive for errors before you delete it: ";
+        let how = message.split_once(asked).map(|(_, how)| how);
+        let is_said = |how: &str| how.starts_with("unmount") || how.starts_with("first copy");
+        assert!(how.is_some_and(is_said), "{message}");
+        assert!(!message.contains("repairs itself"), "{message}");
+        assert!(!message.contains("in memory"), "{message}");
+    }
+
+    /// What an earlier attempt left is in no list while the step goes on, and in
+    /// each once it is over. So it is if the job is cancelled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_each_attempt_left_is_in_use_until_the_step_is_over() {
+        for cancels in [false, true] {
+            let (src, dst, state) = (
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+                TempDir::new().unwrap(),
+            );
+            let step = large_copy_step(src.path(), dst.path());
+            std::fs::write(dst.path().join("big.bin"), b"old").unwrap();
+            let mut fs = FaultFs::new(dst.path());
+            fs.fail_first_sync = Arc::new(true.into());
+            fs.fail_partial_remove = true;
+            struct Sees {
+                dir: PathBuf,
+                control: Option<ExecutionControl>,
+                seen: Mutex<Vec<(String, bool)>>,
+            }
+            impl ConflictResolver for Sees {
+                fn resolve(&self, _: &ConflictPrompt) -> ConflictResolution {
+                    let mut seen = self.seen.lock().unwrap();
+                    for name in names_in(&self.dir) {
+                        let is_in_use = duet_vfs::unfinished::is_in_use(&name);
+                        seen.push((name, is_in_use));
+                    }
+                    if let Some(control) = &self.control {
+                        control.cancel();
+                    }
+                    ConflictResolution::once(ConflictPolicy::Skip)
+                }
+            }
+            let (mut ctx, _) =
+                step_context(Arc::new(fs), state.path(), ConflictPolicy::Overwrite, true);
+            let sees = Arc::new(Sees {
+                dir: dst.path().to_path_buf(),
+                control: cancels.then(|| ctx.control.clone()),
+                seen: Mutex::default(),
+            });
+            ctx.resolver = Some(Arc::clone(&sees) as Arc<dyn ConflictResolver>);
+            let _ = run_step_with_retry(&ctx, 0, &step, None, None).await;
+            let seen = sees.seen.lock().unwrap().clone();
+            let partials = seen.iter().filter(|(name, _)| name != "big.bin");
+            assert_eq!(partials.count(), 2, "{cancels}: {seen:?}");
+            for (name, is_in_use) in &seen {
+                assert_eq!(*is_in_use, name != "big.bin", "{cancels}: {name}");
+                assert!(!duet_vfs::unfinished::is_in_use(name), "{cancels}: {name}");
+            }
+        }
+    }
+
     /// What an earlier attempt staged is named as well if the step fails in the
     /// end and it cannot be removed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13592,9 +13929,10 @@ mod tests {
         let names = names_in(dst.path());
         assert_eq!(names.len(), 2, "{names:?}");
         for name in names {
-            let named = format!("can be deleted: {}", vpath_for(&dst.path().join(name)));
+            let named = format!("is still there: {} (", vpath_for(&dst.path().join(name)));
             assert_eq!(failure.message.matches(&named).count(), 1, "{failure:?}");
         }
+        asks_for_a_check(&failure.message);
     }
 
     /// The name to be replaced leads to the linked file already. Where files
@@ -13637,6 +13975,9 @@ mod tests {
                             .filter(|name| name.starts_with(".duet"))
                             .all(|name| failure.message.contains(&**name));
                         assert!(named, "{what}");
+                        if left == 3 {
+                            asks_for_a_check(&failure.message);
+                        }
                     }
                     _ => panic!("{what}"),
                 }
@@ -13986,6 +14327,7 @@ mod tests {
                 stage: Arc::new(Semaphore::new(1)),
                 publish: Arc::new(Semaphore::new(1)),
                 held: Mutex::new(None),
+                publishing: Mutex::new(None),
                 turn: None,
                 participant,
             };
@@ -14119,6 +14461,7 @@ mod tests {
             stage: Arc::new(Semaphore::new(1)),
             publish: Arc::new(Semaphore::new(1)),
             held: Mutex::new(None),
+            publishing: Mutex::new(None),
             turn: None,
             participant,
         };
@@ -14156,6 +14499,7 @@ mod tests {
             stage: Arc::new(Semaphore::new(1)),
             publish: Arc::new(Semaphore::new(1)),
             held: Mutex::new(None),
+            publishing: Mutex::new(None),
             turn: None,
             participant,
         };

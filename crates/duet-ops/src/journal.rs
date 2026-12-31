@@ -153,6 +153,13 @@ pub enum JournalRecord {
     /// retire an `Intent` — see [`StepOutcome`].
     Completion {
         step_index: u32,
+        /// The job was stopped before it did anything at all for the step, in any
+        /// attempt: a resume treats it as one that was never reached
+        /// ([`RecoveryReport::not_started_steps`]). Only this says so, no message
+        /// does: an older Duet wrote “not attempted” of a step it had tried, too. It
+        /// ignores the field, and takes the step for one that failed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        not_tried: bool,
         outcome: StepOutcome,
         /// The folder that a `CreateDir` made: another one at its path by the time of a
         /// resume is the user's. (An older Duet ignores the field. A record it does not
@@ -287,7 +294,8 @@ pub struct RecoveryReport {
     pub unsuccessful_steps: Vec<u32>,
     /// Steps of `plan` the journal holds no record for at all -- neither
     /// `Intent` nor `Completion`: the part of the job that had not been
-    /// reached when the journal ends. Sorted ascending.
+    /// reached when the journal ends. So are those of which it only says that
+    /// nothing was tried, because the job had stopped. Sorted ascending.
     ///
     /// For a job with no `JobFinished` record this is most of "the exact
     /// remaining work": a process killed at file 300 of 10 000 has a few
@@ -837,6 +845,7 @@ impl Journal {
         for &step_index in &report.incomplete_steps {
             self.append(&JournalRecord::Completion {
                 step_index,
+                not_tried: false,
                 outcome: StepOutcome::Skipped {
                     reason: reason.to_string(),
                 },
@@ -1219,8 +1228,16 @@ impl JournalReader {
                 JournalRecord::Withdrawing { step_index } => withdrawn.push(*step_index),
                 JournalRecord::Completion {
                     step_index,
+                    not_tried: true,
+                    ..
+                } => {
+                    intents.remove(step_index);
+                }
+                JournalRecord::Completion {
+                    step_index,
                     outcome,
                     made: folder,
+                    ..
                 } => {
                     if let Some(folder) = folder {
                         made.insert(*step_index, *folder);
@@ -1473,6 +1490,7 @@ mod tests {
         };
         let intact = serde_json::to_string(&JournalRecord::Completion {
             step_index: 0,
+            not_tried: false,
             outcome: StepOutcome::Succeeded,
             made: None,
         })
@@ -1589,6 +1607,7 @@ mod tests {
         journal
             .append(&JournalRecord::Completion {
                 step_index: 0,
+                not_tried: false,
                 outcome: StepOutcome::Succeeded,
                 made: None,
             })
@@ -1655,6 +1674,7 @@ mod tests {
         journal
             .append(&JournalRecord::Completion {
                 step_index: 0,
+                not_tried: false,
                 outcome: StepOutcome::Succeeded,
                 made: None,
             })
@@ -1719,6 +1739,7 @@ mod tests {
         journal
             .append(&JournalRecord::Completion {
                 step_index: 0,
+                not_tried: false,
                 outcome: StepOutcome::Skipped {
                     reason: "special file".to_string(),
                 },
@@ -1772,6 +1793,7 @@ mod tests {
         };
         let completion = |made| JournalRecord::Completion {
             step_index: 3,
+            not_tried: false,
             outcome: StepOutcome::Succeeded,
             made,
         };
@@ -1896,6 +1918,7 @@ mod tests {
         journal
             .append(&JournalRecord::Completion {
                 step_index: 0,
+                not_tried: false,
                 outcome: StepOutcome::Succeeded,
                 made: None,
             })
@@ -1955,6 +1978,7 @@ mod tests {
         let completions: Vec<JournalRecord> = (0..197u32)
             .map(|i| JournalRecord::Completion {
                 step_index: i,
+                not_tried: false,
                 outcome: StepOutcome::Succeeded,
                 made: None,
             })
@@ -2040,6 +2064,7 @@ mod tests {
         journal
             .append(&JournalRecord::Completion {
                 step_index: 0,
+                not_tried: false,
                 outcome: StepOutcome::Succeeded,
                 made: None,
             })
@@ -2485,6 +2510,7 @@ mod tests {
         // why a torn record can only ever be the last one).
         let completion = JournalRecord::Completion {
             step_index: 0,
+            not_tried: false,
             outcome: StepOutcome::Succeeded,
             made: None,
         };

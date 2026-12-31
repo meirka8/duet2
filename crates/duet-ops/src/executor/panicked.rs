@@ -49,8 +49,8 @@ pub(super) fn stop_job(
         path: step_primary_path(step),
         kind: ErrorKind::Fatal,
         message: format!(
-            "a mistake in Duet stopped the job here ({what}). Duet offers to go on with it the \
-             next time it starts."
+            "a mistake in Duet stopped the job here ({what}). {}",
+            goes_on(ctx.kind)
         ),
     };
     let outcome = StepOutcome::Failed(failure.clone());
@@ -66,6 +66,22 @@ pub(super) fn stop_job(
     outcome
 }
 
+/// Both take the job over from its journal ([`crate::run_again`]).
+const GOES_ON: &str = "\u{201c}Re-run failed\u{201d} goes on with it now; otherwise Duet offers \
+                       to do that the next time it starts. A file it had begun to replace is left \
+                       alone then, and named: that can be many.";
+
+/// The same for a job that deletes nothing more.
+const LISTS_THE_REST: &str = "\u{201c}Re-run failed\u{201d} lists what is left and deletes nothing \
+                              more; otherwise Duet offers that list the next time it starts.";
+
+fn goes_on(kind: JobKind) -> &'static str {
+    match kind.deletes_for_good() {
+        true => LISTS_THE_REST,
+        false => GOES_ON,
+    }
+}
+
 /// The job stops at `step`, which has failed: something panicked.
 pub(super) fn stop_after(ctx: &ExecutorContext, step: &Step, what: &str) {
     ctx.own.broken.store(true, Ordering::Relaxed);
@@ -77,29 +93,35 @@ pub(super) fn stop_after(ctx: &ExecutorContext, step: &Step, what: &str) {
 }
 
 /// The job itself panicked, between two steps, and
-/// `what` is what that said: it ends with what `report` has.
+/// `what` is what that said: it ends with what `report` has. `left_open`: see
+/// [`JobReport::left_open`].
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn end_job(
     job_id: JobId,
+    kind: JobKind,
     what: String,
     journal: &JournalHandle,
     events: &mpsc::UnboundedSender<JobEvent>,
     control: &ExecutionControl,
     report: &mut JobReport,
+    left_open: JobId,
 ) {
+    report.was_cancelled = control.state() == ControlState::Cancelled;
     // Whatever of it still runs.
     control.cancel();
     control.published().settle();
     journal.let_go().await;
-    let goes_on = match report.started_at {
-        Some(_) => " Duet offers to go on with it the next time it starts.",
-        None => "",
+    let then = match report.started_at {
+        Some(_) => format!(" {}", goes_on(kind)),
+        None => String::new(),
     };
+    report.left_open = Some(left_open);
     report.errors.push(StepFailure {
         // (No step's.)
         step_index: u32::MAX,
         path: None,
         kind: ErrorKind::Fatal,
-        message: format!("a mistake in Duet stopped the job ({what}).{goes_on}"),
+        message: format!("a mistake in Duet stopped the job ({what}).{then}"),
     });
     report.finished_at = Some(Timestamp::from(SystemTime::now()));
     let _ = events.send(JobEvent::Finished {

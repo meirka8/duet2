@@ -102,6 +102,7 @@ pub(super) async fn give_their_modes(ctx: &ExecutorContext, plan: &Plan, report:
                 ctx.outcomes.lock().unwrap().insert(i, outcome.clone());
                 ctx.journal.append_nowait(JournalRecord::Completion {
                     step_index: i,
+                    not_tried: false,
                     outcome: outcome.clone(),
                     made: None,
                 });

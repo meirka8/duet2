@@ -107,7 +107,8 @@ pub struct SettingsWriter {
 impl SettingsWriter {
     /// Starts the worker for `path`. `on_batch` is called on the worker
     /// thread with the first error of each failure streak, so the caller can
-    /// surface it once, and with every clean batch, which ends the streak.
+    /// surface it once, and with every clean batch, which ends the streak. And
+    /// with every [`ConfigError::Kept`], which is no part of that.
     pub fn spawn(
         path: PathBuf,
         on_batch: impl Fn(Result<()>) + Send + 'static,
@@ -173,20 +174,34 @@ fn run(path: &Path, rx: &mpsc::Receiver<Message>, on_batch: &dyn Fn(Result<()>))
                     "settings change not saved (dropped; sent again with the next change): {err}"
                 );
             }
-            match errors.into_iter().next() {
-                Some(err) if !failing => {
-                    on_batch(Err(err));
-                    failing = true;
-                }
-                Some(_) => {}
-                None => {
-                    failing = false;
-                    on_batch(Ok(()));
-                }
-            }
+            tell(errors, &mut failing, on_batch);
         }
         for done in flushes {
             let _ = done.send(());
+        }
+    }
+}
+
+/// Tells `on_batch` how a batch went ([`SettingsWriter::spawn`]).
+fn tell(errors: Vec<ConfigError>, failing: &mut bool, on_batch: &dyn Fn(Result<()>)) {
+    // Of each file that was left the user has to know.
+    let (kept, errors): (Vec<_>, Vec<_>) = errors
+        .into_iter()
+        .partition(ConfigError::is_about_a_kept_file);
+    let is_saved = kept.iter().all(ConfigError::is_saved);
+    for err in kept {
+        on_batch(Err(err));
+    }
+    match errors.into_iter().next() {
+        Some(err) if !*failing => {
+            on_batch(Err(err));
+            *failing = true;
+        }
+        Some(_) => {}
+        None if !is_saved => {}
+        None => {
+            *failing = false;
+            on_batch(Ok(()));
         }
     }
 }
@@ -285,7 +300,7 @@ fn try_apply(
     }
     match file.save() {
         Err(ConfigError::Changed { .. }) => return None,
-        how @ (Ok(()) | Err(ConfigError::NotSynced { .. })) => {
+        how if how.as_ref().err().is_none_or(ConfigError::is_saved) => {
             for (key_path, value) in set {
                 if let Some(known) = known.get_mut(key_path) {
                     *known = value.clone();
@@ -295,7 +310,7 @@ fn try_apply(
                 errors.insert(0, err);
             }
         }
-        Err(err) => errors.insert(0, err),
+        how => errors.splice(0..0, how.err()).for_each(drop),
     }
     Some(errors)
 }
@@ -738,6 +753,70 @@ mod tests {
         send(110, 140);
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text, mine("80").replace("200", "140.0"));
+    }
+
+    /// Also in the middle of a streak, and it neither ends nor begins one.
+    #[test]
+    fn every_kept_file_is_told_of() {
+        let kept = |is_saved| ConfigError::Kept {
+            path: "a".into(),
+            kept: "b".into(),
+            is_saved,
+        };
+        let other = || ConfigError::NoConfigDir;
+        let said = std::cell::RefCell::new(Vec::new());
+        let mut failing = false;
+        for errors in [
+            vec![kept(true)],
+            vec![kept(false)],
+            vec![other()],
+            vec![kept(false)],
+            vec![kept(true), other()],
+            vec![other()],
+            vec![],
+        ] {
+            said.borrow_mut().push("|");
+            tell(errors, &mut failing, &|how| {
+                said.borrow_mut().push(match how {
+                    Ok(()) => "fine",
+                    Err(err) if err.is_about_a_kept_file() => "kept",
+                    Err(_) => "failed",
+                });
+            });
+        }
+        assert_eq!(
+            said.into_inner().join(" "),
+            "| kept fine | kept | failed | kept | kept | | fine"
+        );
+    }
+
+    /// The change is in the file then, and what somebody else wrote beside it.
+    #[test]
+    fn a_save_that_leaves_a_file_is_a_save() {
+        use crate::io::before;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "schema_version = 1\n").unwrap();
+        let (own, at) = (dir.path().join("theirs"), path.clone());
+        before::set(before::Point::Rename, move || {
+            std::fs::write(&own, "schema_version = 1\n# theirs\n").unwrap();
+            std::fs::rename(&own, &at).unwrap();
+        });
+        before::NO_WAY_BACK.set(true);
+        let key = vec!["a".to_string()];
+        let patches = BTreeMap::from([(key.clone(), Value::from(2))]);
+        let mut known = BTreeMap::from([(key.clone(), Value::from(1))]);
+        let errors = apply(&path, &patches, &mut known);
+        before::NO_WAY_BACK.set(false);
+        before::clear();
+        assert!(errors.len() == 1 && errors[0].is_saved(), "{errors:?}");
+        assert_eq!(known[&key].as_integer(), Some(2));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("a = 2"), "{text}");
+        let kept = crate::kept_files(&path);
+        assert_eq!(kept.len(), 1);
+        let kept = std::fs::read_to_string(&kept[0]).unwrap();
+        assert!(kept.contains("# theirs"), "{kept}");
     }
 
     /// It is in the file, if perhaps not for good: to take it back is a change.

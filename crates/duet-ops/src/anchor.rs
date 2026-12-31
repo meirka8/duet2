@@ -461,6 +461,9 @@ impl DeviceGuard {
         step: &Step,
         steps: &[Step],
     ) -> Result<()> {
+        let needs_sources = !matches!(step, Step::SetMeta { .. });
+        // A job without anchors can be stopped as well.
+        self.goes_on(needs_sources)?;
         if self.anchors.is_empty() {
             return Ok(());
         }
@@ -486,7 +489,6 @@ impl DeviceGuard {
                 }
             }
         }
-        let needs_sources = !matches!(step, Step::SetMeta { .. });
         self.check_indices(fs, &indices, freshness_for(step), needs_sources)
             .await
     }
@@ -499,9 +501,6 @@ impl DeviceGuard {
         paths: &[&VPath],
         freshness: Freshness,
     ) -> Result<()> {
-        if self.anchors.is_empty() {
-            return Ok(());
-        }
         let indices = self.indices_of(paths);
         self.check_indices(fs, &indices, freshness, true).await
     }
@@ -974,6 +973,10 @@ mod tests {
             noted: Vec::new(),
             folders: Default::default(),
             remarks: Vec::new(),
+            left_open: None,
+            was_cancelled: false,
+            in_question: Vec::new(),
+            in_question_reasons: Vec::new(),
         };
         let rerun = plan_from_report(&plan, &report);
         assert_eq!(rerun.anchors.len(), 2);
@@ -1105,6 +1108,22 @@ mod tests {
         assert_eq!(moved.halted().as_deref(), Some("a mistake"));
         let set = moved.check_step(&LocalFs, &steps[1], &steps).await;
         assert!(set.is_err());
+    }
+
+    /// A plan of an older Duet, or on a backend without device numbers.
+    #[tokio::test]
+    async fn a_stopped_job_without_anchors_takes_no_step() {
+        let tmp = tempfile::tempdir().unwrap();
+        let step = Step::CreateDir {
+            dest: vp(&tmp.path().join("new")),
+            mode: None,
+        };
+        let guard = DeviceGuard::new(&[]);
+        let check = || guard.check_step(&LocalFs, &step, std::slice::from_ref(&step));
+        check().await.unwrap();
+        guard.stop("a step panicked".to_string());
+        let err = check().await.unwrap_err();
+        assert!(err.to_string().contains("a step panicked"), "{err}");
     }
 
     /// A source's folder that is gone fails that step only; it says nothing

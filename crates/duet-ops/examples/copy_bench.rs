@@ -246,6 +246,7 @@ fn journal(state_dir: &Path, n: u32) {
         journal
             .append(&JournalRecord::Completion {
                 step_index: i,
+                not_tried: false,
                 outcome: StepOutcome::Succeeded,
                 made: None,
             })
@@ -352,6 +353,9 @@ impl FileSystem for NoSyncFs {
     }
     async fn numbers_are_lent(&self, p: &VPath) -> bool {
         LocalFs.numbers_are_lent(p).await
+    }
+    async fn is_in_memory(&self, p: &VPath) -> bool {
+        LocalFs.is_in_memory(p).await
     }
     async fn file_identity(&self, p: &VPath) -> Result<Option<duet_vfs::FileIdentity>> {
         LocalFs.file_identity(p).await

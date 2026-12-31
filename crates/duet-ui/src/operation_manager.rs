@@ -372,6 +372,10 @@ impl OperationManagerState {
         cx: &mut Context<Self>,
     ) {
         self.hint = None;
+        // The next job may be under the cursor now: one press, one job.
+        if duet_widgets::compat::key_is_held(cx) {
+            return;
+        }
         let jobs = self.jobs();
         if let Some(job) = jobs.get(self.cursor) {
             let _ = op(&self.queue, job.id);
@@ -849,8 +853,13 @@ pub(crate) fn left_closed(report: &duet_ops::JobReport) -> usize {
 
 /// What is said of a cancelled job that left `closed` finished copies so.
 pub(crate) fn cancelled_with(closed: usize) -> String {
+    cancelled_and("", closed)
+}
+
+/// The same, with `more` after "Cancelled" (", 3 to check").
+fn cancelled_and(more: &str, closed: usize) -> String {
     let items = if closed == 1 { "item" } else { "items" };
-    format!("Cancelled. Only you may be able to read {closed} {items}.")
+    format!("Cancelled{more}. Only you may be able to read {closed} {items}.")
 }
 
 /// The row's second line: live progress for `Running`/`Paused`, a short
@@ -871,24 +880,26 @@ fn progress_line(job: &Job, progress: Option<ProgressSnapshot>) -> String {
         JobState::Queued => "Waiting in queue.".to_string(),
         JobState::Planning => "Scanning source...".to_string(),
         JobState::Terminal { outcome, report } => {
+            let in_question = crate::job_report_dialog::in_question_count(report);
             let said = match outcome {
                 JobOutcome::Completed => {
                     let mut bytes = String::new();
                     write_byte_count(&mut bytes, report.bytes_completed);
-                    format!("{} file(s), {bytes}.", report.files_completed)
+                    format!("{} file(s), {bytes}{in_question}.", report.files_completed)
                 }
                 JobOutcome::CompletedWithSkips => format!(
-                    "{} file(s) completed, {} skipped.",
+                    "{} file(s) completed, {} skipped{in_question}.",
                     report.files_completed,
                     report.skipped.len()
                 ),
                 JobOutcome::Cancelled => match left_closed(report) {
-                    0 => "Cancelled.".to_string(),
-                    n => format!("{} Enter for the report.", cancelled_with(n)),
+                    0 => format!("Cancelled{in_question}."),
+                    n => format!("{} Enter for the report.", cancelled_and(&in_question, n)),
                 },
-                JobOutcome::Failed => {
-                    format!("Failed \u{2014} {} error(s).", report.errors.len())
-                }
+                JobOutcome::Failed => format!(
+                    "Failed \u{2014} {} error(s){in_question}.",
+                    report.errors.len()
+                ),
             };
             match crate::job_report_dialog::fewer_people(report) {
                 Some(noted) => format!("{said} {noted}."),
@@ -1818,6 +1829,35 @@ mod tests {
             "Ctrl+Up/Down move \u{2022} C cancel"
         );
         assert_eq!(controls_hint(&completed()), "");
+    }
+
+    /// A report with nothing but files to check is opened, and they are counted.
+    #[test]
+    fn files_to_check_are_counted_and_offer_the_report() {
+        let at = VPath::local(duet_types::UnixPathBuf::new("/m/a").unwrap());
+        let entry = duet_ops::InQuestion {
+            step_index: 0,
+            path: at,
+            source: None,
+            reason: 0,
+        };
+        let report = duet_ops::JobReport {
+            files_completed: 2,
+            in_question: vec![entry.clone(), entry],
+            in_question_reasons: vec!["why".to_string()],
+            ..duet_ops::JobReport::default()
+        };
+        for (outcome, line) in [
+            (JobOutcome::Completed, "2 file(s), 0 B, 2 to check."),
+            (JobOutcome::Cancelled, "Cancelled, 2 to check."),
+        ] {
+            let state = JobState::Terminal {
+                outcome,
+                report: report.clone(),
+            };
+            assert_eq!(controls_hint(&state), "Enter report");
+            assert_eq!(progress_line(&job(1, JobKind::Copy, state), None), line);
+        }
     }
 
     // -- progress_line -------------------------------------------------------

@@ -464,6 +464,7 @@ impl FileTable {
             batch: WALK_BATCH,
             include_dirs: false,
             skip_hidden,
+            skip_unfinished: true,
             one_filesystem: !self.branch_cross_filesystems,
         };
         match root {

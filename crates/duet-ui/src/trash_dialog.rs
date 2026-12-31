@@ -94,7 +94,9 @@
 //! simple "press again within [`CONFIRM_WINDOW`]" arm/fire state, checked
 //! by [`TrashDialogState::press_confirm_gated`] -- the first `D`/`E` press
 //! arms it (and changes the hint line to say so); a second press of the
-//! *same* key, within the window, actually runs the purge; anything else
+//! *same* key, within the window, actually runs the purge. That is a press the
+//! user makes after reading so: not the repeat of a key held down, nor the
+//! second half of a double press ([`crate::pause`]). Anything else
 //! (a different action, or the window elapsing) requires arming again. This
 //! is a lightweight, in-dialog alternative to `crate::delete_dialog`'s own
 //! separate confirmation dialog -- proportionate here since this dialog is
@@ -158,6 +160,7 @@ use gpui::{
 use crate::copy_move_dialog::{JOB_CONCURRENCY, describe_planner_error};
 use crate::file_table::write_date;
 use crate::follow_cursor::{FollowCursor, least_height};
+use crate::pause::Pause;
 use crate::workspace::{NoticeLevel, Workspace};
 
 /// How long a `D`/`E` "arm" stays live before a second press is required to
@@ -259,6 +262,9 @@ pub(crate) struct TrashDialogState {
     busy: bool,
     /// See the module doc comment's "confirmation gate" section.
     confirm_armed: Option<(ConfirmKind, Instant)>,
+    /// No Enter, `D` or `E` is for the entries, nor for "Press D again",
+    /// before the user could see them.
+    pause: Pause,
     /// `true` from the keypress until the scan's result arrives
     /// ([`Self::finish_loading`]): the dialog opens at once, saying it is
     /// reading the trash, so a slow scan (a stalled network mount among
@@ -312,6 +318,7 @@ impl TrashDialogState {
             follow_cursor: FollowCursor::default(),
             busy: false,
             confirm_armed: None,
+            pause: Pause::begun(),
             loading,
             unreadable: Vec::new(),
             focus_handle,
@@ -342,6 +349,7 @@ impl TrashDialogState {
         self.cursor = 0;
         self.loading = false;
         self.confirm_armed = None;
+        self.pause = Pause::begun();
         cx.notify();
     }
 
@@ -451,7 +459,7 @@ impl TrashDialogState {
     /// Enter (`trash.restore`): no confirmation gate (see the module doc
     /// comment) -- runs immediately against [`Self::target_indices`].
     fn restore_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.loading {
+        if self.loading || !self.pause.takes_a_press(cx) {
             return;
         }
         self.disarm_confirm();
@@ -493,13 +501,20 @@ impl TrashDialogState {
     /// (the caller should now actually run the action). Anything else --
     /// a different `kind`, or the window having elapsed -- (re)arms fresh
     /// and returns `false`.
+    ///
+    /// A second press is one the user made after the dialog said "again" for
+    /// long enough ([`Pause`]): a double press and a key held down are one.
     fn press_confirm_gated(&mut self, kind: ConfirmKind, cx: &mut Context<Self>) -> bool {
-        let now = Instant::now();
+        if !self.pause.takes_a_press(cx) {
+            return false;
+        }
+        let now = cx.background_executor().now();
         let fire = matches!(
             self.confirm_armed,
             Some((armed_kind, at)) if armed_kind == kind && now.duration_since(at) <= CONFIRM_WINDOW
         );
         self.confirm_armed = if fire { None } else { Some((kind, now)) };
+        self.pause = Pause::begun();
         cx.notify();
         fire
     }
@@ -606,6 +621,8 @@ impl TrashDialogState {
             }
         }
         self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
+        // Another entry is under the cursor now.
+        self.pause = Pause::begun();
         cx.notify();
     }
 }
@@ -746,6 +763,7 @@ fn trash_dialog_hint(
 
 impl Render for TrashDialogState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Pause::drawn(self, |this| &mut this.pause, cx);
         let row = self.cursor + usize::from(self.loading);
         let shape = self.entries.len();
         let scroll = self.follow_cursor.follow(row, shape, window, cx).clone();
