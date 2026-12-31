@@ -1167,6 +1167,36 @@ fn a_lower_window_folds_the_form_before_a_double_click(cx: &mut TestAppContext) 
     });
 }
 
+/// A window made higher shows the form again. The list goes to the row of the
+/// cursor then if that was in sight, and else stays where the user scrolled it.
+#[gpui::test]
+fn a_higher_window_leaves_a_scrolled_list_alone(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        for ix in 0..60 {
+            std::fs::write(dir.path().join(format!("f{ix:02}.txt")), "").unwrap();
+        }
+        let dir = dir.path().canonicalize().unwrap();
+        vcx.simulate_resize(gpui::size(px(640.), px(420.)));
+        let (_, dialog) = dialog_at(&workspace, vcx, &dir);
+        search(vcx, &dialog, "*.txt", "");
+        wait_until(vcx, |vcx| list_has_focus(vcx, &dialog));
+        let resized = |vcx: &mut VisualTestContext, height: f32| {
+            vcx.simulate_resize(gpui::size(px(640.), px(height)));
+            run_until_idle(vcx);
+            let _ = vcx.update(|window, cx| window.draw(cx));
+            dialog.read_with(vcx, |d, _| (d.is_folded(), d.cursor_in_sight().0))
+        };
+        vcx.simulate_keystrokes("end");
+        assert_eq!(resized(vcx, 420.), (true, true));
+        assert_eq!(resized(vcx, 900.), (false, true));
+        assert_eq!(resized(vcx, 420.), (true, true));
+        dialog.read_with(vcx, |d, _| d.scroll_to_top());
+        assert_eq!(resized(vcx, 421.), (true, false));
+        assert_eq!(resized(vcx, 900.), (false, false));
+    });
+}
+
 /// A window made lower leaves the field with the focus in sight, at once:
 /// what is typed next is seen.
 #[gpui::test]
@@ -1543,9 +1573,9 @@ fn enter_on_a_name_that_is_not_utf8_reaches_no_look_alike(cx: &mut TestAppContex
                     let _ = open_delete_dialog_state(&workspace, vcx);
                     vcx.simulate_keystrokes("escape");
                 } else {
-                    vcx.run_until_parked();
+                    run_until_idle(vcx);
                     std::thread::sleep(Duration::from_millis(50));
-                    vcx.run_until_parked();
+                    run_until_idle(vcx);
                     assert!(workspace.read_with(vcx, |ws, _| ws.delete_dialog.is_none()));
                 }
             }

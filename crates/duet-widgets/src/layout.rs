@@ -53,11 +53,17 @@ pub use gpui_component::{Root, TitleBar, h_flex, v_flex};
 pub trait WindowExt {
     /// Shows `note`, in place of one with the same id.
     fn push_notification(&mut self, note: Notification, cx: &mut App);
+    /// Shows `note`, which its x takes down and Shift+Esc, but not
+    /// [`dismiss_notifications`](Self::dismiss_notifications).
+    fn push_notification_to_keep(&mut self, note: Notification, cx: &mut App);
     /// All there are, oldest first, shown or not.
     fn notifications(&mut self, cx: &mut App) -> Rc<Vec<Entity<Notification>>>;
     /// Takes down the one pushed with `Notification::id::<T>()`.
     fn remove_notification<T: 'static>(&mut self, cx: &mut App);
-    /// Takes all of them down.
+    /// Takes down those that are drawn, but for those to keep: what Esc does. The
+    /// ones there was no room for come next.
+    fn dismiss_notifications(&mut self, cx: &mut App);
+    /// Takes all of them down, drawn or not: what Shift+Esc does.
     fn clear_notifications(&mut self, cx: &mut App);
 }
 
@@ -66,12 +72,24 @@ impl WindowExt for Window {
         Upstream::push_notification(self, toast::styled(note, cx), cx);
     }
 
+    fn push_notification_to_keep(&mut self, note: Notification, cx: &mut App) {
+        WindowExt::push_notification(self, note, cx);
+        let all = WindowExt::notifications(self, cx);
+        if let Some(note) = all.last() {
+            toast::keep(note.entity_id(), cx);
+        }
+    }
+
     fn notifications(&mut self, cx: &mut App) -> Rc<Vec<Entity<Notification>>> {
         Upstream::notifications(self, cx)
     }
 
     fn remove_notification<T: 'static>(&mut self, cx: &mut App) {
         Upstream::remove_notification::<T>(self, cx);
+    }
+
+    fn dismiss_notifications(&mut self, cx: &mut App) {
+        toast::dismiss_drawn(self, cx);
     }
 
     fn clear_notifications(&mut self, cx: &mut App) {

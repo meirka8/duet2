@@ -216,6 +216,11 @@ pub struct Plan {
     /// ([`crate::JournalReader::scan_each`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) goes_on_with: Option<crate::JobId>,
+    /// Of that job, which the user had cancelled, the steps that were to be tried
+    /// again: its journal says neither, and this one has none until it began
+    /// ([`crate::run_again`]).
+    #[serde(skip)]
+    pub(crate) tries_again: Option<std::collections::BTreeSet<u32>>,
     /// In a resumed move, how the sources and copies looked just before
     /// they were found to be the same: the job need not read them again if
     /// they still look so. Never written to a journal, since another resume
@@ -256,6 +261,64 @@ pub struct RootMount {
     /// is never known again.
     #[serde(default)]
     pub lent: bool,
+    /// What was there was only kept in memory
+    /// (`duet_vfs::FileSystem::is_in_memory`): with this mount it is gone.
+    #[serde(default)]
+    pub in_memory: bool,
+    /// The folder it is mounted at. `None` if that could not be found out, for one in
+    /// memory, and in journals from before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<MountTop>,
+}
+
+/// [`RootMount::top`]: `/` for what is always there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountTop {
+    /// Above the root as that is written: a symlink to a folder on a drive counts as
+    /// the drive.
+    pub path: VPath,
+    /// When that folder was made, on the drive. Another drive's was at another time,
+    /// and so is that of one that is formatted at every start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub born: Option<Timestamp>,
+}
+
+/// Whether two folders are on two mounts. (The subvolumes of a btrfs are on one, with
+/// a device number each.)
+pub(crate) fn is_other_mount(a: DeviceIdentity, b: DeviceIdentity) -> bool {
+    match (a.mount_id, b.mount_id) {
+        (Some(a), Some(b)) => a != b,
+        _ => a.dev != b.dev,
+    }
+}
+
+/// What the mount `path` is on is mounted at. `asked`: the answers so far.
+async fn mount_top(
+    fs: &dyn FileSystem,
+    path: &VPath,
+    asked: &mut HashMap<VPath, Option<DeviceIdentity>>,
+) -> Option<MountTop> {
+    let mut on = async |at: &VPath| match asked.get(at) {
+        Some(on) => *on,
+        None => {
+            let on = fs.device_of(at).await.ok();
+            asked.insert(at.clone(), on);
+            on
+        }
+    };
+    let its = on(path).await?;
+    let mut top = path.clone();
+    while let Some(above) = top.parent() {
+        if is_other_mount(on(&above).await?, its) {
+            break;
+        }
+        top = above;
+    }
+    let born = fs.stat(&top, true).await.ok()?;
+    Some(MountTop {
+        born: birth_of(&born),
+        path: top,
+    })
 }
 
 /// The backend gives none (Linux before 5.8).
@@ -313,8 +376,18 @@ impl JobRoot {
     /// cannot be asked for a mount, and any drive with that device number,
     /// which the next one gets as well, counts as this one.
     pub(crate) fn is_gone_for_good(&self, there: Option<DeviceIdentity>) -> bool {
+        self.mount.as_ref().is_some_and(|mount| mount.lent) && self.has_lost_its_mount(there)
+    }
+
+    /// For the same: whether it was only kept in memory, and that was given up.
+    pub(crate) fn is_gone_from_memory(&self, there: Option<DeviceIdentity>) -> bool {
+        let in_memory = self.mount.as_ref().is_some_and(|mount| mount.in_memory);
+        in_memory && self.has_lost_its_mount(there)
+    }
+
+    fn has_lost_its_mount(&self, there: Option<DeviceIdentity>) -> bool {
         use duet_vfs::local::{device_is_mounted, mount_exists};
-        let Some(on) = self.mount.as_ref().filter(|mount| mount.lent) else {
+        let Some(on) = &self.mount else {
             return false;
         };
         if on.boot != boot_id() {
@@ -481,6 +554,11 @@ pub struct SameNameRename {
 }
 
 impl Plan {
+    /// The interrupted job this one takes the place of, if any.
+    pub fn goes_on_with(&self) -> Option<crate::JobId> {
+        self.goes_on_with
+    }
+
     /// Builds a `Plan` from an already-produced step list, computing
     /// `totals` from the steps themselves so callers (including this
     /// crate's own tests) never have to keep a hand-maintained total in
@@ -500,6 +578,7 @@ impl Plan {
             drives: Default::default(),
             containers: Vec::new(),
             goes_on_with: None,
+            tries_again: None,
             looks: Default::default(),
             began: None,
         }
@@ -604,6 +683,7 @@ impl Plan {
     /// when the job starts. A root that cannot be looked at, or whose
     /// backend reports no inode, stays unrecorded.
     pub async fn record_root_identities(&mut self, fs: &dyn FileSystem) {
+        let mut asked = HashMap::new();
         for root in &mut self.roots {
             if root.identity.is_some() {
                 continue;
@@ -617,12 +697,20 @@ impl Plan {
                 root.born = root.identity.and(birth_of(&meta));
                 // (Without an id, still worth it if the numbers are lent.)
                 let id = mount.and_then(|on| on.mount_id);
-                let id = id.or(lent.then_some(NO_MOUNT_IDS));
-                root.mount = root.identity.and(id).map(|id| RootMount {
-                    id,
-                    boot: boot_id().to_string(),
-                    lent,
-                });
+                let in_memory = fs.is_in_memory(&root.path).await;
+                let id = id.or((lent || in_memory).then_some(NO_MOUNT_IDS));
+                if let Some(id) = root.identity.and(id) {
+                    root.mount = Some(RootMount {
+                        id,
+                        boot: boot_id().to_string(),
+                        lent,
+                        in_memory,
+                        top: match in_memory {
+                            true => None,
+                            false => mount_top(fs, &root.path, &mut asked).await,
+                        },
+                    });
+                }
             }
         }
     }
@@ -788,6 +876,8 @@ mod tests {
             id: super::NO_MOUNT_IDS,
             boot: crate::drives::boot_id().to_string(),
             lent: true,
+            in_memory: false,
+            top: None,
         });
         let told = &plan.confine_roots()[0];
         assert_eq!(

@@ -50,6 +50,7 @@ crates/duet-ops/src/planner/foreign.rs | folders_above | 2 | counted; the mounts
 crates/duet-ops/src/recovery.rs | roots_are_there | 1 | shown in the message
 crates/duet-ops/src/recovery.rs | why_untouchable | 1 | compared: the deepest root above a path (is_within compares the mounts)
 crates/duet-ops/src/recovery/archives.rs | pin | 1 | only asked whether it is the root of a mount
+crates/duet-ops/src/recovery/deletes.rs | root_of | 1 | counted: the deepest root above a path (is_within compares the mounts)
 crates/duet-platform/src/clipboard.rs | path_from_file_uri | 1 | a file: URI another program put on the clipboard, no VPath
 crates/duet-search/src/archives.rs | archive | 1 | only its length
 crates/duet-search/src/walk.rs | bytes | 1 | only its length

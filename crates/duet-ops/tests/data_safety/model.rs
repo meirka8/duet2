@@ -521,6 +521,7 @@ pub fn step_statuses(plan: &Plan, records: &[JournalRecord]) -> Vec<StepStatus> 
             JournalRecord::Completion {
                 step_index,
                 outcome,
+                ..
             } => {
                 let index = *step_index as usize;
                 statuses[index] = match outcome {

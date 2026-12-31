@@ -452,6 +452,7 @@ fn resuming_a_move_keeps_the_source_whose_copy_into_an_archive_is_refused() {
         if failed {
             records.push(JournalRecord::Completion {
                 step_index: 0,
+                not_tried: false,
                 outcome: StepOutcome::Failed(StepFailure {
                     step_index: 0,
                     path: None,

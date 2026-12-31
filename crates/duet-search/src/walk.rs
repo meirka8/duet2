@@ -609,6 +609,10 @@ impl<'a> Worker<'a> {
             shared.stats.entries.fetch_add(1, Ordering::Relaxed);
             let name = entry.file_name();
             let name_bytes = name.as_bytes();
+            // Not a file yet, but what a running job makes one of.
+            if duet_vfs::unfinished::is_in_use(name_bytes) {
+                continue;
+            }
             if !search.include_hidden && name_bytes.first() == Some(&b'.') {
                 continue;
             }
@@ -958,6 +962,20 @@ mod tests {
             assert_eq!(progress.dirs, 4, "{follow_symlinks} {names:?}");
             assert_eq!(names.len(), 4, "{follow_symlinks} {names:?}");
         }
+    }
+
+    #[test]
+    fn what_a_running_job_is_writing_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let (busy, left) = (".duet-partial-9-1-find-a", ".duet-partial-9-2-find-a");
+        for name in [busy, left] {
+            write(&dir.path().join(name), b"needle");
+        }
+        let in_use = duet_vfs::unfinished::in_use(busy);
+        assert_eq!(search(spec_for(&dir)).0, [left]);
+        // The job is over and it is still there.
+        drop(in_use);
+        assert_eq!(search(spec_for(&dir)).0, [busy, left]);
     }
 
     #[test]
