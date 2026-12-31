@@ -189,7 +189,7 @@ async fn is_the_chosen(ctx: &ExecutorContext, step_index: u32, path: &VPath) -> 
     };
     // Its note says that another item has the name now.
     if restores && is_of_another_note(ctx, step_index).await? {
-        return not(Differs::Another.reason(again));
+        return not(Differs::Another.reason(again, path));
     }
     let Some(item) = ctx.plan.chosen.get(step_index) else {
         return Ok(Checked::Is(Taking::default()));
@@ -203,7 +203,7 @@ async fn is_the_chosen(ctx: &ExecutorContext, step_index: u32, path: &VPath) -> 
     if meta.is_dir()
         && let Some(left) = ctx.chosen_items.holds_one(path).await
     {
-        return not(again.holds_one(left));
+        return not(again.holds_one(left, path));
     }
     let drive = ctx.chosen_items.numbers_at(&*ctx.fs, path, &meta).await;
     let takes_along = (ctx.kind == JobKind::Move) || restores;
@@ -224,7 +224,7 @@ async fn is_the_chosen(ctx: &ExecutorContext, step_index: u32, path: &VPath) -> 
     if let Some(differs) = differs(item, path, &meta, compare).await {
         return not(match about {
             Some(_) => NOTE_OF_ANOTHER.to_string(),
-            None => differs.reason(again),
+            None => differs.reason(again, path),
         });
     }
     let mut taking = Taking {

@@ -303,8 +303,8 @@ async fn is_another_now(entry: &TrashEntry) -> bool {
 
 fn left_there(content: VPath, again: Again) -> Step {
     Step::Skip {
+        reason: Differs::Another.reason(again, &content),
         path: content,
-        reason: Differs::Another.reason(again),
     }
 }
 

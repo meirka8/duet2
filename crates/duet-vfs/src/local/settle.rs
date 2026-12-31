@@ -158,6 +158,74 @@ pub(super) fn journal_is_certain(f_type: i64, dev: u64) -> bool {
     }
 }
 
+/// Whether the mounted `ext2`, `ext3` or `ext4` on the block device of these
+/// numbers has a journal. Looks only at what the kernel lists.
+pub fn ext_has_a_journal(major: u32, minor: u32) -> bool {
+    super::guard::assert_not_ui_thread();
+    block_device(rustix::fs::makedev(major, minor))
+        .is_some_and(|name| has_a_journal(Path::new("/proc/fs"), &name))
+}
+
+/// Whether the device file `name` is now that of the block device of these
+/// numbers, and the kernel still has that device. A filesystem can stay mounted
+/// after its drive was pulled out, and the drive's name go to another one.
+pub fn device_has_name(name: &Path, major: u32, minor: u32) -> bool {
+    super::guard::assert_not_ui_thread();
+    let is_there = Path::new(&format!("/sys/dev/block/{major}:{minor}")).exists();
+    // (`/dev` is in memory: no drive is asked.)
+    is_there
+        && rustix::fs::stat(name).is_ok_and(|st| {
+            rustix::fs::FileType::from_raw_mode(st.st_mode).is_block_device()
+                && st.st_rdev == rustix::fs::makedev(major, minor)
+        })
+}
+
+/// The label of what is on the block device of these numbers, as `udev` read it
+/// when the drive was plugged in: the drive is not asked. `None` also if it has
+/// anything in it that is not to be shown inside a sentence (it comes from the
+/// drive).
+pub fn device_label(major: u32, minor: u32) -> Option<String> {
+    super::guard::assert_not_ui_thread();
+    link_to(Path::new("/dev/disk/by-label"), major, minor)
+}
+
+/// The same for its UUID.
+pub fn device_uuid(major: u32, minor: u32) -> Option<String> {
+    super::guard::assert_not_ui_thread();
+    link_to(Path::new("/dev/disk/by-uuid"), major, minor)
+}
+
+/// The name in `links` that leads to the block device of these numbers.
+fn link_to(links: &Path, major: u32, minor: u32) -> Option<String> {
+    let entry = std::fs::read_dir(links)
+        .ok()?
+        .flatten()
+        .find(|entry| device_has_name(&entry.path(), major, minor))?;
+    let name = without_udevs_escapes(entry.file_name().to_str()?)?;
+    let is_plain = |c: char| c.is_alphanumeric() || " -_.".contains(c);
+    let is_short = (1..=40).contains(&name.chars().count());
+    (is_short && name.chars().all(is_plain)).then_some(name)
+}
+
+/// `udev` writes what it does not want in the name of a link as `\x20`.
+fn without_udevs_escapes(name: &str) -> Option<String> {
+    let mut parts = name.split("\\x");
+    let mut bytes = parts.next()?.as_bytes().to_vec();
+    for part in parts {
+        bytes.push(u8::from_str_radix(part.get(..2)?, 16).ok()?);
+        bytes.extend(&part.as_bytes()[2..]);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Whether `path` itself is a symlink; `None` if it is not there or does not
+/// say. Asks the drive it is on, not the one it leads to.
+pub fn is_a_link(path: &Path) -> Option<bool> {
+    super::guard::assert_not_ui_thread();
+    let found = std::fs::symlink_metadata(path).ok()?;
+    Some(found.file_type().is_symlink())
+}
+
 /// The kernel's name for the block device `dev`, as `/proc/fs` has it.
 fn block_device(dev: u64) -> Option<String> {
     let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
@@ -344,6 +412,68 @@ mod tests {
 
     fn vp(p: &std::path::Path) -> VPath {
         VPath::local(UnixPathBuf::new(p.to_str().unwrap()).unwrap())
+    }
+
+    /// With a block device of this computer, if there is one. Nothing is opened.
+    #[test]
+    fn only_the_device_with_these_numbers_has_the_name() {
+        let listed = std::fs::read_dir("/sys/dev/block");
+        let mut names = listed.into_iter().flatten().flatten().filter_map(|entry| {
+            let numbers = entry.file_name().into_string().ok()?;
+            let (major, minor) = numbers.split_once(':')?;
+            let (major, minor) = (major.parse().ok()?, minor.parse().ok()?);
+            let name = block_device(rustix::fs::makedev(major, minor))?;
+            let name = Path::new("/dev").join(name);
+            name.exists().then_some((name, major, minor))
+        });
+        if let Some((name, major, minor)) = names.next() {
+            assert!(device_has_name(&name, major, minor), "{name:?}");
+            // Gone, and another in its place.
+            assert!(!device_has_name(&name, 4000, minor), "{name:?}");
+            // By a link, as `udev` makes them for labels.
+            let links = tempfile::tempdir().unwrap();
+            let link = |to: &Path, label: &str| {
+                std::os::unix::fs::symlink(to, links.path().join(label)).unwrap();
+            };
+            link(Path::new("/dev/null"), "OTHER");
+            link(Path::new("/dev/not-there"), "GONE");
+            assert_eq!(link_to(links.path(), major, minor), None);
+            link(&name, "MY\\x20STICK");
+            let label = link_to(links.path(), major, minor);
+            assert_eq!(label.as_deref(), Some("MY STICK"));
+            assert_eq!(link_to(links.path(), 4000, minor), None);
+            std::fs::remove_file(links.path().join("MY\\x20STICK")).unwrap();
+            link(&name, "x\\x0arm");
+            assert_eq!(link_to(links.path(), major, minor), None);
+            if let Some((_, major, minor)) = names.next() {
+                assert!(!device_has_name(&name, major, minor), "{name:?}");
+            }
+        }
+        assert!(!device_has_name(Path::new("/dev/null"), 1, 3));
+        assert!(!ext_has_a_journal(4000, 1));
+    }
+
+    #[test]
+    fn a_label_is_read_as_it_was_written() {
+        for (link, label) in [
+            ("STICK", Some("STICK")),
+            ("a\\x20b\\xc3\\xa9", Some("a bé")),
+            ("a\\x2", None),
+            ("a\\xzz", None),
+            ("a\\xff", None),
+        ] {
+            assert_eq!(without_udevs_escapes(link).as_deref(), label, "{link}");
+        }
+    }
+
+    #[test]
+    fn a_link_is_told_from_what_it_leads_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("nowhere", &link).unwrap();
+        assert_eq!(is_a_link(&link), Some(true));
+        assert_eq!(is_a_link(dir.path()), Some(false));
+        assert_eq!(is_a_link(&dir.path().join("gone")), None);
     }
 
     /// Every kind of entry is confirmed on a healthy filesystem, and

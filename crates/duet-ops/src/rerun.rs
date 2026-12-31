@@ -240,10 +240,7 @@ pub async fn run_again(
     } else {
         None
     };
-    let resume = match &only {
-        None => interrupted.prepare_resume(fs).await,
-        Some(only) => interrupted.prepare_re_run(fs, only).await,
-    };
+    let resume = interrupted.prepare_re_run(fs, only.as_ref()).await;
     let mut plan = resume.map_err(NotAgain::NotResumed)?.plan;
     plan.tries_again = only;
     if plan.steps.is_empty() {

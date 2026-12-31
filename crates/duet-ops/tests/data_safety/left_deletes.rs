@@ -9,13 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use duet_ops::{
-    CancelToken, DeleteMode, JobKind, JobReport, NotAgain, Plan, PlanOptions, RecoveryReport, Step,
-    TrashEntry, plan_delete, plan_from_report, plan_move, plan_trash_purge, plan_trash_restore,
-    run_again,
+    CancelToken, DeleteMode, JobId, JobKind, JobReport, Journal, JournalReader, JournalRecord,
+    NotAgain, Plan, PlanOptions, RecoveryReport, Step, TrashEntry, plan_delete, plan_from_report,
+    plan_move, plan_trash_purge, plan_trash_restore, run_again,
 };
 use duet_vfs::{FileSystem, LocalFs};
 
-use crate::drive_trash::{interrupted, named_only, plan_trashing};
+use crate::drive_trash::{assert_waits_for_the_drive, interrupted, named_only, plan_trashing};
 use crate::harness::{
     Backend, JOB, World, assert_nothing_left_to_recover, block_on, crash_at, panic_at, resume,
     run_job, vp, write_file,
@@ -170,7 +170,7 @@ fn data_safety_an_interrupted_delete_takes_nothing_new() {
                     for skip in &named.skipped {
                         let index = folders.iter().position(|f| *f == real(&skip.path)).unwrap();
                         let begins = match begun.contains(&(index as u32)) {
-                            true => "May be partly deleted",
+                            true => "Perhaps partly deleted",
                             false => "Still there",
                         };
                         assert!(skip.reason.starts_with(begins), "{what}: {skip:?}");
@@ -306,7 +306,7 @@ fn data_safety_an_interrupted_emptying_of_the_trash_takes_nothing_new() {
                 let named = report.map(|r| r.skipped).unwrap_or_default();
                 let of = |start: &str| named.iter().filter(|s| s.reason.starts_with(start)).count();
                 assert_eq!(
-                    of("Still in the trash") + of("May be partly") + of("Leftover trash note"),
+                    of("Still in the trash") + of("Perhaps partly") + of("What the trash noted"),
                     named.len(),
                     "{what}: {named:?}"
                 );
@@ -425,10 +425,11 @@ fn an_interrupted_delete_says_what_it_cannot_tell() {
         };
         assert_eq!(*path, folder.join("f"));
         let why = match std::ptr::eq(plan, &old) {
-            false => "Can't check: its folder is not there, or its drive",
-            true => "Can't check: it isn't at its path, and the job didn't note",
+            false => "its folder is not there, or its drive",
+            true => "it isn't at its path, and the job didn't note",
         };
-        assert!(reason.starts_with(why), "{reason}");
+        let said = format!("Duet can't tell whether this is still there ({why}");
+        assert!(reason.starts_with(&said), "{reason}");
     }
     // The empty folder a drive was mounted on. (It has another number.)
     std::fs::create_dir(&folder).unwrap();
@@ -440,7 +441,8 @@ fn an_interrupted_delete_says_what_it_cannot_tell() {
             panic!("{named:?}");
         };
         assert_eq!(*path, folder.join("f"));
-        assert!(reason.starts_with("Can't check: "), "{reason}");
+        let cannot_tell = "Duet can't tell whether this is still there (";
+        assert!(reason.starts_with(cannot_tell), "{reason}");
     }
     std::fs::remove_dir(&folder).unwrap();
     // It was the user who deleted it.
@@ -706,8 +708,12 @@ fn data_safety_an_emptying_leaves_the_note_of_what_it_did_not_remove() {
             report.unsuccessful_steps = vec![2];
         }
         let named = named_only(&report);
-        let note = "Leftover trash note. Delete it if no other program is using the trash";
-        assert_eq!(named, [(entries[1].info_path.clone(), note.to_string())]);
+        let note = "What the trash noted about an item that isn't in it any more.";
+        let [(at, why)] = &named[..] else {
+            panic!("{named:?}");
+        };
+        assert_eq!(*at, entries[1].info_path, "{named:?}");
+        assert!(why.starts_with(note), "{named:?}");
         assert!(entries[1].info_path.exists());
     }
 }
@@ -821,6 +827,639 @@ fn a_job_from_before_takes_what_it_finds() {
     let report = run(&world, JobKind::Delete { permanent: false }, &plan);
     assert!(skipped(&report).is_empty());
     assert!(!file.exists() && entry.info_path.exists());
+}
+
+/// The folder a desktop mounted the stick on goes with the stick.
+#[test]
+fn an_interrupted_delete_waits_for_a_stick_that_is_unplugged() {
+    crate::enospc::in_namespace("an_interrupted_delete_waits_for_a_stick_that_is_unplugged");
+}
+
+fn mount(args: &[&Path], at: &Path) {
+    std::fs::create_dir_all(at).unwrap();
+    let mut command = std::process::Command::new("mount");
+    let done = command.args(args).arg(at).status().unwrap();
+    assert!(done.success(), "{args:?} {at:?}");
+}
+
+fn bind(from: &Path, to: &Path) {
+    mount(&[Path::new("--bind"), from], to);
+}
+
+fn mount_memory(at: &Path) {
+    mount(&["-t", "tmpfs", "tmpfs"].map(Path::new), at);
+}
+
+fn unmount(at: &Path) {
+    let done = std::process::Command::new("umount").arg(at).status();
+    assert!(done.unwrap().success(), "{at:?}");
+}
+
+/// A folder on a disk: what is only in memory is never waited for.
+fn on_a_disk() -> tempfile::TempDir {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    assert!(
+        !block_on(LocalFs.is_in_memory(&vp(dir.path()))),
+        "this test needs a target folder on a disk"
+    );
+    dir
+}
+
+/// A delete of `kind`, interrupted with its first step.
+fn left_by(kind: JobKind, targets: &[PathBuf], data: &Path) -> RecoveryReport {
+    let targets: Vec<_> = targets.iter().map(|at| vp(at)).collect();
+    let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+    let mode = match kind {
+        PERMANENT => DeleteMode::Permanent,
+        _ => DeleteMode::Trash {
+            data_home: vp(data),
+        },
+    };
+    let plan = block_on(plan_delete(&LocalFs, &targets, mode, options, &cancel)).unwrap();
+    // As it is read from the journal.
+    let text = serde_json::to_string(&plan).unwrap();
+    interrupted(kind, serde_json::from_str(&text).unwrap())
+}
+
+/// The same, of a job that began at `at` (in seconds).
+fn begun_at(report: &RecoveryReport, at: i64) -> RecoveryReport {
+    let state = tempfile::tempdir().unwrap();
+    let mut journal = Journal::create(JobId(JOB), state.path()).unwrap();
+    let started = JournalRecord::JobStarted {
+        job_id: JobId(JOB),
+        started_at: duet_types::Timestamp { secs: at, nanos: 0 },
+        plan: report.plan.clone(),
+        kind: report.kind,
+    };
+    journal.append(&started).unwrap();
+    let begun = JournalRecord::Intent {
+        step_index: 0,
+        step: report.plan.steps[0].clone(),
+        partial_name: None,
+    };
+    journal.append(&begun).unwrap();
+    drop(journal);
+    let mut left = JournalReader::scan(state.path()).unwrap();
+    assert_eq!(left.len(), 1);
+    left.remove(0)
+}
+
+const TO_TRASH: JobKind = JobKind::Delete { permanent: false };
+
+/// In a namespace of its own: `/mnt` is this test's there.
+pub fn unplugged(_: &Path) {
+    let world = World::new();
+    let disk = on_a_disk();
+    let mnt = Path::new("/mnt");
+    let mine = world.root.join("mnt");
+    std::fs::create_dir_all(&mine).unwrap();
+    bind(&mine, mnt);
+    let drive = disk.path().join("drive");
+    let by_link = world.root.join("link");
+    let stick = mnt.join("STICK");
+    std::os::unix::fs::symlink(stick.join("photos"), &by_link).unwrap();
+    let elsewhere = world.root.join("disk/x");
+    let (top, deep) = (stick.join("a"), stick.join("photos/b"));
+    let linked = by_link.join("b");
+    for at in [drive.join("a"), drive.join("photos/b"), elsewhere.clone()] {
+        write_file(&at, b"old");
+    }
+    let plug = || bind(&drive, &stick);
+    let pull = |leaves_a_folder: bool| {
+        unmount(&stick);
+        if !leaves_a_folder {
+            std::fs::remove_dir(&stick).unwrap();
+        }
+    };
+    // Another drive, with nothing of it.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let other = disk.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+
+    plug();
+    for (kind, name, targets, on_stick) in [
+        (PERMANENT, "its top folder", vec![top.clone()], 1),
+        (PERMANENT, "a folder on it", vec![deep.clone()], 1),
+        (PERMANENT, "through a link", vec![linked.clone()], 1),
+        (
+            PERMANENT,
+            "and more",
+            vec![deep.clone(), elsewhere.clone()],
+            1,
+        ),
+        (PERMANENT, "elsewhere", vec![elsewhere.clone()], 0),
+        (TO_TRASH, "a folder on it", vec![deep.clone()], 1),
+        (
+            TO_TRASH,
+            "and more",
+            vec![deep.clone(), elsewhere.clone()],
+            1,
+        ),
+        (TO_TRASH, "elsewhere", vec![elsewhere.clone()], 0),
+    ] {
+        let mut report = left_by(kind, &targets, &world.root.join("data"));
+        for is_old in [false, true] {
+            let what = format!("{kind:?}, {name}, old journal {is_old}");
+            if is_old {
+                let mut roots = report.plan.roots.iter_mut();
+                assert!(roots.all(|root| root.mount.take().is_some()), "{what}");
+            }
+            let goes_on = |report: &RecoveryReport| {
+                let resumed = prepare(report).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert!(!resumed.plan.steps.is_empty(), "{what}");
+                if kind == PERMANENT {
+                    let named = named_only(report);
+                    let there = |n: &&(PathBuf, String)| n.1.starts_with("Still there");
+                    assert_eq!(named.iter().filter(there).count(), targets.len(), "{what}");
+                }
+            };
+            goes_on(&report);
+            for leaves_a_folder in [false, true] {
+                pull(leaves_a_folder);
+                // (An older Duet knew nothing of where the link leads.)
+                let is_known = !(is_old && name == "through a link");
+                match on_stick {
+                    0 => goes_on(&report),
+                    _ if is_known => {
+                        assert_waits_for_the_drive(&report);
+                        // But the user can always give it up.
+                        let discarded = block_on(duet_ops::discard_orphaned_partials(
+                            &LocalFs,
+                            &report,
+                            crate::harness::no_journals(),
+                        ));
+                        assert!(discarded.is_ok(), "{what}: {discarded:?}");
+                    }
+                    _ => {}
+                }
+                if on_stick > 0 && !is_old {
+                    bind(&other, &stick);
+                    assert_waits_for_the_drive(&report);
+                    // Also if it was formatted only then, after a restart.
+                    let restarted = with_mounts(&report, |mount| {
+                        mount["boot"] = "another".into();
+                    });
+                    assert_waits_for_the_drive(&begun_at(&restarted, 1_000_000_000));
+                    unmount(&stick);
+                }
+                plug();
+                goes_on(&report);
+            }
+        }
+    }
+
+    // The next stick has the device number of the one before, and its first folders
+    // the same inode numbers.
+    for (kind, target) in [
+        (PERMANENT, &top),
+        (PERMANENT, &deep),
+        (TO_TRASH, &deep),
+        (JobKind::PurgeTrash, &deep),
+    ] {
+        let what = format!("{kind:?} {target:?}");
+        let its = std::slice::from_ref(target);
+        let mut report = match kind {
+            JobKind::PurgeTrash => {
+                let trash = entry(&stick.join(".Trash-0"), "x", false);
+                interrupted(kind, purge(&[trash]))
+            }
+            _ => left_by(kind, its, &world.root.join("data")),
+        };
+        assert!(prepare(&report).is_ok(), "{what}");
+        unmount(&stick);
+        for name in [
+            "a",
+            "photos/b",
+            ".Trash-0/files/x",
+            ".Trash-0/info/x.trashinfo",
+        ] {
+            write_file(&other.join(name), b"another's");
+        }
+        bind(&other, &stick);
+        let recorded: Vec<_> = report.plan.roots.iter().map(|r| r.identity).collect();
+        for root in &mut report.plan.roots {
+            let now = real(&root.path).metadata().unwrap();
+            root.identity = Some((now.dev(), now.ino()));
+        }
+        let before = crate::model::Tree::capture(std::slice::from_ref(&other));
+        assert_waits_for_the_drive(&report);
+        assert_eq!(
+            crate::model::Tree::capture(std::slice::from_ref(&other)),
+            before,
+            "{what}"
+        );
+        unmount(&stick);
+        plug();
+        for (root, was) in report.plan.roots.iter_mut().zip(recorded) {
+            root.identity = was;
+        }
+        assert!(prepare(&report).is_ok(), "{what}, back");
+    }
+
+    // A job of an older Duet, which did not note the drive.
+    let data = world.root.join("data");
+    let older = |kind, at: &PathBuf, has_birth: bool| {
+        let mut report = left_by(kind, std::slice::from_ref(at), &data);
+        for root in &mut report.plan.roots {
+            root.mount = None;
+            root.born = root.born.filter(|_| has_birth);
+        }
+        report
+    };
+    for target in [&top, &deep, &linked] {
+        // Its own folder, by the time that was made.
+        assert!(prepare(&older(TO_TRASH, target, true)).is_ok());
+        let unknown = older(TO_TRASH, target, false);
+        let is_unknown = |report: &RecoveryReport| {
+            let resumed = prepare(report);
+            let is_so = matches!(
+                resumed,
+                Err(duet_ops::ResumeError::UnknownDrive {
+                    of_an_older_duet: true,
+                    ..
+                })
+            );
+            assert!(is_so, "{target:?}: {resumed:?}");
+        };
+        is_unknown(&unknown);
+        // (A list takes nothing.)
+        assert_eq!(named_only(&older(PERMANENT, target, false)).len(), 1);
+        let discard =
+            duet_ops::discard_orphaned_partials(&LocalFs, &unknown, crate::harness::no_journals());
+        assert!(block_on(discard).is_ok());
+
+        let mut report = older(TO_TRASH, target, true);
+        unmount(&stick);
+        bind(&other, &stick);
+        for root in &mut report.plan.roots {
+            let now = real(&root.path).metadata().unwrap();
+            root.identity = Some((now.dev(), now.ino()));
+        }
+        let before = crate::model::Tree::capture(std::slice::from_ref(&other));
+        assert_waits_for_the_drive(&report);
+        let after = crate::model::Tree::capture(std::slice::from_ref(&other));
+        assert_eq!(after, before);
+        unmount(&stick);
+        plug();
+    }
+    assert!(prepare(&older(TO_TRASH, &elsewhere, false)).is_ok());
+    // Nor at a place where nobody expects one, if its folder was made at another time.
+    let place = world.root.join("place");
+    bind(&drive, &place);
+    let mut report = older(TO_TRASH, &place.join("photos/b"), true);
+    assert!(prepare(&report).is_ok());
+    unmount(&place);
+    bind(&other, &place);
+    for root in &mut report.plan.roots {
+        let now = real(&root.path).metadata().unwrap();
+        root.identity = Some((now.dev(), now.ino()));
+    }
+    let before = crate::model::Tree::capture(std::slice::from_ref(&other));
+    assert_waits_for_the_drive(&report);
+    let after = crate::model::Tree::capture(std::slice::from_ref(&other));
+    assert_eq!(after, before);
+    unmount(&place);
+    // One that keeps no such times is another one as well.
+    bind(&drive, &place);
+    let mut blind = crate::harness::BufferedOnly::default();
+    blind.no_births = true;
+    let journals = crate::harness::no_journals();
+    let report = older(TO_TRASH, &place.join("photos/b"), true);
+    let resumed = block_on(duet_ops::prepare_resume(&blind, &report, journals));
+    let waits = matches!(resumed, Err(duet_ops::ResumeError::Away { .. }));
+    assert!(waits, "{resumed:?}");
+    unmount(&place);
+    // The mount was noted, but not what it was mounted at.
+    let no_top = |has_birth: bool| {
+        let mut report = with_mounts(
+            &left_by(TO_TRASH, std::slice::from_ref(&deep), &data),
+            |m| {
+                m.as_object_mut().unwrap().remove("top");
+            },
+        );
+        for root in &mut report.plan.roots {
+            root.born = root.born.filter(|_| has_birth);
+        }
+        report
+    };
+    assert!(prepare(&no_top(true)).is_ok());
+    let resumed = prepare(&no_top(false));
+    let is_unknown = matches!(
+        resumed,
+        Err(duet_ops::ResumeError::UnknownDrive {
+            of_an_older_duet: false,
+            ..
+        })
+    );
+    assert!(is_unknown, "{resumed:?}");
+
+    // Only one of the two keeps times of birth.
+    let mut blind = crate::harness::BufferedOnly::default();
+    blind.no_births = true;
+    let prepare_blind = |report: &RecoveryReport| {
+        let journals = crate::harness::no_journals();
+        block_on(duet_ops::prepare_resume(&blind, report, journals))
+    };
+    let without_births = |report: &RecoveryReport| {
+        with_mounts(report, |mount| {
+            // (None in memory.)
+            if let Some(top) = mount.get_mut("top") {
+                top.as_object_mut().unwrap().remove("born");
+            }
+        })
+    };
+    for (kind, target) in [(PERMANENT, &top), (TO_TRASH, &top), (TO_TRASH, &deep)] {
+        let report = left_by(kind, std::slice::from_ref(target), &world.root.join("data"));
+        assert!(prepare(&report).is_ok());
+        assert_waits_for_the_drive(&without_births(&report));
+        let resumed = prepare_blind(&report);
+        let waits = matches!(resumed, Err(duet_ops::ResumeError::Away { .. }));
+        assert!(waits, "{kind:?} {target:?}: {resumed:?}");
+        // Neither does: files are only taken from the drive while it stays mounted.
+        let report = without_births(&report);
+        assert!(prepare_blind(&report).is_ok(), "{kind:?} {target:?}");
+        let restarted = with_mounts(&report, |mount| mount["boot"] = "another".into());
+        unmount(&stick);
+        plug();
+        for report in [&report, &restarted] {
+            // It is there, and what was recorded never comes back.
+            let resumed = prepare_blind(report);
+            let is_unknown = matches!(
+                resumed,
+                Err(duet_ops::ResumeError::UnknownDrive {
+                    of_an_older_duet: false,
+                    ..
+                })
+            );
+            assert_eq!(
+                is_unknown,
+                kind == TO_TRASH,
+                "{kind:?} {target:?}: {resumed:?}"
+            );
+        }
+    }
+
+    // Through a link, after a restart, and the other stick was formatted since.
+    let to_stick = world.root.join("to-stick");
+    std::os::unix::fs::symlink(&stick, &to_stick).unwrap();
+    for kind in [PERMANENT, TO_TRASH] {
+        let report = left_by(kind, &[to_stick.join("photos/b")], &world.root.join("data"));
+        let restarted = with_mounts(&report, |mount| mount["boot"] = "another".into());
+        unmount(&stick);
+        bind(&other, &stick);
+        assert_waits_for_the_drive(&begun_at(&restarted, 1_000_000_000));
+        unmount(&stick);
+        plug();
+        assert!(prepare(&begun_at(&restarted, 1_000_000_000)).is_ok());
+    }
+
+    // A drive that keeps no times of birth, and the folder is missing: it is the job's
+    // only as long as it was not unmounted.
+    let named_blind = |report: &RecoveryReport| prepare_blind(report).unwrap().plan.steps.len();
+    let is_away = |report: &RecoveryReport| {
+        matches!(
+            prepare_blind(report),
+            Err(duet_ops::ResumeError::Away { .. })
+        )
+    };
+    let report = left_by(PERMANENT, std::slice::from_ref(&deep), &world.root);
+    let report = without_births(&report);
+    let aside = drive.join("aside");
+    std::fs::rename(drive.join("photos"), &aside).unwrap();
+    assert_eq!(named_blind(&report), 1);
+    unmount(&stick);
+    plug();
+    assert!(is_away(&report));
+    std::fs::rename(&aside, drive.join("photos")).unwrap();
+    assert_eq!(named_blind(&report), 1);
+    // The empty folder it was mounted on says enough, also with more to tell elsewhere.
+    let both = [top.clone(), elsewhere.clone()];
+    let report = without_births(&left_by(PERMANENT, &both, &world.root));
+    pull(true);
+    assert!(is_away(&report));
+    plug();
+    assert_eq!(named_blind(&report), 2);
+
+    // With the stick there, it is the user who deleted the folder.
+    for is_old in [false, true] {
+        let mut report = interrupted(PERMANENT, delete(std::slice::from_ref(&deep)));
+        if is_old {
+            report.plan.roots[0].mount = None;
+        }
+        std::fs::remove_dir_all(drive.join("photos")).unwrap();
+        let named = named_only(&report);
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert!(named[0].1.starts_with("Duet can't tell"), "{named:?}");
+        write_file(&drive.join("photos/b"), b"old");
+    }
+    unmount(&stick);
+    unmount(mnt);
+}
+
+/// `report` with what its plan recorded of each mount as `change` makes it.
+fn with_mounts(report: &RecoveryReport, change: impl Fn(&mut serde_json::Value)) -> RecoveryReport {
+    let mut plan = serde_json::to_value(&report.plan).unwrap();
+    for root in plan["roots"].as_array_mut().unwrap() {
+        change(root.get_mut("mount").expect("a mount"));
+    }
+    RecoveryReport {
+        plan: serde_json::from_value(plan).unwrap(),
+        ..report.clone()
+    }
+}
+
+fn prepare(report: &RecoveryReport) -> Result<duet_ops::ResumePlan, duet_ops::ResumeError> {
+    let journals = crate::harness::no_journals();
+    block_on(duet_ops::prepare_resume(&LocalFs, report, journals))
+}
+
+/// Found by the review: `/tmp` is another one after every restart. What the job had
+/// left there is gone, and it waited for that for good.
+#[test]
+fn an_interrupted_delete_does_not_wait_for_a_drive_made_anew() {
+    crate::enospc::in_namespace("an_interrupted_delete_does_not_wait_for_a_drive_made_anew");
+}
+
+/// In a namespace of its own: `/mnt` is this test's there.
+pub fn made_anew(_: &Path) {
+    let world = World::new();
+    let disk = on_a_disk();
+    let mine = world.root.join("mnt");
+    std::fs::create_dir_all(&mine).unwrap();
+    bind(&mine, Path::new("/mnt"));
+    let elsewhere = disk.path().join("d/x");
+    for place in [world.root.join("tmp"), PathBuf::from("/mnt/tmp")] {
+        let (top, deep) = (place.join("x"), place.join("build/x"));
+        for kind in [PERMANENT, TO_TRASH] {
+            for targets in [
+                vec![deep.clone()],
+                vec![top.clone()],
+                vec![deep.clone(), elsewhere.clone()],
+                vec![top.clone(), elsewhere.clone()],
+            ] {
+                for is_mounted_again in [true, false] {
+                    let what = format!("{kind:?} {targets:?}, again {is_mounted_again}");
+                    mount_memory(&place);
+                    for at in [&top, &deep, &elsewhere] {
+                        write_file(at, b"old");
+                    }
+                    let data = disk.path().join("data");
+                    let report = left_by(kind, &targets, &data);
+                    // With the job's own mount there, nothing is gone. Nor if the
+                    // kernel can't tell of that mount (its ids were small then).
+                    let of_old_linux = with_mounts(&report, |mount| {
+                        mount["id"] = 40.into();
+                    });
+                    for report in [&report, &of_old_linux] {
+                        let steps = prepare(report).expect(&what).plan.steps;
+                        let is_move = |step: &&Step| matches!(step, Step::Rename { .. });
+                        let moves = steps.iter().filter(is_move).count();
+                        let expected = if kind == TO_TRASH { targets.len() } else { 0 };
+                        assert_eq!(moves, expected, "{what}: {steps:?}");
+                    }
+                    unmount(&place);
+                    if is_mounted_again {
+                        mount_memory(&place);
+                    }
+                    let resumed = prepare(&report);
+                    let resumed = resumed.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                    if kind == PERMANENT {
+                        let named = named_only(&report);
+                        // (By chance the new one can have the old one's numbers. Then
+                        // what isn't there is known to be gone, as it is.)
+                        for (at, why) in &named {
+                            let expected = match *at == elsewhere {
+                                true => "Still there",
+                                false => "Duet can't tell",
+                            };
+                            assert!(why.starts_with(expected), "{what}: {named:?}");
+                        }
+                        let is_named = named.iter().any(|(at, _)| *at == elsewhere);
+                        assert_eq!(is_named, targets.len() > 1, "{what}: {named:?}");
+                        let has_other_numbers = targets[0] == deep || !is_mounted_again;
+                        if has_other_numbers {
+                            assert_eq!(named.len(), targets.len(), "{what}: {named:?}");
+                        }
+                    } else {
+                        // Its job does not know that folder any more.
+                        let mut roots = resumed.plan.roots.iter();
+                        assert!(!roots.any(|root| real(&root.path).starts_with(&place)));
+                        // It touches nothing there now, and says what is gone.
+                        if is_mounted_again {
+                            write_file(&targets[0], b"new");
+                        }
+                        let again = run_job(
+                            Arc::new(LocalFs),
+                            &world.state,
+                            2_000,
+                            kind,
+                            resumed.plan,
+                            1,
+                        );
+                        assert!(again.errors.is_empty(), "{what}: {again:?}");
+                        let [gone] = &again.skipped[..] else {
+                            panic!("{what}: {again:?}");
+                        };
+                        assert_eq!(real(&gone.path), targets[0], "{what}");
+                        assert!(gone.reason.starts_with("Gone: "), "{what}: {gone:?}");
+                        if is_mounted_again {
+                            assert_eq!(std::fs::read(&targets[0]).unwrap(), b"new");
+                        }
+                        let is_there = elsewhere.exists();
+                        assert_eq!(is_there, targets.len() == 1, "{what}: {again:?}");
+                        std::fs::remove_dir_all(world.state.join("jobs")).ok();
+                    }
+                    if is_mounted_again {
+                        unmount(&place);
+                    }
+                }
+            }
+        }
+    }
+    unmount(Path::new("/mnt"));
+
+    // On a disk, but formatted at every start.
+    let place = world.root.join("anew");
+    let [one, two] = ["one", "two"].map(|name| disk.path().join(name));
+    for at in [&one, &two] {
+        write_file(&at.join("build/x"), b"old");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let made = two.metadata().unwrap().created().unwrap();
+    let made = made.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let made = made.as_secs() as i64;
+    bind(&one, &place);
+    let report = left_by(PERMANENT, &[place.join("build/x")], disk.path());
+    unmount(&place);
+    bind(&two, &place);
+    let restarted = with_mounts(&report, |mount| mount["boot"] = "another".into());
+    // (Not one that was there before the job, nor without a restart.)
+    assert_waits_for_the_drive(&begun_at(&restarted, made));
+    assert_waits_for_the_drive(&begun_at(&report, made - 1));
+    let named = named_only(&begun_at(&restarted, made - 1));
+    assert_eq!(named.len(), 1, "{named:?}");
+    // A move to the trash takes nothing of it, and does not call the old one lost.
+    unmount(&place);
+    bind(&one, &place);
+    let report = left_by(
+        TO_TRASH,
+        &[place.join("build/x")],
+        &disk.path().join("data"),
+    );
+    unmount(&place);
+    bind(&two, &place);
+    let restarted = with_mounts(&report, |mount| mount["boot"] = "another".into());
+    let named = named_only(&begun_at(&restarted, made - 1));
+    let [(_, why)] = &named[..] else {
+        panic!("{named:?}");
+    };
+    assert!(why.starts_with("Another drive is there now"), "{why}");
+    // Only the trash was there: the file stays where it is.
+    write_file(&elsewhere, b"old");
+    for folder in ["files", "info"] {
+        std::fs::create_dir_all(one.join("data/Trash").join(folder)).unwrap();
+    }
+    unmount(&place);
+    bind(&one, &place);
+    let targets = std::slice::from_ref(&elsewhere);
+    let report = left_by(TO_TRASH, targets, &place.join("data"));
+    unmount(&place);
+    bind(&two, &place);
+    let restarted = with_mounts(&report, |mount| mount["boot"] = "another".into());
+    let named = named_only(&begun_at(&restarted, made - 1));
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert_eq!(named[0].0, elsewhere);
+    assert!(named[0].1.starts_with("Not moved: "), "{named:?}");
+    unmount(&place);
+}
+
+/// Another folder is in its place: the one a drive was mounted on, say. The journal
+/// stays, or nobody could say what was left once the drive is back.
+#[test]
+fn an_interrupted_delete_waits_for_its_drive() {
+    let world = World::new();
+    let [drive, disk] = ["drive", "disk"].map(|name| world.root.join(name));
+    let (there, here) = (drive.join("f"), disk.join("f"));
+    [&there, &here].iter().for_each(|at| write_file(at, b""));
+    let report = interrupted(PERMANENT, delete(std::slice::from_ref(&there)));
+    let both = interrupted(PERMANENT, delete(&[there.clone(), here.clone()]));
+    let away = world.root.join("away");
+    std::fs::rename(&drive, &away).unwrap();
+    std::fs::create_dir(&drive).unwrap();
+    assert_waits_for_the_drive(&report);
+    // Of one something can be said, and no drive is missing.
+    let named = named_only(&both);
+    let of = |at: &PathBuf| &named.iter().find(|(path, _)| path == at).unwrap().1;
+    assert_eq!(named.len(), 2, "{named:?}");
+    assert!(of(&there).starts_with("Duet can't tell"), "{named:?}");
+    assert!(of(&here).starts_with("Still there"), "{named:?}");
+
+    std::fs::remove_dir(&drive).unwrap();
+    std::fs::rename(&away, &drive).unwrap();
+    let named = named_only(&report);
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(named[0].1.starts_with("Still there"), "{named:?}");
+    assert!(there.exists() && here.exists());
 }
 
 /// Found by the audit: also if the user had cancelled the job when it panicked, on

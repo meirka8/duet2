@@ -358,6 +358,10 @@ actions!(duet_workspace, [OpenSearchDialog]);
 // Appendix A.4). The menu's own keys are in `crate::drive_menu`.
 actions!(duet_workspace, [DriveChangeLeft, DriveChangeRight]);
 
+// Shift+Esc closes all notices (`app.close_notices`, design.md Appendix A.4),
+// also those Esc alone leaves.
+actions!(duet_workspace, [CloseNotices]);
+
 /// The default keymap.
 fn bind_all_keys(cx: &mut App) {
     bind_workspace_keys(cx);
@@ -458,6 +462,12 @@ fn bind_workspace_keys(cx: &mut App) {
             Some("Workspace && !PopupMenu && !Input"),
         ),
         KeyBinding::new("f7", MkdirDialog, Some("Workspace && !PopupMenu")),
+        // Not with a dialog open, like the rest here: only its own keys act then.
+        KeyBinding::new(
+            "shift-escape",
+            CloseNotices,
+            Some("Workspace && !PopupMenu"),
+        ),
         KeyBinding::new("shift-f6", RenameDialog, Some("Workspace && !PopupMenu")),
         KeyBinding::new(
             "ctrl-shift-s",
@@ -1823,6 +1833,8 @@ fn copied_text_notice(count: usize, names_only: bool) -> String {
 pub(crate) struct PendingNotice {
     level: NoticeLevel,
     message: String,
+    /// To type in a terminal: such a notice stays until its x is clicked.
+    commands: Vec<String>,
 }
 
 /// A drive action in flight (`Workspace::drive_pending`).
@@ -2117,6 +2129,7 @@ impl Workspace {
             for (id, key) in [
                 ("drive.change_left", "alt-shift-f1"),
                 ("drive.change_right", "alt-shift-f2"),
+                ("app.close_notices", "shift-escape"),
             ] {
                 if let (Ok(id), Ok(key)) = (CommandId::new(id), keymap::KeyChord::parse(key)) {
                     index.add_binding(&id, key);
@@ -2136,6 +2149,7 @@ impl Workspace {
         let mut pending_notice: Vec<PendingNotice> = pending_notice
             .into_iter()
             .map(|message| PendingNotice {
+                commands: Vec::new(),
                 level: NoticeLevel::WarningThatStays,
                 message,
             })
@@ -2164,6 +2178,7 @@ impl Workspace {
         // corrupt journal as to a corrupt session file.
         if let Some(message) = recovery_scan_notice {
             pending_notice.push(PendingNotice {
+                commands: Vec::new(),
                 level: NoticeLevel::Error,
                 message,
             });
@@ -2905,6 +2920,10 @@ impl Workspace {
                 panel.update(cx, |panel, cx| panel.new_tab(window, cx));
                 true
             }
+            "app.close_notices" => {
+                window.clear_notifications(cx);
+                true
+            }
             "ops.queue.resume_all" => {
                 self.resume_queue_after_space(cx);
                 true
@@ -3484,6 +3503,7 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| {
                 if choices.is_empty() {
                     this.pending_notice.push(PendingNotice {
+                        commands: Vec::new(),
                         level: NoticeLevel::Warning,
                         message: if mimes.len() > 1 {
                             format!(
@@ -3570,6 +3590,7 @@ impl Workspace {
             if let Err(message) = result {
                 let _ = this.update(cx, |this, cx| {
                     this.pending_notice.push(PendingNotice {
+                        commands: Vec::new(),
                         level: NoticeLevel::Error,
                         message,
                     });
@@ -4312,10 +4333,32 @@ impl Workspace {
         message: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
+        self.push_notice_with_commands(level, message, Vec::new(), cx);
+    }
+
+    /// Whether the recovery dialog that is open is this one.
+    pub(crate) fn shows_recovery_dialog(&self, id: gpui::EntityId) -> bool {
+        let open = self.recovery_dialog.as_ref();
+        open.is_some_and(|open| open.entity_id() == id)
+    }
+
+    /// The same with `commands` below it that can be copied; only its x
+    /// or Shift+Esc takes it down ([`toast::with_commands`]).
+    pub(crate) fn push_notice_with_commands(
+        &mut self,
+        level: NoticeLevel,
+        message: impl Into<String>,
+        commands: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         let message = message.into();
         #[cfg(test)]
         self.told.push(message.clone());
-        self.pending_notice.push(PendingNotice { level, message });
+        self.pending_notice.push(PendingNotice {
+            level,
+            message,
+            commands,
+        });
         cx.notify();
     }
 
@@ -7156,6 +7199,13 @@ impl Render for Workspace {
         // original shape): a background job-completion callback can push
         // more than one of these before the next render ever runs.
         for notice in self.pending_notice.drain(..) {
+            if !notice.commands.is_empty() {
+                let is_error = notice.level == NoticeLevel::Error;
+                let copy = |text, cx: &mut App| crate::clipboard::write_text(cx, text);
+                let toast = toast::with_commands(is_error, notice.message, &notice.commands, copy);
+                window.push_notification_to_keep(toast, cx);
+                continue;
+            }
             let toast = match notice.level {
                 NoticeLevel::Success => toast::success(notice.message),
                 NoticeLevel::Warning => toast::warning(notice.message),
@@ -7416,10 +7466,13 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &file_table::QuickSearchCancel, window, cx| {
                     if !this.give_up_pastes(window, cx) {
-                        window.clear_drawn_notifications(cx);
+                        window.dismiss_notifications(cx);
                     }
                 }),
             )
+            .on_action(cx.listener(|_, _: &CloseNotices, window, cx| {
+                window.clear_notifications(cx);
+            }))
             // The command line has an Esc of its own.
             .capture_action(
                 cx.listener(|this, _: &duet_widgets::input::Escape, window, cx| {
@@ -7477,7 +7530,9 @@ impl Render for Workspace {
             .child(
                 gpui::div()
                     .flex_1()
-                    // Lower than the panels like to be, when stacked.
+                    // The panels, and the quick view with more rows than a
+                    // window made lower has room for, give way to the lines
+                    // below.
                     .min_h(px(0.))
                     .p_2()
                     .relative()
@@ -9309,14 +9364,28 @@ fn what_is_left(items: usize, list_is_open: bool) -> String {
 /// human-readable toast, for `Workspace::new`'s `QueueManager` event-
 /// consumer loop. A job that did everything asked gets none: the panels show
 /// the result, and the operation manager keeps the record. Neither does
-/// `Cancelled` -- the user asked for it. Every other `JobEvent` variant is ignored by
+/// `Cancelled` -- the user asked for it. Unless files it finished are in
+/// question (`JobReport::in_question`): nothing else would say so. Every other `JobEvent` variant is ignored by
 /// that loop entirely; a live progress UI (T-5.2.2) is a separate, later
 /// task this one deliberately doesn't attempt.
 fn summarize_job_finished(
     outcome: JobOutcome,
     report: &JobReport,
 ) -> Option<(NoticeLevel, String)> {
-    match outcome {
+    // Each of them was done, so nothing else would say it.
+    let in_question = match report.in_question.len() {
+        0 => None,
+        1 => Some(
+            "A write to a drive failed. 1 file already written to it may be lost: press Ctrl+O, \
+             select the job, then Enter, to see it."
+                .to_string(),
+        ),
+        n => Some(format!(
+            "A write to a drive failed. {n} files already written to it may be lost: press \
+             Ctrl+O, select the job, then Enter, to see them."
+        )),
+    };
+    let notice = match outcome {
         JobOutcome::Completed | JobOutcome::Cancelled => None,
         JobOutcome::CompletedWithSkips => Some((
             NoticeLevel::Warning,
@@ -9334,6 +9403,17 @@ fn summarize_job_finished(
                 String::new()
             };
             Some((NoticeLevel::Error, format!("Failed: {first}{suffix}")))
+        }
+    };
+    // First, and staying until it is read: what follows can end in commands.
+    match (notice, in_question) {
+        (notice, None) => notice,
+        (None, Some(lost)) => Some((NoticeLevel::WarningThatStays, lost)),
+        (Some((NoticeLevel::Error, said)), Some(lost)) => {
+            Some((NoticeLevel::Error, format!("{lost} {said}")))
+        }
+        (Some((_, said)), Some(lost)) => {
+            Some((NoticeLevel::WarningThatStays, format!("{lost} {said}")))
         }
     }
 }
@@ -9884,6 +9964,55 @@ mod tests {
         assert!(both.contains("Move the file away"), "{both}");
     }
 
+    /// Files a job finished that a failing drive may have lost are told of, also
+    /// when nothing else would be.
+    #[test]
+    fn a_job_with_files_in_question_is_told_of() {
+        let at = VPath::local(UnixPathBuf::new("/m/a").unwrap());
+        let mut report = JobReport {
+            in_question: vec![duet_ops::InQuestion {
+                step_index: 0,
+                path: at,
+                source: None,
+                reason: 0,
+            }],
+            in_question_reasons: vec!["why".to_string()],
+            ..JobReport::default()
+        };
+        let one = "A write to a drive failed. 1 file already written to it may be lost: press \
+                   Ctrl+O, select the job, then Enter, to see it.";
+        for outcome in [JobOutcome::Completed, JobOutcome::Cancelled] {
+            let told = super::summarize_job_finished(outcome, &report);
+            assert_eq!(told, Some((NoticeLevel::WarningThatStays, one.to_string())));
+        }
+        report.skipped.push(duet_ops::SkipEntry {
+            step_index: 1,
+            path: VPath::local(UnixPathBuf::new("/m/b").unwrap()),
+            reason: "there".to_string(),
+        });
+        let (level, said) =
+            super::summarize_job_finished(JobOutcome::CompletedWithSkips, &report).unwrap();
+        assert_eq!(level, NoticeLevel::WarningThatStays);
+        assert_eq!(said, format!("{one} Finished, but 1 item was skipped."));
+        report.errors.push(duet_ops::StepFailure {
+            step_index: 2,
+            path: None,
+            kind: duet_types::ErrorKind::Fatal,
+            message: "boom".to_string(),
+        });
+        let (level, said) = super::summarize_job_finished(JobOutcome::Failed, &report).unwrap();
+        assert_eq!(level, NoticeLevel::Error);
+        assert!(said.starts_with(one), "{said}");
+        report.in_question.push(report.in_question[0].clone());
+        let (_, said) = super::summarize_job_finished(JobOutcome::Failed, &report).unwrap();
+        assert!(
+            said.starts_with("A write to a drive failed. 2 files already"),
+            "{said}"
+        );
+        let (report, ok) = (JobReport::default(), JobOutcome::Completed);
+        assert_eq!(super::summarize_job_finished(ok, &report), None);
+    }
+
     #[test]
     fn the_window_title_names_the_folder() {
         assert_eq!(
@@ -10119,6 +10248,38 @@ mod tests {
                         table.read_with(vcx, |table, cx| panel_footer_text_as(form, table, cx));
                     assert_eq!(text.contains("free"), shown, "{text}");
                 }
+            }
+        });
+    }
+
+    /// A window made lower keeps its bottom lines beside the quick view, too,
+    /// which still has the rows of the higher one.
+    #[gpui::test]
+    fn a_lower_window_keeps_its_bottom_lines_beside_the_quick_view(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), "a line\n".repeat(500)).unwrap();
+            vcx.simulate_resize(gpui::size(px(1024.), px(900.)));
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            let table = left_active_table(&workspace, vcx);
+            table.update(vcx, |t, cx| t.select_file_by_name("a.txt", cx));
+            vcx.simulate_keystrokes("ctrl-q");
+            wait_until_live(vcx, |vcx| {
+                workspace.read_with(vcx, |ws, cx| {
+                    let quick = ws.quick_view.as_ref();
+                    quick.is_some_and(|quick| !quick.viewer.read(cx).visible_rows().is_empty())
+                })
+            });
+            for height in [900., 420.] {
+                vcx.simulate_resize(gpui::size(px(640.), px(height)));
+                let bottom = |vcx: &mut VisualTestContext, what: &'static str| {
+                    vcx.debug_bounds(what).expect("drawn").bottom()
+                };
+                let keys = bottom(vcx, "function-key-F1");
+                assert!(keys <= px(height) && keys > px(height - 8.), "{keys:?}");
+                let footer = bottom(vcx, "panel-footer-left");
+                let line = vcx.debug_bounds("cmdline-field").expect("drawn");
+                assert!(footer <= line.top(), "{height}: {footer:?} {line:?}");
             }
         });
     }
@@ -18831,6 +18992,7 @@ mod tests {
         wait_until(vcx, |vcx| {
             workspace.read_with(vcx, |ws, _| ws.job_report_dialog.is_some())
         });
+        questions_take_keys(vcx);
         workspace
             .read_with(vcx, |ws, _| ws.job_report_dialog.clone())
             .expect("the report dialog must be open by now")
@@ -18983,6 +19145,59 @@ mod tests {
                     "and the manager the keystroke was aimed at must stay open"
                 );
             });
+        });
+    }
+
+    /// A reason that asks to check the drive first: Enter, pressed without
+    /// reading, writes nothing to it. R does.
+    #[gpui::test]
+    fn enter_re_runs_nothing_when_the_drive_is_to_be_checked_first(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            let at = crate::file_table::local_vpath(&dir.path().join("a")).unwrap();
+            for (reason, by_enter) in [("Check it for errors first: x", false), ("x", true)] {
+                let plan = duet_ops::Plan::new(
+                    vec![duet_ops::Step::Skip {
+                        path: at.clone(),
+                        reason: reason.to_string(),
+                    }],
+                    duet_ops::PlanOptions::default(),
+                );
+                let (queue, state_dir, tokio_handle) = queue_state_dir_and_handle(&workspace, vcx);
+                let _in_runtime = tokio_handle.enter();
+                let fs = Arc::new(duet_vfs::LocalFs);
+                let job_id = queue.enqueue(JobKind::Copy, plan, 0, fs, state_dir, 1, None);
+                wait_for_terminal(vcx, &queue, job_id);
+                let job = queue.job(job_id).unwrap();
+                focus_left_panel(&workspace, vcx);
+                workspace.update_in(vcx, |ws, window, cx| {
+                    ws.open_job_report_dialog(job, window, cx);
+                });
+                draw(vcx);
+                // Neither the second one of a double Enter in the operation
+                // manager, nor one that is held down.
+                vcx.simulate_keystrokes("enter r");
+                questions_take_keys(vcx);
+                for key in ["enter", "r"] {
+                    vcx.simulate_event(gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse(key).unwrap(),
+                        is_held: true,
+                    });
+                }
+                vcx.run_until_parked();
+                let jobs = queue.snapshot().len();
+                assert!(workspace.read_with(vcx, |ws, _| ws.job_report_dialog.is_some()));
+                vcx.simulate_keystrokes("enter");
+                if !by_enter {
+                    vcx.run_until_parked();
+                    assert_eq!((jobs, queue.snapshot().len()), (1, 1));
+                    assert!(workspace.read_with(vcx, |ws, _| ws.job_report_dialog.is_some()));
+                    vcx.simulate_keystrokes("r");
+                }
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| ws.job_report_dialog.is_none())
+                });
+            }
         });
     }
 
@@ -19352,6 +19567,7 @@ mod tests {
                         vcx.dispatch_action(RecoveryDialogResume);
                     }
                     wait_until(vcx, |vcx| state.read_with(vcx, |state, _| !state.busy()));
+                    questions_take_keys(vcx);
                     state.read_with(vcx, |state, _| assert_eq!(state.reports().len(), 1));
                     workspace.read_with(vcx, |ws, _| assert!(ws.recovery_dialog.is_some()));
                 }
@@ -19408,6 +19624,30 @@ mod tests {
                 assert_eq!(original.incomplete_steps, [0]);
                 assert!(original.last_outcome.is_none());
                 assert!(!away.exists());
+
+                // Why, in the dialog itself: all of it inside the smallest
+                // window, with a key for the commands.
+                let size = gpui::size(px(640.), px(420.));
+                vcx.simulate_resize(size);
+                draw(vcx);
+                workspace.read_with(vcx, |ws, _| assert!(ws.told.is_empty(), "{:?}", ws.told));
+                let shown = vcx.debug_bounds("recovery-refusal").unwrap();
+                let hint = vcx.debug_bounds("recovery-hint").unwrap();
+                assert!(shown.size.height > px(60.), "{shown:?}");
+                assert!(shown.bottom() < hint.top(), "{shown:?} {hint:?}");
+                assert!(hint.bottom() <= size.height, "{hint:?}");
+                questions_take_keys(vcx);
+                vcx.simulate_keystrokes("c");
+                let copied = vcx.update(|_, cx| cx.read_from_clipboard()).unwrap();
+                let copied = copied.text().unwrap();
+                // Pasted, the last one waits for Enter.
+                let checks = duet_ops::DriveCheck::UNKNOWN.commands().join("\n");
+                assert_eq!(copied, checks);
+                state.read_with(vcx, |state, _| assert_eq!(state.scrolled(), px(0.)));
+                vcx.simulate_keystrokes("pagedown");
+                state.read_with(vcx, |state, _| assert!(state.scrolled() < px(0.)));
+                vcx.simulate_keystrokes("pageup pageup");
+                state.read_with(vcx, |state, _| assert_eq!(state.scrolled(), px(0.)));
 
                 std::fs::create_dir(&away).unwrap();
                 vcx.dispatch_action(RecoveryDialogResume);
@@ -19486,6 +19726,103 @@ mod tests {
                     );
                     assert_eq!(original.last_outcome, Some(JobOutcome::Cancelled));
                 }
+            },
+        );
+    }
+
+    /// A copy cut off, whose drive is away at the discard: what is said about
+    /// it, with the check, is still there after Esc in the panel.
+    #[gpui::test]
+    fn esc_after_a_discard_leaves_what_it_said_about_the_leftovers(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let away = crate::file_table::local_vpath(&dir.path().join("dst")).unwrap();
+        let dest = away.join("a.txt").unwrap();
+        with_configured_workspace_and_recovery_seed(
+            cx,
+            move |state_dir| {
+                let mut plan = duet_ops::Plan::new(
+                    vec![duet_ops::Step::CopyFile {
+                        source: dest.clone(),
+                        dest: dest.clone(),
+                        size: 4,
+                        conflict: None,
+                    }],
+                    duet_ops::PlanOptions::default(),
+                );
+                plan.roots = vec![duet_ops::JobRoot {
+                    path: away.clone(),
+                    identity: None,
+                    born: None,
+                    mount: None,
+                    role: duet_ops::AnchorRole::Destination,
+                }];
+                let partial = Some(".duet-partial-1-a");
+                write_dangling_journal(state_dir, JobId(304), JobKind::Copy, &plan, 0, partial);
+            },
+            move |workspace, vcx, _data_dir| {
+                let _ = recovery_dialog_state(&workspace, vcx);
+                vcx.dispatch_action(RecoveryDialogDiscard);
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| {
+                        ws.recovery_dialog.is_none() && !ws.told.is_empty()
+                    })
+                });
+                draw(vcx);
+                let told = workspace.read_with(vcx, |ws, _| ws.told.concat());
+                assert!(told.contains("Check it first:\n1. "), "{told}");
+                focus_left_panel(&workspace, vcx);
+                vcx.simulate_keystrokes("escape escape");
+                draw(vcx);
+                let left = vcx.update(|window, cx| window.notifications(cx).len());
+                assert_eq!(left, 1);
+                assert!(vcx.debug_bounds("notice-commands").is_some());
+            },
+        );
+    }
+
+    /// Enter, and Esc before the answer: a refusal is not lost with the dialog, or
+    /// the user takes the job for resumed.
+    #[gpui::test]
+    fn a_refusal_after_the_recovery_dialog_was_closed_is_a_notice(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let away = dir.path().join("away");
+        with_configured_workspace_and_recovery_seed(
+            cx,
+            move |state_dir| {
+                let mut plan = duet_ops::Plan::new(
+                    vec![duet_ops::Step::CreateDir {
+                        dest: crate::file_table::local_vpath(&away.join("new")).unwrap(),
+                        mode: None,
+                    }],
+                    duet_ops::PlanOptions::default(),
+                );
+                plan.roots = vec![duet_ops::JobRoot {
+                    path: crate::file_table::local_vpath(&away).unwrap(),
+                    identity: None,
+                    born: None,
+                    mount: None,
+                    role: duet_ops::AnchorRole::Destination,
+                }];
+                write_dangling_journal(state_dir, JobId(205), JobKind::CreateDir, &plan, 0, None);
+            },
+            move |workspace, vcx, _data_dir| {
+                let _ = recovery_dialog_state(&workspace, vcx);
+                // Both before the answer can come in.
+                vcx.update(|window, cx| {
+                    window.dispatch_action(Box::new(RecoveryDialogResume), cx);
+                    window.dispatch_action(Box::new(CloseRecoveryDialog), cx);
+                });
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| {
+                        assert!(ws.recovery_dialog.is_none());
+                        !ws.told.is_empty()
+                    })
+                });
+                draw(vcx);
+                let told = workspace.read_with(vcx, |ws, _| ws.told.concat());
+                assert!(told.contains("Nothing was changed"), "{told}");
+                assert!(told.contains("offered again the next time"), "{told}");
+                assert!(vcx.debug_bounds("notice-commands").is_some());
             },
         );
     }
@@ -20758,7 +21095,19 @@ mod tests {
             let viewer = quick_view_viewer(&workspace, vcx);
             settle_quick_view(vcx, |vcx| !viewer_rows(&viewer, vcx).is_empty());
 
+            // The keys in its bottom line are those that work: with the
+            // keyboard in the panel, Esc is the panel's.
+            let keys = |vcx: &mut VisualTestContext| {
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                viewer.read_with(vcx, |v, _| v.drawn_status().1)
+            };
+            assert_eq!(keys(vcx), "Ctrl+Q close \u{b7} Tab to the quick view");
+            vcx.simulate_keystrokes("escape");
+            assert!(workspace.read_with(vcx, |ws, _| ws.quick_view.is_some()));
+
             vcx.dispatch_action(FocusOtherPanel);
+            let there = keys(vcx);
+            assert!(there.starts_with("Esc / Ctrl+Q close"), "{there}");
             let viewer_handle = viewer.read_with(vcx, |v, cx| v.focus_handle(cx));
             vcx.update(|window, _| {
                 assert!(viewer_handle.is_focused(window), "Tab lands on the preview");

@@ -29,7 +29,6 @@ const HOLDS_ONE: &str = "Something in it was left alone, so the folder stays too
 /// Of a folder with something in it whose step failed: both can be run again.
 const HOLDS_A_FAILED_ONE: &str = "Something in it failed, so the folder stays too. Solve that, \
                                   then re-run both.";
-const DELETE_AGAIN: &str = "Select it and delete it again if you don't need it.";
 const MOVE_AGAIN: &str = "Select it and move it again if you still want to.";
 const RESTORE_AGAIN: &str = "Select it in the trash and restore it again if you still want to.";
 
@@ -158,28 +157,44 @@ pub(crate) enum Differs {
 }
 
 impl Differs {
-    /// For the job's report.
-    pub(crate) fn reason(self, again: Again) -> String {
+    /// For the job's report, of the item `at`.
+    pub(crate) fn reason(self, again: Again, at: &VPath) -> String {
         let why = match self {
             Differs::Another => ANOTHER,
             Differs::Changed => CHANGED,
         };
-        again.after(why)
+        again.after(why, at)
     }
 }
 
 impl Again {
-    /// Why a folder stays in which something was.
-    pub(crate) fn holds_one(self, left: Left) -> String {
+    /// Why a folder `at` stays in which something was.
+    pub(crate) fn holds_one(self, left: Left, at: &VPath) -> String {
         match left {
-            Left::Alone => self.after(HOLDS_ONE),
+            Left::Alone => self.after(HOLDS_ONE, at),
             Left::Failed => HOLDS_A_FAILED_ONE.to_string(),
         }
     }
 
-    fn after(self, why: &str) -> String {
+    /// `why` the item `at` stays, and what to do to have it after all. The job can
+    /// be one that goes on after a cut, after which a deletion on a drive that does
+    /// not repair itself can destroy another file: so that drive is checked first.
+    fn after(self, why: &str, at: &VPath) -> String {
+        match self {
+            Again::Delete => self.after_on(why, &crate::drives::DriveCheck::of(at)),
+            _ => self.after_on(why, &crate::drives::DriveCheck::UNKNOWN),
+        }
+    }
+
+    /// [`Self::after`], on `drive`.
+    fn after_on(self, why: &str, drive: &crate::drives::DriveCheck) -> String {
         let then = match self {
-            Again::Delete => DELETE_AGAIN,
+            Again::Delete => {
+                let (check, below) = crate::recovery::asked_before_a_deletion(drive);
+                return format!(
+                    "{why}{check} Select it and delete it again if you don't need it.{below}"
+                );
+            }
             Again::Move => MOVE_AGAIN,
             Again::Restore => RESTORE_AGAIN,
         };
@@ -311,4 +326,35 @@ pub(crate) async fn is_untouched(fs: &dyn FileSystem, item: &Item, path: &VPath)
         drive: Numbers::at(fs, path).await,
     };
     Ok(differs(item, path, &meta, compare).await.is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drives::DriveCheck;
+
+    /// What a delete left alone can be deleted again, but a drive that can be damaged
+    /// by a cut is checked before that; a move or restore deletes nothing.
+    #[test]
+    fn what_a_delete_left_alone_is_deleted_after_the_check() {
+        let itself = DriveCheck::for_tests_of_one_in_memory();
+        let stick = DriveCheck::for_tests("/dev/sdb1");
+        let advice = "Select it and delete it again if you don't need it.";
+        for why in [ANOTHER, CHANGED, HOLDS_ONE] {
+            let plain = Again::Delete.after_on(why, &itself);
+            assert_eq!(plain, format!("{why} {advice}"));
+            assert!(is_for_the_user(&plain), "{plain}");
+            let checked = Again::Delete.after_on(why, &stick);
+            assert!(is_for_the_user(&checked), "{checked}");
+            assert!(checked.starts_with(why), "{checked}");
+            let asked = DriveCheck::asked_for_until(&checked);
+            assert!(asked.is_some() && asked < checked.find(advice), "{checked}");
+            assert_eq!(DriveCheck::commands_in(&checked), stick.commands());
+        }
+        for again in [Again::Move, Again::Restore] {
+            let said = again.after_on(ANOTHER, &stick);
+            assert!(!DriveCheck::is_asked_for_in(&said), "{said}");
+            assert!(!said.contains("delete"), "{said}");
+        }
+    }
 }

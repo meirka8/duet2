@@ -51,7 +51,8 @@ use gpui::{
     Pixels, RenderImage, Size, Subscription, Task, WeakEntity, Window, actions, px,
 };
 
-use crate::archives::{PasswordNeed, ToUnlock, Why};
+use crate::archives::{Archives, PasswordNeed, ToUnlock, Why};
+use crate::dialog_job::SAID_AFTER;
 use crate::file_table::QuickSearchCancel;
 use crate::location::{PanelLocation, escape_for_display};
 use crate::password_dialog::Question;
@@ -228,6 +229,34 @@ pub(crate) enum QuickTarget {
     Nothing,
 }
 
+/// Where the user wants to be in the file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Move {
+    Start,
+    End,
+    /// So many rows on, or back.
+    Rows(i64),
+    Goto(Anchor),
+    /// Where a search found something.
+    Hit(u64),
+}
+
+impl Move {
+    fn is_jump(self) -> bool {
+        !matches!(self, Move::Rows(_))
+    }
+}
+
+struct Going {
+    /// The request's.
+    id: u64,
+    /// `None`: only what is shown, for another size, say.
+    to: Option<Move>,
+    /// Where he was then: asked for once more, so many rows on is the same
+    /// place, whatever came meanwhile.
+    from: Position,
+}
+
 pub(crate) struct ViewerState {
     /// The quick view flavour -- see the module doc comment.
     embedded: bool,
@@ -267,15 +296,30 @@ pub(crate) struct ViewerState {
     image: Option<(Arc<RenderImage>, u32, u32)>,
     index_progress: Option<f32>,
     status: Option<String>,
+    /// Why the page last asked for isn't shown, until one is.
+    no_page: Option<String>,
+    /// The page asked for and not here yet.
+    going: Option<Going>,
+    /// The last id of one.
+    pages_asked: u64,
+    /// Pages before this one are not waited for any more.
+    first_wanted_page: u64,
+    /// A key pressed before there was a page to move: done when there is one.
+    wanted: Option<Move>,
+    /// Runs while the user waits to get somewhere; then it is said where.
+    patience: Option<Task<()>>,
+    is_slow: bool,
     /// Why what is shown may be noise.
     unproven: Option<worker::Unproven>,
+    /// Why its lines aren't counted.
+    unread: Option<String>,
     /// The password without which the file cannot be shown.
     locked: Option<PasswordNeed>,
     /// While it is asked for. Dropped, the question goes.
     asking: Option<(tokio::sync::watch::Sender<()>, Task<()>)>,
-    /// Ctrl+PgDn/PgUp led here: giving up the password leaves the viewer
-    /// open.
-    stepped: bool,
+    /// Giving up the password leaves the viewer open: Ctrl+PgDn/PgUp led here,
+    /// or the file was shown before its password turned out wrong.
+    stays: bool,
     window: AnyWindowHandle,
 
     viewport: Size<Pixels>,
@@ -289,6 +333,10 @@ pub(crate) struct ViewerState {
     fold_case: bool,
     highlight: Option<Range<u64>>,
     search_progress: Option<f32>,
+    /// The notice and the keys in the status line, as last drawn.
+    #[cfg(test)]
+    drawn_status: (String, String),
+    fitted: render::Fitted,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -386,10 +434,18 @@ impl ViewerState {
             image: None,
             index_progress: None,
             status: None,
+            no_page: None,
+            going: None,
+            pages_asked: 0,
+            first_wanted_page: 0,
+            wanted: None,
+            patience: None,
+            is_slow: false,
             unproven: None,
+            unread: None,
             locked: None,
             asking: None,
-            stepped: false,
+            stays: false,
             window: window.window_handle(),
             viewport: Size::default(),
             rows_visible: 40,
@@ -401,6 +457,9 @@ impl ViewerState {
             fold_case: true,
             highlight: None,
             search_progress: None,
+            #[cfg(test)]
+            drawn_status: Default::default(),
+            fitted: Default::default(),
             _subscriptions,
         }
     }
@@ -435,6 +494,7 @@ impl ViewerState {
     pub(crate) fn show(&mut self, target: QuickTarget, cx: &mut Context<Self>) {
         match target {
             QuickTarget::File(target) => {
+                self.wanted = None;
                 self.place = target.place;
                 self.files = vec![target.name];
                 self.file_ix = 0;
@@ -464,13 +524,14 @@ impl ViewerState {
         self.opened = next;
     }
 
-    fn clear_file(&mut self, _cx: &mut Context<Self>) {
+    fn clear_file(&mut self, cx: &mut Context<Self>) {
         self.end_forced_image(None);
         self.worker = None;
         self.place.archive = None;
         self.replies = None;
         self.locked = None;
         self.unproven = None;
+        self.unread = None;
         self.asking = None;
         self.files.clear();
         self.file_ix = 0;
@@ -485,6 +546,8 @@ impl ViewerState {
         self.image = None;
         self.highlight = None;
         self.status = None;
+        self.wanted = None;
+        self.no_page_yet(cx);
         self.search_progress = None;
         self.index_progress = None;
     }
@@ -504,9 +567,13 @@ impl ViewerState {
         self.wrap
     }
 
+    fn status_text(&self) -> Option<&String> {
+        self.status.as_ref().or(self.no_page.as_ref())
+    }
+
     #[cfg(test)]
     pub(crate) fn status(&self) -> Option<&str> {
-        self.status.as_deref()
+        self.status_text().map(String::as_str)
     }
 
     #[cfg(test)]
@@ -565,14 +632,17 @@ impl ViewerState {
         self.image = None;
         self.index_progress = None;
         self.status = None;
+        self.no_page_yet(cx);
         self.unproven = None;
+        self.unread = None;
         self.locked = None;
         self.asking = None;
         self.highlight = None;
         self.search_progress = None;
 
+        let archives = cx.try_global::<Archives>().cloned();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Reply>();
-        let handle = worker::spawn(file, tx, !self.embedded);
+        let handle = worker::spawn(file, archives, tx, !self.embedded);
         self.worker = Some(handle);
         // Replacing the task also drops what the previous file's worker has
         // sent and nobody has seen yet.
@@ -590,7 +660,7 @@ impl ViewerState {
         cx.notify();
     }
 
-    fn on_reply(&mut self, reply: Reply, cx: &mut Context<Self>) {
+    pub(crate) fn on_reply(&mut self, reply: Reply, cx: &mut Context<Self>) {
         // What was on its way when the password turned out wrong is noise.
         if self.locked.is_some() {
             return;
@@ -615,7 +685,10 @@ impl ViewerState {
                 }
                 self.request_current(cx);
             }
+            Reply::Text { id, .. } | Reply::Hex { id, .. } | Reply::NoPage { id, .. }
+                if id < self.first_wanted_page => {}
             Reply::Text {
+                id,
                 page,
                 encoding,
                 line,
@@ -628,8 +701,11 @@ impl ViewerState {
                     line,
                     total_lines,
                 });
+                self.no_page = None;
+                self.page_came(id, cx);
             }
             Reply::Hex {
+                id,
                 rows,
                 first_row,
                 row_count,
@@ -640,6 +716,12 @@ impl ViewerState {
                     first_row,
                     row_count,
                 });
+                self.no_page = None;
+                self.page_came(id, cx);
+            }
+            Reply::NoPage { id, why } => {
+                self.no_page = Some(why);
+                self.page_came(id, cx);
             }
             Reply::Image {
                 image,
@@ -652,7 +734,7 @@ impl ViewerState {
                 self.search_progress = None;
                 self.status = None;
                 self.highlight = Some(range.clone());
-                self.show_offset(range.start, cx);
+                self.go(Move::Hit(range.start), cx);
             }
             Reply::SearchMiss => {
                 self.search_progress = None;
@@ -663,40 +745,61 @@ impl ViewerState {
             }
             Reply::IndexProgress { fraction, complete } => {
                 self.index_progress = (!complete).then_some(fraction);
+                // They are counted once more, or were to the end.
+                self.unread = None;
                 if complete && self.mode == Some(Mode::Text) {
                     // Line numbers are final now.
-                    self.request_text(Anchor::At(self.top), cx);
+                    self.request_current(cx);
                     return;
                 }
             }
             Reply::Error(message) => {
                 self.search_progress = None;
                 self.status = Some(message);
+                if self.detected.is_none() {
+                    // It can't be opened: no key gets anywhere.
+                    self.worker = None;
+                    self.wanted = None;
+                    self.no_page_yet(cx);
+                }
             }
-            Reply::Unproven(why) => self.unproven = why,
+            Reply::Unproven(why) => {
+                self.unproven = why;
+                if why != Some(worker::Unproven::Checking) {
+                    // Whoever counted the lines is through as well.
+                    self.index_progress = None;
+                }
+            }
+            Reply::Unread(why) => {
+                self.index_progress = None;
+                self.unread = Some(why);
+            }
             Reply::Locked(need) => {
-                self.unproven = None;
+                (self.unproven, self.unread) = (None, None);
+                self.stays |= self.detected.is_some();
                 let text = match (need.why, self.embedded) {
                     (Why::Missing | Why::Wrong, false) => {
                         "This file is password-protected. Enter asks for the password."
                     }
                     (Why::Missing | Why::Wrong, true) => {
-                        "This file is password-protected. F3 in the panel asks for the password."
+                        // (The pane is narrow.)
+                        "Password-protected. F3 asks for it."
                     }
                     (Why::WrongOrDamaged, false) => {
                         "The password is wrong, or the file is damaged. Enter asks for the \
                          password."
                     }
-                    (Why::WrongOrDamaged, true) => {
-                        "The password is wrong, or the file is damaged. F3 in the panel asks for \
-                         the password."
-                    }
+                    (Why::WrongOrDamaged, true) => "Wrong password or damaged. F3 asks again.",
                 };
                 self.status = Some(text.to_string());
                 self.locked = Some(need);
                 // Found out late, what is shown so far is noise.
                 (self.text, self.hex, self.image) = (None, None, None);
                 (self.search_progress, self.index_progress) = (None, None);
+                // Where he was going he wants to be with the right password too.
+                let jump = self.going_to().filter(|to| to.is_jump());
+                self.wanted = self.wanted.or(jump).filter(|_| !self.embedded);
+                self.no_page_yet(cx);
                 // And nothing more is read of it: a resize or a key would
                 // bring the noise back.
                 self.worker = None;
@@ -710,7 +813,7 @@ impl ViewerState {
     }
 
     /// Asks for the password of the file shown, and shows it then. Given up,
-    /// the viewer closes, unless other files were seen in it before.
+    /// the viewer closes, unless this or another file was seen in it before.
     pub(crate) fn ask_password(&mut self, cx: &mut Context<Self>) {
         let (Some(need), Some(ViewFile::Archived { at, lease, .. }), None) =
             (&self.locked, self.file(), &self.asking)
@@ -740,9 +843,13 @@ impl ViewerState {
             let _ = window.update(cx, |_, window, cx| {
                 this.update(cx, |this, cx| {
                     this.asking = None;
+                    if fits != Some(true) {
+                        this.wanted = None;
+                        this.mind_the_wait(cx);
+                    }
                     match fits {
                         Some(true) => this.open_current(cx),
-                        Some(false) if !this.stepped && !this.embedded => this.close(window, cx),
+                        Some(false) if !this.stays && !this.embedded => this.close(window, cx),
                         _ => {}
                     }
                 })
@@ -756,6 +863,22 @@ impl ViewerState {
         if self.locked.is_some() && self.asking.is_none() {
             self.open_current(cx);
         }
+    }
+
+    /// The id of the page asked for and not here yet.
+    #[cfg(test)]
+    pub(crate) fn page_under_way(&self) -> Option<u64> {
+        self.going.as_ref().map(|going| going.id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drawn_status(&self) -> (String, String) {
+        self.drawn_status.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_counting(&self) -> bool {
+        self.index_progress.is_some()
     }
 
     #[cfg(test)]
@@ -781,11 +904,19 @@ impl ViewerState {
 
     // -- requests ----------------------------------------------------------
 
+    /// The page shown once more, for another size, say, or the one the user is
+    /// waiting for.
     fn request_current(&mut self, cx: &mut Context<Self>) {
         match self.mode {
+            Some(Mode::Text | Mode::Hex | Mode::Binary) if self.going_to().is_some() => {
+                self.request_move_again(cx);
+            }
             Some(Mode::Text) => self.request_text(Anchor::At(self.top), cx),
             Some(Mode::Hex) | Some(Mode::Binary) => self.request_hex(self.hex_first_row, cx),
             Some(Mode::Image) => {
+                // A picture doesn't move: a key kept for the file is for nothing.
+                self.wanted = None;
+                self.mind_the_wait(cx);
                 if self.image.is_none()
                     && let Some(worker) = &self.worker
                 {
@@ -797,28 +928,48 @@ impl ViewerState {
         cx.notify();
     }
 
+    /// The next page's id. `None`: there is nobody to ask, or not yet; the
+    /// first page is asked for when the file is open.
+    fn next_page(&mut self) -> Option<(u64, &WorkerHandle)> {
+        let from = self.place();
+        let worker = self.worker.as_ref().filter(|_| self.detected.is_some())?;
+        self.pages_asked += 1;
+        let id = self.pages_asked;
+        self.going = Some(Going { id, to: None, from });
+        Some((id, worker))
+    }
+
     fn request_text(&mut self, anchor: Anchor, _cx: &mut Context<Self>) {
-        let Some(worker) = &self.worker else {
+        let (rows, cols) = (
+            self.rows_visible.max(1),
+            self.wrap.then_some(self.cols_visible.max(1)),
+        );
+        let (encoding, highlight) = (self.encoding_override, self.highlight.clone());
+        let Some((id, worker)) = self.next_page() else {
             return;
         };
         worker.send(Request::TextPage {
+            id,
             anchor,
-            rows: self.rows_visible.max(1),
-            cols: self.wrap.then_some(self.cols_visible.max(1)),
-            encoding: self.encoding_override,
-            highlight: self.highlight.clone(),
+            rows,
+            cols,
+            encoding,
+            highlight,
         });
     }
 
     fn request_hex(&mut self, first_row: u64, _cx: &mut Context<Self>) {
-        let Some(worker) = &self.worker else {
+        let (rows, layout) = (self.rows_visible.max(1), self.current_hex_layout());
+        let highlight = self.highlight.clone();
+        let Some((id, worker)) = self.next_page() else {
             return;
         };
         worker.send(Request::HexPage {
+            id,
             first_row,
-            rows: self.rows_visible.max(1),
-            layout: self.current_hex_layout(),
-            highlight: self.highlight.clone(),
+            rows,
+            layout,
+            highlight,
         });
     }
 
@@ -837,39 +988,23 @@ impl ViewerState {
         }
     }
 
-    /// Brings the byte at `offset` on screen: in text mode the page
-    /// anchored on its row (unless it is already visible), in hex mode
-    /// its row.
-    fn show_offset(&mut self, offset: u64, cx: &mut Context<Self>) {
+    /// Whether the byte at `offset` is on the screen.
+    fn shows(&self, offset: u64) -> bool {
         match self.mode {
-            Some(Mode::Text) => {
-                let visible = self.text.as_ref().is_some_and(|t| {
-                    let rows = &t.page.rows;
-                    match (rows.first(), rows.last()) {
-                        (Some(first), Some(last)) => {
-                            offset >= first.row.start && offset < last.row.end
-                        }
-                        _ => false,
-                    }
-                });
-                let anchor = if visible {
-                    Anchor::At(self.top)
-                } else {
-                    Anchor::Offset(offset)
-                };
-                self.request_text(anchor, cx);
-            }
+            Some(Mode::Text) => self.text.as_ref().is_some_and(|t| {
+                let rows = &t.page.rows;
+                match (rows.first(), rows.last()) {
+                    (Some(first), Some(last)) => offset >= first.row.start && offset < last.row.end,
+                    _ => false,
+                }
+            }),
             Some(Mode::Hex) | Some(Mode::Binary) => {
-                let width = self.current_hex_layout().width as u64;
-                let row = offset / width;
-                let visible = self
-                    .hex
+                let row = offset / self.current_hex_layout().width as u64;
+                self.hex
                     .as_ref()
-                    .is_some_and(|h| row >= h.first_row && row < h.first_row + h.rows.len() as u64);
-                let first = if visible { self.hex_first_row } else { row };
-                self.request_hex(first, cx);
+                    .is_some_and(|h| row >= h.first_row && row < h.first_row + h.rows.len() as u64)
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -894,21 +1029,158 @@ impl ViewerState {
 
     // -- navigation ---------------------------------------------------------
 
-    fn scroll_rows(&mut self, delta: i64, cx: &mut Context<Self>) {
+    /// Where the page the user waits for is.
+    fn going_to(&self) -> Option<Move> {
+        self.going.as_ref()?.to
+    }
+
+    /// Every key that moves about in the file ends here. Before there is a page
+    /// to move, the last one is kept; later the next one takes the place of one
+    /// still under way, whose reading ends if that is far off.
+    pub(crate) fn go(&mut self, to: Move, cx: &mut Context<Self>) {
+        let can_open = self.worker.is_some() && self.locked.is_none();
+        if self.mode == Some(Mode::Image) || !(can_open || self.asking.is_some()) {
+            return;
+        }
+        if to == Move::Start {
+            self.h_offset = 0;
+        }
+        let under_way = self.going_to();
+        let is_shown = match self.mode {
+            Some(Mode::Text) => self.text.is_some(),
+            _ => self.hex.is_some(),
+        };
+        let first_comes = !is_shown && self.going.is_some() && under_way.is_none();
+        if self.detected.is_none() || self.locked.is_some() || first_comes {
+            self.wanted = Some(to);
+        } else if under_way != Some(to) || !matches!(to, Move::Start | Move::End) {
+            self.leave_the_jump();
+            self.request_move(to, self.place(), cx);
+        }
+        self.mind_the_wait(cx);
+        cx.notify();
+    }
+
+    /// The top of the screen.
+    fn place(&self) -> Position {
         match self.mode {
-            Some(Mode::Text) => self.request_text(
-                Anchor::Scroll {
-                    from: self.top,
-                    delta,
-                },
-                cx,
-            ),
-            Some(Mode::Hex) | Some(Mode::Binary) => {
-                let first = self.hex_first_row.saturating_add_signed(delta);
+            Some(Mode::Text) => self.top,
+            _ => Position {
+                row_start: self.current_offset(),
+                piece: 0,
+            },
+        }
+    }
+
+    /// The page the user waits for, for another size, say.
+    fn request_move_again(&mut self, cx: &mut Context<Self>) {
+        if let Some(Going {
+            to: Some(to), from, ..
+        }) = self.going
+        {
+            self.request_move(to, from, cx);
+        }
+    }
+
+    /// `from`: where the user was when he pressed the key.
+    fn request_move(&mut self, to: Move, from: Position, cx: &mut Context<Self>) {
+        match self.mode {
+            Some(Mode::Text) => {
+                let anchor = match to {
+                    Move::Start => Anchor::Start,
+                    Move::End => Anchor::End,
+                    Move::Rows(delta) => Anchor::Scroll { from, delta },
+                    Move::Goto(anchor) => anchor,
+                    Move::Hit(offset) if self.shows(offset) => Anchor::At(self.top),
+                    Move::Hit(offset) => Anchor::Offset(offset),
+                };
+                self.request_text(anchor, cx);
+            }
+            Some(Mode::Hex | Mode::Binary) => {
+                let width = self.current_hex_layout().width as u64;
+                let first = match to {
+                    Move::Start => 0,
+                    Move::End | Move::Goto(Anchor::End) => u64::MAX,
+                    Move::Rows(delta) => (from.row_start / width).saturating_add_signed(delta),
+                    Move::Goto(Anchor::Offset(o) | Anchor::Line(o)) => o / width,
+                    Move::Goto(Anchor::Percent(p)) => (self.len as f64 * p / 100.0) as u64 / width,
+                    Move::Goto(_) => 0,
+                    Move::Hit(offset) if self.shows(offset) => self.hex_first_row,
+                    Move::Hit(offset) => offset / width,
+                };
                 self.request_hex(first, cx);
             }
-            _ => {}
+            Some(Mode::Image) | None => return,
         }
+        if let Some(going) = &mut self.going {
+            (going.to, going.from) = (Some(to), from);
+        }
+    }
+
+    /// A jump under way is not waited for any more. (A step to the next rows is:
+    /// each one of a key held down would begin anew.)
+    fn leave_the_jump(&mut self) {
+        if self.going_to().is_some_and(Move::is_jump) {
+            self.first_wanted_page = self.pages_asked + 1;
+            self.going = None;
+            if let Some(worker) = &self.worker {
+                worker.leave_pages_before(self.first_wanted_page);
+            }
+        }
+    }
+
+    /// The page with this id came, or can't: what was pressed meanwhile is done.
+    fn page_came(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.going.as_ref().is_some_and(|going| going.id == id) {
+            self.going = None;
+            if let Some(to) = self.wanted.take() {
+                self.request_move(to, self.place(), cx);
+            }
+        }
+        self.mind_the_wait(cx);
+    }
+
+    /// None of this file is asked for: it is opened, or gone.
+    fn no_page_yet(&mut self, cx: &mut Context<Self>) {
+        self.first_wanted_page = self.pages_asked + 1;
+        self.going = None;
+        self.no_page = None;
+        self.mind_the_wait(cx);
+    }
+
+    fn mind_the_wait(&mut self, cx: &mut Context<Self>) {
+        if self.wanted.or(self.going_to()).is_none() {
+            self.patience = None;
+            self.is_slow = false;
+        } else if self.patience.is_none() {
+            self.patience = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SAID_AFTER).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.is_slow = true;
+                    cx.notify();
+                });
+            }));
+        }
+    }
+
+    /// What the user waits for, once that takes a while.
+    fn going_text(&self) -> Option<String> {
+        let to = self.wanted.or(self.going_to());
+        let to = to.filter(|_| self.is_slow && self.locked.is_none())?;
+        Some(match to {
+            Move::Start => "Going to the start\u{2026}".to_string(),
+            Move::End | Move::Goto(Anchor::End) => "Going to the end\u{2026}".to_string(),
+            Move::Goto(Anchor::Line(line)) => {
+                format!("Going to line {}\u{2026}", thousands(line + 1))
+            }
+            Move::Goto(_) => "Going there\u{2026}".to_string(),
+            Move::Hit(_) => "Going to the match\u{2026}".to_string(),
+            Move::Rows(_) => "Reading the file\u{2026}".to_string(),
+        })
+    }
+
+    fn scroll_rows(&mut self, delta: i64, cx: &mut Context<Self>) {
+        self.go(Move::Rows(delta), cx);
     }
 
     fn page_down(&mut self, cx: &mut Context<Self>) {
@@ -922,20 +1194,11 @@ impl ViewerState {
     }
 
     fn go_home(&mut self, cx: &mut Context<Self>) {
-        self.h_offset = 0;
-        match self.mode {
-            Some(Mode::Text) => self.request_text(Anchor::Start, cx),
-            Some(Mode::Hex) | Some(Mode::Binary) => self.request_hex(0, cx),
-            _ => {}
-        }
+        self.go(Move::Start, cx);
     }
 
     fn go_end(&mut self, cx: &mut Context<Self>) {
-        match self.mode {
-            Some(Mode::Text) => self.request_text(Anchor::End, cx),
-            Some(Mode::Hex) | Some(Mode::Binary) => self.request_hex(u64::MAX, cx),
-            _ => {}
-        }
+        self.go(Move::End, cx);
     }
 
     fn scroll_left(&mut self, cx: &mut Context<Self>) {
@@ -959,9 +1222,13 @@ impl ViewerState {
         }
         // Keep the place: carry the byte offset across modes.
         let offset = self.current_offset();
+        self.leave_the_jump();
+        self.going = None;
+        self.mind_the_wait(cx);
         self.mode = Some(mode);
         self.h_offset = 0;
         // Such as why there is no picture.
+        self.no_page = None;
         self.status = None;
         match mode {
             Mode::Text => {
@@ -1008,8 +1275,7 @@ impl ViewerState {
         self.h_offset = 0;
         if self.mode == Some(Mode::Text) {
             // Re-anchor on the row; the piece index changes meaning.
-            let offset = self.top.row_start;
-            self.request_text(Anchor::Offset(offset), cx);
+            self.request_row_again(cx);
         }
         cx.notify();
     }
@@ -1021,10 +1287,21 @@ impl ViewerState {
         };
         self.encoding_override = Some(current.next());
         if self.mode == Some(Mode::Text) {
-            let offset = self.top.row_start;
-            self.request_text(Anchor::Offset(offset), cx);
+            self.request_row_again(cx);
         }
         cx.notify();
+    }
+
+    /// The row at the top once more, unless the user is on his way elsewhere.
+    fn request_row_again(&mut self, cx: &mut Context<Self>) {
+        match &mut self.going {
+            Some(going) if going.to.is_some() => {
+                // (The piece index changes meaning.)
+                going.from.piece = 0;
+                self.request_move_again(cx);
+            }
+            _ => self.request_text(Anchor::Offset(self.top.row_start), cx),
+        }
     }
 
     fn cycle_hex_width(&mut self, cx: &mut Context<Self>) {
@@ -1036,7 +1313,7 @@ impl ViewerState {
         self.hex_layout.width = HEX_WIDTHS[(pos + 1) % HEX_WIDTHS.len()];
         if self.mode == Some(Mode::Hex) {
             self.hex_first_row = offset / self.hex_layout.width as u64;
-            self.request_hex(self.hex_first_row, cx);
+            self.request_current(cx);
         }
         cx.notify();
     }
@@ -1044,7 +1321,7 @@ impl ViewerState {
     fn toggle_offset_base(&mut self, cx: &mut Context<Self>) {
         self.hex_layout.decimal = !self.hex_layout.decimal;
         if matches!(self.mode, Some(Mode::Hex) | Some(Mode::Binary)) {
-            self.request_hex(self.hex_first_row, cx);
+            self.request_current(cx);
         }
         cx.notify();
     }
@@ -1057,7 +1334,8 @@ impl ViewerState {
             return;
         }
         self.file_ix = next;
-        self.stepped = true;
+        self.stays = true;
+        self.wanted = None;
         self.close_bar(window, cx);
         self.open_current(cx);
         let name = self.files[next].clone();
@@ -1071,6 +1349,7 @@ impl ViewerState {
 
     fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.bar = Bar::Find;
+        self.no_page = None;
         self.status = None;
         self.find_input
             .update(cx, |state, cx| state.focus(window, cx));
@@ -1079,6 +1358,7 @@ impl ViewerState {
 
     fn open_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.bar = Bar::Goto;
+        self.no_page = None;
         self.status = None;
         self.goto_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
@@ -1149,6 +1429,7 @@ impl ViewerState {
             (None, false) => self.current_offset(),
             (None, true) => self.len,
         };
+        self.no_page = None;
         self.status = None;
         self.search_progress = Some(0.0);
         worker.send(Request::Search {
@@ -1170,21 +1451,7 @@ impl ViewerState {
             cx.notify();
             return;
         };
-        match self.mode {
-            Some(Mode::Text) => self.request_text(target, cx),
-            Some(Mode::Hex) | Some(Mode::Binary) => {
-                let width = self.current_hex_layout().width as u64;
-                let offset = match target {
-                    Anchor::Offset(o) | Anchor::Line(o) => o,
-                    Anchor::Percent(p) => (self.len as f64 * p / 100.0) as u64,
-                    Anchor::End => self.len,
-                    _ => 0,
-                };
-                self.request_hex(offset / width, cx);
-            }
-            _ => {}
-        }
-        cx.notify();
+        self.go(Move::Goto(target), cx);
     }
 
     // -- workspace integration ---------------------------------------------
