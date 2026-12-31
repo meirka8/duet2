@@ -2897,7 +2897,7 @@ async fn run_job(
         let _ = events.send(JobEvent::Finished {
             job_id,
             outcome: JobOutcome::Failed,
-            report: report.clone(),
+            report: Box::new(report.clone()),
         });
         return;
     }
@@ -3238,7 +3238,7 @@ async fn run_job(
     let _ = ctx.events.send(JobEvent::Finished {
         job_id,
         outcome: job_outcome,
-        report: report.clone(),
+        report: Box::new(report.clone()),
     });
 }
 
@@ -8608,7 +8608,7 @@ mod tests {
             [JobEvent::Finished {
                 job_id: JobIdT(1),
                 outcome: JobOutcome::Failed,
-                report,
+                report: Box::new(report),
             }]
         );
         assert!(!made.exists());

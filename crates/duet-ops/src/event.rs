@@ -187,11 +187,13 @@ pub enum JobEvent {
         job_id: JobId,
     },
     /// The job reached a terminal state. Always carries the same
-    /// `JobReport` that ends up in `JobState::Terminal`.
+    /// `JobReport` that ends up in `JobState::Terminal`. Boxed: every event is
+    /// cloned to every subscriber, and a report is many times the size of the
+    /// others.
     Finished {
         job_id: JobId,
         outcome: JobOutcome,
-        report: JobReport,
+        report: Box<JobReport>,
     },
 }
 

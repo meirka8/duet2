@@ -92,7 +92,7 @@ impl Running {
                 loop {
                     match events.recv().await {
                         Some(JobEvent::QueuePausedForSpace { .. }) => return Ok(()),
-                        Some(JobEvent::Finished { report, .. }) => return Err(report),
+                        Some(JobEvent::Finished { report, .. }) => return Err(*report),
                         Some(_) => {}
                         None => panic!("the job's event stream ended"),
                     }

@@ -476,7 +476,7 @@ pub fn re_run(
                 outcome, report, ..
             } = event
             {
-                return Ok((outcome, report));
+                return Ok((outcome, *report));
             }
         }
     })
@@ -670,7 +670,7 @@ fn data_safety_what_the_user_cancelled_is_not_done_by_a_re_run() {
                     if let JobEvent::Finished { report, .. } = told.recv().await.unwrap() {
                         let plan = Plan::clone(&queue.job(id).unwrap().plan);
                         let _ = closed.await;
-                        return Ok::<_, NotAgain>((plan, report));
+                        return Ok::<_, NotAgain>((plan, *report));
                     }
                 }
             })
@@ -972,7 +972,7 @@ fn data_safety_a_job_that_never_began_is_not_run_again_in_part() {
         queue.enqueue(JobKind::Copy, plan.clone(), 0, fs, no_folder, 4, None);
         loop {
             if let JobEvent::Finished { report, .. } = told.recv().await.unwrap() {
-                return report;
+                return *report;
             }
         }
     });
