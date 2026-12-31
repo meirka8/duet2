@@ -538,7 +538,10 @@ has to get them. So the job looks at where its folders go before it writes their
 `Intent`s, and a `WasThere` for each that is there goes to disk in the same batch, ahead
 of those (`executor::folders`). Right after its `mkdir`, before anything else, the step
 waits for its `Completion` to be on disk (`folders::on_record`; one `fsync` for each
-folder the job makes). To a resume a folder is the job's own if it has an `Intent`, no
+folder the job makes). If the journal can't take it (its drive is full), the step fails
+with that error, as one whose `Intent` can't be written: it is not paused for space like
+a full destination, which would retry it for ever. The folder stays, and a resume
+leaves it as it is and names it. To a resume a folder is the job's own if it has an `Intent`, no
 `WasThere` and a `Completion` that says it succeeded; a re-run goes by the report, which
 names the steps that made one. A step with only its `Intent` may have been killed before
 its `mkdir`, and a folder there by the resume may be one the user made since: it is

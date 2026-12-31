@@ -50,12 +50,18 @@ fn panics(
 /// `step` is the one the report says panicked, by its path, and the only one.
 #[track_caller]
 fn names_the_step(crashed: &Crashed<'_>, report: &JobReport, step: usize) {
+    names_the_step_left(crashed, report, step, "in-flight");
+}
+
+/// The same, with the step `left` so in the journal.
+#[track_caller]
+fn names_the_step_left(crashed: &Crashed<'_>, report: &JobReport, step: usize, left: &str) {
     let its_own = |e: &&duet_ops::StepFailure| e.message.starts_with(MISTAKE);
     let said: Vec<_> = report.errors.iter().filter(its_own).collect();
     assert_eq!(said.len(), 1, "step {step}: {report:?}");
     assert_eq!(said[0].step_index as usize, step, "{report:?}");
     assert!(said[0].path.is_some(), "{report:?}");
-    crashed.assert_status(step, "in-flight");
+    crashed.assert_status(step, left);
 }
 
 #[test]
@@ -163,8 +169,16 @@ fn sources_stay(crashed: &Crashed<'_>, at: &str) {
 #[test]
 fn data_safety_whatever_step_of_a_move_panics_no_source_goes_without_its_copy() {
     let setup = |world: &World| scenarios::move_tree_across_devices(world, false);
-    let steps = setup(&World::with_second_device()).plan.steps.len();
+    let plan = setup(&World::with_second_device()).plan;
+    let steps = plan.steps.len();
     assert!(steps > 10, "{steps}");
+    // A folder is on record as made as soon as it is (`executor::folders::on_record`):
+    // after that a `CreateDir` that panics is done in the journal, though the report
+    // names it.
+    let left = |step: usize, point: &str| match &plan.steps[step] {
+        Step::CreateDir { .. } if point.starts_with("step.after_effect") => "succeeded",
+        _ => "in-flight",
+    };
     let points: Vec<(usize, String)> = (0..steps)
         .flat_map(|step| {
             let at = |point| (step, format!("step.{point}@{step}"));
@@ -180,7 +194,7 @@ fn data_safety_whatever_step_of_a_move_panics_no_source_goes_without_its_copy() 
                 {
                     let new = World::with_second_device;
                     panics(setup, new, Backend::Local, point, |crashed, report| {
-                        names_the_step(crashed, report, *step);
+                        names_the_step_left(crashed, report, *step, left(*step, point));
                         sources_stay(crashed, point);
                     });
                 }

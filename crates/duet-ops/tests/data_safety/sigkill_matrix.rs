@@ -1105,17 +1105,35 @@ fn createdir_sigkill_mid_mkdir_dest_absent_or_fully_present() {
     storm_rounds(|| StormKind::CreateDir, Backend::Local, |_| {});
 }
 
+/// The `Completion` of a `CreateDir` goes to disk right after its `mkdir`, before
+/// anything else (`executor::folders::on_record`): the last moment it is not there is
+/// just before that record is written.
 #[test]
 fn createdir_sigkill_after_mkdir_before_completion_record_recovery_treats_as_done() {
     row(
         scenarios::create_dir,
         Backend::Local,
-        "step.after_effect@0",
+        "journal.completion.before_write@0",
         |c| {
             c.assert_status(0, "in-flight");
             assert!(matches!(c.node("dst/new"), Some(Node::Dir { .. })));
             // `finish_by_resume` then requires the redo to merge into the
             // existing directory with no error and no skip.
+        },
+    );
+}
+
+/// After the `mkdir` and its record, before the rest of the step: the folder is the
+/// job's, and on record as made.
+#[test]
+fn createdir_sigkill_after_mkdir_and_its_record_step_is_done() {
+    row(
+        scenarios::create_dir,
+        Backend::Local,
+        "step.after_effect@0",
+        |c| {
+            c.assert_status(0, "succeeded");
+            assert!(matches!(c.node("dst/new"), Some(Node::Dir { .. })));
         },
     );
 }

@@ -1002,11 +1002,6 @@ where
                     ctx.own.record_inode(inode);
                 }
             }
-            if kind == EntryKind::Directory {
-                ctx.own.record_path(step_index, at, planned);
-                // Before anything else: otherwise it can be taken for the user's.
-                return folders::on_record(ctx, step_index, at).await;
-            }
         }
     }
     ctx.own.record_path(step_index, at, planned);
@@ -4480,7 +4475,7 @@ async fn create_dir_step(
     )
     .await
     {
-        Ok(()) => Ok(StepAttempt::Done(StepOutcome::Succeeded)),
+        Ok(()) => Ok(made_on_record(ctx, step_index, dest).await),
         Err(e) if e.kind() == ErrorKind::Conflict => {
             let existing = ctx.fs.stat(dest, false).await?;
             if existing.is_dir() {
@@ -4564,7 +4559,7 @@ async fn apply_create_dir_conflict_resolution(
                     ctx.fs.create_dir(dest, mode.map(Mode::new)),
                 )
                 .await?;
-                Ok(StepAttempt::Done(StepOutcome::Succeeded))
+                Ok(made_on_record(ctx, step_index, dest).await)
             })
             .await
         }
@@ -4581,7 +4576,7 @@ async fn apply_create_dir_conflict_resolution(
                     ctx.fs.create_dir(&alt, mode.map(Mode::new)),
                 )
                 .await?;
-                Ok(StepAttempt::Done(StepOutcome::Succeeded))
+                Ok(made_on_record(ctx, step_index, &alt).await)
             }
             None => Ok(rename_target_needs_a_name(dest)),
         },
@@ -4598,9 +4593,28 @@ async fn apply_create_dir_conflict_resolution(
                 ctx.fs.create_dir(&alt, mode.map(Mode::new)),
             )
             .await?;
-            Ok(StepAttempt::Done(StepOutcome::Succeeded))
+            Ok(made_on_record(ctx, step_index, &alt).await)
         }
     }
+}
+
+/// What a `CreateDir` that made `at` comes to: done once that is on disk
+/// ([`folders::on_record`]). If the journal can't take it, the step fails with the
+/// journal's error, as a step does whose `Intent` can't be written. That is not an
+/// error of the step's own: a full drive of the journal's is not waited out like a
+/// full destination (the pause for space would retry the step for ever), and the
+/// folder stays, for a resume to find.
+async fn made_on_record(ctx: &ExecutorContext, step_index: u32, at: &VPath) -> StepAttempt {
+    let outcome = match folders::on_record(ctx, step_index, at).await {
+        Ok(()) => StepOutcome::Succeeded,
+        Err(e) => StepOutcome::Failed(StepFailure {
+            step_index,
+            path: Some(at.clone()),
+            kind: e.kind(),
+            message: format!("couldn't write the job's record: {e}"),
+        }),
+    };
+    StepAttempt::Done(outcome)
 }
 
 /// Attempts `fs.rename(from, dest, NO_REPLACE)`; on a real conflict,
