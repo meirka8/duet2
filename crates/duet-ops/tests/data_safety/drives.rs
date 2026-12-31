@@ -708,7 +708,7 @@ fn a_failure_keeps_every_source(drives: &[(Drive, u64)]) {
             assert_eq!(moved.sources(), left, "{what}, re-run: {again:?}");
             if !left.is_empty() {
                 assert!(
-                    mentions(&again, "Unmount it and mount it again"),
+                    mentions(&again, "delete anything there, check it for errors"),
                     "{what}: {again:?}"
                 );
             }
@@ -822,7 +822,7 @@ fn a_flush_that_failed_in_a_copy_keeps_the_sources_of_a_later_move() {
             }
             assert_eq!(moved.sources(), NAMES, "{what}: {after:?}");
             assert!(
-                mentions(&after, "Unmount it and mount it again"),
+                mentions(&after, "delete anything there, check it for errors"),
                 "{what}: {after:?}"
             );
         }
@@ -907,7 +907,7 @@ fn a_drive_that_failed_is_still_known_after_a_restart() {
         let resumed = resumed.report.expect("work was left");
         assert_eq!(moved.sources(), NAMES, "{resumed:?}");
         assert!(
-            mentions(&resumed, "Unmount it and mount it again"),
+            mentions(&resumed, "delete anything there, check it for errors"),
             "{resumed:?}"
         );
         assert!(moved.all_arrived(), "{resumed:?}");
@@ -941,7 +941,7 @@ fn a_drive_that_failed_before_a_restart_keeps_the_sources_of_a_new_move() {
     let (report, _, _) = moved.run(DriveFs::new(healthy), RESUME_JOB, &plan, "a new move");
     assert_eq!(moved.sources(), NAMES, "{report:?}");
     assert!(
-        mentions(&report, "Unmount it and mount it again"),
+        mentions(&report, "delete anything there, check it for errors"),
         "{report:?}"
     );
 }
@@ -1079,7 +1079,7 @@ fn a_failure_on_an_unknown_drive_counts_for_every_drive_without_a_journal() {
         assert_eq!(moved.sources().is_empty(), !stays, "{report:?}");
         assert!(moved.all_arrived(), "{report:?}");
         assert_eq!(
-            mentions(&report, "Restart the computer"),
+            mentions(&report, "restart the computer and check"),
             stays,
             "{report:?}"
         );
@@ -1486,7 +1486,8 @@ impl Moved {
 fn failed_as_a_broken_drive(to: To, (report, waited): &(JobReport, Vec<Option<u64>>)) {
     assert!(waited.is_empty(), "{to:?}: {waited:?}");
     let told = |failure: &&duet_ops::StepFailure| {
-        failure.message.contains("shows 40.0 MB free") && failure.message.contains("Unmount it")
+        failure.message.contains("shows 40.0 MB free")
+            && failure.message.contains("check it for errors")
             || failure.message.starts_with(NOT_REPLACED)
     };
     assert!(report.errors.iter().any(|e| told(&e)), "{to:?}: {report:?}");
@@ -1719,6 +1720,18 @@ fn refused(report: &JobReport) -> usize {
         .filter(|e| e.message.starts_with(NOT_REPLACED));
     let words: Vec<&str> = refused.map(|e| e.message.as_str()).collect();
     assert!(words.windows(2).all(|two| two[0] == two[1]), "{words:?}");
+    // A drive that failed a write is not mounted again and used as if nothing had
+    // been; and here it is this computer's own, which does not repair that itself.
+    for said in &words {
+        // (It can be the one the system runs from.)
+        let check = said
+            .find("check it for errors: unmount the drive")
+            .or(said.find("check it for errors: first copy what you can't replace"));
+        assert!(
+            check.is_some() && check < said.find("Then try again"),
+            "{said}"
+        );
+    }
     words.len()
 }
 
@@ -2709,7 +2722,7 @@ fn a_copy_that_a_broken_drive_keeps_is_named_by_the_job_that_does_not_wait() {
             if !says.contains("What was under that name is now called") {
                 assert!(says.contains("still there"), "{what}");
                 let is_refused = says.starts_with(NOT_REPLACED);
-                assert!(is_refused || says.contains("Unmount it"), "{what}");
+                assert!(is_refused || says.contains("check it for errors"), "{what}");
                 named += 1;
             }
         }
@@ -2791,7 +2804,11 @@ fn a_quota_that_a_flush_reports_is_waited_for_on_a_broken_drive_too() {
                 let fs = Arc::new(DriveFs::new(quota));
                 let (report, waited) = wait_or_fail(fs, state, JOB, plan, kind, true);
                 let what = format!("{kind:?}, {whole_flush}, flush {failing}: {report:?}");
-                let blamed = |e: &duet_ops::StepFailure| e.message.contains("Unmount it");
+                // (What is not replaced is so for the failure before.)
+                let blamed = |e: &duet_ops::StepFailure| {
+                    e.message.contains("check it for errors")
+                        && !e.message.starts_with(NOT_REPLACED)
+                };
                 assert!(!report.errors.iter().any(blamed), "{what}");
                 match waited.first() {
                     Some(first) => {

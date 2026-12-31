@@ -14,7 +14,6 @@ use duet_vfs::local::local_path;
 use duet_vfs::{DeviceIdentity, FileSystem};
 
 use crate::anchor::AnchorRole;
-use crate::drives::Mend;
 use crate::plan::{JobRoot, NO_MOUNT_IDS, Plan, birth_of, is_within};
 use crate::planner::{CancelToken, PlannerError, is_another, numbers, same_inode};
 use crate::step::Step;
@@ -54,15 +53,6 @@ async fn on(fs: &dyn FileSystem, folder: &VPath) -> DeviceIdentity {
 /// Of what was looked at as `now` just before: its drive can be away since.
 fn mount_of(now: &Metadata, on: DeviceIdentity) -> Option<u64> {
     on.mount_id.filter(|_| on.dev == now.dev)
-}
-
-/// See [`crate::drives::is_remote`].
-async fn is_remote(folder: &VPath) -> bool {
-    let Ok(folder) = local_path(folder) else {
-        return false;
-    };
-    let ask = move || crate::drives::is_remote(&folder);
-    tokio::task::spawn_blocking(ask).await.unwrap_or(false)
 }
 
 /// Which folder a listing was of, from the `stat` taken for it.
@@ -136,8 +126,7 @@ impl OtherDrive {
         if meant.iter().any(is_on) {
             return None;
         }
-        let is_own = Mend::of(folder).await.is_system && !is_remote(folder).await;
-        Some(match is_own {
+        Some(match crate::drives::is_on_own_disk(folder).await {
             true => OtherDrive::System,
             false => OtherDrive::Another,
         })

@@ -840,10 +840,11 @@ fn data_safety_a_re_run_of_a_cancelled_job_does_not_rely_on_its_completions() {
 }
 
 /// What a rename left that was cut short is named by the re-run of a job that was
-/// cancelled, too, and where nobody can look, nothing is run again.
+/// cancelled, too, and where nobody can look, nothing is run again. It is said to be
+/// from the job that is run again: that one was not interrupted for the user.
 #[test]
 fn data_safety_a_re_run_of_a_cancelled_job_names_what_it_could_not_clear_away() {
-    for can_look in [true, false] {
+    for (can_look, was_cancelled) in [(true, true), (true, false), (false, true)] {
         let world = World::new();
         let folder = world.root.join("src");
         let aside = folder.join(".duet-partial-1f-a.renamed");
@@ -857,8 +858,10 @@ fn data_safety_a_re_run_of_a_cancelled_job_names_what_it_could_not_clear_away() 
         };
         let plan = Plan::new(vec![step], PlanOptions::default());
         let records = vec![started(&plan, JobKind::Move), intent(&plan, 0)];
-        let report = left_with(&world, records, 0);
-        let report = then_cancelled(&world, report, true);
+        let mut report = left_with(&world, records, 0);
+        if was_cancelled {
+            report = then_cancelled(&world, report, true);
+        }
         if !can_look {
             std::fs::remove_dir_all(&folder).unwrap();
             write_file(&folder, b"");
@@ -866,12 +869,14 @@ fn data_safety_a_re_run_of_a_cancelled_job_names_what_it_could_not_clear_away() 
         let again = block_on(run_again(&LocalFs, &plan, &report, &world.state));
         if can_look {
             let again = again.unwrap();
-            let named = again
-                .plan
-                .steps
-                .iter()
-                .any(|step| matches!(step, Step::Skip { path, .. } if *path == vp(&aside)));
-            assert!(named, "{:?}", again.plan);
+            let mut steps = again.plan.steps.iter();
+            let why = steps.find_map(|step| match step {
+                Step::Skip { path, reason } if *path == vp(&aside) => Some(reason.as_str()),
+                _ => None,
+            });
+            let why = why.unwrap_or_else(|| panic!("{:?}", again.plan));
+            let by = "left there by the job that is run again: ";
+            assert!(why.starts_with(by), "{why}");
             assert_eq!(content(aside).as_deref(), Some("saved"));
         } else {
             let unseen = matches!(again, Err(NotAgain::NotResumed(ResumeError::Unseen { .. })));
