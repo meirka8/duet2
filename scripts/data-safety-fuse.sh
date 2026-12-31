@@ -28,7 +28,8 @@ if [ "${DUET_FUSE_NAMESPACE-}" != "$$" ]; then
 fi
 ip link set lo up # The servers below, on ports nobody else has.
 export CARGO_NET_OFFLINE=true
-[ $# -gt 0 ] || set -- file name zero some one changing later twice dead late late-close late-range
+[ $# -gt 0 ] || set -- file name zero some one changing later twice dead late late-close late-range \
+    late-fsync late-once
 
 dir=$(mktemp -d)
 drivers=()
@@ -336,10 +337,16 @@ for mode in "$@"; do
                 --exact io::tests::a_file_the_drive_did_not_keep_replaces_nothing \
                 >"$dir/log" 2>&1 &&
             grep -qF 'the settings were run on the given drive' "$dir/log" &&
-            limited "${on_it[@]}" cargo test -p duet-vfs --lib -- --ignored --nocapture \
-                --exact local::close::tests::a_drive_is_asked_about_a_file_that_stays_open \
-                >"$dir/log" 2>&1 &&
-            grep -qF 'open files were asked about on the given drive' "$dir/log"; then
+            # (Asked by a close, where such a driver says that all is well.)
+            { [ "$mode" = late-fsync ] || {
+                limited "${on_it[@]}" cargo test -p duet-vfs --lib -- --ignored --nocapture \
+                    --exact local::close::tests::a_drive_is_asked_about_a_file_that_stays_open \
+                    >"$dir/log" 2>&1 &&
+                grep -qF 'open files were asked about on the given drive' "$dir/log"; }; } &&
+            { [ "$mode" != late-once ] || {
+                limited "${on_it[@]}" cargo test -p duet-ops --test data_safety -- --ignored \
+                    --nocapture --exact late_errors::a_program_started_meanwhile_is_told_instead \
+                    >"$dir/log" 2>&1 && grep -qF 'the program was told' "$dir/log"; }; }; then
             echo "$mode: as expected"
         else
             cat "$dir/log"; bad+=("$mode")
