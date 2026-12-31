@@ -95,6 +95,47 @@ impl ViewFile {
 /// dropped, however slow the archive behind it is.
 pub(crate) type StopSignal = watch::Receiver<()>;
 
+/// Ends the reads for one page once the user wants to be elsewhere in the file:
+/// a jump deep into a packed file takes as long as unpacking it.
+#[derive(Clone)]
+pub(crate) struct Leave {
+    pub(crate) page: u64,
+    /// No page before this one is waited for.
+    pub(crate) first_wanted: watch::Receiver<u64>,
+}
+
+impl Leave {
+    /// Returns once nobody waits for the page.
+    async fn left(leave: Option<Self>) {
+        if let Some(Leave {
+            page,
+            mut first_wanted,
+        }) = leave
+            && first_wanted.wait_for(|first| *first > page).await.is_ok()
+        {
+            return;
+        }
+        std::future::pending().await
+    }
+}
+
+/// Why a read ended for that.
+#[derive(Debug)]
+struct Left;
+
+impl std::fmt::Display for Left {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another place in the file is wanted")
+    }
+}
+
+impl std::error::Error for Left {}
+
+/// Whether nobody waits any more for what was read.
+pub(crate) fn is_left(err: &std::io::Error) -> bool {
+    err.get_ref().is_some_and(|e| e.is::<Left>())
+}
+
 #[allow(clippy::large_enum_variant)] // one or two per viewer
 enum Reader {
     File(File),
@@ -125,6 +166,8 @@ pub(crate) struct FileSource {
     cache: Vec<(u64, Arc<Vec<u8>>)>,
     /// Who reads the rest of the file meanwhile ([`Self::for_the_rest`]).
     rest: Option<Rest>,
+    /// While a page is read.
+    pub(crate) leave: Option<Leave>,
 }
 
 /// After this long a read of the view has the one of the rest end if a decoder
@@ -175,7 +218,7 @@ impl FileSource {
         stop: &StopSignal,
         archives: Option<Archives>,
     ) -> std::io::Result<Self> {
-        let (reader, len) = Reader::open(file, stop, archives.as_ref(), &mut None)?;
+        let (reader, len) = Reader::open(file, stop, archives.as_ref(), &mut None, None)?;
         Ok(Self {
             file: file.clone(),
             stop: stop.clone(),
@@ -184,6 +227,7 @@ impl FileSource {
             len,
             cache: Vec::new(),
             rest: None,
+            leave: None,
         })
     }
 
@@ -219,6 +263,7 @@ impl FileSource {
             len: self.len,
             cache,
             rest: None,
+            leave: None,
         };
         (rest, state)
     }
@@ -230,10 +275,14 @@ impl FileSource {
 
     /// Waits while a test holds `gate`, or until it is to stop.
     #[cfg(test)]
-    pub(crate) fn wait_for(&self, gate: &std::path::Path) {
-        if let ViewFile::Archived { runtime, .. } = &self.file {
-            let pass = crate::file_table::listing_gate::pass(gate);
-            let _ = until_stopped(runtime, &self.stop, &mut None, pass);
+    pub(crate) fn wait_for(&self, gate: &std::path::Path) -> std::io::Result<()> {
+        match &self.file {
+            ViewFile::Local(_) => Ok(()),
+            ViewFile::Archived { runtime, .. } => {
+                let pass = crate::file_table::listing_gate::pass(gate);
+                let leave = self.leave.clone();
+                until_stopped(runtime, &self.stop, &mut None, leave, pass).map(|_| ())
+            }
         }
     }
 
@@ -282,11 +331,18 @@ impl FileSource {
             Some(reader) => reader,
             none => {
                 let archives = self.archives.as_ref();
-                let (reader, _) = Reader::open(&self.file, &self.stop, archives, &mut self.rest)?;
+                let leave = self.leave.clone();
+                let (reader, _) =
+                    Reader::open(&self.file, &self.stop, archives, &mut self.rest, leave)?;
                 none.insert(reader)
             }
         };
-        reader.read_at(buf, at, &mut self.rest)
+        let read = reader.read_at(buf, at, &mut self.rest, self.leave.clone());
+        if read.as_ref().is_err_and(is_left) {
+            // It was stopped in the middle of something.
+            self.reader = None;
+        }
+        read
     }
 
     fn chunk(&mut self, index: u64) -> std::io::Result<Arc<Vec<u8>>> {
@@ -325,6 +381,7 @@ impl Reader {
         stop: &StopSignal,
         archives: Option<&Archives>,
         rest: &mut Option<Rest>,
+        leave: Option<Leave>,
     ) -> std::io::Result<(Self, u64)> {
         let is_a_directory =
             || std::io::Error::new(std::io::ErrorKind::IsADirectory, "is a directory");
@@ -354,7 +411,7 @@ impl Reader {
                     let password = before.filter(|before| after == Some(*before));
                     Ok::<_, Box<VfsError>>(Some((reader, meta.size, password)))
                 };
-                let (reader, len, password) = until_stopped(runtime, stop, rest, open)?
+                let (reader, len, password) = until_stopped(runtime, stop, rest, leave, open)?
                     .map_err(|e| std::io::Error::other(*e))?
                     .ok_or_else(is_a_directory)?;
                 let reader = Reader::Member {
@@ -381,6 +438,7 @@ impl Reader {
         buf: &mut [u8],
         at: u64,
         rest: &mut Option<Rest>,
+        leave: Option<Leave>,
     ) -> std::io::Result<usize> {
         match self {
             Reader::File(file) => file.read_at(buf, at),
@@ -401,7 +459,7 @@ impl Reader {
                 // Where a failed read left the stream is anyone's guess:
                 // the next one seeks.
                 *pos = u64::MAX;
-                let n = until_stopped(runtime, stop, rest, read)??;
+                let n = until_stopped(runtime, stop, rest, leave, read)??;
                 *pos = at + n as u64;
                 Ok(n)
             }
@@ -409,18 +467,21 @@ impl Reader {
     }
 }
 
-/// Runs `work` to its end on `runtime`, or gives up when the viewer closes.
+/// Runs `work` to its end on `runtime`, or gives up when the viewer closes or
+/// the page it is for is not waited for any more.
 /// If that waits for memory or a program, `rest` has to give way ([`GIVE_WAY_AFTER`]).
 fn until_stopped<T>(
     runtime: &tokio::runtime::Handle,
     stop: &StopSignal,
     rest: &mut Option<Rest>,
+    leave: Option<Leave>,
     work: impl Future<Output = T>,
 ) -> std::io::Result<T> {
     let mut stop = stop.clone();
     let mut rest = rest.as_mut().filter(|rest| rest.is_running());
     runtime.block_on(async {
         let mut work = std::pin::pin!(work);
+        let mut left = std::pin::pin!(Leave::left(leave));
         let mut patience = std::pin::pin!(tokio::time::sleep(GIVE_WAY_AFTER));
         loop {
             tokio::select! {
@@ -428,6 +489,7 @@ fn until_stopped<T>(
                 _ = stop.changed() => {
                     return Err(std::io::Error::other("the viewer was closed"));
                 }
+                () = &mut left => return Err(std::io::Error::other(Left)),
                 () = &mut patience, if rest.is_some() => {
                     if !duet_archive::a_decoder_waits() {
                         let next = tokio::time::Instant::now() + LOOK_AGAIN;
@@ -472,6 +534,29 @@ pub(crate) fn read_error_text(err: &std::io::Error) -> String {
         Some((_, e)) => format!("Can\u{2019}t read this file: {}", e.message()),
         None => format!("Can\u{2019}t read this file: {err}"),
     }
+}
+
+/// The same where one page of the file can't be read; what is shown stays.
+pub(crate) fn page_error_text(err: &std::io::Error) -> String {
+    match is_damaged(err) {
+        true => "That part can\u{2019}t be read: the file is damaged or cut short.".to_string(),
+        false => read_error_text(err),
+    }
+}
+
+/// The same of a search.
+pub(crate) fn search_error_text(err: &std::io::Error) -> String {
+    match is_damaged(err) {
+        true => "The search can\u{2019}t go on: the file is damaged or cut short.".to_string(),
+        false => read_error_text(err),
+    }
+}
+
+/// Whether that is sure: a wrong password is no other reason for it.
+fn is_damaged(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{InvalidData, UnexpectedEof};
+    matches!(err.kind(), InvalidData | UnexpectedEof)
+        && !duet_archive::zip::WrongPasswordOrDamaged::is(err)
 }
 
 /// The same where a part of the file is shown, and only the rest can't be read.
@@ -552,7 +637,13 @@ mod tests {
         let (done, ended) = std::sync::mpsc::channel();
         let handle = runtime.handle().clone();
         std::thread::spawn(move || {
-            let read = until_stopped(&handle, &stop, &mut None, std::future::pending::<()>());
+            let read = until_stopped(
+                &handle,
+                &stop,
+                &mut None,
+                None,
+                std::future::pending::<()>(),
+            );
             let _ = done.send(read.is_err());
         });
         let wait = std::time::Duration::from_millis(100);
@@ -575,7 +666,7 @@ mod tests {
         });
         // (Made on the runtime, where there is a clock.)
         let slow = async { tokio::time::sleep(GIVE_WAY_AFTER + 3 * LOOK_AGAIN).await };
-        until_stopped(runtime.handle(), &stop, &mut rest, slow).unwrap();
+        until_stopped(runtime.handle(), &stop, &mut rest, None, slow).unwrap();
         assert!(rest.unwrap().is_running());
     }
 
@@ -607,6 +698,23 @@ mod tests {
         ] {
             let text = unread_text(&err);
             assert!(text.contains(says), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_page_or_a_search_in_a_damaged_file_says_so_in_plain_words() {
+        use std::io::{Error, ErrorKind as Io};
+        let crc = || Error::new(Io::InvalidData, "the member's CRC-32 is 1, not 2");
+        for text in [page_error_text(&crc()), search_error_text(&crc())] {
+            assert!(
+                text.ends_with(": the file is damaged or cut short."),
+                "{text}"
+            );
+        }
+        // What else went wrong is said as it is.
+        let gone = || Error::other(VfsError::new(ErrorKind::Fatal, "the drive is gone"));
+        for text in [page_error_text(&gone()), search_error_text(&gone())] {
+            assert!(text.contains("the drive is gone"), "{text}");
         }
     }
 
