@@ -75,6 +75,7 @@ Between the write and the `Completion` sits the step's durability (FR-OPS-07 und
 | 2 | After `Intent` fsync'd, before `mkdirat` is issued | `Intent`, no `Completion` | `dest` does not exist yet; recovery re-attempts the same `mkdirat`. | `createdir_sigkill_after_intent_before_mkdir_dest_absent` |
 | 3 | Mid-`mkdirat` (kernel-atomic) | `Intent`, no `Completion` | `dest` is either fully absent or fully present as an empty directory with the planned mode bits — never a directory entry pointing at an inconsistent inode. | `createdir_sigkill_mid_mkdir_dest_absent_or_fully_present` |
 | 4 | After `mkdirat` returns, before `Completion` fsync'd | `Intent`, no `Completion`, but `dest` exists on disk | `dest` exists as a valid, empty directory; recovery notices it already exists and treats the step as done rather than erroring on `EEXIST` or, worse, retrying destructively. | `createdir_sigkill_after_mkdir_before_completion_record_recovery_treats_as_done` |
+| 4a | After `mkdirat` and its own early `Completion { Succeeded, made }` fsync'd, before the step ends | `Intent` + `Completion { Succeeded, made }` | `dest` exists and is recorded as the job's own by its identity; recovery treats the step as done, and a folder it did not make (another identity) is left alone and named. | `createdir_sigkill_after_mkdir_and_its_record_step_is_done` |
 | 5 | After `Completion` fsync'd | `Intent` + `Completion { Succeeded }` | Fully durable; steps that write *inside* `dest` (which the planner ordered after this one) are safe to (re-)run. | `createdir_sigkill_after_completion_record_step_is_stable` |
 
 ## `Rename`
@@ -651,7 +652,7 @@ the source:
 |---|---|
 | `CopyFile` | 18 (7 + the batched-durability states 4a, 4b, 6a + the publish-by-link state 5a + the overwrite-by-exchange states 5b, 5c, 5d + the withdrawal 6b to 6e) |
 | `Reflink` | 7 |
-| `CreateDir` | 5 |
+| `CreateDir` | 6 |
 | `Rename` | 13 (5 + the rename-by-link states 3a to 3h) |
 | `Link` | 8 (5 + the overwriting states 6 to 8) |
 | `SetMeta` | 6 (5 + the read-only-with-xattr mid-apply split 3b) |
@@ -664,9 +665,9 @@ the source:
 | One folder seen twice (not a step kind) | 2 |
 | Items with the same name (not a step kind) | 3 |
 | Alternate names (`Landed` record) | 3 |
-| **Total rows** | **93** |
+| **Total rows** | **94** |
 
-Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). The two device-guard rows came with the drive-menu audit (2026-12-23), the three same-name rows and the three `Landed` rows with the fix for items of the same name from a flat list (2026-12-24). The two one-folder rows came with the fix for a second mount of the same storage (2026-12-25). `CopyFile` 5a and `Rename` 3a to 3h came with the fix for filesystems without rename flags (2026-12-24), `Link` 6 to 8 and `Symlink` 5 to 7 with the one for links that replace a file (2026-12-25). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
+Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). The two device-guard rows came with the drive-menu audit (2026-12-23), the three same-name rows and the three `Landed` rows with the fix for items of the same name from a flat list (2026-12-24). The two one-folder rows came with the fix for a second mount of the same storage (2026-12-25), `CreateDir` 4a with the record of a folder the job made (2027-01-01). `CopyFile` 5a and `Rename` 3a to 3h came with the fix for filesystems without rename flags (2026-12-24), `Link` 6 to 8 and `Symlink` 5 to 7 with the one for links that replace a file (2026-12-25). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
 
 ## Batching (2026-09-06): what changed in the mechanism and why every row above still holds
 
