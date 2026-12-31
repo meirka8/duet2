@@ -161,15 +161,37 @@ are moved in whole with their old times, snapshots keep numbers and births, cloc
 are wrong. So `recovery/deletes.rs` turns each removal that isn't on record as done
 into a `Step::Skip` with a reason, and the job that goes on only names them. The same
 for journals of an older Duet, for a job that was cancelled as well, and for “Re-run
-failed” after a panic. Such a job has no folders to wait for (`Plan::roots` is empty):
-neither a drive that is away nor another folder at its path keeps the old journal
-from being closed. A move is not meant: its sources are compared with their copies.
+failed” after a panic. Before that, its folders are looked at as for any other job
+(`roots_are_there`): with a drive away, or another one in its place, the resume is
+refused and the journal stays, so that nobody loses the list of what is left. A
+folder that is missing is either: a desktop removes the one it mounted a stick on, and
+the user may have deleted it. So each root records what its mount is mounted at, and
+when that folder was made (`RootMount::top`, in `JobStarted`; missing in older
+journals, where a folder below `/run/media`, `/media` or `/mnt` stands for it). If
+nothing is mounted there now, or another drive, the job waits (`recovery/unplugged.rs`),
+also if only one of its folders is on that drive. It can always be discarded.
+Equal numbers prove nothing here: the next stick gets the device number of the one
+before, and the first folders on any drive have the same inode numbers. So the time of
+birth of the drive's top folder is compared also where the guard accepts the folder. If
+only one of the two drives keeps such times, they are two. If neither does, a missing
+folder is the user's doing only while the recorded mount is still there, and a move to
+the trash takes nothing from the drive but then. What is made anew at every start is not waited for, since nobody
+can plug it in: what was only in memory (`RootMount::in_memory`: tmpfs, ramfs), and,
+outside those three folders (links followed), a filesystem made after the job began and since a restart
+(an encrypted or compressed `/tmp`, a live system). There a delete for good names what it
+had left, and a move to the trash skips it: what has the names now is something else. The
+job that goes on after such a move does not have those folders among its roots. The job
+that names has no folders of its own to wait for (`Plan::roots` is empty). A move is not
+meant: its sources are compared with their copies.
 
 | What the resume finds | What it does | Verifying test |
 |---|---|---|
 | The item is not there, and its folder is the recorded one | Counts as done. | `remove_sigkill_after_removal_before_completion_record_recovery_infers_success` |
 | Something is there | It stays, whatever it is, and is named. With an `Intent` and no `Completion`, a folder is said to be perhaps partly deleted. | `left_deletes::data_safety_an_interrupted_delete_takes_nothing_new`, `left_deletes::data_safety_a_re_run_of_a_delete_takes_nothing_new_cancelled_or_not` |
-| The folder is not there or another one, or it can't be looked at | Named: “Duet can't tell whether this is still there”. Never taken for done. | `left_deletes::an_interrupted_delete_says_what_it_cannot_tell`, `drive_trash::restore_and_purge_wait_for_a_drive_that_is_away` |
+| All its folders are other ones by now, or one of the trash or its drive is missing | Refused (`Away`, or `NeverAgain` for FAT and exFAT); the journal stays. | `left_deletes::an_interrupted_delete_waits_for_its_drive`, `drive_trash::restore_and_purge_wait_for_a_drive_that_is_away`, `privileged::fat_a_job_planned_on_one_stick_touches_nothing_on_another` |
+| One of its folders is missing, or another one, and the drive that was on is not mounted | Refused (`Away`); the journal stays. The same for a move to the trash. | `left_deletes::an_interrupted_delete_waits_for_a_stick_that_is_unplugged` |
+| The drive was in memory, or is formatted at every start | The job goes on without it: named, or skipped as gone. | `left_deletes::an_interrupted_delete_does_not_wait_for_a_drive_made_anew` |
+| The folder is missing with its drive there, or one of several is another one, or it can't be looked at | Named: “Duet can't tell whether this is still there”. Never taken for done. | `left_deletes::an_interrupted_delete_says_what_it_cannot_tell` |
 | A `.trashinfo` without its content | It stays and is named: a program that moves something into the trash writes this first. One whose content stays is not named as well. | `left_deletes::data_safety_an_interrupted_emptying_of_the_trash_takes_nothing_new` |
 | The job that only names is itself interrupted, or run again | Offered again with the same list; “Re-run failed” has nothing to do. | `left_deletes::data_safety_what_an_interrupted_delete_left_is_never_run_again` |
 
@@ -346,6 +368,32 @@ before every removal of a source, first and last):
    (no unique id, so before Linux 6.8; a journal from before the field) it is
    another one.
 
+What a job had already finished on such a drive when the write failed can be
+lost all the same, also in a copy: NTFS keeps the names of a folder in an index
+that the kernel's `ntfs3` rewrites in place, and in virtual machines finished
+files (flushed, renamed, the drive and the folder flushed) were gone after the
+next mount when the device failed while later files were written to the same
+folder; a script without Duet lost names the same way. Nothing the drive
+answers while it is mounted tells which. So when a job ends -- also cancelled
+-- every file, link and renamed entry it made in a folder of this computer's
+own filesystems whose drive is not certain to keep a journal, and that a write
+to failed since the job began (whoever was told) or that had failed before and
+was not mounted again, is named in `JobReport::in_question` ("Files to check"),
+with its source if the job left it there (`drives::Doubts`,
+`executor::in_question`). Those whose own step (or its comparison) is among the
+report's errors are not; a failed change of metadata on the same path does not
+take one out. The report asks to check the drive and mount it again, and then
+to compare each with its source; a copy whose source is on the same drive is
+said to be no proof (so is one whose source's drive cannot be told), and a
+moved one whose source was removed to be the only copy. Each such text is in the report once (`in_question_reasons`). Those are
+not run again by "re-run failed". Folders are not named (their files are),
+except one moved whole by a rename, which is named instead of its contents. A
+drive that only said it was full puts nothing in question. A failure on a
+drive that could not be told counts only for folders whose drive cannot be told
+either, and a drive that had failed before the job is not found from such a
+folder (`documentation/known_issues.md`). Nothing is written for this and no
+record is added: the journal format is unchanged.
+
 | Interruption point | Journal state | On-disk state / invariant satisfied | Verifying test |
 |---|---|---|---|
 | The flush has failed, `DriveFailed` is not written | No record | Every source not removed yet is there: the step waits for the record before it reports its failure. **After a restart the failure is not known.** If the drive has stayed mounted a resume can then trust it (`documentation/known_issues.md`). Failpoint `journal.drive_failed.before_write`; not covered by a test. | (none) |
@@ -355,6 +403,8 @@ before every removal of a source, first and last):
 | The resumed job's `JobStarted` is fsync'd, the interrupted job's journal is not closed (`Journal::resolve`) | Both open; the new one's `JobStarted` names the interrupted job (`Plan::goes_on_with`) | Only the new one is offered: a second resume of the old one could put old content over what was changed since. | `queue::tests::an_interrupted_job_is_offered_until_its_resume_has_begun` |
 | A further place of a failed drive has appeared, and Duet ends before `failed-drives.<boot>` is fsync'd | `DriveFailed` with the ids known before | If the drive is still mounted in the first place at the next start, the further one is learned then. If not, the further one is trusted (`documentation/known_issues.md`). | (none) |
 | The same, and the file is fsync'd | The same, and the file with all ids | Known in every place at the next start, also if the first is gone: no source is removed. | `drives::learned::tests::what_was_learned_is_read_again_in_this_boot_only`, `privileged::dm_flakey_a_failed_drive_is_known_under_a_mount_made_since` |
+| The job ends after a write to the drive failed (or on a drive that had failed and was not mounted again) | As for the steps; `JobFinished` | Every file the job finished in a folder there that is not among the report's errors is in `JobReport::in_question`, with what to compare it with; every source not removed yet is there (above). On a drive with a certain journal none is. | `drives::what_a_job_had_finished_when_its_drive_failed_is_in_question`, `drives::what_a_job_finishes_on_a_drive_that_had_failed_is_in_question`, `drives::a_job_cancelled_after_its_drive_failed_names_what_it_had_finished`, `drives::what_a_rename_moved_on_a_drive_that_failed_is_in_question`, `drives::a_copy_within_a_drive_that_failed_does_not_offer_its_source_as_proof`, `privileged::two_jobs::dm_error_two_jobs_on_an_ntfs_drive_that_goes_say_what_is_damaged` |
+| The same, and Duet is killed before the report | `DriveFailed`, steps as far as they got, no `JobFinished` | Nothing is lost by the kill, but nobody is told of the files in question: the recovery list does not name them, and a resumed job names only those it finishes itself. **Not covered** (`documentation/known_issues.md`). | (none) |
 | Killed or cut anywhere, the drive mounted again before the resume | As for the step | Finished copies count as done and missing ones are made; no source is removed. The resume's own journal still has the first job's mounts, so its re-run does the same. | `drives::a_resume_on_a_drive_mounted_again_finishes_the_copies_and_keeps_the_sources`, `privileged::dm_flakey_a_move_resumed_after_a_cut_and_cut_again_loses_no_file` |
 
 Without a kill: `drives::a_flush_that_failed_once_keeps_every_source_until_the_drive_is_mounted_again`
@@ -784,6 +834,7 @@ was first run, and each is now pinned by the test named:
 | 90 | A panic in a write to a drive, or in a copy the backend makes, did not count as a write that failed, as one in a flush does. | **Data loss on a drive without a journal that fails just then:** the re-run of the move removed the sources. Now the drive is on record before the panic goes on. | `drives::a_write_that_panics_counts_as_one_that_failed` |
 | 91 | A record sent to the journal's thread while that panicked stayed in the channel, with the sender of its answer. | The job waited for ever and took no cancel; nothing was lost, and the next start offered it. Now the end of the thread is an answer as well. The question to the user in a conflict had the same gap when its window closed. | `executor::tests::a_message_the_journal_never_reads_is_not_waited_for`, `conflict_dialog::tests::resolve_does_not_wait_for_a_question_nobody_will_read` |
 | 92 | The check just before a step let it go on in a stopped job whose plan has no device anchors. | A step that had passed the check at its start could still act after another one had panicked. | `anchor::tests::a_stopped_job_without_anchors_takes_no_step` |
+| 93 | A copy's report did not name the files it had finished on a drive without a journal that then failed. | **Data loss when the originals are deleted by hand:** on `ntfs3` files reported as done were missing after the next mount (`two_jobs::dm_error_two_jobs_on_an_ntfs_drive_that_goes_say_what_is_damaged`, now and then in CI); the driver loses them by itself. Now they are named in question (`JobReport::in_question`) and the report asks to compare them. | `drives::what_a_job_had_finished_when_its_drive_failed_is_in_question`, `drives::what_a_job_finishes_on_a_drive_that_had_failed_is_in_question`, `two_jobs::*` |
 
 ### What recovery does with a row's journal state
 
@@ -999,7 +1050,12 @@ there:
   6a assume a journalling filesystem: on `ext2` (the same `statfs` magic
   as ext3/4, so not told apart) a rename durable by `syncfs` is durable,
   but a power cut between two flushes can leave the filesystem needing
-  `fsck`, which no file manager can prevent.
+  `fsck`, which no file manager can prevent. The same on FAT, exFAT and NTFS:
+  there a published copy and its partial can share their data after a cut, and
+  blocks in use can count as free, so that removing the partial, or a new copy,
+  destroys a finished file. No text of the program advises either before the
+  drive was checked (`drives::DriveCheck`), and a job of today does not wait for
+  that (`documentation/known_issues.md`, "a drive that was cut off").
 
   Links, and folders no file was copied into, have no flush of their own
   in this. A copy or move that ran to its end flushes them before

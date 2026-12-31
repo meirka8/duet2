@@ -57,6 +57,9 @@ pub use gpui_component::{Root, TitleBar, h_flex, v_flex};
 pub trait WindowExt {
     /// Shows `note`, in place of one with the same id.
     fn push_notification(&mut self, note: Notification, cx: &mut App);
+    /// Shows `note`, which its x takes down and Shift+Esc, but not
+    /// [`dismiss_notifications`](Self::dismiss_notifications).
+    fn push_notification_to_keep(&mut self, note: Notification, cx: &mut App);
     /// All there are, oldest first, shown or not.
     fn notifications(&mut self, cx: &mut App) -> Rc<Vec<Entity<Shown>>>;
     /// Whether there is the one pushed with `Notification::id::<T>()`, shown or
@@ -64,15 +67,24 @@ pub trait WindowExt {
     fn has_notification<T: 'static>(&mut self, cx: &mut App) -> bool;
     /// Takes down the one pushed with `Notification::id::<T>()`.
     fn remove_notification<T: 'static>(&mut self, cx: &mut App);
-    /// Takes all of them down, read or not.
+    /// Takes down those that are drawn, but for those to keep: what Esc does. The
+    /// ones there was no room for come next.
+    fn dismiss_notifications(&mut self, cx: &mut App);
+    /// Takes all of them down, drawn or not: what Shift+Esc does.
     fn clear_notifications(&mut self, cx: &mut App);
-    /// Takes down those that are drawn; the ones there was no room for come next.
-    fn clear_drawn_notifications(&mut self, cx: &mut App);
 }
 
 impl WindowExt for Window {
     fn push_notification(&mut self, note: Notification, cx: &mut App) {
         toast::push(note, self, cx);
+    }
+
+    fn push_notification_to_keep(&mut self, note: Notification, cx: &mut App) {
+        WindowExt::push_notification(self, note, cx);
+        let all = WindowExt::notifications(self, cx);
+        if let Some(note) = all.last() {
+            toast::keep(note.entity_id(), cx);
+        }
     }
 
     fn notifications(&mut self, cx: &mut App) -> Rc<Vec<Entity<Shown>>> {
@@ -87,12 +99,12 @@ impl WindowExt for Window {
         Upstream::remove_notification::<T>(self, cx);
     }
 
-    fn clear_notifications(&mut self, cx: &mut App) {
-        Upstream::clear_notifications(self, cx);
+    fn dismiss_notifications(&mut self, cx: &mut App) {
+        toast::dismiss_drawn(self, cx);
     }
 
-    fn clear_drawn_notifications(&mut self, cx: &mut App) {
-        toast::clear_drawn(self, cx);
+    fn clear_notifications(&mut self, cx: &mut App) {
+        Upstream::clear_notifications(self, cx);
     }
 }
 

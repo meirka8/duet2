@@ -63,6 +63,7 @@ pub use index::{
 pub use limits::ArchiveLimits;
 pub use member::{MemberPath, NameEncoding, NameOptions, RejectReason};
 pub use registry::{Formats, has_extension};
+pub use solid::budget::a_decoder_waits;
 
 /// Registers every built-in format with `table` under `limits`.
 pub fn register_builtin(
