@@ -1002,6 +1002,11 @@ where
                     ctx.own.record_inode(inode);
                 }
             }
+            if kind == EntryKind::Directory {
+                ctx.own.record_path(step_index, at, planned);
+                // Before anything else: otherwise it can be taken for the user's.
+                return folders::on_record(ctx, step_index, at).await;
+            }
         }
     }
     ctx.own.record_path(step_index, at, planned);

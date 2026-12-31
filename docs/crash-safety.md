@@ -536,24 +536,28 @@ owner may not write to can be written to after that, so that the copy can be mad
 of the job changes its mode, access list or times. One the job made was made closed and
 has to get them. So the job looks at where its folders go before it writes their
 `Intent`s, and a `WasThere` for each that is there goes to disk in the same batch, ahead
-of those (`executor::folders`). To a resume a folder is the job's own if it has an
-`Intent` and no `WasThere`; a re-run goes by the report, which names the steps that made
-one. Where it is not known (it could not be looked at, came to be there between the look
-and the `mkdir`, or the `mkdir` failed in a way that may have made it; the last is on
-record before it is tried again), the `WasThere` says `is_unsure`: the folder is left as
-it is, and named in the report. So are all folders in the journal of an older Duet,
-whose plan has no `looks_first`. Not covered: a folder that somebody makes at a name the
-job had looked at and not got to, between the kill and the resume, counts as the job's
-own (at most a window of 64 `Intent`s, and only after a kill).
+of those (`executor::folders`). Right after its `mkdir`, before anything else, the step
+waits for its `Completion` to be on disk (`folders::on_record`; one `fsync` for each
+folder the job makes). To a resume a folder is the job's own if it has an `Intent`, no
+`WasThere` and a `Completion` that says it succeeded; a re-run goes by the report, which
+names the steps that made one. A step with only its `Intent` may have been killed before
+its `mkdir`, and a folder there by the resume may be one the user made since: it is
+left as it is and named
+(`private_files::data_safety_a_folder_made_after_a_kill_before_its_mkdir_is_the_users`;
+until 2026-12-31 such a folder counted as the job's own, and its mode, access list and
+times were set). Where it is not known otherwise (it could not be looked at, came to be
+there between the look and the `mkdir`, or the `mkdir` failed in a way that may have
+made it; the last is on record before it is tried again), the `WasThere` says
+`is_unsure`: the folder is left as it is, and named in the report. So are all folders in
+the journal of an older Duet, whose plan has no `looks_first`.
 
 The user can also put a folder of their own in the place of one the job made. So the job
 notes the number and time of birth of each it makes (`made`, in the `Completion` of its
 step, and in the report), and a resume or re-run leaves one alone, and names it, that is
 not the same. (Not on FAT and exFAT, which number their entries anew and have no rights
 to give. On a network drive that does that, sshfs for one, the job's own folders can be
-left closed and named after it was mounted again.) A `Completion` is not waited for: a
-kill can lose those of the last window, and a folder with an `Intent` and without `made`
-counts as the job's own. So does any folder of the job that the user deleted and made
+left closed and named after it was mounted again.) A folder whose `Completion` has no
+`made` (its number could not be read) counts as the job's own. So does any folder of the job that the user deleted and made
 again on a drive without times of birth that uses numbers again (ext4 with 128-byte
 inodes, probably ext3): the new one has the number of the old, and nothing else tells
 them apart

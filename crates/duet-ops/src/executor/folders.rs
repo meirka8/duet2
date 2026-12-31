@@ -143,6 +143,29 @@ pub(super) fn made(ctx: &ExecutorContext, folder: &VPath, entry: Option<&EntryId
     all.insert(folder.clone(), Whose::Own(made));
 }
 
+/// Puts on disk that `CreateDir` number `step_index` made `folder`, before anything
+/// else is done: a folder that only the step's `Intent` names may be the user's, made
+/// after the job was killed before its `mkdir`, and a resume leaves it alone
+/// (`JournalReader`'s fold). This is the step's `Completion`, as it will be; the one
+/// that follows says the same. (One `fsync` for each folder the job makes.)
+pub(super) async fn on_record(
+    ctx: &ExecutorContext,
+    step_index: u32,
+    folder: &VPath,
+) -> duet_types::Result<()> {
+    let made = match whose(ctx, folder) {
+        Some(Whose::Own(made)) => made,
+        _ => None,
+    };
+    let completion = JournalRecord::Completion {
+        step_index,
+        not_tried: false,
+        outcome: StepOutcome::Succeeded,
+        made,
+    };
+    ctx.journal.append(completion).await
+}
+
 /// The folder of the job's own that `step` was to make, for its `Completion`.
 pub(super) fn made_by(ctx: &ExecutorContext, step: &Step) -> Option<MadeFolder> {
     let Step::CreateDir { dest, .. } = step else {

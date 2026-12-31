@@ -1311,9 +1311,12 @@ impl JournalReader {
             if !intents.contains_key(&index) {
                 continue;
             }
-            // (In a job that ended a folder without a `Completion` was not begun.)
-            let is_open = !completed.contains(&index) && last_outcome.is_none();
-            let is_made = is_open || once_succeeded.contains(&index);
+            // Only a `Completion` that says it succeeded proves that the job made the
+            // folder: one is on disk before anything follows the `mkdir`
+            // (`executor::folders::on_record`). A step that has only its `Intent` can
+            // have been killed before its `mkdir`, and a folder there since is the
+            // user's, made after the kill.
+            let is_made = once_succeeded.contains(&index);
             // (What the job made it made after whatever was there before.)
             let whose = match (made.get(&index), were_there.get(&index)) {
                 (Some(folder), _) => Whose::Own(Some(*folder)),

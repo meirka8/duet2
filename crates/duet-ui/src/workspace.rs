@@ -9359,7 +9359,7 @@ fn summarize_job_finished(
     }
 }
 
-/// [`summarize_job_finished`] but for the files in question.
+/// What [`summarize_job_finished`] says without the files in question.
 fn notice_of(
     kind: JobKind,
     outcome: JobOutcome,

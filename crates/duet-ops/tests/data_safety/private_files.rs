@@ -1331,3 +1331,38 @@ fn data_safety_a_folder_made_before_a_second_try_is_the_users() {
     let resumed = resume(&world, Backend::Local, &world.scan(JOB).unwrap());
     is_left_and_named(&to, &resumed.report.unwrap(), "the resume");
 }
+
+/// Found by the audit: the job was killed after the `Intent` of a folder and before its
+/// `mkdir`, and the user made a private folder of their own there. Nothing in the
+/// journal said that the job had made it, and the resume took it for the job's and
+/// opened it. The folder below it, which the resume makes, gets its mode.
+#[test]
+fn data_safety_a_folder_made_after_a_kill_before_its_mkdir_is_the_users() {
+    for kind in [JobKind::Copy, JobKind::Move] {
+        let world = World::with_second_device();
+        let (d, _) = open_tree(&world);
+        let to = world.far().join("to");
+        std::fs::create_dir(&to).unwrap();
+        let plan = planned(kind, &[&d], &to, PlanOptions::default());
+        let mine = to.join("d");
+        let first = plan.steps.iter().find(|s| s.kind() == StepKind::CreateDir);
+        let is_mine = matches!(first, Some(Step::CreateDir { dest, .. }) if *dest == vp(&mine));
+        assert!(is_mine, "{kind:?}: {:?}", plan.steps);
+        let at = at_step("step.before_effect", &plan, StepKind::CreateDir);
+        let scenario = Scenario::planned(kind, plan);
+        crash_at(&world, &scenario.spec(&world, Backend::Local), &at);
+        assert!(!mine.exists(), "{kind:?}: made before the kill");
+        std::fs::create_dir(&mine).unwrap();
+        set_mode(&mine, 0o700);
+        let resumed = resume(&world, Backend::Local, &world.scan(JOB).unwrap());
+        let report = resumed.report.unwrap();
+        assert!(report.errors.is_empty(), "{kind:?}: {:?}", report.errors);
+        assert_eq!(mode_of(&mine), 0o700, "{kind:?}: opened");
+        let named: Vec<_> = report.remarks.iter().map(|r| &r.path).collect();
+        assert_eq!(named, [&vp(&mine)], "{kind:?}");
+        let why = &report.remarks[0].reason;
+        assert!(why.contains("couldn't tell"), "{kind:?}: {why}");
+        assert!(mine.join("sub/in").exists(), "{kind:?}");
+        assert_eq!(mode_of(&mine.join("sub")), 0o755, "{kind:?}: the job's own");
+    }
+}
