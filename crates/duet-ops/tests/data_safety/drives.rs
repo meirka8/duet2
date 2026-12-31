@@ -882,6 +882,144 @@ fn a_file_that_could_not_be_written_is_no_copy_on_a_drive_with_a_journal_either(
     assert!(files > 2, "{files} files, {others} others");
 }
 
+/// What a job finished on a drive without a journal, before a write to it failed,
+/// can be lost there all the same (NTFS rewrites a folder's index in place): its
+/// report names each of them that is not among its errors, with what to compare
+/// it with, and asks for a check first. A move that had removed the source says
+/// so. On a drive with a journal, or one that did not fail, nothing is named.
+#[test]
+fn what_a_job_had_finished_when_its_drive_failed_is_in_question() {
+    let mut cases = 0;
+    for (n, kind) in [JobKind::Copy, JobKind::Move].into_iter().enumerate() {
+        for journal in [false, true] {
+            for failing in 1.. {
+                let what = format!("{kind:?}, journal: {journal}, flush {failing} fails");
+                let moved = Moved::new();
+                let drive = Drive {
+                    mounted: 300_000
+                        + failing * 2
+                        + n as u64 * 10_000
+                        + u64::from(journal) * 20_000,
+                    failing: Some(failing),
+                    journal,
+                    ..Drive::new()
+                };
+                let healthy = Drive {
+                    failing: None,
+                    ..drive
+                };
+                let plan = match kind {
+                    JobKind::Copy => {
+                        let from = [vp(&moved.world.root.join("src"))];
+                        let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+                        let sound = DriveFs::new(healthy);
+                        block_on(plan_copy(&sound, &from, &moved.to, options, &cancel)).unwrap()
+                    }
+                    _ => moved.plan(healthy),
+                };
+                let fs = Arc::new(DriveFs::new(drive));
+                let shared = Arc::clone(&fs) as Arc<dyn FileSystem>;
+                let report = run_job(shared, &moved.world.state, JOB, kind, plan, 1);
+                let failed = fs.faults.failed.load(Ordering::SeqCst);
+                if !failed {
+                    assert!(failing > 3, "{what}: {report:?}");
+                    assert!(report.in_question.is_empty(), "{what}: {report:?}");
+                    break;
+                }
+                cases += 1;
+                if journal {
+                    assert!(report.in_question.is_empty(), "{what}: {report:?}");
+                    continue;
+                }
+                is_named_in_question(&moved, kind, &report, &what);
+            }
+        }
+    }
+    assert!(cases > 6, "{cases}");
+}
+
+/// Each file there that the job made is an error of its report, or in question.
+fn is_named_in_question(moved: &Moved, kind: JobKind, report: &JobReport, what: &str) {
+    let to = real(&moved.to).join("src");
+    let errors: Vec<&VPath> = report
+        .errors
+        .iter()
+        .filter_map(|e| e.path.as_ref())
+        .collect();
+    let mut named = 0;
+    for name in NAMES.into_iter().filter(|name| *name != "d/empty folder") {
+        let at = vp(&to.join(name));
+        if to.join(name).symlink_metadata().is_err() || errors.contains(&&at) {
+            continue;
+        }
+        let entry = report.in_question.iter().find(|entry| entry.path == at);
+        let entry = entry.unwrap_or_else(|| panic!("{what}: {at} is not named: {report:?}"));
+        named += 1;
+        assert!(
+            duet_ops::DriveCheck::is_asked_for_in(&entry.reason),
+            "{what}: {entry:?}"
+        );
+        let source = moved.world.root.join("src").join(name);
+        let is_there = source.symlink_metadata().is_ok();
+        match (&entry.source, name) {
+            (None, "d/link") => assert!(entry.reason.contains("Look whether it is there")),
+            (None, _) => {
+                assert_eq!(kind, JobKind::Move, "{what}: {entry:?}");
+                assert!(!is_there, "{what}: {entry:?}");
+                assert!(entry.reason.contains("only copy"), "{what}: {entry:?}");
+            }
+            (Some(from), _) => {
+                assert_eq!(*from, vp(&source), "{what}: {entry:?}");
+                assert!(is_there, "{what}: {entry:?}");
+                assert!(entry.reason.contains("Compare it"), "{what}: {entry:?}");
+            }
+        }
+    }
+    for entry in &report.in_question {
+        assert!(!errors.contains(&&entry.path), "{what}: {entry:?}");
+    }
+    assert_eq!(named, report.in_question.len(), "{what}: {report:?}");
+}
+
+/// A drive that failed before the job, and was not mounted again since, puts
+/// what the job finishes there in question as well, until it is mounted again.
+#[test]
+fn what_a_job_finishes_on_a_drive_that_had_failed_is_in_question() {
+    let moved = Moved::new();
+    let drive = Drive {
+        mounted: 340_000,
+        failing: Some(1),
+        ..Drive::new()
+    };
+    let from = [vp(&moved.world.root.join("src"))];
+    let copy = |drive: Drive, job: u64, into: &str| {
+        let to = real(&moved.to).join(into);
+        std::fs::create_dir(&to).unwrap();
+        let (options, cancel) = (PlanOptions::default(), CancelToken::new());
+        let sound = DriveFs::new(Drive {
+            failing: None,
+            ..drive
+        });
+        let plan = block_on(plan_copy(&sound, &from, &vp(&to), options, &cancel)).unwrap();
+        let fs = Arc::new(DriveFs::new(drive));
+        let shared = Arc::clone(&fs) as Arc<dyn FileSystem>;
+        let report = run_job(shared, &moved.world.state, job, JobKind::Copy, plan, 1);
+        (report, fs.faults.failed.load(Ordering::SeqCst))
+    };
+    let (first, failed) = copy(drive, JOB, "first");
+    assert!(failed, "{first:?}");
+    let healthy = Drive {
+        failing: None,
+        ..drive
+    };
+    let (second, _) = copy(healthy, RESUME_JOB, "second");
+    assert!(second.errors.is_empty(), "{second:?}");
+    // Every file, the link and the second name too.
+    assert_eq!(second.in_question.len(), NAMES.len() - 1, "{second:?}");
+    let (third, _) = copy(healthy.mounted_again(), 990, "third");
+    assert!(third.in_question.is_empty(), "{third:?}");
+}
+
 /// Duet was closed (killed, or crashed) in between: the journal knows.
 #[test]
 fn a_drive_that_failed_is_still_known_after_a_restart() {

@@ -6,6 +6,14 @@
 //! the kernel, and the drive is pulled out while both run: what either said to
 //! be done until then is whole, and of what either says afterwards every
 //! damaged file is named.
+//!
+//! Not so on NTFS: the kernel's driver rewrites a folder's index in place, and
+//! has been seen to lose files that were finished, flushed and renamed, as
+//! more were written to the same folder when the drive went; also without
+//! Duet. There every file said to be done is whole, or the report names it:
+//! among its errors, or in question (`JobReport::in_question`). On a drive
+//! without a journal every file the job finished there is in question then; on
+//! one with a journal none is.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -136,7 +144,19 @@ fn set_up(world: &World, to: &Path) {
 /// How many files are done when the drive goes.
 const CUTS: [usize; 3] = [1, 150, 500];
 
-fn two_jobs(make: fn() -> Option<FlakeyFs>) {
+/// What the drive keeps of what was finished when it goes.
+#[derive(Clone, Copy, PartialEq)]
+enum Keeps {
+    /// All of it: nothing finished is in question.
+    Journal,
+    /// What had been said to be done until then, but it keeps no journal: what
+    /// was finished is in question.
+    Finished,
+    /// Not even that (NTFS): what was finished is in question, and can be gone.
+    Nothing,
+}
+
+fn two_jobs(make: fn() -> Option<FlakeyFs>, keeps: Keeps) {
     for after in CUTS {
         let Some(drive) = make() else {
             eprintln!("skipped: no tool to make this one");
@@ -150,23 +170,41 @@ fn two_jobs(make: fn() -> Option<FlakeyFs>) {
 
         let case = format!("{}, after {after}", drive.kind);
         for (job, report) in (0..2).zip(&ran.reports) {
+            let failed = |at: &VPath| report.errors.iter().any(|e| e.path.as_ref() == Some(at));
+            let in_question = |at: &VPath| report.in_question.iter().any(|e| e.path == *at);
             let mut damaged = 0;
             for i in 0..FILES {
                 let file = copy_of(&drive.mnt, job, i);
                 let at = vp(&file);
+                if keeps != Keeps::Journal && ran.said.contains(&at) {
+                    assert!(
+                        failed(&at) || in_question(&at),
+                        "{case}: {at} was done, and job {job} does not say that it is in \
+                         question: {report:?}"
+                    );
+                }
                 if std::fs::read(&file).is_ok_and(|now| now == content(job, i)) {
                     continue;
                 }
                 damaged += 1;
                 assert!(
-                    !ran.before.contains(&at),
+                    keeps == Keeps::Nothing || !ran.before.contains(&at),
                     "{case}: {at} was done and is damaged"
                 );
-                let named = report.errors.iter().any(|e| e.path.as_ref() == Some(&at));
                 assert!(
-                    named || !ran.said.contains(&at),
+                    failed(&at) || in_question(&at) || !ran.said.contains(&at),
                     "{case}: {at} is damaged, and job {job} does not say so: {report:?}"
                 );
+            }
+            for entry in &report.in_question {
+                assert!(keeps != Keeps::Journal, "{case}: {entry:?}");
+                assert!(ran.said.contains(&entry.path), "{case}: {entry:?}");
+                assert!(!failed(&entry.path), "{case}: {entry:?}");
+                let i: u64 = entry.path.inner().as_str()[entry.path.inner().as_str().len() - 3..]
+                    .parse()
+                    .unwrap();
+                let from = world.root.join(format!("s{job}/d{}/f{i:03}", i % 5));
+                assert_eq!(entry.source, Some(vp(&from)), "{case}: {entry:?}");
             }
             assert!(
                 damaged >= LATE,
@@ -207,6 +245,7 @@ fn the_drive_goes_in_the_middle_of_both_jobs() {
         assert_eq!(ran.said.len() as u64, 2 * FILES);
         for (job, report) in (0..2).zip(&ran.reports) {
             assert!(report.errors.is_empty(), "{report:?}");
+            assert!(report.in_question.is_empty(), "{report:?}");
             for i in 0..FILES {
                 let now = std::fs::read(copy_of(&to, job, i)).unwrap();
                 assert!(now == content(job, i), "after {after}, job {job}, file {i}");
@@ -264,23 +303,23 @@ fn run(
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn dm_error_two_jobs_on_a_fat_stick_that_goes_say_what_is_damaged() {
-    two_jobs(|| Some(FlakeyFs::vfat(64)));
+    two_jobs(|| Some(FlakeyFs::vfat(64)), Keeps::Finished);
 }
 
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn dm_error_two_jobs_on_an_ext4_drive_that_goes_say_what_is_damaged() {
-    two_jobs(|| Some(FlakeyFs::new(64)));
+    two_jobs(|| Some(FlakeyFs::new(64)), Keeps::Journal);
 }
 
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn dm_error_two_jobs_on_a_drive_without_a_journal_that_goes_say_what_is_damaged() {
-    two_jobs(|| Some(FlakeyFs::without_journal(64)));
+    two_jobs(|| Some(FlakeyFs::without_journal(64)), Keeps::Finished);
 }
 
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn dm_error_two_jobs_on_an_ntfs_drive_that_goes_say_what_is_damaged() {
-    two_jobs(|| FlakeyFs::ntfs3(64));
+    two_jobs(|| FlakeyFs::ntfs3(64), Keeps::Nothing);
 }

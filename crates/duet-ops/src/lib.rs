@@ -159,7 +159,8 @@ pub use duet_platform::trash::{
 pub use event::{JobEvent, ProgressSnapshot};
 pub use executor::{ControlState, ExecutionControl, execute, suggested_concurrency};
 pub use job::{
-    Job, JobId, JobKind, JobOutcome, JobReport, JobState, RenamedEntry, SkipEntry, StepFailure,
+    InQuestion, Job, JobId, JobKind, JobOutcome, JobReport, JobState, RenamedEntry, SkipEntry,
+    StepFailure,
 };
 pub use journal::{
     Interrupted, Journal, JournalReader, JournalRecord, NotTaken, RecoveryReport, Scanned,

@@ -101,6 +101,9 @@ pub struct Job {
 }
 
 /// A [`Job`]'s lifecycle state.
+// (A queue holds a few dozen of them, each in a `Job` with its plan: boxing the
+// report would change every match on it for a few hundred bytes.)
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum JobState {
     /// Waiting in the queue; not yet planning or running.
@@ -203,6 +206,18 @@ pub struct JobReport {
     /// wanted any more ([`crate::run_again`]).
     #[serde(default)]
     pub was_cancelled: bool,
+    /// What the job finished on a drive that is not certain to keep a journal
+    /// and that a write to failed during the job, or had failed before and was
+    /// not mounted again since ([`crate::drives`]): such a drive can have lost
+    /// it although every flush of it succeeded. NTFS rewrites a folder's index
+    /// in place, and the kernel's driver has been seen to lose files that were
+    /// finished, flushed and renamed when the drive failed while more were
+    /// written to the same folder. Not an error -- each of them was done -- and
+    /// not run again (`crate::run_again`): the user compares them first. Those
+    /// that are among `errors` are not here. Absent from reports serialized
+    /// before the field existed, and ignored by a Duet from before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_question: Vec<InQuestion>,
 }
 
 impl JobReport {
@@ -226,6 +241,23 @@ pub struct RenamedEntry {
     pub dest: VPath,
     /// What to show, e.g. "/p/b/mod.rs was copied as "mod (2).rs":
     /// another item in this job is also named "mod.rs"".
+    pub reason: String,
+}
+
+/// One file a job finished that may not be on its drive any more -- see
+/// [`JobReport::in_question`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InQuestion {
+    /// The step that made it.
+    pub step_index: u32,
+    /// Where it is, under the name it got.
+    pub path: VPath,
+    /// What it was made from, if the job left that where it was: the user
+    /// compares the two. `None`: moved, so that only the drive has it now, or
+    /// not known (a symlink).
+    pub source: Option<VPath>,
+    /// What to show, the same for every file of a drive (one check of it does
+    /// for all of them).
     pub reason: String,
 }
 
@@ -269,5 +301,35 @@ mod tests {
         let report: JobReport = serde_json::from_str(json).expect("an old report still loads");
         assert_eq!(report.files_completed, 3);
         assert!(report.renamed.is_empty() && report.landed.is_empty());
+        assert!(report.in_question.is_empty());
+    }
+
+    /// A report with files in question loads in a Duet from before them, which
+    /// knows nothing of the field, and one without them is written as before.
+    #[test]
+    fn files_in_question_are_a_field_an_older_duet_ignores() {
+        #[derive(Deserialize)]
+        struct Older {
+            files_completed: u64,
+            errors: Vec<StepFailure>,
+        }
+        let at = VPath::local(duet_types::UnixPathBuf::new("/mnt/stick/a").unwrap());
+        let report = JobReport {
+            files_completed: 1,
+            in_question: vec![InQuestion {
+                step_index: 0,
+                path: at.clone(),
+                source: Some(at),
+                reason: "why".to_string(),
+            }],
+            ..JobReport::default()
+        };
+        let json = serde_json::to_string(&report).unwrap();
+        let older: Older = serde_json::from_str(&json).expect("an older Duet reads it");
+        assert_eq!(older.files_completed, 1);
+        assert!(older.errors.is_empty());
+        assert_eq!(serde_json::from_str::<JobReport>(&json).unwrap(), report);
+        let plain = serde_json::to_string(&JobReport::default()).unwrap();
+        assert!(!plain.contains("in_question"), "{plain}");
     }
 }

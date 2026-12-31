@@ -337,6 +337,7 @@ use crate::plan::{Durability, Plan, is_within};
 use crate::step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 
 mod in_order;
+mod in_question;
 mod its_archive;
 pub(crate) mod one_folder;
 mod panicked;
@@ -2791,6 +2792,8 @@ async fn run_job(
     report: &mut JobReport,
 ) {
     let started_at = Timestamp::from(SystemTime::now());
+    // A write that fails from here on puts what the job finishes in question.
+    let began = crate::drives::now();
     // For the journal, so that whoever goes on with the job knows.
     let mut plan = plan;
     let began_on = plan.drives.began_on.clone();
@@ -2833,6 +2836,7 @@ async fn run_job(
             // The record can be there all the same.
             left_open: Some(plan.goes_on_with.unwrap_or(journal_id)),
             was_cancelled: control.state() == ControlState::Cancelled,
+            in_question: Vec::new(),
         };
         let _ = events.send(JobEvent::Finished {
             job_id,
@@ -3079,6 +3083,9 @@ async fn run_job(
         }
         report.errors.push(failure);
     }
+    // Also of a job that was cancelled: what it finished is there.
+    report.in_question =
+        in_question::finished_in_question(&ctx, &plan, began, &report.errors).await;
 
     // Abort *and await*: `abort()` alone returns before the sampler has
     // actually stopped, and a sampler already past its interval wait

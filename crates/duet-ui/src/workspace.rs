@@ -9306,14 +9306,23 @@ fn what_is_left(items: usize, list_is_open: bool) -> String {
 /// human-readable toast, for `Workspace::new`'s `QueueManager` event-
 /// consumer loop. A job that did everything asked gets none: the panels show
 /// the result, and the operation manager keeps the record. Neither does
-/// `Cancelled` -- the user asked for it. Every other `JobEvent` variant is ignored by
+/// `Cancelled` -- the user asked for it. Unless files it finished are in
+/// question (`JobReport::in_question`): nothing else would say so. Every other `JobEvent` variant is ignored by
 /// that loop entirely; a live progress UI (T-5.2.2) is a separate, later
 /// task this one deliberately doesn't attempt.
 fn summarize_job_finished(
     outcome: JobOutcome,
     report: &JobReport,
 ) -> Option<(NoticeLevel, String)> {
-    match outcome {
+    // Each of them was done, so nothing else would say it.
+    let in_question = match report.in_question.len() {
+        0 => None,
+        1 => Some("1 file it finished may be lost: Ctrl+O, then Enter, shows which".to_string()),
+        n => Some(format!(
+            "{n} files it finished may be lost: Ctrl+O, then Enter, shows which"
+        )),
+    };
+    let notice = match outcome {
         JobOutcome::Completed | JobOutcome::Cancelled => None,
         JobOutcome::CompletedWithSkips => Some((
             NoticeLevel::Warning,
@@ -9331,6 +9340,17 @@ fn summarize_job_finished(
                 String::new()
             };
             Some((NoticeLevel::Error, format!("Failed: {first}{suffix}")))
+        }
+    };
+    match (notice, in_question) {
+        (notice, None) => notice,
+        (None, Some(lost)) => Some((
+            NoticeLevel::Warning,
+            format!("A write to the drive failed. {lost}."),
+        )),
+        (Some((level, said)), Some(lost)) => {
+            let said = said.strip_suffix('.').unwrap_or(&said);
+            Some((level, format!("{said}. {lost}.")))
         }
     }
 }
@@ -9807,6 +9827,45 @@ mod tests {
         let both = notice().unwrap();
         assert!(both.starts_with(&drives), "{both}");
         assert!(both.contains("Move the file away"), "{both}");
+    }
+
+    /// Files a job finished that a failing drive may have lost are told of, also
+    /// when nothing else would be.
+    #[test]
+    fn a_job_with_files_in_question_is_told_of() {
+        let at = VPath::local(UnixPathBuf::new("/m/a").unwrap());
+        let mut report = JobReport {
+            in_question: vec![duet_ops::InQuestion {
+                step_index: 0,
+                path: at,
+                source: None,
+                reason: "why".to_string(),
+            }],
+            ..JobReport::default()
+        };
+        for outcome in [JobOutcome::Completed, JobOutcome::Cancelled] {
+            let (level, said) = super::summarize_job_finished(outcome, &report).unwrap();
+            assert_eq!(level, NoticeLevel::Warning);
+            assert!(said.contains("1 file it finished may be lost"), "{said}");
+        }
+        report.skipped.push(duet_ops::SkipEntry {
+            step_index: 1,
+            path: VPath::local(UnixPathBuf::new("/m/b").unwrap()),
+            reason: "there".to_string(),
+        });
+        let (_, said) =
+            super::summarize_job_finished(JobOutcome::CompletedWithSkips, &report).unwrap();
+        assert!(
+            said.ends_with(
+                "1 item was skipped. 1 file it finished may be lost: Ctrl+O, then Enter, shows which."
+            ),
+            "{said}"
+        );
+        report.in_question.clear();
+        assert_eq!(
+            super::summarize_job_finished(JobOutcome::Completed, &report),
+            None
+        );
     }
 
     #[test]

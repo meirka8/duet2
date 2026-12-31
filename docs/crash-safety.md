@@ -368,6 +368,25 @@ before every removal of a source, first and last):
    (no unique id, so before Linux 6.8; a journal from before the field) it is
    another one.
 
+What a job had already finished on such a drive when the write failed can be
+lost all the same, also in a copy: NTFS keeps the names of a folder in an index
+that the kernel's `ntfs3` rewrites in place, and in virtual machines finished
+files (flushed, renamed, the drive and the folder flushed) were gone after the
+next mount when the device failed while later files were written to the same
+folder; a script without Duet lost names the same way. Nothing the drive
+answers while it is mounted tells which. So when a job ends -- also cancelled
+-- every file, link and rename it finished in a folder of a drive that is not
+certain to keep a journal, and that a write to failed since the job began
+(`drives::failed_since`, whoever was told) or that had failed before and was
+not mounted again, is named in `JobReport::in_question`, with its source if
+the job left it there; those among the report's errors are not
+(`executor::in_question`). The report asks to check the drive and mount it
+again, and then to compare each with its source; a moved one whose source was
+removed is said to be the only copy. Those are not run again by "re-run
+failed". Folders are not named (their files are). A drive that only said it
+was full puts nothing in question. Nothing is written for this and no record
+is added: the journal format is unchanged.
+
 | Interruption point | Journal state | On-disk state / invariant satisfied | Verifying test |
 |---|---|---|---|
 | The flush has failed, `DriveFailed` is not written | No record | Every source not removed yet is there: the step waits for the record before it reports its failure. **After a restart the failure is not known.** If the drive has stayed mounted a resume can then trust it (`documentation/known_issues.md`). Failpoint `journal.drive_failed.before_write`; not covered by a test. | (none) |
@@ -377,6 +396,8 @@ before every removal of a source, first and last):
 | The resumed job's `JobStarted` is fsync'd, the interrupted job's journal is not closed (`Journal::resolve`) | Both open; the new one's `JobStarted` names the interrupted job (`Plan::goes_on_with`) | Only the new one is offered: a second resume of the old one could put old content over what was changed since. | `queue::tests::an_interrupted_job_is_offered_until_its_resume_has_begun` |
 | A further place of a failed drive has appeared, and Duet ends before `failed-drives.<boot>` is fsync'd | `DriveFailed` with the ids known before | If the drive is still mounted in the first place at the next start, the further one is learned then. If not, the further one is trusted (`documentation/known_issues.md`). | (none) |
 | The same, and the file is fsync'd | The same, and the file with all ids | Known in every place at the next start, also if the first is gone: no source is removed. | `drives::learned::tests::what_was_learned_is_read_again_in_this_boot_only`, `privileged::dm_flakey_a_failed_drive_is_known_under_a_mount_made_since` |
+| The job ends after a write to the drive failed (or on a drive that had failed and was not mounted again) | As for the steps; `JobFinished` | Every file the job finished in a folder there that is not among the report's errors is in `JobReport::in_question`, with what to compare it with; every source not removed yet is there (above). On a drive with a certain journal none is. | `drives::what_a_job_had_finished_when_its_drive_failed_is_in_question`, `drives::what_a_job_finishes_on_a_drive_that_had_failed_is_in_question`, `privileged::two_jobs::dm_error_two_jobs_on_an_ntfs_drive_that_goes_say_what_is_damaged` |
+| The same, and Duet is killed before the report | `DriveFailed`, steps as far as they got, no `JobFinished` | Nothing is lost by the kill, but nobody is told of the files in question: the recovery list does not name them, and a resumed job names only those it finishes itself. **Not covered** (`documentation/known_issues.md`). | (none) |
 | Killed or cut anywhere, the drive mounted again before the resume | As for the step | Finished copies count as done and missing ones are made; no source is removed. The resume's own journal still has the first job's mounts, so its re-run does the same. | `drives::a_resume_on_a_drive_mounted_again_finishes_the_copies_and_keeps_the_sources`, `privileged::dm_flakey_a_move_resumed_after_a_cut_and_cut_again_loses_no_file` |
 
 Without a kill: `drives::a_flush_that_failed_once_keeps_every_source_until_the_drive_is_mounted_again`
@@ -801,6 +822,7 @@ was first run, and each is now pinned by the test named:
 | 90 | A panic in a write to a drive, or in a copy the backend makes, did not count as a write that failed, as one in a flush does. | **Data loss on a drive without a journal that fails just then:** the re-run of the move removed the sources. Now the drive is on record before the panic goes on. | `drives::a_write_that_panics_counts_as_one_that_failed` |
 | 91 | A record sent to the journal's thread while that panicked stayed in the channel, with the sender of its answer. | The job waited for ever and took no cancel; nothing was lost, and the next start offered it. Now the end of the thread is an answer as well. The question to the user in a conflict had the same gap when its window closed. | `executor::tests::a_message_the_journal_never_reads_is_not_waited_for`, `conflict_dialog::tests::resolve_does_not_wait_for_a_question_nobody_will_read` |
 | 92 | The check just before a step let it go on in a stopped job whose plan has no device anchors. | A step that had passed the check at its start could still act after another one had panicked. | `anchor::tests::a_stopped_job_without_anchors_takes_no_step` |
+| 93 | A copy's report did not name the files it had finished on a drive without a journal that then failed. | **Data loss when the originals are deleted by hand:** on `ntfs3` files reported as done were missing after the next mount (`two_jobs::dm_error_two_jobs_on_an_ntfs_drive_that_goes_say_what_is_damaged`, now and then in CI); the driver loses them by itself. Now they are named in question (`JobReport::in_question`) and the report asks to compare them. | `drives::what_a_job_had_finished_when_its_drive_failed_is_in_question`, `drives::what_a_job_finishes_on_a_drive_that_had_failed_is_in_question`, `two_jobs::*` |
 
 ### What recovery does with a row's journal state
 

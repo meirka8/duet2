@@ -122,6 +122,36 @@ drive was mounted. The resume can then call the job done, and a program that
 opens the file by name is told that there is none. The file is there; `chkdsk`
 is to mend the index. Run it on such a drive first, before resuming.
 
+**Finished files that `ntfs3` loses by itself.** NTFS keeps the names of a
+folder in an index (a B-tree) that the driver rewrites in place, with no
+journal and no order of writes. When the drive fails while files are added to
+a folder (pulled out, a loose cable, a failing stick), files that were already
+finished there can be gone after the next mount: copied, flushed, renamed into
+place, the drive and the folder flushed, and reported as done. In virtual
+machines this happened now and then in CI's two-job test, and a script that
+does the same without Duet lost names in the same way. While the drive stays
+mounted nothing shows it: it lists and reads what the kernel still has in
+memory. Since 2026-12-31 a job that wrote to a drive without a certain journal
+(NTFS, FAT, exFAT, `ext2`, `ext4` without one) and saw a write there fail,
+or that wrote to such a drive that had failed before and was not mounted
+again, names in its report, under "In question", every file it had finished
+in its folders there, with what each was copied from. The report asks to check
+the drive, unplug it and mount it again, and then to compare them with their
+sources before relying on them or deleting the originals. A copy's sources are
+kept anyway; a move keeps its sources from the failure on, and a file whose
+source it had removed before is said to be the only copy. Still open:
+
+- the files are named only in the report of the job that ran when the drive
+  failed. If Duet was killed before that report, or the job was resumed after
+  a restart, the files finished before are not named (the recovery list does
+  not know them);
+- files another job finished there earlier, which had ended before the
+  failure, are not named either;
+- a move that removed a source before the failure was noticed has no other
+  copy if the driver lost that file. Moving to NTFS with `ntfs3` keeps this
+  risk; copy, check and then delete the originals instead;
+- folders are not listed, only what is in them.
+
 **Sources that stay although nothing is wrong.** Two rules keep them on a
 drive that is not certain to have a journal, because Duet cannot tell:
 

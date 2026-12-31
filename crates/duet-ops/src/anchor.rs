@@ -922,6 +922,7 @@ mod tests {
             no_destination: false,
             left_open: None,
             was_cancelled: false,
+            in_question: Vec::new(),
         };
         let rerun = plan_from_report(&plan, &report);
         assert_eq!(rerun.anchors.len(), 2);

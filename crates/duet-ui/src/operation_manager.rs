@@ -862,20 +862,26 @@ fn progress_line(job: &Job, progress: Option<ProgressSnapshot>) -> String {
         },
         JobState::Queued => "Waiting in queue.".to_string(),
         JobState::Planning => "Scanning source...".to_string(),
-        JobState::Terminal { outcome, report } => match outcome {
-            JobOutcome::Completed => {
-                let mut bytes = String::new();
-                write_byte_count(&mut bytes, report.bytes_completed);
-                format!("{} file(s), {bytes}.", report.files_completed)
+        JobState::Terminal { outcome, report } => {
+            let in_question = crate::job_report_dialog::in_question_count(report);
+            match outcome {
+                JobOutcome::Completed => {
+                    let mut bytes = String::new();
+                    write_byte_count(&mut bytes, report.bytes_completed);
+                    format!("{} file(s), {bytes}{in_question}.", report.files_completed)
+                }
+                JobOutcome::CompletedWithSkips => format!(
+                    "{} file(s) completed, {} skipped{in_question}.",
+                    report.files_completed,
+                    report.skipped.len()
+                ),
+                JobOutcome::Cancelled => format!("Cancelled{in_question}."),
+                JobOutcome::Failed => format!(
+                    "Failed \u{2014} {} error(s){in_question}.",
+                    report.errors.len()
+                ),
             }
-            JobOutcome::CompletedWithSkips => format!(
-                "{} file(s) completed, {} skipped.",
-                report.files_completed,
-                report.skipped.len()
-            ),
-            JobOutcome::Cancelled => "Cancelled.".to_string(),
-            JobOutcome::Failed => format!("Failed \u{2014} {} error(s).", report.errors.len()),
-        },
+        }
     }
 }
 

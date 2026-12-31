@@ -555,6 +555,70 @@ pub(crate) async fn is_broken(fs: &dyn FileSystem, folder: &VPath) -> bool {
     }
 }
 
+/// Whether anything can be in question for [`is_in_question`] with this `since`:
+/// without a failure since, or one before that is still believed, nothing is. No
+/// drive is asked.
+pub(crate) fn may_be_in_question(since: Moment) -> bool {
+    now() != since || !failed(|failed| failed.broken.is_empty())
+}
+
+/// Whether what a job finished in `folder` can have been lost there although
+/// every flush of it succeeded, for a job that began at `since` ([`now`]): its
+/// drive is not certain to keep a journal, and a write to it failed during the
+/// job, or had failed before and it has not been mounted again since (module
+/// docs). Such a drive rewrites what it keeps of a folder in place, and
+/// what was there before can be lost with what was being written (NTFS: the
+/// index of the folder). Running out of space loses nothing.
+pub(crate) async fn is_in_question(fs: &dyn FileSystem, folder: &VPath, since: Moment) -> bool {
+    if !may_be_in_question(since) || fs.journal_is_certain(folder).await {
+        return false;
+    }
+    let mount = Mount::of(fs, folder).await;
+    // (One that cannot be told can be the one that failed.)
+    let dev = mount.as_ref().and_then(|mount| mount.dev);
+    if failed_since(dev, since) {
+        return true;
+    }
+    match mount {
+        Some(now) if now.dev.is_some() => is_known_broken(&now),
+        _ => false,
+    }
+}
+
+/// What became of what a file [`is_in_question`] was made from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Source {
+    /// Where it was: a copy.
+    Kept,
+    /// Moved: the drive has the only one.
+    Gone,
+    /// Nothing to compare it with (a link the job made).
+    None,
+}
+
+/// Why a file a job finished in `folder` is [`is_in_question`], for its
+/// [`crate::JobReport::in_question`]: the same words for every file of a drive
+/// whose source went the same way.
+pub(crate) async fn why_in_question(folder: &VPath, source: Source) -> String {
+    let check = DriveCheck::of_a_failing(folder).await;
+    let then = match source {
+        Source::Kept => "Compare it with what it was copied from once you have checked the drive",
+        Source::Gone => {
+            "It was moved here, so the drive has the only copy. Look whether it is there and \
+             whole once you have checked the drive"
+        }
+        Source::None => "Look whether it is there once you have checked the drive",
+    };
+    format!(
+        "in question: a write to the drive it is on failed since the drive was mounted, and the \
+         drive keeps no journal. A file that was finished there can be lost with what was \
+         written after it in the same folder, and until the drive is mounted again it shows \
+         what is still in memory. {then} for errors: {}.{}",
+        check.how_after_a_failure(),
+        check.below()
+    )
+}
+
 /// What a drive shows that said it is full, if that is enough room.
 pub(crate) struct ShowsRoom {
     pub(crate) bytes: u64,
