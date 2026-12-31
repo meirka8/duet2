@@ -431,11 +431,14 @@ fn an_interrupted_delete_says_what_it_cannot_tell() {
         let said = format!("Duet can't tell whether this is still there ({why}");
         assert!(reason.starts_with(&said), "{reason}");
     }
-    // The empty folder a drive was mounted on. (It has another number.)
+    // The empty folder a drive was mounted on. (It has another number.) A job that knows
+    // its folder's number waits for that drive (`an_interrupted_delete_waits_for_its_drive`);
+    // one that doesn't can't tell.
     std::fs::create_dir(&folder).unwrap();
+    assert_waits_for_the_drive(&interrupted(PERMANENT, plan.clone()));
     let mut no_number = plan.clone();
     no_number.roots[0].identity = None;
-    for plan in [&plan, &no_number, &old] {
+    for plan in [&no_number, &old] {
         let named = named_only(&interrupted(PERMANENT, plan.clone()));
         let [(path, reason)] = &named[..] else {
             panic!("{named:?}");
@@ -733,7 +736,9 @@ fn data_safety_a_note_behind_a_link_stays_and_asks_for_the_check() {
     let [(at, why)] = &named[..] else {
         panic!("{named:?}")
     };
-    assert_eq!(*at, real.join("Trash/info/a.trashinfo"));
+    // (Named by the path it was chosen by, as every item is.)
+    assert_eq!(*at, entries[0].info_path);
+    assert!(real.join("Trash/info/a.trashinfo").exists());
     assert!(why.starts_with("What the trash noted"), "{why}");
     assert!(duet_ops::DriveCheck::is_asked_for_in(why), "{why}");
     assert!(entries[0].info_path.exists());
