@@ -448,6 +448,71 @@ fn noise_found_out_late_goes_and_the_password_is_asked_for(cx: &mut TestAppConte
     });
 }
 
+/// Ctrl+End right after the password: while that is tried, and before the file
+/// is open. It is shown at its end then.
+#[gpui::test]
+fn a_jump_right_after_the_password_is_made(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let text: String = (0..1_500_000).map(|n| format!("line {n}\n")).collect();
+        let archive = weak_zip(&[("a.txt", text.as_bytes(), "one", None)]);
+        let (_dir, dir) = folder(&[("m.zip", archive.clone()), ("n.zip", archive)]);
+        let table = left_at(&workspace, vcx, &dir);
+        for (name, is_tried) in [("m.zip", true), ("n.zip", false)] {
+            press_on(vcx, &table, name, "enter");
+            wait_at(vcx, &table, &dir.join(name));
+            press_on(vcx, &table, "a.txt", "f3");
+            wait_asked(&workspace, vcx);
+            give(vcx, "one");
+            if is_tried {
+                assert!(is_trying(&workspace, vcx), "too fast for this test");
+            } else {
+                wait_until(vcx, |vcx| !is_asked(&workspace, vcx));
+                assert!(viewed(&workspace, vcx).is_empty());
+            }
+            vcx.simulate_keystrokes("ctrl-end");
+            wait_until(vcx, |vcx| {
+                viewed(&workspace, vcx).last().map(String::as_str) == Some("line 1499999")
+            });
+            vcx.simulate_keystrokes("escape");
+            questions_take_keys(vcx);
+            vcx.simulate_keystrokes("backspace");
+            wait_at(vcx, &table, &dir);
+        }
+    });
+}
+
+/// Ctrl+End finds out that the password was wrong: with the right one the file
+/// is shown at its end.
+#[gpui::test]
+fn a_jump_that_shows_the_password_was_wrong_is_made_with_the_right_one(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let text: String = (0..1_800_000).map(|n| format!("line {n}\n")).collect();
+        assert!(text.len() > 20 << 20);
+        let archive = weak_zip(&[
+            ("a.txt", b"first file\n", "one", None),
+            ("jump-late.txt", text.as_bytes(), "two", Some("one")),
+        ]);
+        let (_dir, dir) = folder(&[("m.zip", archive)]);
+        let _unchecked = listing_gate::hold(&check_gate("jump-late.txt"));
+        let table = left_at(&workspace, vcx, &dir);
+        press_on(vcx, &table, "m.zip", "enter");
+        wait_at(vcx, &table, &dir.join("m.zip"));
+        press_on(vcx, &table, "jump-late.txt", "f3");
+        wait_asked(&workspace, vcx);
+        give(vcx, "one");
+        wait_until(vcx, |vcx| !viewed(&workspace, vcx).is_empty());
+        assert_ne!(viewed(&workspace, vcx)[0], "line 0", "noise");
+        vcx.simulate_keystrokes("ctrl-end");
+        wait_asked(&workspace, vcx);
+        assert!(viewed(&workspace, vcx).is_empty());
+        questions_take_keys(vcx);
+        give(vcx, "two");
+        wait_until(vcx, |vcx| {
+            viewed(&workspace, vcx).last().map(String::as_str) == Some("line 1799999")
+        });
+    });
+}
+
 /// Until the end of a large file was read, the viewer says that its password
 /// isn't confirmed. It reads on by itself: a wrong one is found out with no
 /// key pressed, and with the right one the line goes. The quick view, which

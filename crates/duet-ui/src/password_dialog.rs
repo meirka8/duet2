@@ -175,7 +175,6 @@ impl PasswordDialogState {
         &self.field
     }
 
-    #[cfg(test)]
     pub(crate) fn is_trying(&self) -> bool {
         self.trying.is_some()
     }

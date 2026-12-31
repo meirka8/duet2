@@ -1,10 +1,10 @@
 # Vendored, patched dependencies (ADR-007)
 
-This directory holds byte-for-byte copies of three crates.io releases with a
+This directory holds byte-for-byte copies of four crates.io releases with a
 small local patch each, wired in through the root `Cargo.toml`'s
 `[patch.crates-io]` table. Nothing else in the workspace is aware of them:
 every crate still declares the same versions it always did (`gpui = "0.2.2"`,
-`blade-graphics 0.7.1` via gpui, and `lzxd = "=0.2.7"`), Cargo just resolves
+`blade-graphics 0.7.1` via gpui, `lzxd = "=0.2.7"`, and `xattr 0.2.3` via gpui), Cargo just resolves
 those packages from here instead of the registry.
 
 | Directory | Upstream | Patch |
@@ -12,10 +12,11 @@ those packages from here instead of the registry.
 | `gpui/` | `gpui 0.2.2` (crates.io) | `src/platform/blade/blade_renderer.rs`: `BladeRenderer::draw` recreates the swapchain and re-acquires when the acquired frame is out of date; plus the six patches described at the end of this file |
 | `blade-graphics/` | `blade-graphics 0.7.1` (crates.io) | `src/vulkan/mod.rs`: `Frame::is_out_of_date()` accessor (the field it reads is private upstream) |
 | `lzxd/` | `lzxd 0.2.7` (crates.io) | `src/lib.rs`: three mistakes in reading LZX, see the end of this file |
+| `xattr/` | `xattr 0.2.3` (crates.io) | `src/sys/mod.rs`: `ENOATTR` is `ENODATA` on Linux and Android, see the end of this file |
 
 Everything not needed to *build* was dropped from the copies (gpui's
 `examples/`, `docs/`, `tests/` and their `[[example]]`/`[[test]]` targets;
-blade-graphics's `etc/`; lzxd's `.github/`, `.gitignore`, `.cargo-ok` and
+blade-graphics's `etc/`; xattr's `tests/` and CI files; lzxd's `.github/`, `.gitignore`, `.cargo-ok` and
 `Cargo.toml.orig`; the registry `Cargo.lock`s). The sources are otherwise untouched, and every patched hunk is marked `DUET PATCH`.
 
 ## Why (gpui, blade-graphics)
@@ -268,3 +269,17 @@ Covered by `duet-ui`'s
 `workspace::tests::slow_draws_do_not_keep_a_key_until_the_job_is_over`. To
 look for tests that depend on fast draws, run them with
 `DUET_TEST_SLOW_DRAWS_MS=150`. Not filed upstream.
+
+## Patch: a libc without `ENOATTR` (`DUET PATCH (ENOATTR)` hunk)
+
+libc 0.2.190 and later no longer define `ENOATTR` on Linux, and xattr 0.2.3,
+the last 0.2 release, does not build against them. It comes in through gpui
+(`gpui_http_client` <- `zed-async-tar`, which asks for `xattr = "0.2"`, so
+xattr 1.x cannot stand in). Without the patch libc is stuck at 0.2.189, and
+so is `duet-platform`'s zbus below 6.7, which RUSTSEC-2026-0724 and -0740
+affect. `ENOATTR` was another name for `ENODATA` there, so nothing behaves
+differently.
+
+Drop the directory and its `[patch.crates-io]` line when `cargo tree -i
+xattr@0.2.3` finds nothing (a gpui bump that leaves `zed-async-tar` or its
+xattr 0.2 behind). Not filed upstream.

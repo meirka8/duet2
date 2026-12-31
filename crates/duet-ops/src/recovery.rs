@@ -222,7 +222,7 @@ pub async fn prepare_resume(
     state_dir: &Path,
 ) -> std::result::Result<ResumePlan, ResumeError> {
     let fs = watched(fs, report, tell(report, state_dir));
-    decide(&fs, report, None).await
+    decide(&fs, report, None, THE_INTERRUPTED).await
 }
 
 impl Interrupted {
@@ -258,25 +258,25 @@ impl Interrupted {
     ) -> std::result::Result<ResumePlan, ResumeError> {
         let report = self.report();
         let fs = watched(fs, report, self.tell_of_drives());
-        decide(&fs, report, None).await
+        decide(&fs, report, None, THE_INTERRUPTED).await
     }
 
-    /// [`Interrupted::prepare_resume`] for a job the user had cancelled, which its
-    /// journal need not say. Only `failed`, the steps its report names, is done, and
+    /// [`Interrupted::prepare_resume`] for a job that is run again from its report. The
+    /// user may have cancelled it, which its journal need not say: then only `failed`, the steps its report names, is done, and
     /// what follows from them, under the same rules: nothing is made again over
     /// something new. (The journal alone would not do. Copies have their `Intent`
-    /// long before they begin.)
+    /// long before they begin.) `None`: all that is left, of one nobody cancelled.
     ///
     /// # Errors
     /// As there.
     pub(crate) async fn prepare_re_run(
         &self,
         fs: &dyn FileSystem,
-        failed: &BTreeSet<u32>,
+        failed: Option<&BTreeSet<u32>>,
     ) -> std::result::Result<ResumePlan, ResumeError> {
         let report = self.report();
         let fs = watched(fs, report, self.tell_of_drives());
-        decide(&fs, report, Some(failed)).await
+        decide(&fs, report, failed, "the job that is run again").await
     }
 
     /// Removes every scratch file the interrupted job left behind -- the whole
@@ -325,11 +325,15 @@ impl Interrupted {
     }
 }
 
-/// `only`: [`Interrupted::prepare_re_run`].
+/// What left a file there, to the user ([`left_there`]).
+const THE_INTERRUPTED: &str = "the interrupted job";
+
+/// `only`: [`Interrupted::prepare_re_run`]. `job`: see [`THE_INTERRUPTED`].
 async fn decide(
     fs: &dyn FileSystem,
     report: &RecoveryReport,
     only: Option<&BTreeSet<u32>>,
+    job: &str,
 ) -> std::result::Result<ResumePlan, ResumeError> {
     // First: a folder in an archive that is gone is not there either.
     let containers = archives::unchanged(fs, &report.plan, &archives::open_steps(report)).await?;
@@ -770,20 +774,27 @@ async fn decide(
     let rebuilt = crate::rerun::rebuild_subset(&plan, redo, &[]);
     let mut plan = crate::rerun::compare_before_removal(rebuilt, &copies);
     plan.looks = looks;
-    plan.steps.extend(cleared.left.into_iter().map(|path| {
-        Step::Skip {
-            reason: "left there by the interrupted job: it can be what another program saved in \
-                     the moment Duet renamed a file, so it was neither removed nor renamed. Look \
-                     at it, then rename or delete it."
-                .to_string(),
-            path,
-        }
-    }));
+    let left = cleared.left.into_iter();
+    plan.steps.extend(left.map(|path| left_there(path, job)));
     Ok(ResumePlan {
         plan,
         redo: redo_list,
         already_applied,
     })
+}
+
+/// Says of `path` that it was neither removed nor renamed ([`Cleared::left`]).
+fn left_there(path: VPath, job: &str) -> Step {
+    let drive = crate::DriveCheck::of(&path);
+    let check =
+        drive.asked_for("If its drive was unplugged or lost power, check that for errors first");
+    let reason = format!(
+        "left there by {job}: it can be what another program saved in the \
+         moment Duet renamed a file, so it was neither removed nor renamed. {check} Then look \
+         at the file, and rename or delete it.{}",
+        drive.below()
+    );
+    Step::Skip { reason, path }
 }
 
 /// `fs` with failed writes and flushes remembered (`crate::drives`): for this
@@ -1022,11 +1033,18 @@ impl Kept {
         match (&self.why, self.source) {
             (Why::Changed, true) => format!("changed since it was {moved}; the source was kept"),
             (Why::Changed, false) => format!("changed since it was {moved}; left as it is"),
-            (Why::InTheWay, true) => "something else is there now, perhaps a damaged copy left \
-                                      by the interrupted job; it was not overwritten, and the \
-                                      source was kept. Compare the two files, then delete the \
-                                      one you don't want."
-                .to_string(),
+            (Why::InTheWay, true) => {
+                let drive = crate::DriveCheck::of(&self.at);
+                let check = drive.asked_for(
+                    "If the drive was unplugged or lost power, check it for errors first",
+                );
+                format!(
+                    "something else is there now, perhaps a damaged copy left by the interrupted job; \
+                 it was not overwritten, and the source was kept. {check} Then compare the two \
+                 files, and delete the one you don't want.{}",
+                    drive.below()
+                )
+            }
             (Why::InTheWay, false) => {
                 "something else is there now; it was not overwritten".to_string()
             }

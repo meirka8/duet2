@@ -337,6 +337,7 @@ use crate::plan::{Durability, Plan, is_within};
 use crate::step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 
 mod in_order;
+mod in_question;
 mod its_archive;
 pub(crate) mod one_folder;
 mod panicked;
@@ -1033,15 +1034,27 @@ async fn not_given_up(ctx: &ExecutorContext, step_index: u32, dest: &VPath) -> O
         return None;
     }
     ctx.own.left_alone.lock().unwrap().insert(step_index);
-    let mend = drives::Mend::of(&folder).await.said();
-    let mend = mend.replacen(" it", " the drive", 1);
-    let not_given_up = format!("{NOT_GIVEN_UP}. {mend}, then try again");
     Some(StepAttempt::Refused(StepFailure {
         step_index,
         path: Some(dest.clone()),
         kind: ErrorKind::Fatal,
-        message: not_given_up,
+        message: why_not_given_up(&folder).await,
     }))
+}
+
+async fn why_not_given_up(folder: &VPath) -> String {
+    not_given_up_until(&drives::DriveCheck::of_a_failing(folder).await)
+}
+
+/// Mounted again a drive takes writes as if nothing had been, so it is checked first.
+fn not_given_up_until(check: &drives::DriveCheck) -> String {
+    format!(
+        "not replaced, and what was there is still there: a write to this drive failed before, so \
+         the new one could be lost. Before you copy or delete anything there, check it for errors: \
+         {}. Then try again.{}",
+        check.how_after_a_failure(),
+        check.below()
+    )
 }
 
 /// Whether `step_index`, about to replace what is at `dest`, has to
@@ -1102,9 +1115,6 @@ async fn enter_group(
     }
     Ok(None)
 }
-
-const NOT_GIVEN_UP: &str = "not replaced, and what was there is still there: a write to this \
-     drive failed before, so the new one could be lost";
 
 /// The turn a replace of `dest` holds ([`replace_turn`]).
 enum Turn<'a> {
@@ -1804,10 +1814,14 @@ async fn claimed_index(ctx: &ExecutorContext) -> &ClaimedIndex {
 /// output (`owned`): never overwritten, whatever the policy.
 fn own_output_conflict(dest: &VPath, owned: &VPath) -> Box<VfsError> {
     let message = if owned == dest {
+        let drive = drives::DriveCheck::of(dest);
+        let check =
+            drive.asked_for("If the drive was unplugged or lost power, check it for errors first");
         format!(
             "{dest} was already written by this job, from another item with the same name (or \
-             from this one, just before the job was interrupted); it was not overwritten. \
-             Compare the two, then rename one and carry this one over again, or delete one"
+             from this one, just before the job was interrupted); it was not overwritten. {check} \
+             Then compare the two, and rename one and carry this one over again, or delete one{}",
+            drive.below()
         )
     } else {
         format!(
@@ -2778,6 +2792,8 @@ async fn run_job(
     report: &mut JobReport,
 ) {
     let started_at = Timestamp::from(SystemTime::now());
+    // A write that fails from here on puts what the job finishes in question.
+    let began = crate::drives::now();
     // For the journal, so that whoever goes on with the job knows.
     let mut plan = plan;
     let began_on = plan.drives.began_on.clone();
@@ -2820,6 +2836,8 @@ async fn run_job(
             // The record can be there all the same.
             left_open: Some(plan.goes_on_with.unwrap_or(journal_id)),
             was_cancelled: control.state() == ControlState::Cancelled,
+            in_question: Vec::new(),
+            in_question_reasons: Vec::new(),
         };
         let _ = events.send(JobEvent::Finished {
             job_id,
@@ -3066,6 +3084,9 @@ async fn run_job(
         }
         report.errors.push(failure);
     }
+    // Also of a job that was cancelled: what it finished is there.
+    (report.in_question, report.in_question_reasons) =
+        in_question::finished_in_question(&ctx, &plan, began, &report.errors).await;
 
     // Abort *and await*: `abort()` alone returns before the sampler has
     // actually stopped, and a sampler already past its interval wait
@@ -3622,10 +3643,12 @@ async fn run_step_with_retry(
                         // freed helps.
                         let mut free = String::new();
                         duet_types::write_byte_count(&mut free, room.bytes);
-                        let mend = room.mend.said();
                         let message = format!(
                             "{e}. But the drive shows {free} free, and a write to it failed \
-                             before: it can no longer tell what is free. {mend}, then try again"
+                             before: it can no longer tell what is free. Before you copy or \
+                             delete anything there, check it for errors: {}. Then try again.{}",
+                            room.check.how_after_a_failure(),
+                            room.check.below()
                         );
                         StepOutcome::Failed(StepFailure {
                             step_index,
@@ -3815,7 +3838,13 @@ async fn say_if_still_staged(ctx: &ExecutorContext, step: &Step, name: &str) -> 
     };
     match ctx.fs.remove(&path, RemoveKind::File).await {
         Err(e) if e.kind() != ErrorKind::NotFound && ctx.fs.stat(&path, false).await.is_ok() => {
-            format!(". An unfinished copy is still there and can be deleted: {path} ({e})")
+            // (Its removal failed just now, twice.)
+            let drive = drives::DriveCheck::of(&path).of_a_failed_one();
+            let check = drive.asked_for("Check its drive for errors before you delete it");
+            format!(
+                ". An unfinished copy is still there: {path} ({e}). {check}{}",
+                drive.below()
+            )
         }
         _ => String::new(),
     }
@@ -5493,13 +5522,16 @@ where
     // free, and what has it now is somebody else's.)
     match ctx.fs.remove(&partial, RemoveKind::File).await {
         Err(e) if e.kind() != ErrorKind::NotFound && ctx.fs.stat(&partial, false).await.is_ok() => {
+            let drive = drives::DriveCheck::of(&partial).of_a_failed_one();
+            let check = drive.asked_for("Check its drive for errors before you delete it");
             Ok(StepAttempt::Done(StepOutcome::Failed(StepFailure {
                 step_index,
                 path: Some(dest.clone()),
                 kind: e.kind(),
                 message: format!(
-                    "{dest} is the link it should be, but its scratch name is still there too \
-                     and can be deleted: {partial} ({e})"
+                    "{dest} is the link it should be, but its scratch name is still there too: \
+                     {partial} ({e}). {check}{}",
+                    drive.below()
                 ),
             })))
         }
@@ -6716,9 +6748,12 @@ async fn withdraw(
         return format!("{at} was written but its directory entry could not be made durable: {e}");
     }
     let unconfirmed = || {
+        let check = drives::DriveCheck::of(at).of_a_failed_one();
         format!(
-            "{at} was written but could not be confirmed to be on disk; a damaged file may be \
-             left under that name: {e}"
+            "{at} was written but could not be confirmed to be on disk: {e}. A damaged file may \
+             be left under that name. Check the drive for errors before you delete it: {}{}",
+            check.how(),
+            check.below()
         )
     };
     let Some(written) = written else {
@@ -6761,11 +6796,17 @@ async fn withdraw(
         Some(Ok(())) => {
             format!("{at} could not be confirmed to be on disk and was removed again: {e}")
         }
-        Some(Err(why)) => format!(
-            "{at} was written but could not be confirmed to be on disk: {e}. What was under that \
+        Some(Err(why)) => {
+            let check = drives::DriveCheck::of(partial).of_a_failed_one();
+            format!(
+                "{at} was written but could not be confirmed to be on disk: {e}. What was under that \
              name is now called {partial} ({why}). It is a copy that may be damaged, or a file \
-             another program put there: look at it, then rename or delete it."
-        ),
+             another program put there. Check the drive for errors first: {}. Then look at the \
+             file, and rename or delete it.{}",
+                check.how(),
+                check.below()
+            )
+        }
         None => unconfirmed(),
     }
 }
@@ -13650,6 +13691,64 @@ mod tests {
         assert_eq!(std::fs::read(dst.path().join("big.bin")).unwrap(), b"old");
     }
 
+    /// On a drive that failed a write nothing is tried again without a check, also on
+    /// one of the computer's own: none repairs that by itself.
+    #[test]
+    fn a_replace_after_a_failed_write_asks_for_a_check_first() {
+        let table = "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+                     21 20 8:17 / /run/media/me/disk rw - ext4 /dev/sdb1 rw\n\
+                     22 20 8:33 / /run/media/me/stick rw - vfat /dev/sdc1 rw\n\
+                     23 20 8:49 / /data rw - xfs /dev/sdd1 rw\n";
+        for (at, restarts) in [
+            ("/etc", true),
+            ("/run/media/me/disk/a", false),
+            ("/run/media/me/stick/a", false),
+            ("/data/a", false),
+        ] {
+            let check = drives::DriveCheck::in_a_table_for_tests(at, table).of_a_failed_one();
+            let said = not_given_up_until(&check);
+            let asked = said.find("check it for errors: ");
+            assert!(
+                asked.is_some() && asked < said.find("Then try again."),
+                "{said}"
+            );
+            assert_eq!(drives::DriveCheck::commands_in(&said).len(), 1, "{said}");
+            // The system runs from it.
+            assert_eq!(said.contains("Restart the computer"), restarts, "{said}");
+            assert_eq!(said.contains("unplug"), !restarts, "{said}");
+            if restarts {
+                continue;
+            }
+            assert!(
+                said.contains("check it for errors: unmount the drive"),
+                "{said}"
+            );
+            // Pulled out first, and mounted only then.
+            let last = "Then unplug a USB drive, plug it back and mount it. Then try";
+            assert!(said.contains(last), "{said}");
+        }
+    }
+
+    /// The same of the drive a folder really is on.
+    #[tokio::test]
+    async fn a_replace_that_is_refused_says_how_to_check_its_own_drive() {
+        let dir = TempDir::new().unwrap();
+        let folder = vpath_for(dir.path());
+        let check = drives::DriveCheck::of_a_failing(&folder).await;
+        assert_eq!(why_not_given_up(&folder).await, not_given_up_until(&check));
+    }
+
+    /// The drive just failed a removal: that is not said to repair itself, though
+    /// here it is one of the computer's own.
+    fn asks_for_a_check(message: &str) {
+        let asked = "Check its drive for errors before you delete it: ";
+        let how = message.split_once(asked).map(|(_, how)| how);
+        let is_said = |how: &str| how.starts_with("unmount") || how.starts_with("first copy");
+        assert!(how.is_some_and(is_said), "{message}");
+        assert!(!message.contains("repairs itself"), "{message}");
+        assert!(!message.contains("in memory"), "{message}");
+    }
+
     /// What an earlier attempt left is in no list while the step goes on, and in
     /// each once it is over. So it is if the job is cancelled.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13724,9 +13823,10 @@ mod tests {
         let names = names_in(dst.path());
         assert_eq!(names.len(), 2, "{names:?}");
         for name in names {
-            let named = format!("can be deleted: {}", vpath_for(&dst.path().join(name)));
+            let named = format!("is still there: {} (", vpath_for(&dst.path().join(name)));
             assert_eq!(failure.message.matches(&named).count(), 1, "{failure:?}");
         }
+        asks_for_a_check(&failure.message);
     }
 
     /// The name to be replaced leads to the linked file already. Where files
@@ -13769,6 +13869,9 @@ mod tests {
                             .filter(|name| name.starts_with(".duet"))
                             .all(|name| failure.message.contains(&**name));
                         assert!(named, "{what}");
+                        if left == 3 {
+                            asks_for_a_check(&failure.message);
+                        }
                     }
                     _ => panic!("{what}"),
                 }

@@ -1,7 +1,7 @@
 ---
 name: architect
 description: Plans a WBS row (T-x.y.z) or a cluster of rows for Duet before any code is written. Use it at the start of every roadmap task, at every phase entry (to slice the phase and settle its open questions), and whenever a change would add a crate, a trait, a Step kind, a capability, a key binding, a config section or a dependency. It reads task.md, design.md and the code, and returns a plan sliced into PR-sized steps with the crates, tests and docs each touches and the agent that should build each. It never edits files.
-model: opus
+model: inherit
 tools: Read, Grep, Glob, Bash
 color: purple
 ---

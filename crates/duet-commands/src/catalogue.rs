@@ -244,12 +244,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_311_concrete_entries() {
+    fn parses_312_concrete_entries() {
         let entries = parse_catalogue().expect("docs/commands.md must parse");
         assert_eq!(
             entries.len(),
-            311,
-            "expected 311 concrete catalogue entries (316 rows minus 5 plugin \
+            312,
+            "expected 312 concrete catalogue entries (317 rows minus 5 plugin \
              placeholder-class rows) -- if docs/commands.md changed, this \
              count should change with it"
         );
@@ -298,8 +298,8 @@ mod tests {
     fn register_builtin_commands_succeeds_without_duplicates() {
         let mut registry = CommandRegistry::new();
         let count = register_builtin_commands(&mut registry).expect("registration must succeed");
-        assert_eq!(count, 311);
-        assert_eq!(registry.len(), 311);
+        assert_eq!(count, 312);
+        assert_eq!(registry.len(), 312);
         assert!(registry.len() >= 200, "AC: 200 commands register");
     }
 

@@ -862,20 +862,26 @@ fn progress_line(job: &Job, progress: Option<ProgressSnapshot>) -> String {
         },
         JobState::Queued => "Waiting in queue.".to_string(),
         JobState::Planning => "Scanning source...".to_string(),
-        JobState::Terminal { outcome, report } => match outcome {
-            JobOutcome::Completed => {
-                let mut bytes = String::new();
-                write_byte_count(&mut bytes, report.bytes_completed);
-                format!("{} file(s), {bytes}.", report.files_completed)
+        JobState::Terminal { outcome, report } => {
+            let in_question = crate::job_report_dialog::in_question_count(report);
+            match outcome {
+                JobOutcome::Completed => {
+                    let mut bytes = String::new();
+                    write_byte_count(&mut bytes, report.bytes_completed);
+                    format!("{} file(s), {bytes}{in_question}.", report.files_completed)
+                }
+                JobOutcome::CompletedWithSkips => format!(
+                    "{} file(s) completed, {} skipped{in_question}.",
+                    report.files_completed,
+                    report.skipped.len()
+                ),
+                JobOutcome::Cancelled => format!("Cancelled{in_question}."),
+                JobOutcome::Failed => format!(
+                    "Failed \u{2014} {} error(s){in_question}.",
+                    report.errors.len()
+                ),
             }
-            JobOutcome::CompletedWithSkips => format!(
-                "{} file(s) completed, {} skipped.",
-                report.files_completed,
-                report.skipped.len()
-            ),
-            JobOutcome::Cancelled => "Cancelled.".to_string(),
-            JobOutcome::Failed => format!("Failed \u{2014} {} error(s).", report.errors.len()),
-        },
+        }
     }
 }
 
@@ -1799,6 +1805,35 @@ mod tests {
             "Ctrl+Up/Down move \u{2022} C cancel"
         );
         assert_eq!(controls_hint(&completed()), "");
+    }
+
+    /// A report with nothing but files to check is opened, and they are counted.
+    #[test]
+    fn files_to_check_are_counted_and_offer_the_report() {
+        let at = VPath::local(duet_types::UnixPathBuf::new("/m/a").unwrap());
+        let entry = duet_ops::InQuestion {
+            step_index: 0,
+            path: at,
+            source: None,
+            reason: 0,
+        };
+        let report = duet_ops::JobReport {
+            files_completed: 2,
+            in_question: vec![entry.clone(), entry],
+            in_question_reasons: vec!["why".to_string()],
+            ..duet_ops::JobReport::default()
+        };
+        for (outcome, line) in [
+            (JobOutcome::Completed, "2 file(s), 0 B, 2 to check."),
+            (JobOutcome::Cancelled, "Cancelled, 2 to check."),
+        ] {
+            let state = JobState::Terminal {
+                outcome,
+                report: report.clone(),
+            };
+            assert_eq!(controls_hint(&state), "Enter report");
+            assert_eq!(progress_line(&job(1, JobKind::Copy, state), None), line);
+        }
     }
 
     // -- progress_line -------------------------------------------------------
