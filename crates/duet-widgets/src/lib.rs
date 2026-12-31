@@ -50,4 +50,5 @@ pub mod toast;
 pub fn init(cx: &mut gpui::App) {
     gpui_component::init(cx);
     password::bind_keys(cx);
+    toast::forget_closed_windows(cx);
 }
