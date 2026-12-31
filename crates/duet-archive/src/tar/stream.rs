@@ -625,8 +625,7 @@ impl AsyncRead for MemberStream {
                     Poll::Ready(j) => j,
                 };
                 this.task = None;
-                let fetched = joined
-                    .map_err(|e| io::Error::other(format!("archive read task failed: {e}")))??;
+                let fetched = joined.map_err(duet_vfs::mount::not_read)??;
                 this.dec = fetched.dec;
                 this.slot = fetched.slot;
                 this.buf = fetched.data;

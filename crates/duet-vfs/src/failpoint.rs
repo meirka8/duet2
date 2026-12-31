@@ -132,16 +132,41 @@ pub fn refused_calls(p: &duet_types::VPath) -> Refused {
 #[cfg(any(test, feature = "failpoints"))]
 pub const LATE_ERRORS: &str = "duet-late-errors";
 
+/// The same for a drive that says it to an `fsync` of the open file, and not at the
+/// close: [`late_error_at_fsync`].
+#[cfg(any(test, feature = "failpoints"))]
+pub const LATE_AT_FSYNC: &str = "duet-late-at-fsync";
+
 /// For a file below [`LATE_ERRORS`] with `lost-<errno>` in its name: that error.
 ///
 /// # Errors
 /// That one.
 #[cfg(any(test, feature = "failpoints"))]
 pub fn late_error(p: &duet_types::VPath) -> std::io::Result<()> {
+    late_error_below(LATE_ERRORS, p)
+}
+
+/// [`late_error`] for a file below [`LATE_AT_FSYNC`].
+///
+/// # Errors
+/// That one.
+#[cfg(any(test, feature = "failpoints"))]
+pub fn late_error_at_fsync(p: &duet_types::VPath) -> std::io::Result<()> {
+    late_error_below(LATE_AT_FSYNC, p)
+}
+
+/// Whether `p` is on a drive as [`LATE_AT_FSYNC`] stands for.
+#[cfg(any(test, feature = "failpoints"))]
+pub fn is_told_at_fsync(p: &duet_types::VPath) -> bool {
+    crate::local::local_path(p).is_ok_and(|path| path.iter().any(|name| name == LATE_AT_FSYNC))
+}
+
+#[cfg(any(test, feature = "failpoints"))]
+fn late_error_below(folder: &str, p: &duet_types::VPath) -> std::io::Result<()> {
     let Ok(path) = crate::local::local_path(p) else {
         return Ok(());
     };
-    if !path.iter().any(|name| name == LATE_ERRORS) {
+    if !path.iter().any(|name| name == folder) {
         return Ok(());
     }
     let errno = match path.to_str().and_then(|path| path.split_once("lost-")) {
