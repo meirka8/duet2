@@ -182,7 +182,7 @@ fn ask_for_a_password(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext
 }
 
 /// As a job does it, at any moment.
-fn ask_about_a_conflict(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) {
+pub(super) fn ask_about_a_conflict(workspace: &Entity<Workspace>, vcx: &mut VisualTestContext) {
     let path = |path| crate::file_table::local_vpath(Path::new(path)).unwrap();
     let (response_tx, answer) = std::sync::mpsc::channel();
     // Nobody waits for the answer.

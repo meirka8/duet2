@@ -185,6 +185,7 @@ use duet_widgets::input::{
     Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline, focus_and_select,
 };
 use duet_widgets::theme::TokenPalette;
+use gpui::StatefulInteractiveElement as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement,
@@ -429,6 +430,7 @@ pub(crate) struct ConflictDialogState {
     /// `Window`" section for why this can't simply be built in `Self::new`.
     rename_input: Option<NameField>,
     rename_error: Option<String>,
+    scroll: gpui::ScrollHandle,
     /// See [`Self::takes_no_key`].
     pause: Pause,
     _subscriptions: Vec<Subscription>,
@@ -459,6 +461,7 @@ impl ConflictDialogState {
             renaming: false,
             rename_input: None,
             rename_error: None,
+            scroll: gpui::ScrollHandle::new(),
             pause: Pause::begun(),
             _subscriptions: Vec::new(),
         }
@@ -681,6 +684,8 @@ impl ConflictDialogState {
         }
         self.renaming = true;
         self.rename_error = None;
+        // The field is at the bottom.
+        self.scroll.scroll_to_bottom();
         if let Some(input) = &self.rename_input {
             input
                 .state()
@@ -1034,6 +1039,9 @@ impl Render for ConflictDialogState {
             .id("conflict-dialog")
             .key_context("ConflictDialog")
             .track_focus(&self.focus_handle)
+            .track_scroll(&self.scroll)
+            .min_h(px(0.))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_2()
@@ -1059,7 +1067,11 @@ impl Render for ConflictDialogState {
                                 .text_size(px(11.))
                                 .child("New name (Enter to confirm):"),
                         )
-                        .child(input.element(cx))
+                        .child(
+                            div()
+                                .debug_selector(|| "conflict-new-name".into())
+                                .child(input.element(cx)),
+                        )
                         .when_some(self.rename_error.clone(), |this, message| {
                             this.child(
                                 div()
