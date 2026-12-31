@@ -390,7 +390,7 @@ fn a_long_notice_stays_above_the_command_line_under_a_title_bar(cx: &mut TestApp
             "{commands:?} {notice:?}"
         );
         assert!(notice.bottom() <= height, "{notice:?} in {height:?}");
-        // The footer and the command line stay visible.
+        // It ends well above the bottom of the window.
         assert!(
             notice.bottom() <= height - px(40.),
             "{notice:?} in {height:?}"

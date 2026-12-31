@@ -71,9 +71,9 @@ struct Room {
     shown: Vec<EntityId>,
     /// How high the content of each would be with room enough, once drawn.
     needed: HashMap<EntityId, Pixels>,
-    /// From where the lowest one is to end ([`ABOVE_FOOTER`] above the bottom of
-    /// the place they are drawn in) to the end of the window, as last laid out. Not
-    /// from where it was drawn: that is lower when it had to begin at the top.
+    /// From the bottom of the place they are drawn in, less [`ABOVE_FOOTER`], to
+    /// the end of the window, as last laid out. Not from where the lowest one was
+    /// drawn: that is lower when it had to begin at the top.
     below: Pixels,
     /// From the top of the window to that of the place they are drawn in: a title
     /// bar of Duet's own, if there is one.
