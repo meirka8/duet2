@@ -453,7 +453,8 @@ fn data_safety_a_killed_resume_is_finished_by_another() {
     // `copy.mid_write` is met only by the one file of more than one read
     // (`f05`), so the resume is killed there only after a first kill that
     // certainly leaves that file to do: at `copy.awaiting_entry_sync` other
-    // publish slots may already have given it its name.
+    // publish slots may already have given it its name. (That a file is
+    // always left before a publish rests on `run`'s 4 copies at once.)
     for (first, second) in [
         ("copy.mid_write", "copy.before_publish"),
         ("copy.mid_write", "copy.mid_write"),
@@ -464,7 +465,22 @@ fn data_safety_a_killed_resume_is_finished_by_another() {
         let what = format!("{first}, {second}");
         let d = Disk::with("tar", &compress(Comp::Gz, &tar_of(&members())));
         d.crash(first);
-        d.check_whole(&look(&d.out), &what);
+        let seen = look(&d.out);
+        d.check_whole(&seen, &what);
+        let named = seen
+            .iter()
+            .filter(|(name, (content, ..))| {
+                content.is_some()
+                    && name
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|file| file.len() == 3 && file.starts_with('f'))
+            })
+            .count();
+        assert!(
+            named < 12,
+            "{what}: nothing was left for the resume to be killed in"
+        );
         let ended = d.child(second, true);
         assert_eq!(
             ended.status.signal(),

@@ -89,7 +89,7 @@ die() { echo "data-safety-device: $*" >&2; exit 1; }
 
 # A partition's node appears through udev a moment after `losetup --partscan`.
 wait_for_parts() {
-    loop=$1; shift
+    local loop=$1 part; shift
     udevadm settle --timeout=10 2>/dev/null || true
     for part in "$@"; do
         for _ in $(seq 50); do [ -b "$loop$part" ] && break; sleep 0.1; done
@@ -344,7 +344,7 @@ partitioned-up)
     mkdir -p "$state_dir"
     echo "$loopdev" > "$state_dir/$name"
     wait_for_parts "$loopdev" p1
-    "mkfs.$kind" $force "${loopdev}p1" >/dev/null 2>&1 || die "mkfs.$kind failed"
+    out=$("mkfs.$kind" $force "${loopdev}p1" 2>&1) || die "mkfs.$kind failed: $out"
     sync "$loopdev" "${loopdev}p1"
     ;;
 partitioned-raid-up)
@@ -368,7 +368,10 @@ partitioned-down)
     check_name "$name"
     if [ -f "$state_dir/$name" ]; then
         read -r loopdev array < "$state_dir/$name"
-        if [ -n "$array" ]; then mdadm --stop "$array" 2>/dev/null || true; fi
+        if [ -n "$array" ]; then
+            udevadm settle --timeout=10 2>/dev/null || true
+            mdadm --stop "$array" 2>/dev/null || true
+        fi
         losetup -d "$loopdev"
         rm -f "$state_dir/$name"
     fi
