@@ -636,6 +636,9 @@ pub(crate) enum Source {
     Kept,
     /// Where it was, on the same drive, which can have lost it as well.
     OnTheSameDrive,
+    /// Where it was, on a drive of this computer that could not be told: it can
+    /// be the same one.
+    MaybeOnTheSameDrive,
     /// Moved: the drive has the only one.
     Gone,
     /// Nothing to compare it with (a link the job made).
@@ -653,14 +656,15 @@ pub(crate) async fn why_in_question(folder: &VPath, on: OnDrive, source: Source)
 }
 
 /// The texts [`why_in_question`] has with `check`, for a file copied from another
-/// drive, from the same drive, moved, and a link; and the first of those for a
+/// drive, from the same drive, from one that could not be told, moved, and a link; and the first of those for a
 /// drive that cannot be told. For the tests of whoever shows them.
 #[doc(hidden)]
-pub fn in_question_texts_for_tests(check: &DriveCheck) -> [String; 5] {
+pub fn in_question_texts_for_tests(check: &DriveCheck) -> [String; 6] {
     let known = OnDrive::Known(1);
     [
         in_question_text(check, known, Source::Kept),
         in_question_text(check, known, Source::OnTheSameDrive),
+        in_question_text(check, known, Source::MaybeOnTheSameDrive),
         in_question_text(check, known, Source::Gone),
         in_question_text(check, known, Source::None),
         in_question_text(check, OnDrive::Unknown, Source::Kept),
@@ -678,6 +682,10 @@ fn in_question_text(check: &DriveCheck, on: OnDrive, source: Source) -> String {
         Source::Kept => "Compare with its source",
         Source::OnTheSameDrive => {
             "Its source is on the same drive and can be lost or damaged as well. Check both"
+        }
+        Source::MaybeOnTheSameDrive => {
+            "Duet could not tell whether its source is on the same drive, so it can be lost or \
+             damaged as well. Check both"
         }
         Source::Gone => "Moved here: this is the only copy. Check that it is there and whole",
         Source::None => "Check that it is there",

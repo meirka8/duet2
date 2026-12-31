@@ -191,6 +191,8 @@ pub struct DriveFs {
     /// Once the drive has failed, every change of metadata on it is refused, as
     /// by FAT remounted read-only.
     meta_fails_after_failure: bool,
+    /// Once the drive has failed, which drive a source is on cannot be told.
+    sources_unknown_after_failure: bool,
 }
 
 fn on_drive(p: &VPath) -> bool {
@@ -222,6 +224,7 @@ impl DriveFs {
             panics_at: None,
             whole_flush_panics: None,
             meta_fails_after_failure: false,
+            sources_unknown_after_failure: false,
         }
     }
 
@@ -511,6 +514,14 @@ impl FileSystem for DriveFs {
         self.drive.journal || !on_drive(p)
     }
     async fn device_of(&self, p: &VPath) -> VfsResult<DeviceIdentity> {
+        if self.sources_unknown_after_failure
+            && !on_drive(p)
+            && p.to_string().contains("/src")
+            && self.faults.failed.load(Ordering::SeqCst)
+        {
+            let e = std::io::Error::from_raw_os_error(libc::EIO);
+            return Err(Box::new(VfsError::from_io(e).with_path(p.clone())));
+        }
         if on_drive(p)
             && let Some((errno, from)) = self.drive.dead
             && self.faults.asked.fetch_add(1, Ordering::SeqCst) + 1 >= from
@@ -1195,6 +1206,52 @@ fn a_copy_within_a_drive_that_failed_does_not_offer_its_source_as_proof() {
             let reason = report.reason_of(entry);
             assert!(
                 reason.starts_with("Its source is on the same drive and can be lost or damaged"),
+                "{reason}"
+            );
+        }
+    }
+    assert!(named > 0, "nothing was done before the failure");
+}
+
+/// A copy whose source's drive cannot be told after the failure: it may be on
+/// the drive that failed, so it is no proof either.
+#[test]
+fn a_copy_whose_source_drive_cannot_be_told_does_not_offer_it_as_proof() {
+    let mut named = 0;
+    for failing in [6, 10, 14, 18, 22] {
+        let moved = Moved::new();
+        let drive = Drive {
+            mounted: 390_000 + failing,
+            failing: Some(failing),
+            ..Drive::new()
+        };
+        let sound = DriveFs::new(Drive {
+            failing: None,
+            ..drive
+        });
+        let options = PlanOptions {
+            durability: Durability::PerFile,
+            ..PlanOptions::default()
+        };
+        let (from, cancel) = ([vp(&moved.world.root.join("src"))], CancelToken::new());
+        let plan = block_on(plan_copy(&sound, &from, &moved.to, options, &cancel)).unwrap();
+        let mut fs = DriveFs::new(drive);
+        fs.sources_unknown_after_failure = true;
+        let fs = Arc::new(fs);
+        let shared = Arc::clone(&fs) as Arc<dyn FileSystem>;
+        let report = run_job(shared, &moved.world.state, JOB, JobKind::Copy, plan, 1);
+        if !fs.faults.failed.load(Ordering::SeqCst) {
+            break;
+        }
+        for entry in report
+            .in_question
+            .iter()
+            .filter(|entry| entry.source.is_some())
+        {
+            named += 1;
+            let reason = report.reason_of(entry);
+            assert!(
+                reason.starts_with("Duet could not tell whether its source is on the same drive"),
                 "{reason}"
             );
         }

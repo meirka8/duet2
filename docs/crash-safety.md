@@ -384,8 +384,8 @@ with its source if the job left it there (`drives::Doubts`,
 report's errors are not; a failed change of metadata on the same path does not
 take one out. The report asks to check the drive and mount it again, and then
 to compare each with its source; a copy whose source is on the same drive is
-said to be no proof, and a moved one whose source was removed to be the only
-copy. Each such text is in the report once (`in_question_reasons`). Those are
+said to be no proof (so is one whose source's drive cannot be told), and a
+moved one whose source was removed to be the only copy. Each such text is in the report once (`in_question_reasons`). Those are
 not run again by "re-run failed". Folders are not named (their files are),
 except one moved whole by a rename, which is named instead of its contents. A
 drive that only said it was full puts nothing in question. A failure on a

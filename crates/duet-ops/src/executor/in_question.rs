@@ -93,6 +93,8 @@ pub(super) async fn finished_in_question(
     for made in made {
         let step = &plan.steps[made.step_index as usize];
         let source = made.source.filter(|source| !removed.has(source)).cloned();
+        // (What is not on this computer's own drives is not on that one.)
+        let is_local = |source: &VPath| duet_vfs::local::local_path(source).is_ok();
         let went = match (&source, made.on) {
             (Some(source), OnDrive::Known(dev)) => {
                 let folder = source.parent().unwrap_or_else(|| source.clone());
@@ -104,11 +106,15 @@ pub(super) async fn finished_in_question(
                         of
                     }
                 };
-                match of_source == Some(dev) {
-                    true => Source::OnTheSameDrive,
-                    false => Source::Kept,
+                match of_source {
+                    Some(of) if of == dev => Source::OnTheSameDrive,
+                    Some(_) => Source::Kept,
+                    // Asked when it may be at risk most.
+                    None if is_local(source) => Source::MaybeOnTheSameDrive,
+                    None => Source::Kept,
                 }
             }
+            (Some(source), OnDrive::Unknown) if is_local(source) => Source::MaybeOnTheSameDrive,
             (Some(_), OnDrive::Unknown) => Source::Kept,
             (None, _) if is_moved(step) => Source::Gone,
             (None, _) => Source::None,

@@ -229,8 +229,8 @@ pub struct JobReport {
 
 /// Why the files of [`JobReport::in_question`] are there, for whoever shows them.
 pub const IN_QUESTION_WHY: &str = "A write to the drive failed, and it keeps no journal. Files \
-     already finished in the same folders can be lost. Until it has been checked and mounted \
-     again, it can still show them as fine.";
+     already finished in folders the job wrote to there can be lost. Until it has been checked \
+     and mounted again, it can still show them as fine.";
 
 impl JobReport {
     /// Whether all it has to say is what an interrupted delete left

@@ -143,8 +143,7 @@ same drive is said to be no proof: both can be damaged. A copy's sources are
 kept anyway; a move keeps its sources from the failure on, and a file whose
 source it had removed before is said to be the only copy. That a change of
 metadata failed afterwards (FAT remounts itself read-only) does not take a
-file off the list. Only the first 200 files are listed, then how many more
-there are. Still open:
+file off the list. Still open:
 
 - the files are named only in the report of the job that ran when the drive
   failed. If Duet was killed before that report, or the job was resumed after
@@ -166,9 +165,19 @@ there are. Still open:
 - a drive that had failed before the job is not found if its folder cannot be
   told which drive it is on any more, or has gone: as when Duet decides whether
   to replace a file there.
+- a failure noted without a drive id (when the table of mounts could not be
+  read) no longer puts the files of a known drive in question: the price of
+  not putting every drive without a journal in question for any failure;
+- another partition of the same stick, or a disk image on it mounted as a loop
+  device, counts as another drive: a copy from there is offered as a source to
+  compare with, though the failure can have damaged it too;
+- the list of files to check shows the first 200, the only copies first, and
+  then each other folder with how many there are; `C` copies the whole list.
 
 **To close this out:** amend the reports of jobs that finished earlier in this
-process when their drive fails later; on drives without a certain journal, set
+process when their drive fails later; stop cloning every finished job's report
+in each snapshot of the queue (`QueueManager::snapshot`, once a frame while the
+operation manager is open), which a long list of files to check makes dearer; on drives without a certain journal, set
 the deferred metadata and make the final flush of a move before its sources
 are removed, so that a failure there keeps them; name the files of a job
 killed before its report (the journal has its finished steps and the
