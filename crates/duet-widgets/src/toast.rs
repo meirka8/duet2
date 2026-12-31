@@ -10,12 +10,13 @@
 
 //!
 //! The look and place are Duet's: at the bottom right of the panels
-//! ([`layer`]), at most [`MOST_SHOWN`], narrow enough to leave the names in
-//! the panel readable. A click takes one down, and Esc in a panel all
-//! (`WindowExt::dismiss_notifications`); one with commands only its x or
-//! Shift+Esc (`WindowExt::clear_notifications`; [`with_commands`]). An error
-//! stays until then; the others go by themselves after five seconds. A text too
-//! long for the window scrolls.
+//! ([`layer`]), at most [`MOST_SHOWN`] and no more than there is room for, narrow
+//! enough to leave the names in the panel readable; a line counts the others. A
+//! click takes one down, and Esc in a panel those that are drawn, the others coming
+//! next (`WindowExt::dismiss_notifications`); one with commands only its x or
+//! Shift+Esc, which takes down all (`WindowExt::clear_notifications`;
+//! [`with_commands`]). An error stays until then; the others go by themselves after
+//! five seconds. A text too long for the window scrolls.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -23,9 +24,11 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, EntityId, Global, MouseButton, Pixels, Point, ScrollHandle,
-    SharedString, Window, WindowId, deferred, div, px,
+    AnyElement, App, AvailableSpace, Bounds, Context, DismissEvent, Div, Entity, EntityId, Global,
+    MouseButton, Pixels, Point, ScrollHandle, SharedString, Window, WindowId, canvas, deferred,
+    div, point, px, size,
 };
+use gpui_component::ActiveTheme as _;
 use gpui_component::notification::{Notification as Upstream, NotificationType};
 use gpui_component::{Icon, IconName};
 
@@ -46,6 +49,9 @@ const ABOVE_FOOTER: Pixels = px(40.);
 /// The space left above them.
 const BELOW_TOP: Pixels = px(8.);
 
+/// The space to the right of them.
+const RIGHT: Pixels = px(20.);
+
 /// The space between two.
 const GAP: Pixels = px(8.);
 
@@ -59,12 +65,15 @@ const TEXT_ABOVE_COMMANDS: Pixels = px(40.);
 /// The room they share in a window ([`layer`]).
 #[derive(Clone)]
 struct Room {
-    /// Those that are drawn.
+    /// The newest [`MOST_SHOWN`], to be drawn: the room is shared between them.
+    /// One that does not fit after all waits ([`placed`]).
     shown: Vec<EntityId>,
     /// How high the content of each would be with room enough, once drawn.
     needed: HashMap<EntityId, Pixels>,
     /// From the lowest one to the end of the window, as last drawn.
     below: Pixels,
+    /// What the line that counts those not drawn takes above them, if there is one.
+    above: Pixels,
 }
 
 #[derive(Default)]
@@ -85,7 +94,8 @@ fn most_height(window: &Window, cx: &App) -> Pixels {
         room.shown.iter().map(needed).collect()
     });
     let count = needed.len().max(1) as f32;
-    let all = window.viewport_size().height - below - BELOW_TOP - GAP * (count - 1.);
+    let above = room.map_or(px(0.), |room| room.above);
+    let all = window.viewport_size().height - below - BELOW_TOP - above - GAP * (count - 1.);
     // Its padding and border (the frame is upstream's).
     let frame = window.rem_size() * 1.75 + px(2.);
     share(all - frame * count, needed).max(px(20.))
@@ -344,22 +354,43 @@ fn forget_closed(cx: &mut App) {
         .retain(|id, _| open.contains(id));
 }
 
-/// Where the notifications of each window were last drawn.
+/// A notification, and where it is.
+type Area = (Entity<Notification>, Bounds<Pixels>);
+
+/// The notifications of each window that were last drawn, and where.
 #[derive(Default)]
-struct Areas(HashMap<WindowId, Vec<Bounds<Pixels>>>);
+struct Areas(HashMap<WindowId, Vec<Area>>);
 
 impl Global for Areas {}
 
-/// Whether a notification is drawn at `position`.
-pub(crate) fn is_at(position: Point<Pixels>, window: &Window, cx: &App) -> bool {
+fn drawn<'a>(window: &Window, cx: &'a App) -> &'a [Area] {
     let id = window.window_handle().window_id();
     cx.try_global::<Areas>()
         .and_then(|areas| areas.0.get(&id))
-        .is_some_and(|areas| areas.iter().any(|area| area.contains(&position)))
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Whether a notification is drawn at `position`.
+pub(crate) fn is_at(position: Point<Pixels>, window: &Window, cx: &App) -> bool {
+    drawn(window, cx)
+        .iter()
+        .any(|(_, area)| area.contains(&position))
+}
+
+/// Takes down those that are drawn, but for those to keep (`keep`). The others
+/// had no room yet, so nobody has read them: they come next.
+pub(crate) fn dismiss_drawn(window: &mut Window, cx: &mut App) {
+    for (note, _) in drawn(window, cx).to_vec() {
+        if !is_kept(note.entity_id(), cx) {
+            note.update(cx, |_, cx| cx.emit(DismissEvent));
+        }
+    }
+    window.refresh();
 }
 
 /// The newest notifications of `window`, for the bottom right corner of the
-/// (`relative`) element this is a child of, over everything else.
+/// (`relative`) element this is a child of, over everything else: as many as it
+/// has room for from top to bottom, and how many more there are.
 pub fn layer(window: &mut Window, cx: &mut App) -> Option<impl IntoElement + use<>> {
     let all = window.notifications(cx);
     if all.is_empty() {
@@ -383,43 +414,120 @@ pub fn layer(window: &mut Window, cx: &mut App) -> Option<impl IntoElement + use
         shown: Vec::new(),
         needed: HashMap::new(),
         below: BELOW,
+        above: px(0.),
     });
     room.needed.retain(|note, _| notes.contains(note));
     room.shown = notes;
-    let shown = shown.cloned().map(|note| {
-        div()
-            .debug_selector(|| "notice".to_string())
-            .max_w_full()
-            // Not for what is under it, and the keyboard stays where it is.
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
-            .child(note)
-    });
-    let list = div()
-        .absolute()
-        .bottom(ABOVE_FOOTER)
-        .right(px(20.))
-        .max_w_full()
-        .flex()
-        .flex_col()
-        .items_end()
-        .gap(GAP)
-        .on_children_prepainted(|areas, window, cx| {
+    let list = canvas(
+        move |bounds, window, cx| {
+            let (elements, areas, line) = placed(&all, bounds, window, cx);
             let id = window.window_handle().window_id();
-            if let Some(lowest) = areas.last() {
+            // (The newest is the first, and the lowest.)
+            if let Some((_, lowest)) = areas.first() {
                 let below = window.viewport_size().height - lowest.bottom();
+                let above = match all.len() > MOST_SHOWN {
+                    true => line + GAP,
+                    false => px(0.),
+                };
                 let room = cx.default_global::<Rooms>().0.get_mut(&id);
-                if let Some(room) = room.filter(|room| room.below != below) {
-                    room.below = below;
+                let changed = |room: &&mut Room| room.below != below || room.above != above;
+                if let Some(room) = room.filter(changed) {
+                    (room.below, room.above) = (below, above);
                     window.on_next_frame(|window, _| window.refresh());
                 }
             }
             cx.default_global::<Areas>().0.insert(id, areas);
+            elements
+        },
+        |_, elements, window, cx| {
+            // The oldest first, as they are from top to bottom.
+            for mut element in elements.into_iter().rev() {
+                element.paint(window, cx);
+            }
+        },
+    );
+    Some(deferred(list.absolute().inset_0()).with_priority(1000))
+}
+
+/// Swallows the mouse: it is not for what is under a notification, and the
+/// keyboard stays where it is.
+fn over_all() -> Div {
+    div()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
         })
-        .children(shown);
-    Some(deferred(list).with_priority(1000))
+}
+
+/// Says that `count` are not drawn.
+fn more(count: usize, cx: &App) -> AnyElement {
+    let text = match count {
+        1 => "1 more notice".to_string(),
+        n => format!("{n} more notices"),
+    };
+    let theme = cx.theme();
+    let border = cx
+        .try_global::<TokenPalette>()
+        .map_or(theme.border, |tokens| tokens.color.panel_fg_inactive);
+    over_all()
+        .debug_selector(|| "more-notices".to_string())
+        .px_3()
+        .py_1()
+        .text_sm()
+        .whitespace_nowrap()
+        .rounded(theme.radius_lg)
+        .border_1()
+        .border_color(border)
+        .bg(theme.popover)
+        .text_color(theme.popover_foreground)
+        .child(text)
+        .into_any_element()
+}
+
+/// The elements in their places in `bounds`, the newest lowest and first. That one
+/// is drawn however little room there is, from its beginning. With them, the
+/// height of the line that counts those not drawn.
+fn placed(
+    all: &[Entity<Notification>],
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Vec<AnyElement>, Vec<Area>, Pixels) {
+    let width = WIDTH.min(bounds.size.width);
+    let left_of = |width: Pixels| (bounds.right() - RIGHT - width).max(bounds.left());
+    let of_note = size(AvailableSpace::Definite(width), AvailableSpace::MinContent);
+    let of_line = size(AvailableSpace::MaxContent, AvailableSpace::MinContent);
+    let line_height = more(all.len(), cx)
+        .layout_as_root(of_line, window, cx)
+        .height;
+    let (mut elements, mut areas) = (Vec::new(), Vec::new());
+    let mut bottom = bounds.bottom() - ABOVE_FOOTER;
+    for (ix, note) in all.iter().enumerate().rev().take(MOST_SHOWN) {
+        let element = over_all().debug_selector(|| "notice".to_string()).w(width);
+        let mut element = element.child(note.clone()).into_any_element();
+        let size = element.layout_as_root(of_note, window, cx);
+        // Those before it take a line, if none of them has room.
+        let line = if ix > 0 { line_height + GAP } else { px(0.) };
+        if !areas.is_empty() && bottom - size.height - line < bounds.top() {
+            break;
+        }
+        let top = (bottom - size.height).max(bounds.top());
+        let origin = point(left_of(size.width), top);
+        element.prepaint_at(origin, window, cx);
+        elements.push(element);
+        areas.push((note.clone(), Bounds { origin, size }));
+        bottom = top - GAP;
+    }
+    let left = all.len() - areas.len();
+    if left > 0 {
+        let mut line = more(left, cx);
+        let size = line.layout_as_root(of_line, window, cx);
+        let top = (bottom - size.height).max(bounds.top());
+        line.prepaint_at(point(left_of(size.width), top), window, cx);
+        elements.push(line);
+    }
+    (elements, areas, line_height)
 }
 
 #[cfg(test)]
@@ -450,6 +558,7 @@ mod tests {
                     shown: Vec::new(),
                     needed: HashMap::new(),
                     below: BELOW,
+                    above: px(0.),
                 };
                 let id = window.window_id();
                 cx.default_global::<Rooms>().0.insert(id, room);

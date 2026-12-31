@@ -353,3 +353,23 @@ fn a_session_that_cannot_be_saved_is_said_once(cx: &mut TestAppContext) {
         });
     });
 }
+
+/// A save that was interrupted left a file: the next start names it.
+#[gpui::test]
+fn a_file_left_by_a_save_is_named_at_the_start(cx: &mut TestAppContext) {
+    with_configured_workspace(cx, Some("schema_version = 1\n"), |workspace, vcx, _| {
+        let path = settings_path(&workspace, vcx);
+        assert_eq!(told(&workspace, vcx), Vec::<String>::new());
+        std::fs::write(path.with_file_name("settings.toml.kept-7"), "x").unwrap();
+        // As the next start does.
+        vcx.update(|_, cx| cx.global::<Persistence>().look_for_kept_files());
+        let said = wait_to_be_told(&workspace, vcx);
+        assert!(
+            said.starts_with("Duet left another version of settings.toml"),
+            "{said}"
+        );
+        assert!(said.ends_with("/settings.toml.kept-7."), "{said}");
+        workspace.update(vcx, |_, cx| cx.notify());
+        assert_eq!(notices(vcx), 1);
+    });
+}

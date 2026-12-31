@@ -42,7 +42,7 @@
 
 use std::rc::Rc;
 
-use gpui::{App, DismissEvent, Entity, InteractiveElement, MouseDownEvent, Window};
+use gpui::{App, Entity, InteractiveElement, MouseDownEvent, Window};
 use gpui_component::WindowExt as Upstream;
 
 use crate::toast::{self, Notification};
@@ -60,9 +60,10 @@ pub trait WindowExt {
     fn notifications(&mut self, cx: &mut App) -> Rc<Vec<Entity<Notification>>>;
     /// Takes down the one pushed with `Notification::id::<T>()`.
     fn remove_notification<T: 'static>(&mut self, cx: &mut App);
-    /// Takes down all but those to keep: what Esc does.
+    /// Takes down those that are drawn, but for those to keep: what Esc does. The
+    /// ones there was no room for come next.
     fn dismiss_notifications(&mut self, cx: &mut App);
-    /// Takes all of them down: what Shift+Esc does.
+    /// Takes all of them down, drawn or not: what Shift+Esc does.
     fn clear_notifications(&mut self, cx: &mut App);
 }
 
@@ -88,11 +89,7 @@ impl WindowExt for Window {
     }
 
     fn dismiss_notifications(&mut self, cx: &mut App) {
-        for note in WindowExt::notifications(self, cx).iter() {
-            if !toast::is_kept(note.entity_id(), cx) {
-                note.update(cx, |_, cx| cx.emit(DismissEvent));
-            }
-        }
+        toast::dismiss_drawn(self, cx);
     }
 
     fn clear_notifications(&mut self, cx: &mut App) {

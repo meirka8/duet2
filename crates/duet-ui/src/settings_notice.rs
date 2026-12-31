@@ -8,7 +8,7 @@
 //! the default ones if the file was broken when it started. (Reading it goes on in
 //! `SortPrefs::install_from`, and writing it in `duet_config::writer`.)
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use duet_config::ConfigError;
 use gpui::{App, Global};
@@ -139,6 +139,59 @@ pub(crate) fn not_saved_text(path: &Path, err: &ConfigError) -> String {
     }
     let (name, why) = reason(path, err);
     format!("The change couldn\u{2019}t be saved in {name}: {why}")
+}
+
+/// The path of a file, from the home folder on if it is there.
+fn place(path: &Path) -> String {
+    let (folder, name) = (folder(path), name(path));
+    format!("{}/{name}", folder.trim_end_matches('/'))
+}
+
+/// The word on a file that was left beside the one that was to be saved
+/// ([`ConfigError::Kept`]).
+pub(crate) fn kept_text(err: &ConfigError) -> Option<String> {
+    let ConfigError::Kept {
+        path,
+        kept,
+        is_saved,
+    } = err
+    else {
+        return None;
+    };
+    let (name, kept) = (name(path), place(kept));
+    Some(match is_saved {
+        true => format!(
+            "Your change is saved in {name}, but another program changed the file at the same \
+             moment. What it wrote is in {kept}."
+        ),
+        false => format!(
+            "Your change isn\u{2019}t saved: another program changed {name} at the same moment. \
+             Another version of the file is in {kept}. Compare the two, then delete that one."
+        ),
+    })
+}
+
+/// The word on such files that are there when Duet starts, as it was killed
+/// while it saved, or as nobody looked at them.
+pub(crate) fn kept_at_start_text(path: &Path, kept: &[PathBuf]) -> Option<String> {
+    let name = name(path);
+    match kept {
+        [] => None,
+        [one] => Some(format!(
+            "Duet left another version of {name} when it was interrupted while saving, or when \
+             another program wrote to the file at the same moment. Often it is only what Duet \
+             was saving. Compare the two, then delete {}.",
+            place(one)
+        )),
+        [one, ..] => Some(format!(
+            "Duet left {} other versions of {name} when it was interrupted while saving, or \
+             when another program wrote to the file at the same moment. Often they are only what \
+             Duet was saving. Compare them with {name}, then delete them. They are in {}, and \
+             their names start with {name}.kept-.",
+            kept.len(),
+            folder(one)
+        )),
+    }
 }
 
 /// The word on a file that is saved, if perhaps not for good.
@@ -308,6 +361,40 @@ mod tests {
             session_not_saved_text(path, &err),
             "Your tabs and folders can\u{2019}t be saved for the next start: session.json in /s \
              couldn\u{2019}t be written (No space left on device)."
+        );
+    }
+
+    #[test]
+    fn a_kept_file_is_named_with_its_folder() {
+        let kept = |is_saved| ConfigError::Kept {
+            path: "/c/settings.toml".into(),
+            kept: "/dot\nfiles/settings.toml.kept-7".into(),
+            is_saved,
+        };
+        let shown = format!(
+            "{}/settings.toml.kept-7",
+            folder(Path::new("/dot\nfiles/x"))
+        );
+        assert!(!shown.contains('\n'), "{shown}");
+        assert_eq!(
+            kept_text(&kept(true)).unwrap(),
+            format!(
+                "Your change is saved in settings.toml, but another program changed the file at \
+                 the same moment. What it wrote is in {shown}."
+            )
+        );
+        let said = kept_text(&kept(false)).unwrap();
+        assert!(said.starts_with("Your change isn\u{2019}t saved"), "{said}");
+        assert!(said.contains(&shown), "{said}");
+        let path = Path::new("/c/settings.toml");
+        assert_eq!(kept_at_start_text(path, &[]), None);
+        let files = ["/settings.toml.kept-7", "/settings.toml.kept-8"].map(PathBuf::from);
+        let one = kept_at_start_text(path, &files[..1]).unwrap();
+        assert!(one.ends_with("then delete /settings.toml.kept-7."), "{one}");
+        let two = kept_at_start_text(path, &files).unwrap();
+        assert!(
+            two.starts_with("Duet left 2 other versions of settings.toml"),
+            "{two}"
         );
     }
 
