@@ -66,12 +66,18 @@ const TEXT_ABOVE_COMMANDS: Pixels = px(40.);
 #[derive(Clone)]
 struct Room {
     /// The newest [`MOST_SHOWN`], to be drawn: the room is shared between them.
-    /// One that does not fit after all waits ([`placed`]).
+    /// One that does not fit after all waits ([`placed`]), and its share is not
+    /// handed on to the others.
     shown: Vec<EntityId>,
     /// How high the content of each would be with room enough, once drawn.
     needed: HashMap<EntityId, Pixels>,
-    /// From the lowest one to the end of the window, as last drawn.
+    /// From where the lowest one is to end ([`ABOVE_FOOTER`] above the bottom of
+    /// the place they are drawn in) to the end of the window, as last laid out. Not
+    /// from where it was drawn: that is lower when it had to begin at the top.
     below: Pixels,
+    /// From the top of the window to that of the place they are drawn in: a title
+    /// bar of Duet's own, if there is one.
+    top: Pixels,
     /// What the line that counts those not drawn takes above them, if there is one.
     above: Pixels,
 }
@@ -95,7 +101,9 @@ fn most_height(window: &Window, cx: &App) -> Pixels {
     });
     let count = needed.len().max(1) as f32;
     let above = room.map_or(px(0.), |room| room.above);
-    let all = window.viewport_size().height - below - BELOW_TOP - above - GAP * (count - 1.);
+    let top = room.map_or(px(0.), |room| room.top);
+    let all =
+        window.viewport_size().height - below - (top + BELOW_TOP) - above - GAP * (count - 1.);
     // Its padding and border (the frame is upstream's).
     let frame = window.rem_size() * 1.75 + px(2.);
     share(all - frame * count, needed).max(px(20.))
@@ -414,6 +422,7 @@ pub fn layer(window: &mut Window, cx: &mut App) -> Option<impl IntoElement + use
         shown: Vec::new(),
         needed: HashMap::new(),
         below: BELOW,
+        top: px(0.),
         above: px(0.),
     });
     room.needed.retain(|note, _| notes.contains(note));
@@ -422,25 +431,27 @@ pub fn layer(window: &mut Window, cx: &mut App) -> Option<impl IntoElement + use
         move |bounds, window, cx| {
             let (elements, areas, line) = placed(&all, bounds, window, cx);
             let id = window.window_handle().window_id();
-            // (The newest is the first, and the lowest.)
-            if let Some((_, lowest)) = areas.first() {
-                let below = window.viewport_size().height - lowest.bottom();
-                let above = match all.len() > MOST_SHOWN {
-                    true => line + GAP,
-                    false => px(0.),
-                };
-                let room = cx.default_global::<Rooms>().0.get_mut(&id);
-                let changed = |room: &&mut Room| room.below != below || room.above != above;
-                if let Some(room) = room.filter(changed) {
-                    (room.below, room.above) = (below, above);
-                    window.on_next_frame(|window, _| window.refresh());
-                }
+            // Of the place, not of the lowest one: that is lower when it had to
+            // begin at the top, and would leave it ever more room.
+            let below = window.viewport_size().height - (bounds.bottom() - ABOVE_FOOTER);
+            let top = bounds.top();
+            let above = match all.len() > MOST_SHOWN {
+                true => line + GAP,
+                false => px(0.),
+            };
+            let room = cx.default_global::<Rooms>().0.get_mut(&id);
+            let changed =
+                |room: &&mut Room| room.below != below || room.top != top || room.above != above;
+            if let Some(room) = room.filter(changed) {
+                (room.below, room.top, room.above) = (below, top, above);
+                window.on_next_frame(|window, _| window.refresh());
             }
             cx.default_global::<Areas>().0.insert(id, areas);
             elements
         },
         |_, elements, window, cx| {
-            // The oldest first, as they are from top to bottom.
+            // The oldest first: top to bottom, and the newest last, on top (tests find
+            // it by "notice").
             for mut element in elements.into_iter().rev() {
                 element.paint(window, cx);
             }
@@ -558,6 +569,7 @@ mod tests {
                     shown: Vec::new(),
                     needed: HashMap::new(),
                     below: BELOW,
+                    top: px(0.),
                     above: px(0.),
                 };
                 let id = window.window_id();

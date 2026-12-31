@@ -53,7 +53,8 @@ fn a_click_on_a_notice_leaves_the_dialog_under_it_open(cx: &mut TestAppContext) 
 }
 
 /// At most three are drawn, the newest; an error stays after the others
-/// are gone, until it is clicked or Esc takes all down.
+/// are gone, until it is clicked or Esc takes down those that are drawn: the
+/// waiting one comes next.
 #[gpui::test]
 fn few_notices_at_once_and_errors_until_dismissed(cx: &mut TestAppContext) {
     with_workspace(cx, |workspace, vcx| {
@@ -358,6 +359,42 @@ fn the_commands_of_a_long_notice_stay_in_sight(cx: &mut TestAppContext) {
         assert!(text.size.height >= px(40.), "{text:?}");
         assert!(text.bottom() <= cue.top(), "{text:?} {cue:?}");
         assert!(cue.bottom() <= commands.top(), "{cue:?} {commands:?}");
+    });
+}
+
+/// Below a title bar of Duet's own a long one begins under it, and still ends above
+/// the command line, with its commands in sight: what it is given does not grow
+/// from one frame to the next.
+#[gpui::test]
+fn a_long_notice_stays_above_the_command_line_under_a_title_bar(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        workspace.update(vcx, |ws, cx| {
+            ws.force_client_decorations = Some(true);
+            cx.notify();
+        });
+        vcx.simulate_resize(gpui::size(px(640.), px(420.)));
+        push_check(&workspace, vcx, "Check the drive first. ".repeat(60));
+        // (Long enough for each frame to give it more, as it did.)
+        for _ in 0..12 {
+            draw(vcx);
+        }
+        let title = vcx
+            .debug_bounds("own-title")
+            .expect("a title bar of its own");
+        let height = vcx.update(|window, _| window.viewport_size().height);
+        let notice = vcx.debug_bounds("notice").unwrap();
+        let commands = vcx.debug_bounds("notice-commands").unwrap();
+        assert!(notice.top() >= title.bottom(), "{notice:?} {title:?}");
+        assert!(
+            commands.bottom() <= notice.bottom(),
+            "{commands:?} {notice:?}"
+        );
+        assert!(notice.bottom() <= height, "{notice:?} in {height:?}");
+        // The footer and the command line stay visible.
+        assert!(
+            notice.bottom() <= height - px(40.),
+            "{notice:?} in {height:?}"
+        );
     });
 }
 
