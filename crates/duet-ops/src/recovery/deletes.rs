@@ -45,7 +45,12 @@ fn why_there(begin: &str, drive: &DriveCheck) -> String {
         ),
         IN_THE_TRASH => format!(
             "{IN_THE_TRASH} Duet doesn't go on emptying the trash by itself after an \
-             interruption.{check} Empty it again if you don't need it.{below}"
+             interruption.{check} Delete it from the trash again if you don't need it.{below}"
+        ),
+        // (Kept for the check.)
+        NOTE if !check.is_empty() => format!(
+            "{NOTE} Duet left the note there.{check} If no other program uses that name, it \
+             can be deleted.{below}"
         ),
         NOTE => format!(
             "{NOTE} Another program may be using that name now, so Duet left the note \
@@ -74,7 +79,7 @@ pub(crate) fn checked(drive: &DriveCheck) -> (String, String) {
 fn cannot_tell(why: &str) -> String {
     let (check, below) = checked(&DriveCheck::UNKNOWN);
     format!(
-        "{CANNOT_TELL} ({why}). Duet won't delete it by itself.{check} Then look, and delete it \
+        "{CANNOT_TELL} ({why}). Duet won't delete it by itself.{check} Look first, and delete it \
          if you don't need it.{below}"
     )
 }
@@ -179,6 +184,7 @@ pub(super) async fn decide(
     let mut skips = Vec::new();
     // By the folder they are in: there can be thousands of items.
     let mut drives: HashMap<Option<VPath>, DriveCheck> = HashMap::new();
+    let mut damages: HashMap<Option<VPath>, Option<DriveCheck>> = HashMap::new();
     let mut redo = Vec::new();
     let mut already_applied = Vec::new();
     // Entries of the trash that are named: not their notes as well.
@@ -216,17 +222,16 @@ pub(super) async fn decide(
                 continue;
             }
             Now::There if let Some(content) = note => {
-                // The interruption can have been a cut, after which a removal on a
-                // drive that doesn't repair itself can destroy another file.
-                let may_remove = !drive_of(&mut drives, target).is_needed_after_a_cut();
-                if may_remove
+                let damaged = damaged_at(&mut damages, target).clone();
+                let drive = drive_of(&mut drives, target);
+                if may_remove_note(drive, damaged.is_some())
                     && is_note_of_nothing(fs, report, only, index, content).await
                     && fs.remove(target, RemoveKind::File).await.is_ok()
                 {
                     already_applied.push(index);
                     continue;
                 }
-                why_there(NOTE, drive_of(&mut drives, target))
+                why_there(NOTE, damaged.as_ref().unwrap_or(drive))
             }
             Now::There if mode == RemoveMode::Recursive && is_open => {
                 why_there(PARTLY, drive_of(&mut drives, target))
@@ -249,6 +254,27 @@ pub(super) async fn decide(
         redo,
         already_applied,
     }
+}
+
+/// Whether a `.trashinfo` that nobody needs may be removed while the resume is
+/// prepared. The interruption can have been a cut, after which a removal on a drive
+/// that doesn't repair itself, or one the kernel found errors on (`damaged`), can
+/// destroy another file: there it stays, and the check is asked for.
+fn may_remove_note(drive: &DriveCheck, damaged: bool) -> bool {
+    !drive.is_needed_after_a_cut() && !damaged
+}
+
+/// The check of the drive the folder of `target` is on if the kernel found errors in
+/// its filesystem, looked up once for each folder in `damaged`. Blocking.
+fn damaged_at<'a>(
+    damaged: &'a mut HashMap<Option<VPath>, Option<DriveCheck>>,
+    target: &VPath,
+) -> &'a Option<DriveCheck> {
+    damaged.entry(target.parent()).or_insert_with(|| {
+        let folder = target.parent()?;
+        let folder = duet_vfs::local::local_path(&folder).ok()?;
+        DriveCheck::of_a_damaged(&folder)
+    })
 }
 
 /// The check of the drive `target` is on, looked up once for each folder in `drives`.
@@ -305,7 +331,7 @@ mod tests {
         let stick = DriveCheck::for_tests("/dev/sdb1");
         for (begin, advice) in [
             (STILL_THERE, "Select it and delete it again"),
-            (IN_THE_TRASH, "Empty it again"),
+            (IN_THE_TRASH, "Delete it from the trash again"),
             (PARTLY, "Look into it, then delete it again"),
             (NOTE, "it can be deleted"),
         ] {
@@ -321,6 +347,30 @@ mod tests {
             }
         }
         assert!(!is_left_by_a_delete("already there"));
+        // A note kept for the check says so; one that can't be taken for another
+        // program's says why.
+        let kept = why_there(NOTE, &stick);
+        for said in [
+            "note there. If its drive",
+            "If no other program uses that name",
+        ] {
+            assert!(kept.contains(said), "{kept}");
+        }
+        let plain = why_there(NOTE, &itself);
+        let other = "Another program may be using that name";
+        assert!(plain.contains(other), "{plain}");
+    }
+
+    /// A note nobody needs goes only where a removal after a cut harms nothing else:
+    /// on a drive that repairs itself and that has no errors.
+    #[test]
+    fn a_note_goes_only_from_a_drive_that_needs_no_check() {
+        let stick = DriveCheck::for_tests("/dev/sdb1");
+        let itself = DriveCheck::for_tests_of_one_in_memory();
+        assert!(!may_remove_note(&stick, false));
+        assert!(may_remove_note(&itself, false));
+        assert!(!may_remove_note(&itself, true));
+        assert!(!may_remove_note(&stick, true));
     }
 
     /// What can't be seen is on a drive that can be away, or another one: that is
@@ -337,11 +387,11 @@ mod tests {
             ),
             "{said}"
         );
-        let look = "Then mount it again. Then look, and delete it if you don't need it.\n";
+        let look = "Then mount it again. Look first, and delete it if you don't need it.\n";
         assert!(said.contains(look), "{said}");
         assert_eq!(DriveCheck::commands_in(&said), check.commands());
         let asked = DriveCheck::asked_for_until(&said).unwrap();
-        assert!(asked < said.find("Then look").unwrap(), "{said}");
+        assert!(asked < said.find("Look first").unwrap(), "{said}");
         assert!(is_left_by_a_delete(&said), "{said}");
     }
 }

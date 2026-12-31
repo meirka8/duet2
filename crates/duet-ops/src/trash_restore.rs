@@ -301,10 +301,11 @@ async fn is_another_now(entry: &TrashEntry) -> bool {
     now.await.ok().flatten().is_some_and(|now| now != *entry)
 }
 
+/// (Planned now, in a first run: nothing was cut short.)
 fn left_there(content: VPath, again: Again) -> Step {
     Step::Skip {
-        reason: Differs::Another.reason(again, &content),
         path: content,
+        reason: Differs::Another.reason(again, None),
     }
 }
 

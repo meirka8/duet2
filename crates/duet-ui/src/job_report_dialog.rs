@@ -879,9 +879,13 @@ fn hint_of(
              scroll, Esc closes."
         }
         (true, true) => {
-            "After checking the drive, delete these yourself. PgUp/PgDn scroll, Esc closes."
+            "After checking the drive, delete these yourself. This list is gone when you close \
+             Duet. PgUp/PgDn scroll, Esc closes."
         }
-        (false, true) => "Delete these yourself. PgUp/PgDn scroll, Esc closes.",
+        (false, true) => {
+            "Delete these yourself. This list is gone when you close Duet. PgUp/PgDn scroll, \
+             Esc closes."
+        }
         (true, false) => {
             "After checking the drive, press R to re-run the failed and skipped items. \
              PgUp/PgDn scroll, Esc closes."
@@ -1002,12 +1006,13 @@ mod tests {
     fn the_report_of_an_interrupted_delete_offers_no_r() {
         assert_eq!(
             hint_of(true, true, false, true, None),
-            "C copies the commands. After checking the drive, delete these yourself. PgUp/PgDn \
-             scroll, Esc closes."
+            "C copies the commands. After checking the drive, delete these yourself. This list \
+             is gone when you close Duet. PgUp/PgDn scroll, Esc closes."
         );
         assert_eq!(
             hint_of(false, true, false, false, None),
-            "Delete these yourself. PgUp/PgDn scroll, Esc closes."
+            "Delete these yourself. This list is gone when you close Duet. PgUp/PgDn scroll, \
+             Esc closes."
         );
         let commands_copied = Some(Copied::Commands);
         for (to_check, commands, copied) in [(true, true, commands_copied), (true, false, None)] {

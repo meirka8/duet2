@@ -1853,7 +1853,8 @@ compares that.)
   encrypted `/tmp` looks like. Nothing on the other one is touched.
   A folder that is named may be half empty. After an emptying of the trash, the
   `.trashinfo` of an item that had just been removed goes too, if nobody touched it since
-  and it is on one of the computer's own drives with a journal, or in memory: elsewhere a
+  and it is on one of the computer's own drives with a journal and without errors, or in
+  memory: elsewhere a
   removal after a power cut could damage another file before the drive is checked. Any
   other is left there and named. In a job saved by an older Duet, what
   isn't found is named as well: that Duet did not note which drive it was on.

@@ -15,6 +15,7 @@ use super::sources::skipped;
 use super::{ExecutorContext, StepAttempt, one_folder::real_path};
 use crate::chosen::{Again, Compare, Differs, Left, NOTE_OF_ANOTHER, Numbers, TakenFrom, differs};
 use crate::deleter::Inside;
+use crate::drives::DriveCheck;
 use crate::job::JobKind;
 use crate::journal::StepOutcome;
 use crate::plan::{Plan, birth_of};
@@ -27,6 +28,12 @@ pub(super) struct ChosenItems {
     /// [`crate::chosen::Chosen::has_waited`], when the job began or went on after a
     /// pause.
     has_waited: AtomicBool,
+    /// The run goes on after an interruption ([`Plan::goes_on_with`]): that can have
+    /// been a cut, and what the user is told to do with what it leaves alone waits for
+    /// the check of a drive that does not repair itself.
+    after_an_interruption: AtomicBool,
+    /// Those checks, by the folder of the item.
+    drives: Mutex<HashMap<Option<VPath>, DriveCheck>>,
     /// By device.
     numbers: Mutex<HashMap<u64, Numbers>>,
     /// Folders the job has taken something out of, which gives them another write time
@@ -56,6 +63,25 @@ impl ChosenItems {
         if plan.chosen.has_waited() {
             self.has_waited.store(true, Ordering::Relaxed);
         }
+        if plan.goes_on_with().is_some() {
+            self.after_an_interruption.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The check of the drive `path` is on, for what is said of it when it stays: in a
+    /// run that goes on after an interruption only. Looked up once for each folder.
+    fn drive_of(&self, path: &VPath) -> Option<DriveCheck> {
+        if !self.after_an_interruption.load(Ordering::Relaxed) {
+            return None;
+        }
+        let folder = path.parent();
+        if let Some(known) = self.drives.lock().unwrap().get(&folder) {
+            return Some(known.clone());
+        }
+        // (Not with the lock held: it reads what is mounted.)
+        let drive = DriveCheck::of(path);
+        self.drives.lock().unwrap().insert(folder, drive.clone());
+        Some(drive)
     }
 
     /// Asked once for each drive: a server is asked every time.
@@ -189,7 +215,8 @@ async fn is_the_chosen(ctx: &ExecutorContext, step_index: u32, path: &VPath) -> 
     };
     // Its note says that another item has the name now.
     if restores && is_of_another_note(ctx, step_index).await? {
-        return not(Differs::Another.reason(again, path));
+        let drive = ctx.chosen_items.drive_of(path);
+        return not(Differs::Another.reason(again, drive.as_ref()));
     }
     let Some(item) = ctx.plan.chosen.get(step_index) else {
         return Ok(Checked::Is(Taking::default()));
@@ -203,7 +230,8 @@ async fn is_the_chosen(ctx: &ExecutorContext, step_index: u32, path: &VPath) -> 
     if meta.is_dir()
         && let Some(left) = ctx.chosen_items.holds_one(path).await
     {
-        return not(again.holds_one(left, path));
+        let drive = ctx.chosen_items.drive_of(path);
+        return not(again.holds_one(left, drive.as_ref()));
     }
     let drive = ctx.chosen_items.numbers_at(&*ctx.fs, path, &meta).await;
     let takes_along = (ctx.kind == JobKind::Move) || restores;
@@ -224,7 +252,7 @@ async fn is_the_chosen(ctx: &ExecutorContext, step_index: u32, path: &VPath) -> 
     if let Some(differs) = differs(item, path, &meta, compare).await {
         return not(match about {
             Some(_) => NOTE_OF_ANOTHER.to_string(),
-            None => differs.reason(again, path),
+            None => differs.reason(again, ctx.chosen_items.drive_of(path).as_ref()),
         });
     }
     let mut taking = Taking {

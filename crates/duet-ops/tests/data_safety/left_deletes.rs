@@ -718,6 +718,27 @@ fn data_safety_an_emptying_leaves_the_note_of_what_it_did_not_remove() {
     }
 }
 
+/// A trash reached through a link is on a drive nothing is known of: its note stays.
+#[test]
+fn data_safety_a_note_behind_a_link_stays_and_asks_for_the_check() {
+    let world = World::new();
+    let real = world.root.join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = world.root.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let entries = ["a"].map(|n| entry(&link.join("Trash"), n, false));
+    let report = interrupted(JobKind::PurgeTrash, purge(&entries));
+    std::fs::remove_file(&entries[0].content_path).unwrap();
+    let named = named_only(&report);
+    let [(at, why)] = &named[..] else {
+        panic!("{named:?}")
+    };
+    assert_eq!(*at, real.join("Trash/info/a.trashinfo"));
+    assert!(why.starts_with("What the trash noted"), "{why}");
+    assert!(duet_ops::DriveCheck::is_asked_for_in(why), "{why}");
+    assert!(entries[0].info_path.exists());
+}
+
 /// What stays in the trash keeps what says where it was, and is reported once.
 #[test]
 fn data_safety_what_stays_in_the_trash_can_still_be_restored() {
