@@ -82,7 +82,11 @@ fn an_f2_that_fails_with_eio_keeps_the_rows_and_says_they_are_out_of_date(cx: &m
         assert!(!said.contains("cannot be read"), "{said}");
         assert_out_of_date_first(vcx, &table);
 
-        // F2 again, still failing: asked for, so answered again.
+        // F2 again, still failing: asked for, so answered again. The first
+        // F2 is done first, so that this notice cannot be its.
+        wait_until_live(vcx, |vcx| {
+            table.read_with(vcx, |t, _| t.no_reread_in_flight())
+        });
         table.update(vcx, |t, _| t.forget_live_notice());
         vcx.simulate_keystrokes("f2");
         wait_until_live(vcx, |vcx| {
@@ -217,6 +221,10 @@ fn f2_on_a_folder_the_user_is_denied_says_so_again(cx: &mut TestAppContext) {
         assert_out_of_date_first(vcx, &table);
 
         for _ in 0..2 {
+            // The F2 before is done, so that this notice cannot be its.
+            wait_until_live(vcx, |vcx| {
+                table.read_with(vcx, |t, _| t.no_reread_in_flight())
+            });
             table.update(vcx, |t, _| t.forget_live_notice());
             vcx.simulate_keystrokes("f2");
             wait_until_live(vcx, denied);
@@ -235,5 +243,68 @@ fn f2_on_a_folder_the_user_is_denied_says_so_again(cx: &mut TestAppContext) {
         let said = footer(vcx, &table);
         assert!(!said.contains(OUT_OF_DATE), "{said}");
         wait_for_watch(vcx, &table, &dir);
+    });
+}
+
+/// A stale tab hidden and shown again. While the folder still fails, the
+/// check made on showing it says nothing new and the footer still says
+/// out of date. Once the folder reads, and holds what the tab shows, the
+/// marker goes and the folder is watched again.
+#[gpui::test]
+fn a_stale_tab_shown_again_stays_out_of_date_until_the_folder_reads(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let (root, dir) = folder_with_a_file();
+        focus_left_panel_at(&workspace, vcx, &dir);
+        let first = left_active_table(&workspace, vcx);
+        let panel = workspace.read_with(vcx, |ws, _| ws.left_panel.clone());
+        panel.update_in(vcx, |panel, window, cx| panel.new_tab(window, cx));
+        let second = left_active_table(&workspace, vcx);
+        navigate_panel_to(vcx, &second, root.path().to_path_buf());
+        wait_for_watch(vcx, &second, root.path());
+        let show = |vcx: &mut VisualTestContext, ix| {
+            panel.update_in(vcx, |panel, window, cx| panel.switch_to(ix, window, cx));
+        };
+        show(vcx, 0);
+        wait_for_watch(vcx, &first, &dir);
+
+        let failing = listing_gate::fail(&dir, EIO);
+        first.update(vcx, |t, cx| t.reread_current_dir(true, cx));
+        wait_until_live(vcx, |vcx| {
+            first.read_with(vcx, |t, _| t.last_live_notice().is_some())
+        });
+        wait_until_live(vcx, |vcx| {
+            first.read_with(vcx, |t, _| t.no_reread_in_flight())
+        });
+        assert_out_of_date_first(vcx, &first);
+
+        // Hidden and shown again, still failing: the check fails too.
+        first.update(vcx, |t, _| t.forget_live_notice());
+        let (handled, listed) = (
+            first.read_with(vcx, |t, _| t.failures_handled()),
+            failing.failed(),
+        );
+        show(vcx, 1);
+        show(vcx, 0);
+        wait_until_live(vcx, |vcx| {
+            first.read_with(vcx, |t, _| t.failures_handled() > handled)
+        });
+        assert!(failing.failed() > listed);
+        first.read_with(vcx, |t, _| assert_eq!(t.last_live_notice(), None));
+        assert_eq!(table_names(vcx, &first), ["a.txt"]);
+        assert_out_of_date_first(vcx, &first);
+
+        // It reads again, as it was: shown again, the marker goes and the
+        // folder is followed.
+        drop(failing);
+        show(vcx, 1);
+        show(vcx, 0);
+        wait_until_live(vcx, |vcx| !footer(vcx, &first).contains(OUT_OF_DATE));
+        wait_for_watch(vcx, &first, &dir);
+        assert_eq!(table_names(vcx, &first), ["a.txt"]);
+        first.read_with(vcx, |t, _| assert_eq!(t.last_live_notice(), None));
+
+        // And a change shows by itself.
+        std::fs::write(dir.join("b.txt"), b"b").unwrap();
+        wait_until_live(vcx, |vcx| table_names(vcx, &first) == ["a.txt", "b.txt"]);
     });
 }

@@ -4303,6 +4303,10 @@ struct LiveState {
     last_notice: Option<String>,
     #[cfg(test)]
     last_kind: Option<Notice>,
+    /// Failures of the shown folder's listing or watch handled so far
+    /// ([`FileTable::listing_failed`]), said or not.
+    #[cfg(test)]
+    failures_handled: u64,
 }
 
 /// T-5.3.7's "feed to panel": a tab showing search results. Each entry is
@@ -6881,6 +6885,13 @@ impl FileTable {
         self.live.last_notice = None;
     }
 
+    /// How many failures to list or watch the shown folder this tab has
+    /// handled, whether it said anything or not.
+    #[cfg(test)]
+    pub(crate) fn failures_handled(&self) -> u64 {
+        self.live.failures_handled
+    }
+
     /// The directory this tab watches (T-3.2.5) and whether the watch is
     /// in place yet; `None` while it does not watch.
     #[cfg(test)]
@@ -7016,14 +7027,16 @@ impl FileTable {
             self.tell_missed(cx);
         }
         let was_stale = current && self.live.stale.take().is_some();
-        let was_denied = self.live.denied.as_ref() == Some(&dir);
         if was_stale {
             // The footer's "out of date" goes.
             cx.notify();
         }
         self.live.listing = Some((dir, snap));
-        if current && (self.unlisted.take().is_some() || (was_stale && was_denied)) {
-            // It can be read after all: follow it again.
+        if current && (self.unlisted.take().is_some() || was_stale) {
+            // It can be read after all: follow it again. Also after a
+            // failure that was not a denial: the watch may have failed
+            // with the listing (`LiveEvent::Failed`), and a footer
+            // without "out of date" promises the rows follow the folder.
             self.live.denied = None;
             self.restart_live_watch(cx);
             return;
@@ -7136,7 +7149,11 @@ impl FileTable {
                             this.live_signal(cx);
                         } else if this.live.stale.take().is_some() {
                             // It can be read, and the rows are what it
-                            // holds: they are no longer out of date.
+                            // holds: they are no longer out of date, and
+                            // the folder is followed again, as after a
+                            // listing that recovers ([`Self::listing_loaded`]).
+                            this.live.denied = None;
+                            this.restart_live_watch(cx);
                             cx.notify();
                         }
                     }
@@ -7200,6 +7217,10 @@ impl FileTable {
     fn listing_failed(&mut self, dir: &Path, failure: ListFailure, cx: &mut Context<Self>) {
         if self.location != *dir {
             return;
+        }
+        #[cfg(test)]
+        {
+            self.live.failures_handled += 1;
         }
         match failure {
             ListFailure::Gone => self.directory_gone(cx),
@@ -9018,6 +9039,7 @@ fn spawn_listing(
 #[cfg(test)]
 pub(crate) mod listing_gate {
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use tokio::sync::Semaphore;
@@ -9076,33 +9098,52 @@ pub(crate) mod listing_gate {
         Pass::Go
     }
 
-    static FAILING: Mutex<Vec<(PathBuf, i32)>> = Mutex::new(Vec::new());
+    /// A folder whose listings fail, with what, and how many did.
+    type FailingEntry = (PathBuf, i32, Arc<AtomicUsize>);
+
+    static FAILING: Mutex<Vec<FailingEntry>> = Mutex::new(Vec::new());
 
     /// Listings of the folder fail with the OS error `errno` (`EIO` from
     /// a damaged folder, say) until this is dropped. The folder itself is
     /// left alone.
-    pub(crate) struct Failing(PathBuf);
+    pub(crate) struct Failing(Arc<AtomicUsize>);
 
     pub(crate) fn fail(dir: &Path, errno: i32) -> Failing {
         let mut failing = FAILING.lock().unwrap_or_else(|e| e.into_inner());
-        failing.push((dir.to_path_buf(), errno));
-        Failing(dir.to_path_buf())
+        let count = Arc::new(AtomicUsize::new(0));
+        failing.push((dir.to_path_buf(), errno, count.clone()));
+        Failing(count)
+    }
+
+    impl Failing {
+        /// How many listings failed so far, so that a test can wait for
+        /// one that leaves nothing else to see.
+        pub(crate) fn failed(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
     }
 
     impl Drop for Failing {
         fn drop(&mut self) {
             let mut failing = FAILING.lock().unwrap_or_else(|e| e.into_inner());
-            failing.retain(|(d, _)| *d != self.0);
+            // This guard's entry only: another guard on the same folder
+            // still has its listings fail.
+            if let Some(i) = failing
+                .iter()
+                .position(|(_, _, count)| Arc::ptr_eq(count, &self.0))
+            {
+                failing.remove(i);
+            }
         }
     }
 
-    /// The error listings of `dir` are to fail with, if any.
+    /// The error listings of `dir` are to fail with, if any; counted as
+    /// failed.
     pub(crate) fn failure(dir: &Path) -> Option<i32> {
         let failing = FAILING.lock().unwrap_or_else(|e| e.into_inner());
-        failing
-            .iter()
-            .find(|(d, _)| d == dir)
-            .map(|&(_, errno)| errno)
+        let (_, errno, count) = failing.iter().find(|(d, _, _)| d == dir)?;
+        count.fetch_add(1, Ordering::SeqCst);
+        Some(*errno)
     }
 }
 
