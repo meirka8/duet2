@@ -113,6 +113,17 @@ pub fn key_is_held(cx: &App) -> bool {
     cx.try_global::<KeyIsHeld>().is_some_and(|held| held.0)
 }
 
+/// `f`, with every animation laid out in it drawn as it ends, on the first
+/// frame, and none asking for another frame. A repeating animation in it is
+/// drawn still, at its end.
+///
+/// Wrapped because it is a patch of the vendored gpui (`vendor/README.md`,
+/// "animations drawn as they end"): upstream has no such switch, and
+/// `gpui-component`'s animators override what `Styled` would set.
+pub fn with_finished_animations<R>(window: &mut Window, f: impl FnOnce(&mut Window) -> R) -> R {
+    window.with_finished_animations(f)
+}
+
 fn decorations_are_client(decorations: Decorations) -> bool {
     matches!(decorations, Decorations::Client { .. })
 }

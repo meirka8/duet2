@@ -36,6 +36,7 @@ use gpui_component::ActiveTheme as _;
 use gpui_component::notification::{Notification as Upstream, NotificationType};
 use gpui_component::{Icon, IconName};
 
+use crate::compat;
 use crate::layout::WindowExt as _;
 use crate::theme::TokenPalette;
 
@@ -48,12 +49,18 @@ pub struct Notification {
     id: Option<TypeId>,
     /// Until it is dismissed or removed.
     stays: bool,
+    /// What a click on it does besides taking it down, if one does. Given to
+    /// upstream when it is pushed ([`push`]), so that it is no longer drawn from
+    /// then on ([`close`]).
+    on_click: Option<OnClick>,
 }
+
+type OnClick = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 impl Notification {
     /// `note`, which a click on it takes down.
     fn new(note: Upstream) -> Self {
-        Self::not_by_click(note.on_click(|_, _, _| {}))
+        Self::not_by_click(note).on_click(|_, _, _| {})
     }
 
     /// `note`, which no click on it takes down but one on its x.
@@ -62,6 +69,7 @@ impl Notification {
             note,
             id: None,
             stays: false,
+            on_click: None,
         }
     }
 
@@ -83,7 +91,7 @@ impl Notification {
         mut self,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.note = self.note.on_click(on_click);
+        self.on_click = Some(Rc::new(on_click));
         self
     }
 
@@ -275,7 +283,7 @@ fn told(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .on_click(cx.listener(|note, _, window, cx| note.dismiss(window, cx)))
+        .on_click(cx.listener(|note, _, window, cx| dismiss(note, window, cx)))
         .child(Icon::new(IconName::Close).size_3());
     div()
         .flex()
@@ -385,7 +393,27 @@ pub fn with_commands(
 
 /// Shows `note` in `window`, in Duet's looks and for as long as Duet wants.
 pub(crate) fn push(note: Notification, window: &mut Window, cx: &mut App) {
-    let Notification { note, id, stays } = note;
+    let Notification {
+        note,
+        id,
+        stays,
+        on_click,
+    } = note;
+    // Which one it is, known once it is pushed: upstream takes it down on a click,
+    // before this is called.
+    let this = Rc::new(Cell::new(None::<EntityId>));
+    let note = match on_click {
+        Some(on_click) => {
+            let this = this.clone();
+            note.on_click(move |event, window, cx| {
+                if let Some(note) = this.get() {
+                    close(note, window, cx);
+                }
+                on_click(event, window, cx);
+            })
+        }
+        None => note,
+    };
     // Upstream's five seconds would run from now, drawn or not.
     let note = note.autohide(false).w(WIDTH).max_w_full();
     let note = match cx.try_global::<TokenPalette>() {
@@ -401,9 +429,16 @@ pub(crate) fn push(note: Notification, window: &mut Window, cx: &mut App) {
         false => Time::NotDrawn,
     };
     let entity = pushed.entity_id();
+    this.set(Some(entity));
     let pushed_ones = &mut cx.default_global::<Notices>().pushed;
-    let kept = false;
-    pushed_ones.insert(entity, Pushed { id, time, kept });
+    let (kept, closing) = (false, false);
+    let pushed_one = Pushed {
+        id,
+        time,
+        kept,
+        closing,
+    };
+    pushed_ones.insert(entity, pushed_one);
     cx.observe_release(&pushed, move |_, cx| {
         cx.default_global::<Notices>().pushed.remove(&entity);
     })
@@ -436,6 +471,30 @@ pub(crate) fn is_kept(note: EntityId, cx: &App) -> bool {
     pushed.is_some_and(|pushed| pushed.kept)
 }
 
+/// Has `note` no longer be drawn, from the next frame on: upstream takes it down
+/// 0.15 s after it is dismissed, and meanwhile it would be invisible (its fade at
+/// its end, `compat::with_finished_animations`) but still take the clicks meant
+/// for what is under it.
+fn close(note: EntityId, window: &mut Window, cx: &mut App) {
+    if let Some(pushed) = cx.default_global::<Notices>().pushed.get_mut(&note) {
+        pushed.closing = true;
+    }
+    window.refresh();
+}
+
+/// Whether `note` is being taken down ([`close`]).
+fn is_closing(note: EntityId, cx: &App) -> bool {
+    let notices = cx.try_global::<Notices>();
+    let pushed = notices.and_then(|notices| notices.pushed.get(&note));
+    pushed.is_some_and(|pushed| pushed.closing)
+}
+
+/// Takes `note` down, as upstream does, and no longer draws it ([`close`]).
+fn dismiss(note: &mut Upstream, window: &mut Window, cx: &mut Context<Upstream>) {
+    close(cx.entity_id(), window, cx);
+    note.dismiss(window, cx);
+}
+
 /// How much longer one is there.
 enum Time {
     Stays,
@@ -452,6 +511,8 @@ struct Pushed {
     time: Time,
     /// That Esc alone does not take it down ([`keep`]).
     kept: bool,
+    /// That it is being taken down ([`close`]).
+    closing: bool,
 }
 
 /// What a window drew last, and where.
@@ -534,7 +595,7 @@ fn keep_time(all: &[Entity<Upstream>], drawn: &Drawn, window: &mut Window, cx: &
                 let _until = window.spawn(cx, async move |cx| {
                     cx.background_executor().timer(LASTS).await;
                     // (It can be gone, and the window.)
-                    let _ = note.update_in(cx, |note, window, cx| note.dismiss(window, cx));
+                    let _ = note.update_in(cx, dismiss);
                 });
                 Time::Runs { _until }
             }
@@ -565,7 +626,10 @@ pub(crate) fn dismiss_drawn(window: &mut Window, cx: &mut App) {
 /// (`relative`) element this is a child of, over everything else: as many as it
 /// has room for from top to bottom, and how many more there are.
 pub fn layer(window: &mut Window, cx: &mut App) -> Option<impl IntoElement + use<>> {
+    // Without those being taken down: they are as good as gone.
     let all = window.notifications(cx);
+    let is_drawn = |note: &&Entity<Upstream>| !is_closing(note.entity_id(), cx);
+    let all: Vec<Entity<Upstream>> = all.iter().filter(is_drawn).cloned().collect();
     let id = window.window_handle().window_id();
     if cx.has_global::<Notices>() {
         // They are drawn after this, and before the list below has its place.
@@ -710,7 +774,12 @@ fn placed(
     for (ix, note) in all.iter().enumerate().rev().take(MOST_SHOWN) {
         let element = over_all().debug_selector(|| "notice".to_string()).w(width);
         let mut element = element.child(note.clone()).into_any_element();
-        let size = element.layout_as_root(of_note, window, cx);
+        // Upstream slides each one down into its place and fades it in, by the
+        // clock, and again when it comes back: from above the window when it
+        // begins at the top. Here it is in its place at once, the x in sight.
+        let size = compat::with_finished_animations(window, |window| {
+            element.layout_as_root(of_note, window, cx)
+        });
         // Those before it take a line, if none of them has room.
         let line = if ix > 0 { line_height + GAP } else { px(0.) };
         if !drawn.notes.is_empty() && bottom - size.height - line < bounds.top() {
