@@ -1385,13 +1385,10 @@ fn posing_as(real: &Program, what: &'static str) -> Program {
     }
 }
 
-/// [`real`], saying so when there is none.
+/// The real programs that unpack compressed RAR here: not [`real`], which
+/// has a 7-Zip without the RAR codec too (it reads stored members).
 fn real_ones() -> Vec<Program> {
-    let all = real();
-    if all.is_empty() {
-        eprintln!("SKIPPED: neither unrar nor 7-Zip is installed");
-    }
-    all
+    unpacking_programs()
 }
 
 /// A solid archive made by RAR is unpacked by one run, from its start: the

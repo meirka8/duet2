@@ -4,13 +4,15 @@
 //! where from, under which licence, and what is in them). Their headers are
 //! read, then they are opened through the mount table, and what is
 //! compressed is unpacked by `unrar` and 7-Zip in the sandbox, each program
-//! by itself. A test that needs a program says so and skips when none is
-//! installed; `DUET_REQUIRE_RAR_TOOLS=1` (set in CI) makes that a failure.
+//! by itself. A test that needs a program skips each one that can't unpack
+//! compressed RAR here (a 7-Zip without the RAR codec), and says so;
+//! `DUET_REQUIRE_RAR_TOOLS=1` (set in CI) requires at least one that can.
 //!
 //! The archives are untrusted input like any other. What the sandbox does
 //! with them when a program misbehaves is in `rar_unpack.rs`.
 
 mod common;
+mod rar_support;
 
 use std::io::{Cursor, Read, SeekFrom, Write};
 use std::sync::Arc;
@@ -24,6 +26,7 @@ use duet_vfs::ListOpts;
 use duet_vfs::memfs::MemFs;
 use duet_vfs::mount::MountLease;
 use futures_util::StreamExt;
+use rar_support::{made_by_rar, unpacking_programs};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 // ------------------------------------------------------------- samples
@@ -80,29 +83,9 @@ fn names(h: &Headers) -> Vec<String> {
 
 // ------------------------------------------------------------- helpers
 
-/// The real programs that are installed, each by itself.
+/// The real programs that can unpack compressed RAR here, each by itself.
 fn each_program() -> Vec<Program> {
-    let required = std::env::var_os("DUET_REQUIRE_RAR_TOOLS").is_some_and(|v| v == "1");
-    let here: Vec<Program> = rar::programs()
-        .into_iter()
-        .filter(|p| {
-            let names: Vec<_> = p.find.iter().map(String::as_str).collect();
-            let found = Tool::find(&names).is_ok();
-            assert!(
-                found || !required,
-                "DUET_REQUIRE_RAR_TOOLS=1 but {} is not installed",
-                p.name
-            );
-            if !found {
-                eprintln!("{} is not installed: not tried", p.name);
-            }
-            found
-        })
-        .collect();
-    if here.is_empty() {
-        eprintln!("SKIPPED: neither unrar nor 7-Zip is installed");
-    }
-    here
+    unpacking_programs()
 }
 
 /// An archive opened as a panel would: through the mount table, as a RAR

@@ -473,15 +473,6 @@ pub fn no_room_for_lists() -> Vec<duet_archive::IndexBuilder<()>> {
     vec![full(), full(), full()]
 }
 
-/// `tests/fixtures/rar/test_read_format_<name>.rar`: an archive made by RAR,
-/// from libarchive's tests (the `README.md` there says more).
-pub fn made_by_rar(name: &str) -> Vec<u8> {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/rar")
-        .join(format!("test_read_format_{name}.rar"));
-    std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
-}
-
 /// Whether a test that needs `program` can run. `DUET_REQUIRE_IMAGE_TOOLS`
 /// (set in CI) makes a missing one a failure.
 pub fn have_tool(program: &str) -> bool {
