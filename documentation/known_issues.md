@@ -1894,9 +1894,13 @@ compares that.)
   A disk that is mounted outside `/run/media`, `/media` and `/mnt` is given up if, after a
   restart, another one is at its place that was formatted since: that is what an
   encrypted `/tmp` looks like. Nothing on the other one is touched.
-  A folder that is named may be half empty. After an
-  emptying of the trash the `.trashinfo` of an item that had just been removed can be
-  left there, and is named too.
+  A folder that is named may be half empty. After an emptying of the trash, the
+  `.trashinfo` of an item that had just been removed goes too, if nobody touched it since
+  and it is on one of the computer's own drives with a journal and without errors, or in
+  memory: elsewhere a
+  removal after a power cut could damage another file before the drive is checked. Any
+  other is left there and named. In a job saved by an older Duet, what
+  isn't found is named as well: that Duet did not note which drive it was on.
 - **An interrupted delete from an older version of Duet goes by names.** Its record does
   not say what its folders were mounted at. It waits for a missing folder below
   `/run/media`, `/media` or `/mnt`, but its list is shown, and the job closed, if another
@@ -1926,10 +1930,55 @@ compares that.)
   sure that the right drive is connected. (Not on FAT and exFAT, where a drive that was
   unplugged is always refused; an interrupted delete looks at when the drive was
   formatted as well.)
-- **A delete that waits does not compare the files with those chosen.** The dialog
-  does, right before the job is queued, but the job's `Remove` steps have only paths.
-  A file that another program puts under the same name while the job waits in the
-  queue is deleted, and so is what is added to a chosen folder.
+- **What is added to a folder while its deletion waits goes too.** Before each item
+  goes, Duet looks whether it is still the one that was chosen, and leaves a file
+  that was changed since if the job waited for more than 10 s before it began, or was
+  paused, by hand or because the disk was full, and more than 10 s have passed. Of a
+  folder it knows only the folder itself. The same goes for what is put in after a delete
+  failed and before “Re-run failed”. On FAT, FUSE drives and servers a file counts as the
+  same if kind, time of birth, size and time of the last write are (without a wait only
+  the first two).
+- **More than writing counts as a change.** After such a wait a file also stays if its
+  permissions or attributes were changed, or if a hard link to it was made or removed:
+  only that shows a write whose time was set back. So a hard link can be left behind: if
+  a folder in the selection holds another name of a selected file, or another job in the
+  queue deletes that. Nothing is lost; delete it again.
+- **Drives without times of birth: what changes stays.** ext2, NTFS through ntfs-3g, and
+  FAT files from a camera without a clock. There nothing else tells a file from another
+  one in its place, so it has to be exactly as it was, also at once and in “Re-run
+  failed”, and also to be moved: a log that is being written stays, and so does a folder
+  in which something was made or removed since. Select it again.
+  FAT and exFAT keep no time of the last change, so there a write that keeps a file's size
+  and time is not noticed.
+- **A folder stays if something chosen in it stays.** If a file and the folder it is in
+  were both selected, and the file was replaced since, both are left alone and named. The
+  same if the file could not be deleted, or was not found by its path although it is still
+  there; “Re-run failed” does both again. **Not covered:** a folder that is mounted at two
+  places (a bind mount), if the file was selected at the one and the folder at the other,
+  as search results over both can show them. Duet can't see that they belong together, and
+  the file goes with the folder.
+- **A file chosen by a path that leads through a link in another chosen folder** (`x/link/f`
+  by way of another link to `x`) can have its turn after that folder. It is then not
+  found, and reported as failed. Nothing is lost: delete it again by its real path.
+  The same if a link leads round in a circle, so that two chosen folders are each in the
+  other: the one that is really in the other goes first.
+- **Times in steps of a second.** On ext2, and to 2 s on FAT, a folder that is replaced
+  in the very step in which the job took something out of it is not told from the chosen
+  one, if the drive keeps no times of birth. It is deleted.
+- **A write between two names of one file can be missed.** If a job deletes several names
+  of a file, and another program writes to that file in between, keeping its size and
+  setting its time back (`touch -r`, `rsync --inplace -t`), the other names go too.
+- **The list of the trash and its entries.** Before an entry is deleted or restored, Duet
+  compares its path and time of deletion with the list. If another program replaces only
+  the content, under the same note, that is noticed only from then on.
+- **Renaming in place does not compare.** A rename in the panel takes the file that has
+  the name when it runs.
+- **A file saved while it waits to be moved or deleted can stay.** Many editors write
+  a new file and rename it over the old one. That is another file to Duet: it is
+  skipped, with the reason, and has to be selected again.
+- **A note can stay in the trash.** If a move to the trash was interrupted and another
+  file is there when it goes on, the `.trashinfo` written before stays, without
+  content.
 - **A crash between the start of a resumed job and closing the old
   journal** (a moment) left both listed as interrupted at the next start,
   and resuming both was not safe with "overwrite": a file changed between the

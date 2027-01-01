@@ -193,8 +193,51 @@ meant: its sources are compared with their copies.
 | One of its folders is missing, or another one, and the drive that was on is not mounted | Refused (`Away`); the journal stays. The same for a move to the trash. | `left_deletes::an_interrupted_delete_waits_for_a_stick_that_is_unplugged` |
 | The drive was in memory, or is formatted at every start | The job goes on without it: named, or skipped as gone. | `left_deletes::an_interrupted_delete_does_not_wait_for_a_drive_made_anew` |
 | The folder is missing with its drive there, or one of several is another one, or it can't be looked at | Named: “Duet can't tell whether this is still there”. Never taken for done. | `left_deletes::an_interrupted_delete_says_what_it_cannot_tell` |
-| A `.trashinfo` without its content | It stays and is named: a program that moves something into the trash writes this first. One whose content stays is not named as well. | `left_deletes::data_safety_an_interrupted_emptying_of_the_trash_takes_nothing_new` |
+| The item is not there, and the job has no number of its folder (a journal from before `Plan::roots`) | Named in the same way: it can be the empty folder a drive that is away was mounted on. | `left_deletes::an_interrupted_delete_says_what_it_cannot_tell` |
+| A `.trashinfo` whose content this job removed, and which nobody has touched since it was planned, on a drive that needs no check after a cut (one of the computer's own with a journal, or in memory) and on which the kernel found no errors | Removed, while the resume is prepared; a crash there leaves it to the next one. | `left_deletes::data_safety_an_interrupted_emptying_of_the_trash_takes_nothing_new`, `recovery::deletes::tests::a_note_goes_only_from_a_drive_that_needs_no_check` |
+| Any other `.trashinfo` without its content | It stays and is named: a program that moves something into the trash writes this first; on a drive to be checked after a cut (also one reached through a link, or with errors), the check comes first. One whose content stays is not named as well. | `left_deletes::data_safety_an_interrupted_emptying_of_the_trash_takes_nothing_new`, `left_deletes::data_safety_a_note_behind_a_link_stays_and_asks_for_the_check`, `recovery::deletes::tests::a_note_goes_only_from_a_drive_that_needs_no_check` |
 | The job that only names is itself interrupted, or run again | Offered again with the same list; “Re-run failed” has nothing to do. | `left_deletes::data_safety_what_an_interrupted_delete_left_is_never_run_again` |
+
+**Another file at the path when the job gets there.** A job can wait in the queue or
+for a drive. The plan of a delete (for good, from the trash, or into it), of a restore
+from the trash and of a move within one filesystem records how each item looked (`Plan::chosen`, in
+`JobStarted` only; missing in older journals, and an older Duet does not read it).
+Just before the item goes, the executor compares (`chosen.rs`, `executor/chosen_items.rs`):
+
+| Compared | When |
+|---|---|
+| Kind and time of birth; the inode number where numbers are kept (ext4, btrfs, XFS, F2FS, tmpfs). The time of birth doesn't count on overlayfs. One that is known on one side only is another item. | Always |
+| Of a file: size, time of the last write, and where numbers are kept the change time | In a delete, if more than 10 s lay between the plan and the start of the job (asked again after a pause): a log that grows is to go all the same, also from a job that takes long. In a move or a restore only where numbers aren't kept: elsewhere what was written goes along. |
+| Of a file all three of these, and of a folder the time of the last write | Always, where neither side has a time of birth (ext2, `ntfs-3g`, FAT without a clock) and on overlayfs if the times differ; also at once, and in a job that goes on after another. Not the change time on FAT and exFAT, which keep none. |
+| Of what is restored also its `.trashinfo`, before the content moves | Always, if it is there. |
+| Neither the device's number nor, in a job that goes on after another, where the time of birth is known, anything but the first row | A drive mounted again has another number (`Plan::roots` stands for the drive); a `chmod` that lets the item go is no reason to leave it. |
+
+An item that differs is a `Completion { Skipped }`; “Re-run failed” leaves it out,
+since the user has to choose it again. A change time that comes from the job's own
+removal of another hard link does not count. Of a folder it took something out of, the
+write time after that is what counts from then on, if nobody wrote to it in between.
+Whatever is left alone keeps the chosen folders above it as well, each named. So does what
+could not be removed, and what is not found by its path although it is still there (a link
+on the way has changed; `Plan::inside`: `JobStarted` has the real places of items chosen
+through links, since the job may have taken the link away before it was killed); those
+folders are run again with it. A folder is removed as a whole, so what is in it, by its
+path or really, goes first. The list of the trash can be older than the plan: both
+planners read the `.trashinfo` again, and an entry that says another path or time than the one in the
+list is a `Step::Skip` (`duet_platform::trash::entry_now`). The `.trashinfo` waits for its
+content (`depends_on`), so what stays in the trash can be restored. No crash point
+moves: nothing is written between the comparison and the removal. Between the two
+there are microseconds in which another program can still replace the item. Of a
+folder only itself is compared, not what is in it. Tests: `left_deletes::*`,
+`chosen_items::*`.
+
+**The note of another item.** The `.trashinfo` a restore or an emptying of the trash
+removes last can be another's by then: once the job has removed it, its name is free,
+and a job killed before the `Completion` comes back to it. So before that removal the
+executor looks whether the trash has an item of that name again (the job took its own
+away in the step before), and whether the note is the one that was there when the job was
+planned (`Plan::chosen`, not in older journals). If either says it is another's, it
+stays, and the report names it. Test:
+`left_deletes::data_safety_a_restore_takes_no_other_items_note`.
 
 ## `Verify`
 
@@ -905,6 +948,15 @@ was first run, and each is now pinned by the test named:
 | 91 | A record sent to the journal's thread while that panicked stayed in the channel, with the sender of its answer. | The job waited for ever and took no cancel; nothing was lost, and the next start offered it. Now the end of the thread is an answer as well. The question to the user in a conflict had the same gap when its window closed. | `executor::tests::a_message_the_journal_never_reads_is_not_waited_for`, `conflict_dialog::tests::resolve_does_not_wait_for_a_question_nobody_will_read` |
 | 92 | The check just before a step let it go on in a stopped job whose plan has no device anchors. | A step that had passed the check at its start could still act after another one had panicked. | `anchor::tests::a_stopped_job_without_anchors_takes_no_step` |
 | 93 | A copy's report did not name the files it had finished on a drive without a journal that then failed. | **Data loss when the originals are deleted by hand:** on `ntfs3` files reported as done were missing after the next mount (`two_jobs::dm_error_two_jobs_on_an_ntfs_drive_that_goes_say_what_is_damaged`, now and then in CI); the driver loses them by itself. Now they are named in question (`JobReport::in_question`) and the report asks to compare them. | `drives::what_a_job_had_finished_when_its_drive_failed_is_in_question`, `drives::what_a_job_finishes_on_a_drive_that_had_failed_is_in_question`, `two_jobs::*` |
+| 94 | The steps of a delete, and of a move within one drive, had only paths, also in the first run: a job that waited in the queue or for a drive took another file that had the name by then. | **Data loss when a file was saved again, or replaced, while its deletion waited.** Now each item is compared with the one chosen just before it goes ("Remove"). | `left_deletes::*` |
+| 95 | A restore from the trash, killed after it had removed the `.trashinfo` and before that was on record, removed the one of the next item trashed under that name. | That item stayed in the trash, but could not be listed or restored any more. | `left_deletes::data_safety_a_restore_takes_no_other_items_note` |
+| 96 | An interrupted delete from before `Plan::roots`, of an item in the top folder of a drive: with the drive away, the item counted as deleted. | It was not named; nothing was lost. | `left_deletes::an_interrupted_delete_says_what_it_cannot_tell` |
+| 97 | A restore from the trash compared only the `.trashinfo`, not the item, and that only afterwards. | **Data loss with “overwrite”:** the entry was restored by another program and its name used for another item while the job waited: that one replaced the user's file at home. | `chosen_items::data_safety_a_waiting_restore_brings_back_no_other_item` |
+| 98 | The trash dialog planned each entry when its turn came, from a list that could be minutes old. | What had got the entry's name since was deleted for good, or restored to the wrong place. | `chosen_items::data_safety_an_entry_that_was_replaced_since_it_was_listed_stays` |
+| 99 | Where a drive keeps no times of birth, a file or folder in the place of the chosen one passed for it: always for folders, for files within 10 s and in a re-run. | **Data loss when it was replaced meanwhile.** Now all that is known has to be as it was. | `chosen_items::data_safety_without_births_what_is_not_as_it_was_stays`, `chosen_items::data_safety_a_birth_on_one_side_only_is_another_item` |
+| 100 | A chosen file in a chosen folder was replaced: it was reported as left alone, and then went with the folder. | **Data loss, and a report that said otherwise.** | `chosen_items::data_safety_what_is_left_alone_is_not_taken_with_its_folder` |
+| 101 | A chosen file in a chosen folder could not be compared or removed, or was not found by its path any more: the folder then went with it in it. | A file that the job had just reported as failed was deleted, whatever it was by then. | `chosen_items::data_safety_what_failed_is_not_taken_with_its_folder`, `chosen_items::data_safety_a_folder_stays_with_what_was_not_found_in_it` |
+| 102 | A move to the trash that was killed after a chosen link had gone did not know any more what had been chosen through it. | The resumed job moved the real folder to the trash with a file in it that it had left alone before. | `chosen_items::data_safety_a_resumed_trashing_knows_what_was_chosen_through_a_link` |
 
 ### What recovery does with a row's journal state
 

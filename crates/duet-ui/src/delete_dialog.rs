@@ -97,7 +97,7 @@ use std::time::Duration;
 
 use duet_ops::{
     CancelToken, DeleteMode, FOLDER_OF_SKIPPED_REASON, JobId, JobKind, Plan, PlanOptions,
-    PlannerError, QueueManager, Step, WRITE_PROTECTED_SKIP_REASON, folders_above, plan_delete,
+    PlannerError, QueueManager, Step, WRITE_PROTECTED_SKIP_REASON, plan_delete,
     skip_write_protected, write_protected_targets,
 };
 use duet_search::FileNumbers;
@@ -447,12 +447,12 @@ impl DeleteDialogState {
         }
     }
 
-    /// The user said that `files` stay.
-    pub(crate) fn skip(&mut self, files: &[VPath]) {
-        let folders = folders_above(files);
+    /// The user said that `files` stay, and so do `folders`
+    /// ([`Plan::folders_that_stay_with`]).
+    pub(crate) fn skip(&mut self, files: &[VPath], folders: &HashSet<VPath>) {
         let names: Vec<Option<String>> = files
             .iter()
-            .chain(&folders)
+            .chain(folders)
             .map(|path| self.shown_name(path))
             .collect();
         let names: HashSet<&String> = names.iter().flatten().collect();
@@ -607,7 +607,7 @@ impl DeleteDialogState {
         self.permanent = permanent;
         // The Enter that asked for the delete may have been a double one.
         self.hold_enter(cx);
-        let above = folders_above(&paths);
+        let above = plan.folders_that_stay_with(&paths);
         let folders = self.targets.iter().filter(|path| above.contains(path));
         self.write_protected = Some(WriteProtectedPrompt {
             plan: Some(plan),
@@ -928,7 +928,8 @@ impl DeleteDialogState {
         let asked = prompt.paths.clone();
         // Also if this comes to nothing and Enter plans the delete again.
         if choice == WriteProtectedChoice::Skip {
-            self.skip(&asked);
+            let folders = plan.folders_that_stay_with(&asked);
+            self.skip(&asked, &folders);
         }
         let answer = if choice == WriteProtectedChoice::Skip {
             WriteProtectedAnswer::Skip(asked)

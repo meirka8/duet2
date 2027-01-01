@@ -99,7 +99,7 @@ mod deletes;
 mod unplugged;
 
 pub use archives::pin_archives;
-pub(crate) use deletes::is_left_by_a_delete;
+pub(crate) use deletes::{checked as asked_before_a_deletion, is_left_by_a_delete};
 
 /// Builds the "finish what was interrupted" plan for a `RecoveryReport`:
 /// every step named by `report.incomplete_steps`, cloned out of

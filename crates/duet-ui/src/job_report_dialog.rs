@@ -111,7 +111,7 @@ use std::sync::Arc;
 
 use duet_ops::{
     ConflictResolver, DriveCheck, IN_QUESTION_WHY, InQuestion, JobId, JobKind, JobReport, NotAgain,
-    NotTaken, Plan, QueueManager, ResumeError, SkipEntry, StepFailure, run_again,
+    NotTaken, Plan, QueueManager, ResumeError, SkipEntry, StepFailure, can_run_again, run_again,
 };
 use duet_vfs::{FileSystem, LocalFs};
 use duet_widgets::input::Escape;
@@ -181,6 +181,8 @@ pub(crate) struct JobReportDialogState {
     /// queue's `Job`, never copied.
     plan: Arc<Plan>,
     report: JobReport,
+    /// Whether anything in it can be run again.
+    can_rerun: bool,
     /// [`rows`] of it.
     rows: [Vec<Row>; 3],
     /// [`asks_for_a_check`] of it.
@@ -240,7 +242,12 @@ impl JobReportDialogState {
         // dialog ends with a live `Window`, so focus is taken immediately
         // rather than deferred to the next render.
         window.focus(&focus_handle);
+        // (Nothing an interrupted delete left, nor a file to check, is done again.)
+        let can_rerun = has_anything_to_run_again(&report)
+            && !report.lists_what_is_left()
+            && can_run_again(&plan, &report);
         Self {
+            can_rerun,
             job,
             kind,
             plan,
@@ -292,6 +299,11 @@ impl JobReportDialogState {
     #[cfg(test)]
     pub(crate) fn scrolled(&self) -> [gpui::Pixels; 2] {
         [-self.scroll.offset().y, self.scroll.max_offset().height]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failure(&self) -> Option<&str> {
+        self.planning.failure()
     }
 
     #[cfg(test)]
@@ -347,7 +359,7 @@ impl JobReportDialogState {
     /// in background" convention); on failure it stays open and says why.
     fn rerun(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_for_it = self.is_an_answer(cx) && self.planning.takes_enter(cx);
-        if !is_for_it || !has_anything_to_run_again(&self.report) {
+        if !is_for_it || !self.can_rerun {
             return;
         }
         let Some(state_dir) = self.state_dir.clone() else {
@@ -485,6 +497,13 @@ const TO_CHECK_SHOWN: usize = 200;
 fn report_title(kind: JobKind, report: &JobReport) -> String {
     let errors = report.errors.len();
     let skipped = report.skipped.len();
+    if report.lists_what_is_left() {
+        let what = match kind {
+            JobKind::PurgeTrash => "Emptying the trash",
+            _ => "Permanent delete",
+        };
+        return format!("{what} stopped: {skipped} item{} left", plural(skipped));
+    }
     let in_question = report.in_question.len();
     let mut counts = Vec::new();
     if errors > 0 {
@@ -505,6 +524,55 @@ fn report_title(kind: JobKind, report: &JobReport) -> String {
         false => counts.join(", "),
     };
     format!("{} \u{2014} {counts}", describe_kind(kind))
+}
+
+/// Above the list of what an interrupted delete left. (What to do about each item,
+/// and whether its drive is to be checked first, is said with it and in the hint.)
+const WHAT_IS_LEFT: &str = "Duet stopped before this delete finished and will not delete anything \
+                            more by itself.";
+
+fn skips_heading(report: &JobReport) -> &'static str {
+    match report.lists_what_is_left() {
+        true => "Left",
+        false => "Skipped",
+    }
+}
+
+/// The line under the list: the keys of `report`, which `can_rerun` or not, whose
+/// reasons ask `to_check` a drive or not, with `commands` or not, `copied` already
+/// or not.
+fn hint_for(
+    report: &JobReport,
+    can_rerun: bool,
+    to_check: bool,
+    commands: bool,
+    copied: Option<Copied>,
+) -> String {
+    let lists_what_is_left = report.lists_what_is_left();
+    let files_to_check = !report.in_question.is_empty();
+    if !has_anything_to_run_again(report) {
+        return match files_to_check {
+            true => only_in_question_hint(commands, copied),
+            // (Only what lets in fewer people, or folders to look at.)
+            false => "Esc to close".to_string(),
+        };
+    }
+    // (One that lists what a delete left says that R runs none of it.)
+    if !can_rerun && !lists_what_is_left {
+        if files_to_check {
+            return only_in_question_hint(commands, copied);
+        }
+        let hint = "Nothing here can be re-run. This list is gone when you close Duet. \
+                    PgUp/PgDn scroll, Esc closes.";
+        return with_copy(hint, commands, false, copied);
+    }
+    hint_of(
+        to_check,
+        lists_what_is_left,
+        files_to_check,
+        commands,
+        copied,
+    )
 }
 
 fn reasons(report: &JobReport) -> impl Iterator<Item = &str> {
@@ -729,19 +797,14 @@ impl Render for JobReportDialogState {
         crate::dialog_job::drawn(self, cx);
         let tokens = TokenPalette::current(cx);
         let title = report_title(self.kind, &self.report);
-        let files_to_check = !self.report.in_question.is_empty();
-        let hint = match (has_anything_to_run_again(&self.report), files_to_check) {
-            (true, _) => hint_of(
-                self.to_check,
-                self.report.lists_what_is_left(),
-                files_to_check,
-                !self.commands.is_empty(),
-                self.copied,
-            ),
-            (false, true) => only_in_question_hint(!self.commands.is_empty(), self.copied),
-            // (Only what lets in fewer people, or folders to look at.)
-            (false, false) => "Esc to close".to_string(),
-        };
+        let only_lists = self.report.lists_what_is_left();
+        let hint = hint_for(
+            &self.report,
+            self.can_rerun,
+            self.to_check,
+            !self.commands.is_empty(),
+            self.copied,
+        );
 
         let shown = |rows: &[Row], color| -> Vec<_> {
             let one = |(at, why): &Row| {
@@ -783,6 +846,10 @@ impl Render for JobReportDialogState {
             .gap_2()
             .p_3()
             .child(div().font_weight(FontWeight::BOLD).child(title))
+            .when(only_lists, |this| {
+                let what = div().text_size(px(12.)).min_w(px(0.));
+                this.child(what.child(WHAT_IS_LEFT))
+            })
             .child(
                 div()
                     .id("job-report-list")
@@ -791,7 +858,11 @@ impl Render for JobReportDialogState {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .max_h(crate::workspace::list_height(window, 320., 110.))
+                    .max_h(crate::workspace::list_height(
+                        window,
+                        320.,
+                        if only_lists { 150. } else { 110. },
+                    ))
                     // The AC's whole point: fifty failures are fifty rows
                     // in one scrollable list, never fifty dialogs. The
                     // bound plus scrolling is what keeps the card a fixed
@@ -814,7 +885,10 @@ impl Render for JobReportDialogState {
                     })
                     .children(in_question_rows)
                     .when(!skip_rows.is_empty(), |this| {
-                        this.child(section_heading("Skipped", tokens.color.statusbar_fg))
+                        this.child(section_heading(
+                            skips_heading(&self.report),
+                            tokens.color.statusbar_fg,
+                        ))
                     })
                     .children(skip_rows)
                     .children(noted)
@@ -906,9 +980,13 @@ fn hint_of(
              scroll, Esc closes."
         }
         (true, true) => {
-            "After checking the drive, delete these yourself. PgUp/PgDn scroll, Esc closes."
+            "After checking the drive, delete these yourself. This list is gone when you close \
+             Duet. PgUp/PgDn scroll, Esc closes."
         }
-        (false, true) => "Delete these yourself. PgUp/PgDn scroll, Esc closes.",
+        (false, true) => {
+            "Delete these yourself. This list is gone when you close Duet. PgUp/PgDn scroll, \
+             Esc closes."
+        }
         (true, false) => {
             "After checking the drive, press R to re-run the failed and skipped items. \
              PgUp/PgDn scroll, Esc closes."
@@ -1029,12 +1107,13 @@ mod tests {
     fn the_report_of_an_interrupted_delete_offers_no_r() {
         assert_eq!(
             hint_of(true, true, false, true, None),
-            "C copies the commands. After checking the drive, delete these yourself. PgUp/PgDn \
-             scroll, Esc closes."
+            "C copies the commands. After checking the drive, delete these yourself. This list \
+             is gone when you close Duet. PgUp/PgDn scroll, Esc closes."
         );
         assert_eq!(
             hint_of(false, true, false, false, None),
-            "Delete these yourself. PgUp/PgDn scroll, Esc closes."
+            "Delete these yourself. This list is gone when you close Duet. PgUp/PgDn scroll, \
+             Esc closes."
         );
         let commands_copied = Some(Copied::Commands);
         for (to_check, commands, copied) in [(true, true, commands_copied), (true, false, None)] {
@@ -1111,6 +1190,52 @@ mod tests {
             report_title(JobKind::Move, &report),
             "Move \u{2014} 2 skipped"
         );
+    }
+
+    #[test]
+    fn a_report_of_what_a_delete_left_offers_no_re_run() {
+        let permanent = JobKind::Delete { permanent: true };
+        let mut report = JobReport {
+            skipped: vec![skip("/a", "Still there. Duet doesn't go on deleting")],
+            ..Default::default()
+        };
+        let title = |kind, report: &JobReport| report_title(kind, report);
+        assert_eq!(
+            title(permanent, &report),
+            "Permanent delete stopped: 1 item left"
+        );
+        // One the user had kept from the start is among them.
+        report
+            .skipped
+            .push(skip("/b", "write-protected, left alone"));
+        let cannot_tell = "Duet can't tell whether this is still there (no answer).";
+        report.skipped.push(skip("/c", cannot_tell));
+        assert_eq!(
+            title(permanent, &report),
+            "Permanent delete stopped: 3 items left"
+        );
+        assert_eq!(
+            title(JobKind::PurgeTrash, &report),
+            "Emptying the trash stopped: 3 items left"
+        );
+        assert_eq!(skips_heading(&report), "Left");
+        for can_rerun in [true, false] {
+            let hint = hint_for(&report, can_rerun, false, false, None);
+            assert!(!hint.contains("re-run") && !hint.contains('R'), "{hint}");
+        }
+
+        let other = JobReport {
+            skipped: vec![skip("/a", "already there")],
+            ..Default::default()
+        };
+        assert_eq!(
+            title(permanent, &other),
+            "Delete (permanent) \u{2014} 1 skipped"
+        );
+        assert_eq!(skips_heading(&other), "Skipped");
+        let hint = |can_rerun| hint_for(&other, can_rerun, false, false, None);
+        assert!(hint(true).contains("Enter/R to re-run"));
+        assert!(hint(false).contains("Nothing here can be re-run"));
     }
 
     /// Unreachable through the UI (the operation manager refuses to open a

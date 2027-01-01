@@ -64,7 +64,9 @@ pub fn own_trash(drive: &Path) {
     assert!(!path.exists());
     let mounts = MountScan::Explicit(vec![drive.to_path_buf()]);
     let listed = list_trash_entries_with_mounts(&world.state, &mounts).unwrap();
-    assert!(listed.iter().any(|e| e.original_path == path), "{listed:?}");
+    // (As it is listed, with its own time.)
+    let entry = listed.into_iter().find(|e| e.original_path == path);
+    let entry = entry.expect("it is listed");
     let cancel = CancelToken::new();
     let options = PlanOptions::default();
     let plan = block_on(plan_trash_restore(
@@ -240,7 +242,8 @@ fn a_failed_move_into_the_trash_leaves_no_sidecar() {
             match failure {
                 "not allowed" => allow(0o500),
                 "taken" => write_file(&entry.content_path, b"other"),
-                _ => std::fs::remove_file(&file).unwrap(),
+                // (Another file there would not be taken.)
+                _ => std::fs::rename(&file, dir.join("elsewhere")).unwrap(),
             }
             let what = format!("{folder} {failure}");
             let kind = JobKind::Delete { permanent: false };
@@ -254,7 +257,7 @@ fn a_failed_move_into_the_trash_leaves_no_sidecar() {
                     assert_eq!(std::fs::read(&entry.content_path).unwrap(), b"other");
                     std::fs::remove_file(&entry.content_path).unwrap();
                 }
-                _ => write_file(&file, b"mine"),
+                _ => std::fs::rename(dir.join("elsewhere"), &file).unwrap(),
             }
             assert_eq!(std::fs::read(&file).unwrap(), b"mine", "{what}");
             let again = duet_ops::plan_from_report(&plan, &report);
@@ -383,7 +386,7 @@ fn trash_and_restore(dir: &Path) {
     };
     assert_eq!(paths(&listed), paths(&entries));
 
-    let plan = block_on(plan_trash_restore(&*fs, &entries, options, &cancel)).unwrap();
+    let plan = block_on(plan_trash_restore(&*fs, &listed, options, &cancel)).unwrap();
     clean(&run(Backend::Local, JobKind::RestoreFromTrash, plan));
     assert_eq!(std::fs::read(dir.join("file")).unwrap(), b"file");
     assert_eq!(std::fs::read(dir.join("folder/x")).unwrap(), b"x");

@@ -95,6 +95,7 @@ use duet_platform::trash::TrashEntry;
 use duet_types::{ErrorKind, UnixPathBuf, VPath};
 use duet_vfs::FileSystem;
 
+use crate::chosen::{Again, Chosen, Differs};
 use crate::plan::{Plan, PlanOptions};
 use crate::planner::{CancelToken, PlannerError, refuse_mounted};
 use crate::step::{RemoveMode, Step};
@@ -125,6 +126,7 @@ pub async fn plan_trash_restore(
 ) -> Result<Plan, PlannerError> {
     let mut steps: Vec<Step> = Vec::new();
     let mut roots: Vec<crate::JobRoot> = Vec::new();
+    let mut chosen = Chosen::now();
 
     for entry in entries {
         if cancel.is_cancelled() {
@@ -134,6 +136,10 @@ pub async fn plan_trash_restore(
         let content = path_to_vpath(&entry.content_path)?;
         let info = path_to_vpath(&entry.info_path)?;
         let original = path_to_vpath(&entry.original_path)?;
+        if is_another_now(entry).await {
+            steps.push(left_there(content, Again::Restore));
+            continue;
+        }
         roots.extend(entry_roots(&content, &info));
 
         // AC: "restore into a deleted parent recreates it." Purely
@@ -169,6 +175,9 @@ pub async fn plan_trash_restore(
         }
 
         let rename_index = steps.len() as u32;
+        if let Ok(meta) = fs.stat(&content, false).await {
+            chosen.add(steps.len(), &meta);
+        }
         steps.push(Step::Rename {
             source: content,
             dest: original,
@@ -177,6 +186,10 @@ pub async fn plan_trash_restore(
             conflict: None,
             depends_on: None,
         });
+        // Once this one is gone, its name is free for what is trashed next.
+        if let Ok(meta) = fs.stat(&info, false).await {
+            chosen.add(steps.len(), &meta);
+        }
         steps.push(Step::Remove {
             target: info,
             mode: RemoveMode::File,
@@ -189,6 +202,7 @@ pub async fn plan_trash_restore(
 
     Ok(Plan::new(steps, options)
         .with_roots(dedup_roots(roots))
+        .with_chosen(chosen)
         .with_recorded_roots(fs)
         .await)
 }
@@ -223,6 +237,7 @@ pub async fn plan_trash_purge(
     }
     refuse_mounted(fs, &contents, false, cancel).await?;
 
+    let mut chosen = Chosen::now();
     for entry in entries {
         if cancel.is_cancelled() {
             return Err(PlannerError::Cancelled);
@@ -230,7 +245,13 @@ pub async fn plan_trash_purge(
 
         let content = path_to_vpath(&entry.content_path)?;
         let info = path_to_vpath(&entry.info_path)?;
+        if is_another_now(entry).await {
+            steps.push(left_there(content, Again::Delete));
+            continue;
+        }
         roots.extend(entry_roots(&content, &info));
+        // Without its `.trashinfo` nobody could restore what stays.
+        let mut content_goes = None;
         match fs.stat(&content, false).await {
             Ok(meta) => {
                 let mode = if meta.kind.is_dir() {
@@ -238,6 +259,8 @@ pub async fn plan_trash_purge(
                 } else {
                     RemoveMode::File
                 };
+                chosen.add(steps.len(), &meta);
+                content_goes = Some(steps.len() as u32);
                 steps.push(Step::Remove {
                     target: content,
                     mode,
@@ -249,11 +272,14 @@ pub async fn plan_trash_purge(
         }
 
         match fs.stat(&info, false).await {
-            Ok(_) => steps.push(Step::Remove {
-                target: info,
-                mode: RemoveMode::File,
-                depends_on: None,
-            }),
+            Ok(meta) => {
+                chosen.add(steps.len(), &meta);
+                steps.push(Step::Remove {
+                    target: info,
+                    mode: RemoveMode::File,
+                    depends_on: content_goes,
+                });
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(PlannerError::Vfs(e)),
         }
@@ -261,8 +287,26 @@ pub async fn plan_trash_purge(
 
     Ok(Plan::new(steps, options)
         .with_roots(dedup_roots(roots))
+        .with_chosen(chosen)
         .with_recorded_roots(fs)
         .await)
+}
+
+/// Whether the trash has another item under the name of `entry` since that was listed:
+/// the user may have looked at the list for long, or the entries before it took long.
+/// Not if its note can't be read any more, which says nothing.
+async fn is_another_now(entry: &TrashEntry) -> bool {
+    let asked = entry.clone();
+    let now = tokio::task::spawn_blocking(move || duet_platform::trash::entry_now(&asked));
+    now.await.ok().flatten().is_some_and(|now| now != *entry)
+}
+
+/// (Planned now, in a first run: nothing was cut short.)
+fn left_there(content: VPath, again: Again) -> Step {
+    Step::Skip {
+        path: content,
+        reason: Differs::Another.reason(again, None),
+    }
 }
 
 /// The top folder of the drive whose own trash holds `trashed`, or `None`
@@ -292,6 +336,18 @@ fn entry_roots(content: &VPath, info: &VPath) -> Vec<crate::JobRoot> {
         }],
         None => crate::plan::roots_of(&[content.clone(), info.clone()], None),
     }
+}
+
+/// Where the item is that the `.trashinfo` at `note` is about; `None` if that is no
+/// `.trashinfo` of a trash.
+pub(crate) fn content_of_note(note: &VPath) -> Option<VPath> {
+    let name = note.inner().file_name()?.strip_suffix(".trashinfo")?;
+    let info = note.parent()?;
+    if info.inner().file_name() != Some("info") {
+        return None;
+    }
+    let files = info.parent()?.join("files").ok()?;
+    files.join(name).ok()
 }
 
 /// `roots` with each one kept once, in order.
@@ -400,12 +456,14 @@ mod tests {
             ),
         )
         .unwrap();
-        TrashEntry {
+        let entry = TrashEntry {
             content_path,
             info_path,
             original_path: original.to_path_buf(),
             deleted_at: SystemTime::UNIX_EPOCH,
-        }
+        };
+        // As it is listed.
+        duet_platform::trash::entry_now(&entry).expect("a readable note")
     }
 
     // -- plan_trash_restore ---------------------------------------------
@@ -792,6 +850,7 @@ mod tests {
             original_path: PathBuf::from("/wherever/adir"),
             deleted_at: SystemTime::UNIX_EPOCH,
         };
+        let entry = duet_platform::trash::entry_now(&entry).unwrap();
 
         let fs = local_fs();
         let cancel = CancelToken::new();

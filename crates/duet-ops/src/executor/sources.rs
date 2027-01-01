@@ -185,8 +185,15 @@ impl Sources {
 
     /// Whether the job itself gave the file its change time ([`Sources::unlinked`]).
     fn unlinked(&self, look: &Look) -> bool {
-        let unlinked = self.unlinked.lock().unwrap();
-        look.number.is_some_and(|number| unlinked.contains(&number))
+        look.number.is_some_and(|number| self.has_unlinked(number))
+    }
+
+    pub(super) fn has_unlinked(&self, number: (u64, u64)) -> bool {
+        self.unlinked.lock().unwrap().contains(&number)
+    }
+
+    pub(super) fn unlinks(&self, number: (u64, u64)) {
+        self.unlinked.lock().unwrap().insert(number);
     }
 
     fn record(&self, step: u32, look: Look) {
@@ -430,7 +437,7 @@ pub(super) async fn before_removal(
                 return kept(format!("{target} was not removed: {why}"));
             }
             if let Some(number) = now.number.filter(|_| now.has_links) {
-                ctx.sources.unlinked.lock().unwrap().insert(number);
+                ctx.sources.unlinks(number);
             }
             return Ok(Removal::Now(hold));
         }
@@ -637,6 +644,6 @@ fn why_kept(source: &VPath, copy: &VPath, why: &Compared) -> String {
     }
 }
 
-fn skipped(reason: String) -> StepAttempt {
+pub(super) fn skipped(reason: String) -> StepAttempt {
     StepAttempt::Done(StepOutcome::Skipped { reason })
 }

@@ -139,13 +139,16 @@ fn no_text_names_our_papers() {
 /// Texts that say to delete a file without a word about a check, and may: their
 /// drive has a journal, or answered just before and two names of one file, or two
 /// files of the job, were seen there. None is about what a cut can leave.
-const NOT_AFTER_A_CUT: [&str; 5] = [
+const NOT_AFTER_A_CUT: [&str; 6] = [
     "Delete that copy and",
     "a second hard link; delete one of the two",
     "look before you delete either name",
     "another program saved it again; compare",
     // Another deletion, by Duet.
     "not deleted (delete it again to be asked",
+    // Of what a first run left alone (`duet_ops`' `chosen`); a run that goes on after
+    // an interruption asks for the check.
+    "Select it and delete it again if you don't need it.",
 ];
 
 /// Whether `text` advises to delete a file, and names no check before that. (Also

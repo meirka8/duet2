@@ -61,10 +61,11 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
 }
 
 /// The plan with its roots taken away: what every job did before the
-/// guard (and a job from a journal written before `Plan::roots`).
+/// guard (and a job from a journal written before `Plan::roots`). Nor does it know
+/// which files it was planned for, or it would leave those outside alone too.
 fn unguarded(mut plan: Plan) -> Plan {
     plan.roots.clear();
-    plan
+    crate::left_deletes::as_an_older_duet_wrote_it(plan)
 }
 
 /// The one step that failed, refused by the guard.

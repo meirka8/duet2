@@ -10,13 +10,13 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use duet_types::{ErrorKind, VPath, VfsError};
-use duet_vfs::FileSystem;
+use duet_vfs::{FileSystem, RemoveKind};
 
 use super::{ResumePlan, why_untouchable};
 use crate::drives::DriveCheck;
 use crate::job::JobKind;
 use crate::journal::RecoveryReport;
-use crate::plan::Plan;
+use crate::plan::{JobRoot, Plan};
 use crate::step::{RemoveMode, Step};
 
 /// How the reasons begin, for [`is_left_by_a_delete`].
@@ -45,7 +45,12 @@ fn why_there(begin: &str, drive: &DriveCheck) -> String {
         ),
         IN_THE_TRASH => format!(
             "{IN_THE_TRASH} Duet doesn't go on emptying the trash by itself after an \
-             interruption.{check} Empty it again if you don't need it.{below}"
+             interruption.{check} Delete it from the trash again if you don't need it.{below}"
+        ),
+        // (Kept for the check.)
+        NOTE if !check.is_empty() => format!(
+            "{NOTE} Duet left the note there.{check} If no other program uses that name, it \
+             can be deleted.{below}"
         ),
         NOTE => format!(
             "{NOTE} Another program may be using that name now, so Duet left the note \
@@ -59,8 +64,9 @@ fn why_there(begin: &str, drive: &DriveCheck) -> String {
 }
 
 /// The sentence that asks for a check of `drive`, with a space before it, and its
-/// commands for the end of the text; both empty if it repairs itself.
-fn checked(drive: &DriveCheck) -> (String, String) {
+/// commands for the end of the text; both empty if it repairs itself. (Also for what
+/// a job left alone, `crate::chosen`.)
+pub(crate) fn checked(drive: &DriveCheck) -> (String, String) {
     if !drive.is_needed_after_a_cut() {
         return (String::new(), String::new());
     }
@@ -73,7 +79,7 @@ fn checked(drive: &DriveCheck) -> (String, String) {
 fn cannot_tell(why: &str) -> String {
     let (check, below) = checked(&DriveCheck::UNKNOWN);
     format!(
-        "{CANNOT_TELL} ({why}). Duet won't delete it by itself.{check} Then look, and delete it \
+        "{CANNOT_TELL} ({why}). Duet won't delete it by itself.{check} Look first, and delete it \
          if you don't need it.{below}"
     )
 }
@@ -86,15 +92,9 @@ fn is_note(plan: &Plan, index: u32) -> Option<Option<u32>> {
         Some(Step::Remove { target, .. }) => Some(target),
         _ => None,
     };
-    let note = target(index)?;
-    let about = note.inner().file_name()?.strip_suffix(".trashinfo")?;
-    if note.parent()?.inner().file_name() != Some("info") {
-        return None;
-    }
-    let content = index.checked_sub(1).filter(|&content| {
-        target(content).is_some_and(|content| content.inner().file_name() == Some(about))
-    });
-    Some(content)
+    let about = crate::trash_restore::content_of_note(target(index)?)?;
+    let content = index.checked_sub(1);
+    Some(content.filter(|&content| target(content) == Some(&about)))
 }
 
 enum Now {
@@ -116,28 +116,28 @@ async fn untold(fs: &dyn FileSystem, plan: &Plan) -> HashMap<VPath, Box<VfsError
 }
 
 /// The deepest root `path` is below.
-fn root_of<'a>(plan: &'a Plan, path: &VPath) -> Option<&'a VPath> {
-    let roots = plan.roots.iter().map(|root| &root.path);
-    let above = roots.filter(|root| crate::plan::is_within(path, root));
-    above.max_by_key(|root| root.inner().components().count())
+fn root_of<'a>(plan: &'a Plan, path: &VPath) -> Option<&'a JobRoot> {
+    let roots = plan.roots.iter();
+    let above = roots.filter(|root| crate::plan::is_within(path, &root.path));
+    above.max_by_key(|root| root.path.inner().components().count())
 }
 
 async fn look(fs: &dyn FileSystem, plan: &Plan, path: &VPath) -> Now {
     match fs.stat(path, false).await {
         Ok(_) => Now::There,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            // A journal without roots: at least the folder has to be there.
-            let folder = path.parent().filter(|_| root_of(plan, path).is_none());
-            match folder {
-                Some(folder) if fs.stat(&folder, true).await.is_err() => {
-                    Now::CannotTell(plainly(&VfsError::new(ErrorKind::NotFound, "")))
-                }
-                _ => Now::Gone,
+            // Unless the job knows its folder again (journals of an older Duet had no
+            // roots), it can be the empty one a drive that is away was mounted on.
+            match root_of(plan, path).and_then(|root| root.identity) {
+                Some(_) => Now::Gone,
+                None => Now::CannotTell(NO_DRIVE.to_string()),
             }
         }
         Err(e) => Now::CannotTell(plainly(&e)),
     }
 }
+
+const NO_DRIVE: &str = "it isn't at its path, and the job didn't note which drive it was on";
 
 fn plainly(why: &VfsError) -> String {
     match why.kind() {
@@ -184,6 +184,7 @@ pub(super) async fn decide(
     let mut skips = Vec::new();
     // By the folder they are in: there can be thousands of items.
     let mut drives: HashMap<Option<VPath>, DriveCheck> = HashMap::new();
+    let mut damages: HashMap<Option<VPath>, Option<DriveCheck>> = HashMap::new();
     let mut redo = Vec::new();
     let mut already_applied = Vec::new();
     // Entries of the trash that are named: not their notes as well.
@@ -200,7 +201,7 @@ pub(super) async fn decide(
             // (These jobs have no others.)
             _ => continue,
         };
-        let why = root_of(plan, target).and_then(|root| untold_at.get(root));
+        let why = root_of(plan, target).and_then(|root| untold_at.get(&root.path));
         let now = match why {
             Some(why) => Now::CannotTell(plainly(why)),
             None => match found.remove(&index) {
@@ -215,19 +216,30 @@ pub(super) async fn decide(
             continue;
         }
         let is_open = report.incomplete_steps.contains(&index);
-        let mut still_there = |begin| {
-            let drive = drives.entry(target.parent());
-            why_there(begin, drive.or_insert_with(|| DriveCheck::of(target)))
-        };
         let reason = match now {
             Now::Gone => {
                 already_applied.push(index);
                 continue;
             }
-            Now::There if note.is_some() => still_there(NOTE),
-            Now::There if mode == RemoveMode::Recursive && is_open => still_there(PARTLY),
-            Now::There if report.kind == JobKind::PurgeTrash => still_there(IN_THE_TRASH),
-            Now::There => still_there(STILL_THERE),
+            Now::There if let Some(content) = note => {
+                let damaged = damaged_at(&mut damages, target).clone();
+                let drive = drive_of(&mut drives, target);
+                if may_remove_note(drive, damaged.is_some())
+                    && is_note_of_nothing(fs, report, only, index, content).await
+                    && fs.remove(target, RemoveKind::File).await.is_ok()
+                {
+                    already_applied.push(index);
+                    continue;
+                }
+                why_there(NOTE, damaged.as_ref().unwrap_or(drive))
+            }
+            Now::There if mode == RemoveMode::Recursive && is_open => {
+                why_there(PARTLY, drive_of(&mut drives, target))
+            }
+            Now::There if report.kind == JobKind::PurgeTrash => {
+                why_there(IN_THE_TRASH, drive_of(&mut drives, target))
+            }
+            Now::There => why_there(STILL_THERE, drive_of(&mut drives, target)),
             Now::CannotTell(why) => cannot_tell(&why),
         };
         named.insert(index);
@@ -244,6 +256,69 @@ pub(super) async fn decide(
     }
 }
 
+/// Whether a `.trashinfo` that nobody needs may be removed while the resume is
+/// prepared. The interruption can have been a cut, after which a removal on a drive
+/// that doesn't repair itself, or one the kernel found errors on (`damaged`), can
+/// destroy another file: there it stays, and the check is asked for.
+fn may_remove_note(drive: &DriveCheck, damaged: bool) -> bool {
+    !drive.is_needed_after_a_cut() && !damaged
+}
+
+/// The check of the drive the folder of `target` is on if the kernel found errors in
+/// its filesystem, looked up once for each folder in `damaged`. Blocking.
+fn damaged_at<'a>(
+    damaged: &'a mut HashMap<Option<VPath>, Option<DriveCheck>>,
+    target: &VPath,
+) -> &'a Option<DriveCheck> {
+    damaged.entry(target.parent()).or_insert_with(|| {
+        let folder = target.parent()?;
+        let folder = duet_vfs::local::local_path(&folder).ok()?;
+        DriveCheck::of_a_damaged(&folder)
+    })
+}
+
+/// The check of the drive `target` is on, looked up once for each folder in `drives`.
+fn drive_of<'a>(
+    drives: &'a mut HashMap<Option<VPath>, DriveCheck>,
+    target: &VPath,
+) -> &'a DriveCheck {
+    drives
+        .entry(target.parent())
+        .or_insert_with(|| DriveCheck::of(target))
+}
+
+/// Whether the `.trashinfo` step `index` is about is of something this job removed,
+/// step `content`, and nobody has touched it since. Else another program may be
+/// moving something into the trash under that name just now: it writes this first.
+async fn is_note_of_nothing(
+    fs: &dyn FileSystem,
+    report: &RecoveryReport,
+    only: Option<&BTreeSet<u32>>,
+    index: u32,
+    content: Option<u32>,
+) -> bool {
+    let Some(content) = content else {
+        return false;
+    };
+    let not_done = [&report.unsuccessful_steps, &report.not_started_steps];
+    let is_ours = !not_done.into_iter().flatten().any(|&step| step == content)
+        && !only.is_some_and(|only| only.contains(&content));
+    let plan = &report.plan;
+    let (Some(Step::Remove { target: was, .. }), Some(Step::Remove { target: note, .. })) = (
+        plan.steps.get(content as usize),
+        plan.steps.get(index as usize),
+    ) else {
+        return false;
+    };
+    let Some(item) = plan.chosen.get(index).filter(|_| is_ours) else {
+        return false;
+    };
+    super::is_absent(fs, was).await
+        && crate::chosen::is_untouched(fs, item, note)
+            .await
+            .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,7 +331,7 @@ mod tests {
         let stick = DriveCheck::for_tests("/dev/sdb1");
         for (begin, advice) in [
             (STILL_THERE, "Select it and delete it again"),
-            (IN_THE_TRASH, "Empty it again"),
+            (IN_THE_TRASH, "Delete it from the trash again"),
             (PARTLY, "Look into it, then delete it again"),
             (NOTE, "it can be deleted"),
         ] {
@@ -272,6 +347,30 @@ mod tests {
             }
         }
         assert!(!is_left_by_a_delete("already there"));
+        // A note kept for the check says so; one that can't be taken for another
+        // program's says why.
+        let kept = why_there(NOTE, &stick);
+        for said in [
+            "note there. If its drive",
+            "If no other program uses that name",
+        ] {
+            assert!(kept.contains(said), "{kept}");
+        }
+        let plain = why_there(NOTE, &itself);
+        let other = "Another program may be using that name";
+        assert!(plain.contains(other), "{plain}");
+    }
+
+    /// A note nobody needs goes only where a removal after a cut harms nothing else:
+    /// on a drive that repairs itself and that has no errors.
+    #[test]
+    fn a_note_goes_only_from_a_drive_that_needs_no_check() {
+        let stick = DriveCheck::for_tests("/dev/sdb1");
+        let itself = DriveCheck::for_tests_of_one_in_memory();
+        assert!(!may_remove_note(&stick, false));
+        assert!(may_remove_note(&itself, false));
+        assert!(!may_remove_note(&itself, true));
+        assert!(!may_remove_note(&stick, true));
     }
 
     /// What can't be seen is on a drive that can be away, or another one: that is
@@ -288,11 +387,11 @@ mod tests {
             ),
             "{said}"
         );
-        let look = "Then mount it again. Then look, and delete it if you don't need it.\n";
+        let look = "Then mount it again. Look first, and delete it if you don't need it.\n";
         assert!(said.contains(look), "{said}");
         assert_eq!(DriveCheck::commands_in(&said), check.commands());
         let asked = DriveCheck::asked_for_until(&said).unwrap();
-        assert!(asked < said.find("Then look").unwrap(), "{said}");
+        assert!(asked < said.find("Look first").unwrap(), "{said}");
         assert!(is_left_by_a_delete(&said), "{said}");
     }
 }
