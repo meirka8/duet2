@@ -78,6 +78,12 @@ const SCRIPT: &str = concat!(
 
 #[track_caller]
 fn device(args: &[&str]) {
+    device_says(args);
+}
+
+/// [`device`], with what the script printed.
+#[track_caller]
+fn device_says(args: &[&str]) -> String {
     let what = format!("{SCRIPT} {}", args.join(" "));
     // What the script itself waits for is not to be seen in this process.
     let _overdue = crate::harness::Overdue::watch(move || {
@@ -105,6 +111,7 @@ fn device(args: &[&str]) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 /// Where device images and mount points live: on a real disk, not a
@@ -321,9 +328,10 @@ impl FlakeyFs {
         device(&["flakey-remount", &self.name, self.mnt.to_str().unwrap()]);
     }
 
-    /// The owner of a FAT or exFAT stick has it checked and repaired.
-    fn check(&self) {
-        device(&["flakey-check", &self.name, self.mnt.to_str().unwrap()]);
+    /// The owner of a FAT stick has it checked and repaired. Returns what the
+    /// check said.
+    fn check(&self) -> String {
+        device_says(&["flakey-check", &self.name, self.mnt.to_str().unwrap()])
     }
 }
 
@@ -2729,9 +2737,10 @@ impl FlakeyFs {
 }
 
 /// A stick that takes no writes for a moment while a move replaces files on it:
-/// those not replaced by then keep what they had, although it works again, and
-/// every source is still there or moved in one piece. (While it takes none, each
-/// file fails by its content, before it replaces anything.)
+/// those not replaced by then keep what they had (on FAT, once the stick was
+/// checked, if a folder was torn), although it works again, and every source is
+/// still there or moved in one piece. (While it takes none, each file fails by
+/// its content, before it replaces anything.)
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn dm_flakey_a_stick_that_fails_writes_costs_no_file_that_was_still_to_be_replaced() {
@@ -2804,16 +2813,30 @@ fn dm_flakey_a_stick_that_fails_writes_costs_no_file_that_was_still_to_be_replac
         fs.remount();
         let mut found = look();
         // That many are not lost one by one: the folder cannot be read. FAT has no
-        // journal, and the first name a job adds can make the folder longer: if only half
-        // of that arrives, the kernel reads none of it any more, although all of it is
-        // there. So what counts is what its owner has once the stick was checked, and if
-        // that is not all, what was seen is told.
+        // journal, and a name a job adds (a temporary copy's is enough) can make the
+        // folder longer: if apparently only half of that arrives, the kernel reads none
+        // of it any more, although all of it is there. So what counts is what its owner
+        // has once the stick was checked. Only that is checked: a check could hide any
+        // other damage, and on exFAT this has not been seen.
         let mut seen = String::new();
         if neither(&found) > at_once {
             seen = fs.what_is_wrong(&into.join("src"), &found, &report);
-            fs.check();
+            eprintln!("{seen}");
+            // Refused as a whole: neither listed nor any file of it opened (EIO).
+            let eio = |e: &std::io::Error| e.raw_os_error() == Some(libc::EIO);
+            let unlisted = match std::fs::read_dir(into.join("src")) {
+                Err(e) => eio(&e),
+                Ok(mut all) => all.any(|one| one.is_err_and(|e| eio(&e))),
+            };
+            let refused = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+            let refused = Now::Unread(refused);
+            assert!(
+                fs.kind == "flakey-up-vfat" && unlisted && count(&found, &refused) == found.len(),
+                "not a torn folder on FAT32, so not checked: {report:?}\n{seen}"
+            );
+            eprintln!("the check said: {}", fs.check());
             found = look();
-            eprintln!("{seen}\nafter the check: {}", counted(&found));
+            eprintln!("after the check: {}", counted(&found));
         }
         let (kept, replaced) = (count(&found, &Now::Kept), count(&found, &Now::Replaced));
         let neither = neither(&found);
@@ -2833,8 +2856,8 @@ fn dm_flakey_a_stick_that_fails_writes_costs_no_file_that_was_still_to_be_replac
         assert!(kept >= refused, "{report:?}");
         assert!(
             neither <= at_once,
-            "{neither} files of the user are neither as they were nor replaced, also after the \
-             stick was checked: {}\n{seen}",
+            "{neither} files of the user are neither as they were nor replaced (after a check, \
+             if the folder was torn): {}\n{seen}",
             counted(&found)
         );
     }

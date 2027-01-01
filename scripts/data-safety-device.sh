@@ -323,7 +323,8 @@ flakey-check)
     exfat) check=(fsck.exfat -p) ;;
     *) die "no check for '$kind'" ;;
     esac
-    umount "$mnt" 2>/dev/null || umount -l "$mnt"
+    # Not lazily: a check must never run under a filesystem still in use.
+    umount "$mnt" || die "cannot unmount $mnt for a check"
     load_table "$name" "$(allow_table "$sectors" "$loopdev")"
     # Once is not always enough: until it finds nothing (0).
     clean=
