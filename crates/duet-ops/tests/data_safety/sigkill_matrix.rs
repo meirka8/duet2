@@ -287,11 +287,34 @@ pub fn finish_by_resume(crashed: &Crashed<'_>, backend: Backend) -> Option<Resum
     // does not get its times, and the job that finishes names it
     // (`executor::folders::on_record`; docs/crash-safety.md, "Whose a folder is").
     let unproven = unproven_folders(crashed);
+    // Left as it is, but never more open than it was made: closed.
+    for dest in &unproven {
+        // (A folder made with the backend's default has nothing to be closed to: its
+        // source's mode was not known, and no `SetMeta` could set one either.)
+        let made_with = plan.steps.iter().find_map(|step| match step {
+            Step::CreateDir { dest: at, mode } if real(at) == *dest => *mode,
+            _ => None,
+        });
+        let now = match crashed.after.get(dest) {
+            Some(Node::Dir { mode, .. }) => *mode,
+            _ => None,
+        };
+        if let (Some(now), Some(closed)) = (now, made_with) {
+            assert_eq!(
+                now & 0o7777 & !closed,
+                0,
+                "{dest:?} was left {now:o}, more open than the {closed:o} it is made with"
+            );
+        }
+    }
     if !unproven.is_empty() {
         let report = resumed.as_ref().and_then(|r| r.report.as_ref());
         let report = report.expect("a job that names the folders it left alone");
         for dest in &unproven {
-            let is_named = report.remarks.iter().any(|r| real(&r.path) == *dest);
+            // (`executor::folders::remarks`.)
+            let is_named = report.remarks.iter().any(|r| {
+                real(&r.path) == *dest && r.reason.contains("couldn't tell whether this folder")
+            });
             assert!(is_named, "{dest:?} is not named: {:?}", report.remarks);
         }
     }
