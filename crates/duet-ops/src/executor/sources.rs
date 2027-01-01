@@ -286,7 +286,7 @@ pub(super) async fn copy_instead(
     // What the steps after it do for a planned copy.
     let at = ctx.own.follow(&ctx.plan, Some(step_index), dest);
     let finish = async {
-        ctx.fs.set_meta(&at, &patch).await?;
+        super::set_meta_step(ctx, step_index, &at, &patch).await?;
         if ctx.plan.options.durability == Durability::None {
             return Ok(());
         }

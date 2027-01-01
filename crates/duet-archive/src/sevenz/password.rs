@@ -101,7 +101,7 @@ impl SevenZFormat {
             .clone()
             .spawn_blocking(move || Self::try_password(&ctx, trial, &cancel))
             .await
-            .map_err(|e| fatal(format!("checking the password failed: {e}")))?
+            .map_err(|e| fatal(duet_vfs::mount::why_not_read(&e)))?
     }
 
     /// Unpacks file `trial` with the context's password. Blocking.

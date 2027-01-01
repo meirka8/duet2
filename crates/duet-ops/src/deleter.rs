@@ -1320,6 +1320,7 @@ mod tests {
                     step_index: 0,
                     not_tried: false,
                     outcome: crate::journal::StepOutcome::Succeeded,
+                    made: None,
                 })
                 .unwrap();
             // Step 1 (the Rename): its own Intent is recorded -- the

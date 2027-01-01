@@ -248,6 +248,7 @@ fn journal(state_dir: &Path, n: u32) {
                 step_index: i,
                 not_tried: false,
                 outcome: StepOutcome::Succeeded,
+                made: None,
             })
             .expect("append completion");
     }

@@ -216,6 +216,15 @@ pub struct Plan {
     /// ([`crate::JournalReader::scan_each`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) goes_on_with: Option<crate::JobId>,
+    /// Whose the folders are that an earlier run of the job came to: the user's keep
+    /// their mode, access list and times, as does any other that is there.
+    #[serde(default, skip_serializing_if = "Folders::is_empty")]
+    pub(crate) folders: Folders,
+    /// In a journal: whether it says which folders were there *before* it says that the
+    /// job is to make them ([`crate::JournalRecord::WasThere`]). Those of an older Duet
+    /// do not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) looks_first: bool,
     /// Of that job, which the user had cancelled, the steps that were to be tried
     /// again: its journal says neither, and this one has none until it began
     /// ([`crate::run_again`]).
@@ -230,6 +239,101 @@ pub struct Plan {
     /// When the job began whose journal this plan was read from.
     #[serde(skip)]
     pub(crate) began: Option<Timestamp>,
+}
+
+/// Whose the folders are that a job was to make: paths in a [`Plan`], steps in a report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folders<T = VPath> {
+    /// There before.
+    pub users: Vec<T>,
+    /// Certainly made by the job, and which entry that was. One with another number or
+    /// time of birth is not it any more, but the user's.
+    pub own: Vec<(T, Option<MadeFolder>)>,
+    /// Treated as the user's, and named in the report.
+    pub unsure: Vec<T>,
+}
+
+impl<T> Default for Folders<T> {
+    fn default() -> Self {
+        let (users, own, unsure) = (Vec::new(), Vec::new(), Vec::new());
+        Folders { users, own, unsure }
+    }
+}
+
+/// A folder that the job made, to know it again. Without the number of its drive, which
+/// is another one after the next start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MadeFolder {
+    ino: u64,
+    /// Where the drive says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    born: Option<Timestamp>,
+}
+
+impl MadeFolder {
+    pub(crate) fn of(entry: &EntryIdentity) -> Option<Self> {
+        let born = entry.born();
+        entry.ino.map(|ino| MadeFolder { ino, born })
+    }
+
+    pub(crate) fn is(&self, now: &Self) -> bool {
+        let born = self.born.zip(now.born);
+        self.ino == now.ino && born.is_none_or(|(then, now)| then == now)
+    }
+}
+
+/// See [`Folders`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Whose {
+    Users,
+    Own(Option<MadeFolder>),
+    Unsure,
+}
+
+impl<T> Folders<T> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.users.is_empty() && self.own.is_empty() && self.unsure.is_empty()
+    }
+
+    pub(crate) fn push(&mut self, folder: T, whose: Whose) {
+        match whose {
+            Whose::Users => self.users.push(folder),
+            Whose::Own(made) => self.own.push((folder, made)),
+            Whose::Unsure => self.unsure.push(folder),
+        }
+    }
+
+    fn all(&self) -> impl Iterator<Item = (&T, Whose)> {
+        let users = self.users.iter().map(|at| (at, Whose::Users));
+        let own = self.own.iter().map(|(at, made)| (at, Whose::Own(*made)));
+        let unsure = self.unsure.iter().map(|at| (at, Whose::Unsure));
+        users.chain(own).chain(unsure)
+    }
+}
+
+impl Folders {
+    pub(crate) fn by_path(&self) -> HashMap<VPath, Whose> {
+        self.all().map(|(at, whose)| (at.clone(), whose)).collect()
+    }
+
+    pub(crate) fn of(all: HashMap<VPath, Whose>) -> Self {
+        let mut folders = Folders::default();
+        for (at, whose) in all {
+            folders.push(at, whose);
+        }
+        folders
+    }
+
+    /// With what a run of `plan` found out about the folders that `steps` were to make.
+    pub(crate) fn and(&self, plan: &Plan, steps: &Folders<u32>) -> Self {
+        let mut all = self.by_path();
+        for (&step, whose) in steps.all() {
+            if let Some(Step::CreateDir { dest, .. }) = plan.steps.get(step as usize) {
+                all.insert(dest.clone(), whose);
+            }
+        }
+        Self::of(all)
+    }
 }
 
 /// The mode to make a copy with that gets `patch` once it is complete: at no time
@@ -578,6 +682,8 @@ impl Plan {
             drives: Default::default(),
             containers: Vec::new(),
             goes_on_with: None,
+            folders: Folders::default(),
+            looks_first: false,
             tries_again: None,
             looks: Default::default(),
             began: None,
@@ -1153,5 +1259,30 @@ mod tests {
         let round_tripped: Plan = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(round_tripped, plan);
         assert_eq!(plan.totals, PlanTotals::default());
+    }
+
+    /// A known limit, kept on purpose (`docs/crash-safety.md`, "Whose a folder is"):
+    /// taking every folder on such a drive for another one would leave the job's own
+    /// closed.
+    #[test]
+    fn a_folder_with_the_same_number_and_no_time_of_birth_counts_as_the_same() {
+        let folder = |ino, born: Option<i64>| {
+            let made = born.map(|secs| (EntryKind::Directory, Timestamp::new(secs, 0)));
+            let entry = EntryIdentity {
+                ino: Some(ino),
+                made,
+                ..EntryIdentity::default()
+            };
+            MadeFolder::of(&entry).unwrap()
+        };
+        let (then, later) = (Some(2_000_000_000), Some(2_000_000_001));
+        assert!(folder(7, None).is(&folder(7, None)));
+        // (The epoch, which such a drive can give, is no time of birth.)
+        assert!(folder(7, Some(0)).is(&folder(7, Some(0))));
+        assert!(folder(7, then).is(&folder(7, None)));
+        assert!(folder(7, then).is(&folder(7, then)));
+        assert!(!folder(7, then).is(&folder(7, later)), "its number again");
+        assert!(!folder(7, None).is(&folder(8, None)));
+        assert!(!folder(7, then).is(&folder(8, then)));
     }
 }

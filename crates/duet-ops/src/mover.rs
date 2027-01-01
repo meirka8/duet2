@@ -99,8 +99,8 @@ use crate::destination::{Destination, Target};
 use crate::job::JobKind;
 use crate::plan::{Plan, PlanOptions};
 use crate::planner::{
-    CancelToken, Carry, HardlinkGraph, PlannerError, TopLevel, metadata_to_patch, non_regular_step,
-    refuse_mounted, refuse_move_out, top_level_destinations,
+    CancelToken, Carry, HardlinkGraph, PlannerError, TopLevel, folder_made_with, metadata_to_patch,
+    non_regular_step, refuse_mounted, refuse_move_out, top_level_destinations,
 };
 use crate::step::{RemoveMode, Step, VerifyAlgorithm};
 
@@ -266,7 +266,7 @@ pub async fn plan_move(
             EntryKind::Directory => {
                 steps.push(Step::CreateDir {
                     dest: entry.dest.clone(),
-                    mode: entry.meta.mode,
+                    mode: folder_made_with(&entry.meta),
                 });
                 deferred_meta.push(DeferredMeta {
                     step_index: (steps.len() - 1) as u32,
@@ -345,7 +345,7 @@ pub async fn plan_move(
                     EntryKind::Directory => {
                         steps.push(Step::CreateDir {
                             dest: dest.clone(),
-                            mode: entry.metadata.mode,
+                            mode: folder_made_with(&entry.metadata),
                         });
                         deferred_meta.push(DeferredMeta {
                             step_index: (steps.len() - 1) as u32,

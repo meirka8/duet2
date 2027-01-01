@@ -594,7 +594,7 @@ impl RarFormat {
         let programs = handle
             .spawn_blocking(move || installed(&known, &for_order))
             .await
-            .map_err(|e| refused(format!("looking for a program failed: {e}")))??;
+            .map_err(|e| refused(duet_vfs::mount::why_not_read(&e)))??;
         Ok(Box::new(MemberStream::new(Packed {
             src: src.clone(),
             shared: state.0.clone(),

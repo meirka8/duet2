@@ -2288,7 +2288,11 @@ impl Workspace {
                             outcome,
                             report,
                         } => {
-                            let notice = summarize_job_finished(outcome, &report);
+                            let kind = match report.noted.is_empty() {
+                                true => JobKind::Copy,
+                                false => this.queue.job(job_id).map_or(JobKind::Copy, |j| j.kind),
+                            };
+                            let notice = summarize_job_finished(kind, outcome, &report);
                             if report.lists_what_is_left() {
                                 this.tell_what_is_left(job_id, &report, cx);
                             } else if let Some((level, message)) = notice {
@@ -9345,6 +9349,19 @@ fn finished_with_skips(files: u64, skipped: usize) -> String {
     }
 }
 
+/// That `noted` items of a job let in fewer people than before (`JobReport::noted`).
+fn fewer_people_can_read(kind: JobKind, noted: usize) -> String {
+    match (kind, noted) {
+        (JobKind::Move, 1) => "Fewer people can read 1 moved item than before.".to_string(),
+        (JobKind::Move, n) => format!("Fewer people can read {n} moved items than before."),
+        (_, 1) => "Fewer people can read 1 copy than its original.".to_string(),
+        (_, n) => format!("Fewer people can read {n} copies than their originals."),
+    }
+}
+
+/// Where a toast has no room for the items.
+const SHOWS_WHICH: &str = "Ctrl+O, then Enter, shows which.";
+
 /// After an interrupted delete was gone on with, where its report can't be opened.
 /// Ctrl+O does nothing while the list of interrupted jobs is open.
 fn what_is_left(items: usize, list_is_open: bool) -> String {
@@ -9364,11 +9381,13 @@ fn what_is_left(items: usize, list_is_open: bool) -> String {
 /// human-readable toast, for `Workspace::new`'s `QueueManager` event-
 /// consumer loop. A job that did everything asked gets none: the panels show
 /// the result, and the operation manager keeps the record. Neither does
-/// `Cancelled` -- the user asked for it. Unless files it finished are in
-/// question (`JobReport::in_question`): nothing else would say so. Every other `JobEvent` variant is ignored by
-/// that loop entirely; a live progress UI (T-5.2.2) is a separate, later
+/// `Cancelled` -- the user asked for it -- unless copies stayed closed to others.
+/// Both get one all the same when files the job finished are in question
+/// (`JobReport::in_question`): nothing else would say so. Every other `JobEvent`
+/// variant is ignored by that loop entirely; a live progress UI (T-5.2.2) is a separate, later
 /// task this one deliberately doesn't attempt.
 fn summarize_job_finished(
+    kind: JobKind,
     outcome: JobOutcome,
     report: &JobReport,
 ) -> Option<(NoticeLevel, String)> {
@@ -9385,12 +9404,49 @@ fn summarize_job_finished(
              Ctrl+O, select the job, then Enter, to see them."
         )),
     };
-    let notice = match outcome {
-        JobOutcome::Completed | JobOutcome::Cancelled => None,
-        JobOutcome::CompletedWithSkips => Some((
+    // First, and staying until it is read: what follows can end in commands.
+    match (notice_of(kind, outcome, report), in_question) {
+        (notice, None) => notice,
+        (None, Some(lost)) => Some((NoticeLevel::WarningThatStays, lost)),
+        (Some((NoticeLevel::Error, said)), Some(lost)) => {
+            Some((NoticeLevel::Error, format!("{lost} {said}")))
+        }
+        (Some((_, said)), Some(lost)) => {
+            Some((NoticeLevel::WarningThatStays, format!("{lost} {said}")))
+        }
+    }
+}
+
+/// What [`summarize_job_finished`] says without the files in question.
+fn notice_of(
+    kind: JobKind,
+    outcome: JobOutcome,
+    report: &JobReport,
+) -> Option<(NoticeLevel, String)> {
+    let fewer = match report.noted.len() {
+        0 => None,
+        n => Some(fewer_people_can_read(kind, n)),
+    };
+    let (level, said) = match outcome {
+        JobOutcome::Completed if fewer.is_some() => (NoticeLevel::Warning, "Finished.".to_string()),
+        JobOutcome::Completed if !report.remarks.is_empty() => {
+            let said = "Finished. Others may need access to what is new there. Ctrl+O, then Enter, \
+                        shows why.";
+            return Some((NoticeLevel::Warning, said.to_string()));
+        }
+        JobOutcome::Completed => return None,
+        JobOutcome::Cancelled => match crate::operation_manager::left_closed(report) {
+            0 if fewer.is_none() => return None,
+            0 => (NoticeLevel::Warning, "Cancelled.".to_string()),
+            n => (
+                NoticeLevel::Warning,
+                crate::operation_manager::cancelled_with(n),
+            ),
+        },
+        JobOutcome::CompletedWithSkips => (
             NoticeLevel::Warning,
             finished_with_skips(report.files_completed, report.skipped.len()),
-        )),
+        ),
         JobOutcome::Failed => {
             let first = report
                 .errors
@@ -9402,19 +9458,23 @@ fn summarize_job_finished(
             } else {
                 String::new()
             };
-            Some((NoticeLevel::Error, format!("Failed: {first}{suffix}")))
+            (NoticeLevel::Error, format!("Failed: {first}{suffix}"))
         }
     };
-    // First, and staying until it is read: what follows can end in commands.
-    match (notice, in_question) {
-        (notice, None) => notice,
-        (None, Some(lost)) => Some((NoticeLevel::WarningThatStays, lost)),
-        (Some((NoticeLevel::Error, said)), Some(lost)) => {
-            Some((NoticeLevel::Error, format!("{lost} {said}")))
-        }
-        (Some((_, said)), Some(lost)) => {
-            Some((NoticeLevel::WarningThatStays, format!("{lost} {said}")))
-        }
+    let is_cancelled = outcome == JobOutcome::Cancelled;
+    let said = match fewer {
+        Some(fewer) => format!("{} {fewer} {SHOWS_WHICH}", ended(&said)),
+        None if is_cancelled => format!("{said} {SHOWS_WHICH}"),
+        None => said,
+    };
+    Some((level, said))
+}
+
+/// `said` as a sentence that another one follows.
+fn ended(said: &str) -> String {
+    match said.ends_with(['.', '!', '?']) {
+        true => said.to_string(),
+        false => format!("{said}."),
     }
 }
 
@@ -9981,8 +10041,11 @@ mod tests {
         };
         let one = "A write to a drive failed. 1 file already written to it may be lost: press \
                    Ctrl+O, select the job, then Enter, to see it.";
+        let summary = |outcome, report: &JobReport| {
+            super::summarize_job_finished(JobKind::Copy, outcome, report)
+        };
         for outcome in [JobOutcome::Completed, JobOutcome::Cancelled] {
-            let told = super::summarize_job_finished(outcome, &report);
+            let told = summary(outcome, &report);
             assert_eq!(told, Some((NoticeLevel::WarningThatStays, one.to_string())));
         }
         report.skipped.push(duet_ops::SkipEntry {
@@ -9990,8 +10053,7 @@ mod tests {
             path: VPath::local(UnixPathBuf::new("/m/b").unwrap()),
             reason: "there".to_string(),
         });
-        let (level, said) =
-            super::summarize_job_finished(JobOutcome::CompletedWithSkips, &report).unwrap();
+        let (level, said) = summary(JobOutcome::CompletedWithSkips, &report).unwrap();
         assert_eq!(level, NoticeLevel::WarningThatStays);
         assert_eq!(said, format!("{one} Finished, but 1 item was skipped."));
         report.errors.push(duet_ops::StepFailure {
@@ -10000,17 +10062,17 @@ mod tests {
             kind: duet_types::ErrorKind::Fatal,
             message: "boom".to_string(),
         });
-        let (level, said) = super::summarize_job_finished(JobOutcome::Failed, &report).unwrap();
+        let (level, said) = summary(JobOutcome::Failed, &report).unwrap();
         assert_eq!(level, NoticeLevel::Error);
         assert!(said.starts_with(one), "{said}");
         report.in_question.push(report.in_question[0].clone());
-        let (_, said) = super::summarize_job_finished(JobOutcome::Failed, &report).unwrap();
+        let (_, said) = summary(JobOutcome::Failed, &report).unwrap();
         assert!(
             said.starts_with("A write to a drive failed. 2 files already"),
             "{said}"
         );
         let (report, ok) = (JobReport::default(), JobOutcome::Completed);
-        assert_eq!(super::summarize_job_finished(ok, &report), None);
+        assert_eq!(summary(ok, &report), None);
     }
 
     #[test]
@@ -19926,6 +19988,7 @@ mod tests {
                         step_index: 0,
                         not_tried: false,
                         outcome: StepOutcome::Succeeded,
+                        made: None,
                     })
                     .unwrap();
                 journal

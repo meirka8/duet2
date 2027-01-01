@@ -195,6 +195,22 @@ pub struct JobReport {
     /// to be on disk does not set this: everything else was done.
     #[serde(default)]
     pub no_destination: bool,
+    /// Whose the folders are that the job's steps were to make: a re-run takes only those
+    /// for the job's own that this says are ([`crate::plan_from_report`]).
+    #[serde(default)]
+    pub folders: crate::plan::Folders<u32>,
+    /// What was carried over, but lets in fewer people than its source, as its
+    /// group or access list could not be kept. Neither a skip nor an error, and
+    /// nothing that running it again would change: [`crate::plan_from_report`]
+    /// leaves it alone.
+    #[serde(default)]
+    pub noted: Vec<SkipEntry>,
+    /// Folders to look at, as others may be unable to read what is in them: one that
+    /// gives new files an access of its own, which copies do not get (at most one per
+    /// job), and any whose permissions were left as they are since it is not known
+    /// whose it is ([`crate::plan::Folders::unsure`]).
+    #[serde(default)]
+    pub remarks: Vec<SkipEntry>,
     /// The number of a journal that was left open: Duet offers to go on with
     /// that job. So whoever runs this one again has to go on with it instead
     /// ([`crate::run_again`]). Otherwise its work would be offered a second time,
@@ -322,6 +338,7 @@ mod tests {
         let report: JobReport = serde_json::from_str(json).expect("an old report still loads");
         assert_eq!(report.files_completed, 3);
         assert!(report.renamed.is_empty() && report.landed.is_empty());
+        assert!(report.noted.is_empty());
         assert!(report.in_question.is_empty());
     }
 

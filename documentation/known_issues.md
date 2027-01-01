@@ -77,11 +77,43 @@ although something can be missing, if
 After a failed write the safe way is to unplug the drive, or to restart the
 computer.
 
-**Copies of files that not everybody may read** are for your eyes only until the
-job ends, or for good if Duet is killed and the job not resumed: the mode, group and
-access list are set after the last file. (Of a file with an access list that keeps
-out some of those everybody else is let in with, the copy can be read by them until
-then, if the kernel makes the copy.)
+**Copies of files and folders that not everybody may read** are for your eyes only
+until the job ends, or for good if Duet is killed and the job not resumed: the mode,
+group and access list are set after the last file. Cancelling a job, or losing the
+drive with its sources, sets them on what is finished; the other finished copies then
+keep the time they were made at. Duet stops setting them after 5 seconds, or when you
+cancel again. Copies not reached stay closed; the job's report names them, and "Re-run"
+there sets them. A new folder that would be read-only for you is left writable, so you
+can copy the rest into it.
+
+**A folder that is there already** keeps its own mode, access list and time when another
+of the same name is copied or moved over it; only what is in it is added. Where Duet
+can't tell whether a folder was there, it leaves its permissions as they are, and the
+job's report names it: after an error in the middle of making it, when a job is resumed
+that an older Duet began, or when the folder is not the one the job had made. (That can be
+wrong on a network drive that was mounted again, over sshfs for one: check the folders the
+report names.) There are two exceptions, in which the job takes your folder for its own
+and gives it the permissions of the original:
+
+- Duet is killed, and before you resume the job you make a folder that it was just about
+  to make, or replace one that it had just made;
+- the drive doesn't record when a folder was made and gives a deleted folder's number to
+  the next one (ext4 with 128-byte inodes, probably ext3), and you delete any folder the
+  job made and make it again before you resume or re-run the job.
+
+**The group or access list of a copy cannot always be kept:** only a member of a group,
+or root, can give it a file, and many network drives take neither. The copy then allows
+to nobody but its owner what only that group was allowed, and the job's report (Ctrl+O,
+then Enter) names it under "Fewer people can read these". The same goes for a file whose
+access list the drive fails to read.
+
+**A copy doesn't get the access its new folder normally gives to new files**, so
+colleagues may be unable to read it. Give them access yourself. The job's report says so,
+once per job.
+
+**Extended attributes and SELinux labels of what is inside a copied folder** are not
+copied, only those of the files and folders that were selected themselves. Nothing says
+so. (Access lists are.)
 
 **A mount that uploads later.** With a write cache of its own (`rclone mount
 --vfs-cache-mode writes` or `full`) a mount says that a file was written, flushed
@@ -2406,7 +2438,8 @@ PR #101 (both merged 2026-12-18).
   behaviour was taken from TC's change log, not checked against a
   running TC 11 (design.md Appendix A, A.4).
 - **Open: FR-OPS-05, metadata that could not be applied to a copy**
-  (xattrs, ACL, ownership) is written to stderr, not to the job report.
+  (xattrs, the owner) is written to stderr, not to the job report. A group or an
+  access list is in the report if the copy is closed to somebody for it.
 - **Open: a job killed just after it finished does not show its report
   again** (found 2026-12-17). Once `JobFinished` is durable, startup
   recovery has nothing to offer for the job: it lists only jobs with
@@ -3147,14 +3180,16 @@ that does not do yet is the next section.
   when Duet ended, gets its time and mode, and the report says that it is there but
   could not be checked.
 - **A copy is only resumed out of the same archive.** If it was changed, replaced,
-  moved or deleted since, the resume is refused; the job can be discarded. An
+  moved or deleted since, or another drive mounted in its place, the resume is
+  refused; the job can be discarded. An
   archive that was rewritten with the same size and got its old times back is
   taken for the old one if the files still to be read have the same names, sizes
   and times: one copy can then hold files of two versions.
 - **If the drive with an archive stops answering, a copy can still be cancelled,**
   paused or left at once, but the read it waited for goes on in the background
   until the drive answers or is taken away. After 32 of those, copies out of
-  archives fail with "timed out" until one ends. Quitting Duet waits up to 10
+  archives fail with "timed out" until one ends, and so does looking into archives,
+  also those on other drives: the 32 are counted for all of Duet. Quitting Duet waits up to 10
   seconds for them. Opening the archive when a job starts or is resumed, and a
   destination drive that stops answering, are not covered.
 - **On a drive that cannot exchange two files** (FAT, exFAT, NTFS, some network

@@ -149,7 +149,7 @@ impl BlockingSource {
         let result = joined.map_err(|e| {
             Box::new(VfsError::new(
                 ErrorKind::Fatal,
-                format!("archive parser failed: {e}"),
+                super::errand::why_not_read(&e),
             ))
         })?;
         match result {
@@ -370,6 +370,8 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::Fatal);
+            // It can have names out of the archive.
+            assert!(!err.to_string().contains("parser bug"), "{err}");
             let marked = tokio::task::spawn_blocking(|| IN_RUN.with(|f| f.get()))
                 .await
                 .unwrap();

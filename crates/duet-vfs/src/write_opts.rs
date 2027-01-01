@@ -31,6 +31,13 @@ impl Mode {
         Mode(Self::PRIVATE_FILE.0 | shared << 3 | shared)
     }
 
+    /// [`Self::until_it_is_set`] for a folder: its owner fills it, and others can look
+    /// into it only if both the group and everybody else will.
+    pub const fn folder_until_it_is_set(self) -> Mode {
+        let shared = (self.0 >> 3) & self.0 & 0o5;
+        Mode(0o700 | shared << 3 | shared)
+    }
+
     pub const fn bits(self) -> u32 {
         self.0
     }
@@ -166,5 +173,22 @@ mod tests {
             assert_eq!(Mode::new(mode).until_it_is_set().bits(), made, "{mode:o}");
         }
         assert_eq!(Mode::DEFAULT_FILE.until_it_is_set(), Mode::DEFAULT_FILE);
+    }
+
+    #[test]
+    fn a_folder_is_made_with_no_more_than_everybody_will_have() {
+        for (mode, made) in [
+            (0o755, 0o755),
+            (0o2775, 0o755),
+            (0o555, 0o755),
+            (0o711, 0o711),
+            (0o750, 0o700),
+            (0o705, 0o700),
+            (0o754, 0o744),
+            (0, 0o700),
+        ] {
+            let got = Mode::new(mode).folder_until_it_is_set();
+            assert_eq!(got.bits(), made, "{mode:o}");
+        }
     }
 }

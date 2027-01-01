@@ -55,8 +55,8 @@ impl ContainerStamp {
     /// written, but FAT has no other (nor has exFAT after a remount, nor
     /// sshfs), and there it follows a time that is put back.
     ///
-    /// Another device number is `Perhaps` as well if all else is the same,
-    /// the file's own number included: btrfs and LVM number their devices
+    /// Another device number is `Perhaps` as well if the file's own number is the
+    /// same, and all else too: btrfs and LVM number their devices
     /// anew at every start of the system, and so do network drives (sshfs,
     /// NFS) at every mount, which know no time of birth and maybe no ctime.
     pub fn compare(&self, now: &Self) -> ContainerMatch {

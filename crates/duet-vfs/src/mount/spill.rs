@@ -205,7 +205,7 @@ where
         Some(h) => h.spawn_blocking(f).await.map_err(|e| {
             Box::new(VfsError::new(
                 ErrorKind::Fatal,
-                format!("blocking task failed: {e}"),
+                super::errand::why_not_read(&e),
             ))
         })?,
         None => {
@@ -809,6 +809,7 @@ impl SpillFile {
             Arc::new(SpillFs {
                 file: self.file.clone(),
                 sums: self.sums.clone(),
+                len: self.bytes,
             }),
             VPath::local(path),
         )
@@ -826,6 +827,9 @@ impl Drop for SpillFile {
 struct SpillFs {
     file: Arc<File>,
     sums: Arc<Sums>,
+    /// What was written. The file itself may have been cut short since, which a
+    /// read is to find out and not take for the end.
+    len: u64,
 }
 
 impl SpillFs {
@@ -855,12 +859,9 @@ impl FileSystem for SpillFs {
         Box::pin(futures_util::stream::iter([Err(err)]))
     }
 
-    async fn stat(&self, p: &VPath, _follow: bool) -> Result<Metadata> {
-        assert_not_ui_thread();
-        let st = rustix::fs::fstat(&*self.file)
-            .map_err(|e| Box::new(VfsError::from_io(e.into()).with_path(p.clone())))?;
+    async fn stat(&self, _p: &VPath, _follow: bool) -> Result<Metadata> {
         let mut m = Metadata::minimal(EntryKind::File);
-        m.size = st.st_size as u64;
+        m.size = self.len;
         Ok(m)
     }
 
@@ -870,7 +871,7 @@ impl FileSystem for SpillFs {
 
     async fn open_read(&self, _p: &VPath) -> Result<Box<dyn AsyncReadSeek>> {
         Ok(Box::new(PreadReader {
-            len: self.file.metadata().map_err(VfsError::from_io)?.len(),
+            len: self.len,
             file: self.file.clone(),
             sums: self.sums.clone(),
             last: Checked::default(),
@@ -1235,6 +1236,12 @@ mod tests {
         let mut s = String::new();
         rd.read_to_string(&mut s).await.unwrap();
         assert_eq!(s, "456789");
+        // A file that lost its end is not a shorter archive.
+        f.file.set_len(4).unwrap();
+        assert_eq!(fs.stat(&path, true).await.unwrap().size, 10);
+        let mut rd = fs.open_read(&path).await.unwrap();
+        assert!(rd.read_to_string(&mut s).await.is_err());
+        drop((rd, fs));
         drop(f);
         assert_eq!(a.bytes_in_use(), 0);
     }

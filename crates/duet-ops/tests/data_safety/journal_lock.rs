@@ -468,7 +468,8 @@ fn a_resume_given_up_at_a_drive_that_hangs_does_not_hold_the_job() {
     for n in 0..30 {
         std::fs::create_dir_all(src.join(format!("{n}"))).unwrap();
     }
-    write_file(&src.join("z"), b"content");
+    // (Copied after all the folders are made: with it they go on record.)
+    write_file(&src.join("0/z"), b"content");
     let dst = world.root.join("dst");
     std::fs::create_dir(&dst).unwrap();
     let (options, cancel) = (Default::default(), duet_ops::CancelToken::new());
@@ -502,6 +503,7 @@ fn a_resume_given_up_at_a_drive_that_hangs_does_not_hold_the_job() {
     }));
     let runtime = crate::harness::build_runtime();
     let taken = Interrupted::take(JobId(JOB), &world.state).unwrap();
+    let open = taken.report().incomplete_steps.clone();
     let prepared = runtime.block_on(taken.prepare_resume(&fs));
     let was_reached = waits.load(Ordering::SeqCst);
     drop(taken);
@@ -509,7 +511,7 @@ fn a_resume_given_up_at_a_drive_that_hangs_does_not_hold_the_job() {
     let runs = is_running(&world.state, JOB);
     answers.store(true, Ordering::SeqCst); // Or the runtime waits for it.
     prepared.unwrap();
-    assert!(was_reached, "no flush of the whole drive");
+    assert!(was_reached, "no flush of the whole drive, open: {open:?}");
     again.unwrap();
     assert!(!runs);
 }
