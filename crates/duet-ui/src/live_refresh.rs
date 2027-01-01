@@ -89,8 +89,8 @@ pub(crate) enum ListFailure {
     /// shows and stops watching.
     Denied,
     /// Anything else (`EIO`, a mount whose server stopped answering): a
-    /// panel that has rows keeps them, says once that it shows the folder
-    /// as it was, and marks them out of date in its footer until a
+    /// panel that has rows keeps them, says once that the list may be out
+    /// of date, and marks them so first in its footer until a
     /// listing succeeds; it goes on watching. A watch that fails so is
     /// checked with one listing.
     Other,

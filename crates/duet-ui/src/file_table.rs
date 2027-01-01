@@ -6822,18 +6822,20 @@ impl FileTable {
         self.live.panel_watch = None;
     }
 
+    /// What the footer says first when reading the folder again failed:
+    /// the rows shown are out of date. As an archive that can't be read
+    /// again says it ([`Self::archive_status_text`]).
+    pub(crate) fn out_of_date_text(&self) -> Option<&'static str> {
+        (self.fed.is_none() && self.live.stale.is_some()).then_some("Out of date (F2 retries)")
+    }
+
     /// What the footer says about live refresh (T-3.2.5), if anything:
-    /// that the rows are out of date (reading the folder again failed),
     /// that it is off, or that this directory is polled (a network or
     /// FUSE mount, or out of inotify watches), so changes made elsewhere
     /// show up seconds late.
     pub(crate) fn live_refresh_marker(&self) -> Option<&'static str> {
         if self.fed.is_some() {
             return None;
-        }
-        if self.live.stale.is_some() {
-            // As an archive that can't be read again says it.
-            return Some("out of date (F2 retries)");
         }
         if !self.live.enabled {
             return Some("auto-refresh off");
@@ -7240,8 +7242,8 @@ impl FileTable {
                     let name = display_name(dir);
                     self.live_notice(
                         format!(
-                            "\u{201c}{name}\u{201d} can\u{2019}t be read now; the panel shows it \
-                             as it was. F2 tries again."
+                            "\u{201c}{name}\u{201d} can\u{2019}t be read now; the list may be out \
+                             of date. F2 tries again."
                         ),
                         Notice::Warning,
                         cx,
@@ -7254,7 +7256,8 @@ impl FileTable {
 
     /// A reread of `dir` failed. One the user asked for (F2, Ctrl+R) or a
     /// job's is answered even when the folder was found unreadable
-    /// before; a live one only once per spell ([`Self::listing_failed`]).
+    /// before -- denied or failing -- as the footer's "F2 retries"
+    /// promises; a live one only once per spell ([`Self::listing_failed`]).
     fn reread_failed(
         &mut self,
         dir: &Path,
@@ -7262,8 +7265,13 @@ impl FileTable {
         asked: bool,
         cx: &mut Context<Self>,
     ) {
-        if asked && failure == ListFailure::Other && self.live.stale.as_deref() == Some(dir) {
+        if asked && self.live.stale.as_deref() == Some(dir) {
             self.live.stale = None;
+            if failure == ListFailure::Denied {
+                // Still denied: `listing_failed` says so again (and the
+                // watch, stopped already, stays stopped).
+                self.live.denied = None;
+            }
         }
         self.load_failed(dir, failure, cx);
     }

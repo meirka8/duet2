@@ -982,12 +982,12 @@ impl FileTable {
                             let message = match err.password_need() {
                                 Some(_) => format!(
                                     "\u{201c}{name}\u{201d} changed and needs another password \
-                                     now; the panel shows it as it was. Leave it and enter it \
+                                     now; the list may be out of date. Leave it and enter it \
                                      again to type the password."
                                 ),
                                 None => format!(
                                     "\u{201c}{name}\u{201d} changed and can\u{2019}t be read \
-                                     now; the panel shows it as it was. F2 tries again."
+                                     now; the list may be out of date. F2 tries again."
                                 ),
                             };
                             this.archive_notice(message, Notice::Warning, cx);

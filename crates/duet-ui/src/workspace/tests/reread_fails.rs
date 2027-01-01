@@ -12,7 +12,27 @@ use crate::file_table::{Notice, listing_gate};
 
 use super::*;
 
-const OUT_OF_DATE: &str = "out of date (F2 retries)";
+const OUT_OF_DATE: &str = "Out of date (F2 retries)";
+
+/// The footer of a stale folder says so first, in every form, so that a
+/// narrow panel does not cut it off; the live-refresh markers stay last.
+fn assert_out_of_date_first(vcx: &mut VisualTestContext, table: &Entity<FileTable>) {
+    table.read_with(vcx, |t, cx| {
+        let long = panel_footer_text_as(FooterForm::Long, t, cx).to_string();
+        assert!(
+            long.starts_with(&format!("{OUT_OF_DATE} \u{2014} ")),
+            "{long}"
+        );
+        for form in [FooterForm::Short, FooterForm::Shortest] {
+            let short = panel_footer_text_as(form, t, cx).to_string();
+            assert!(
+                short.starts_with(&format!("{OUT_OF_DATE} \u{b7} ")),
+                "{short}"
+            );
+        }
+        assert_eq!(long.matches(OUT_OF_DATE).count(), 1, "{long}");
+    });
+}
 
 /// `root/dir/a.txt`, and `dir`.
 fn folder_with_a_file() -> (tempfile::TempDir, PathBuf) {
@@ -51,7 +71,7 @@ fn an_f2_that_fails_with_eio_keeps_the_rows_and_says_they_are_out_of_date(cx: &m
             let notice = t.last_live_notice().unwrap_or_default();
             assert_eq!(
                 notice,
-                "\u{201c}dir\u{201d} can\u{2019}t be read now; the panel shows it as it was. \
+                "\u{201c}dir\u{201d} can\u{2019}t be read now; the list may be out of date. \
                  F2 tries again."
             );
             assert_eq!(t.last_notice_kind_for_test(), Some(Notice::Warning));
@@ -59,8 +79,8 @@ fn an_f2_that_fails_with_eio_keeps_the_rows_and_says_they_are_out_of_date(cx: &m
         });
         assert_eq!(table_names(vcx, &table), ["a.txt"]);
         let said = footer(vcx, &table);
-        assert!(said.contains(OUT_OF_DATE), "{said}");
         assert!(!said.contains("cannot be read"), "{said}");
+        assert_out_of_date_first(vcx, &table);
 
         // F2 again, still failing: asked for, so answered again.
         table.update(vcx, |t, _| t.forget_live_notice());
@@ -101,11 +121,10 @@ fn a_live_refresh_that_fails_with_eio_marks_the_rows_out_of_date_once(cx: &mut T
         table.read_with(vcx, |t, _| {
             let notice = t.last_live_notice().unwrap_or_default();
             assert!(notice.contains("can\u{2019}t be read now"), "{notice}");
-            assert!(notice.contains("as it was"), "{notice}");
+            assert!(notice.contains("the list may be out of date"), "{notice}");
         });
         assert_eq!(table_names(vcx, &table), ["a.txt"]);
-        let said = footer(vcx, &table);
-        assert!(said.contains(OUT_OF_DATE), "{said}");
+        assert_out_of_date_first(vcx, &table);
 
         // Another change, another failed reread: nothing more is said.
         table.update(vcx, |t, _| t.forget_live_notice());
@@ -160,5 +179,61 @@ fn opening_a_folder_that_fails_with_eio_shows_no_rows(cx: &mut TestAppContext) {
         let said = footer(vcx, &table);
         assert!(said.contains("cannot be read"), "{said}");
         assert!(!said.contains(OUT_OF_DATE), "{said}");
+    });
+}
+
+/// A folder whose permission was taken away keeps its rows, marked out of
+/// date; F2, which the footer offers, answers every time it is pressed,
+/// and once the folder can be read the panel follows it again.
+#[gpui::test]
+fn f2_on_a_folder_the_user_is_denied_says_so_again(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    with_workspace(cx, |workspace, vcx| {
+        let (_root, dir) = folder_with_a_file();
+        focus_left_panel_at(&workspace, vcx, &dir);
+        let table = left_active_table(&workspace, vcx);
+        wait_for_watch(vcx, &table, &dir);
+        table.update(vcx, |t, _| t.forget_live_notice());
+
+        let mode = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o000);
+        if std::fs::read_dir(&dir).is_ok() {
+            mode(0o755);
+            eprintln!("skipped: running with permission to read a mode-000 directory");
+            return;
+        }
+        let denied = |vcx: &mut VisualTestContext| {
+            table.read_with(vcx, |t, _| {
+                t.last_live_notice()
+                    .is_some_and(|n| n.contains("can no longer be read"))
+            })
+        };
+        // The watch sees the mode change and rereads; F2 makes sure.
+        vcx.simulate_keystrokes("f2");
+        wait_until_live(vcx, denied);
+        assert_eq!(table_names(vcx, &table), ["a.txt"]);
+        assert_out_of_date_first(vcx, &table);
+
+        for _ in 0..2 {
+            table.update(vcx, |t, _| t.forget_live_notice());
+            vcx.simulate_keystrokes("f2");
+            wait_until_live(vcx, denied);
+            table.read_with(vcx, |t, _| {
+                assert_eq!(t.last_notice_kind_for_test(), Some(Notice::Error));
+                assert_eq!(t.current_dir(), dir.as_path());
+            });
+            assert_eq!(table_names(vcx, &table), ["a.txt"]);
+            assert_out_of_date_first(vcx, &table);
+        }
+
+        mode(0o755);
+        std::fs::write(dir.join("b.txt"), b"b").unwrap();
+        vcx.simulate_keystrokes("f2");
+        wait_until_live(vcx, |vcx| table_names(vcx, &table) == ["a.txt", "b.txt"]);
+        let said = footer(vcx, &table);
+        assert!(!said.contains(OUT_OF_DATE), "{said}");
+        wait_for_watch(vcx, &table, &dir);
     });
 }
