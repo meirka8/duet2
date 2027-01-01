@@ -5994,7 +5994,7 @@ async fn set_meta_step(
         return Ok(StepAttempt::Done(StepOutcome::Succeeded));
     }
     ctx.fs.set_meta(target, patch).await?;
-    if let Some(note) = finished::closed_to_somebody(ctx, step_index, target, patch).await {
+    if let Some(note) = finished::closed_to_somebody(ctx, step_index, target, patch).await? {
         ctx.own.closed.lock().unwrap().push(note);
     }
     Ok(StepAttempt::Done(StepOutcome::Succeeded))

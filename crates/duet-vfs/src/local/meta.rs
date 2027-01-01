@@ -261,6 +261,10 @@ impl<'a> Entry<'a> {
     }
 
     fn set_attribute(&self, name: &str, value: &[u8]) -> Said<()> {
+        #[cfg(test)]
+        if let Some((set, _)) = tests::list_faults(name) {
+            return Err(set);
+        }
         match self.proc() {
             Some(path) => fs::setxattr(&path, name, value, XattrFlags::empty()),
             None => fs::lsetxattr(self.at.path(), name, value, XattrFlags::empty()),
@@ -268,6 +272,10 @@ impl<'a> Entry<'a> {
     }
 
     fn remove_attribute(&self, name: &str) -> Said<()> {
+        #[cfg(test)]
+        if let Some((_, removed)) = tests::list_faults(name) {
+            return Err(removed);
+        }
         match self.proc() {
             Some(path) => fs::removexattr(&path, name),
             None => fs::lremovexattr(self.at.path(), name),
@@ -562,8 +570,17 @@ pub fn set_meta_at(at: &super::beneath::Loc, p: &VPath, m: &duet_types::MetaPatc
                 let is_unknown = is_posix_acl(name) && e == Errno::INVAL;
                 if e == Errno::NOTSUP || e == Errno::PERM || is_unknown {
                     if let Some(list) = access {
-                        // (One that was there is not to stand in for it.)
-                        let _ = entry.remove_attribute(name);
+                        // (One that was there is not to stand in for it: one the folder
+                        // gave would get its mask back with the mode below, and let in
+                        // whom the source kept out. If it stays, the change fails.)
+                        match entry.remove_attribute(name) {
+                            Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => {}
+                            Err(e) => {
+                                let is_there = entry.has_attribute(name);
+                                unless_none(name, e, is_there)
+                                    .map_err(|e| rustix_err("lremovexattr", p, e))?
+                            }
+                        }
                         has_list = false;
                         mode = asked.map(|mode| match list {
                             Some(list) => list.without(mode),
@@ -1319,6 +1336,55 @@ mod tests {
         set_meta(&vp(&dir, "it"), &patch).unwrap();
         assert_eq!(get_xattr_raw(&path, ACL_ACCESS_XATTR).unwrap(), None);
         assert_eq!(mode_and_group(&path).0, 0o640);
+    }
+
+    thread_local! {
+        /// What setting and taking away the access list of an entry answer instead,
+        /// on this thread ([`list_faults`]).
+        static LIST_FAULTS: std::cell::Cell<Option<(Errno, Errno)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// For [`Entry`]: the errors to answer a call about the access list `name` with.
+    pub(super) fn list_faults(name: &str) -> Option<(Errno, Errno)> {
+        let faults = LIST_FAULTS.with(std::cell::Cell::get);
+        faults.filter(|_| name == ACL_ACCESS_XATTR)
+    }
+
+    /// Found by the audit: the source's list could not be set (`EINVAL`, a container
+    /// that does not know whom it names), and taking away the one the copy got from its
+    /// folder failed as well (`EIO`). That went unsaid, and the mode as asked gave the
+    /// folder's list its mask back: whom the folder names could read a copy that the
+    /// source kept them out of, and the job ended clean. Now the change fails, and the
+    /// copy stays closed.
+    #[test]
+    fn a_list_got_from_the_folder_that_cannot_be_taken_away_fails_the_change() {
+        let dir = tmpfs_tempdir().unwrap_or_else(|| TempDir::new().unwrap());
+        if !stores_lists(dir.path()) {
+            return;
+        }
+        // The folder lets user 1 read what is made in it.
+        let default = list(&[(1, 5)], 5, 5, 0).raw();
+        let of_folder = "system.posix_acl_default";
+        fs::lsetxattr(dir.path(), of_folder, &default, XattrFlags::empty()).unwrap();
+        let path = dir.path().join("it");
+        std::fs::write(&path, b"x").unwrap();
+        assert!(get_xattr_raw(&path, ACL_ACCESS_XATTR).unwrap().is_some());
+        // The source lets user 2 in, and user 1 not.
+        let patch = MetaPatch {
+            set_xattrs: BTreeMap::from([(
+                ACL_ACCESS_XATTR.to_string(),
+                list(&[(2, 4)], 4, 4, 0).raw(),
+            )]),
+            ..MetaPatch::default().with_mode(0o640)
+        };
+        LIST_FAULTS.with(|faults| faults.set(Some((Errno::INVAL, Errno::IO))));
+        let done = set_meta(&vp(&dir, "it"), &patch);
+        LIST_FAULTS.with(|faults| faults.set(None));
+        let now = get_xattr_raw(&path, ACL_ACCESS_XATTR).unwrap();
+        assert!(done.is_err(), "it went through, with {now:?}");
+        // Still as closed as it was made: the folder's list has no mask to let user 1 in.
+        assert_eq!(mode_and_group(&path).0 & 0o077, 0, "{now:?}");
     }
 
     /// The read-only case again, with an ACL whose owner entry is `r--`

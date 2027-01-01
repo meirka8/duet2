@@ -473,6 +473,67 @@ fn data_safety_a_copy_whose_group_is_refused_is_closed_and_reported() {
     );
 }
 
+/// Found by the fault sweep: after a copy got its mode, the look at whom it lets in
+/// failed (the drive had gone), and the error was taken for "nothing to say". The job
+/// ended clean. It fails that step, and "Re-run failed" sets the mode again.
+#[test]
+fn data_safety_a_copy_that_cannot_be_looked_at_after_its_mode_is_not_done() {
+    let world = World::new();
+    let (from, to) = (world.root.join("team"), world.root.join("to"));
+    std::fs::create_dir(&to).unwrap();
+    write_file(&from, b"some");
+    set_mode(&from, 0o640);
+    let copy = to.join("team");
+    let plan = planned(JobKind::Copy, &[&from], &to, PlanOptions::default());
+    let has_group = plan.steps.iter().any(|step| {
+        matches!(step, Step::SetMeta { target, patch, .. }
+            if *target == vp(&copy)
+                && patch.gid.is_some()
+                && patch.mode.map(|mode| mode & 0o7777) == Some(0o640))
+    });
+    assert!(has_group, "{:?}", plan.steps);
+
+    // Every look at the copy fails once it has had its mode set.
+    let mut fs = DeviceFs::new(Device::Mounted);
+    let is_set = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (at, set) = (copy.clone(), Arc::clone(&is_set));
+    let looked = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::clone(&looked);
+    fs.at_call = Some(Arc::new(move |op: &str, path: &Path| {
+        if path != at {
+            return None;
+        }
+        match op {
+            "set_meta" => set.store(true, Ordering::SeqCst),
+            "stat" if set.load(Ordering::SeqCst) => {
+                failed.fetch_add(1, Ordering::SeqCst);
+                return Some(rustix::io::Errno::IO.raw_os_error());
+            }
+            _ => {}
+        }
+        None
+    }));
+    let (fs, kind) = (Arc::new(fs), JobKind::Copy);
+    let report = run_job(fs, &world.state, JOB, kind, plan.clone(), 1);
+    assert!(is_set.load(Ordering::SeqCst), "no mode was set");
+    let looks = looked.load(Ordering::SeqCst);
+    assert_ne!(looks, 0, "the copy was not looked at");
+    assert!(!report.errors.is_empty(), "a clean finish: {report:?}");
+    let named = report.errors.iter().any(|e| e.path == Some(vp(&copy)));
+    assert!(named, "{:?}", report.errors);
+
+    // As if the drive had lost it.
+    set_mode(&copy, 0o600);
+    let again = duet_ops::plan_from_report(&plan, &report);
+    let sets = |step: &Step| matches!(step, Step::SetMeta { .. });
+    assert!(again.steps.iter().any(sets), "{:?}", again.steps);
+    let fs = Backend::Local.fs();
+    let rerun = run_job(fs, &world.state, JOB + 1, JobKind::Copy, again, 1);
+    assert!(rerun.errors.is_empty(), "{:?}", rerun.errors);
+    assert_eq!(mode_of(&copy), 0o640);
+    assert_eq!(std::fs::read(&copy).unwrap(), b"some");
+}
+
 /// What the report says of copies that let in fewer people than their source, which
 /// are neither skipped nor failed: a re-run has nothing to do.
 fn noted(report: &JobReport) -> Vec<(PathBuf, &str)> {

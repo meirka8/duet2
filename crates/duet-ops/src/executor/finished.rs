@@ -292,33 +292,41 @@ fn is_made_as_it_stays(patch: &MetaPatch, made: Mode) -> bool {
 /// who can get at the source, as its group or access list could not be kept
 /// (`FileSystem::set_meta`). Somebody who could only write to it is not mentioned,
 /// nor a filesystem that keeps no modes and lets everybody in anyway.
+///
+/// # Errors
+/// `target` could not be looked at: the step fails with that, as it is not known
+/// whom it lets in (a drive that went away, for one, says nothing else).
 pub(super) async fn closed_to_somebody(
     ctx: &ExecutorContext,
     step_index: u32,
     target: &VPath,
     patch: &MetaPatch,
-) -> Option<SkipEntry> {
+) -> duet_types::Result<Option<SkipEntry>> {
     if !matches!(ctx.kind, JobKind::Copy | JobKind::Move) {
-        return None;
+        return Ok(None);
     }
-    let (mode, gid) = (patch.mode?, patch.gid?);
+    let (Some(mode), Some(gid)) = (patch.mode, patch.gid) else {
+        return Ok(None);
+    };
     let list = patch.set_xattrs.get(ACL_ACCESS_XATTR);
     if list.is_none() && (mode >> 3 ^ mode) & 0o5 == 0 {
-        return None;
+        return Ok(None);
     }
-    let now = ctx.fs.stat(target, false).await.ok()?;
-    let mode_now = now.mode?;
+    let now = ctx.fs.stat(target, false).await?;
+    let Some(mode_now) = now.mode else {
+        return Ok(None);
+    };
     let is_closed = mode & 0o55 & !mode_now != 0;
     let other_group = now.gid != Some(gid);
     let has_none = now.acl.as_ref().is_none_or(Vec::is_empty);
     let what = match list {
-        Some(list) if !list.is_empty() && now.acl.as_ref() == Some(list) => return None,
+        Some(list) if !list.is_empty() && now.acl.as_ref() == Some(list) => return Ok(None),
         Some(_) if has_none && is_closed => "Its list of who may read it couldn't be kept.".into(),
-        Some(_) if has_none => return None,
+        Some(_) if has_none => return Ok(None),
         _ if other_group && (is_closed || list.is_some()) => {
             format!("Its group (number {gid}) couldn't be set.")
         }
-        _ => return None,
+        _ => return Ok(None),
     };
     let who = match (mode_now & 0o77, ctx.kind) {
         (0, JobKind::Move) => "Only you can read it.",
@@ -326,9 +334,9 @@ pub(super) async fn closed_to_somebody(
         (_, JobKind::Move) => "Fewer people can read it than before.",
         _ => "Fewer people can read the copy than the original.",
     };
-    Some(SkipEntry {
+    Ok(Some(SkipEntry {
         step_index,
         path: target.clone(),
         reason: format!("{what} {who}"),
-    })
+    }))
 }
