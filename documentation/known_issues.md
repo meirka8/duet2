@@ -389,13 +389,24 @@ many small files on a USB stick slower than copying new ones
 copies that wait for their group keep the space their unfinished files take
 until the job goes on or is cancelled.
 
-There are four cases where more can be lost, or more is refused than needed:
+There are five cases where more can be lost or be out of reach, or more is refused
+than needed:
 
 - `ext2`, and `ext4` made without a journal, have no groups: if such a drive
   fails, every older file the copy has replaced since its last flush can be gone.
   Each is named in the report.
 - If another drive is mounted inside the destination folder, a failure of the
   outer one can also cost up to eight older files on the inner one.
+- A FAT stick that fails while a job writes a file whose name makes its folder longer
+  (the file's temporary copy is enough) can end up with a folder that Linux refuses as a
+  whole ("Input/output error"), and none of the files in it can be opened. The files are
+  still there: `fsck.vfat -a` on the unmounted stick makes the folder readable again.
+  (Apparently Linux writes the longer folder in two steps, and only one arrived. Any
+  program that adds a file at that moment can cause it.) The report names the files
+  that Duet didn't replace and asks to check the drive, as for any failed drive; it
+  can't tell that the folder itself is damaged. Opening the folder in a panel says
+  "“name” cannot be read: listing this folder failed." A panel that already showed it
+  can go on showing the old list.
 - A network drive that didn't answer in time (`ETIMEDOUT`) counts as one that
   failed. Files on it aren't replaced until it is mounted again, even if it
   answers by then.

@@ -78,6 +78,12 @@ const SCRIPT: &str = concat!(
 
 #[track_caller]
 fn device(args: &[&str]) {
+    device_says(args);
+}
+
+/// [`device`], with what the script printed.
+#[track_caller]
+fn device_says(args: &[&str]) -> String {
     let what = format!("{SCRIPT} {}", args.join(" "));
     // What the script itself waits for is not to be seen in this process.
     let _overdue = crate::harness::Overdue::watch(move || {
@@ -105,6 +111,7 @@ fn device(args: &[&str]) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 /// Where device images and mount points live: on a real disk, not a
@@ -319,6 +326,12 @@ impl FlakeyFs {
     /// filesystem journal, mount.
     pub fn remount(&self) {
         device(&["flakey-remount", &self.name, self.mnt.to_str().unwrap()]);
+    }
+
+    /// The owner of a FAT stick has it checked and repaired. Returns what the
+    /// check said.
+    fn check(&self) -> String {
+        device_says(&["flakey-check", &self.name, self.mnt.to_str().unwrap()])
     }
 }
 
@@ -2660,10 +2673,74 @@ fn dm_flakey_a_stick_that_fails_writes_mid_copy_names_every_damaged_file() {
     }
 }
 
+/// What is found under the name of a file that a job was to replace.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Now {
+    Kept,
+    Replaced,
+    /// So many bytes that are neither.
+    Other(usize),
+    /// Why.
+    Unread(String),
+}
+
+fn counted<T: Ord + std::fmt::Debug>(all: impl IntoIterator<Item = T>) -> String {
+    let mut counts = std::collections::BTreeMap::new();
+    for one in all {
+        *counts.entry(one).or_insert(0) += 1;
+    }
+    format!("{counts:?}")
+}
+
+impl FlakeyFs {
+    /// For the log, if a whole folder is not as it was: whether it can be read, what the
+    /// job did there, and what the kernel and a check (which changes nothing) say.
+    fn what_is_wrong(&self, folder: &Path, found: &[Now], report: &duet_ops::JobReport) -> String {
+        let listed = match std::fs::read_dir(folder) {
+            Err(e) => format!("cannot be listed: {e}"),
+            Ok(all) => {
+                let (listed, failed): (Vec<_>, Vec<_>) = all.partition(Result::is_ok);
+                let why = failed.into_iter().filter_map(Result::err);
+                let why = counted(why.map(|e| e.to_string()));
+                format!("lists {} entries, errors {why}", listed.len())
+            }
+        };
+        // (Without the file it is about, or no two were the same.)
+        let what = |e: &duet_ops::StepFailure| {
+            let what = e.message.split("(file://").next().unwrap_or_default();
+            what.chars().take(120).collect::<String>()
+        };
+        let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        let is_it = |line: &&str| line.contains(self.mnt.to_str().unwrap());
+        let mounted: Vec<&str> = mounts.lines().filter(is_it).collect();
+        let says = |command: &[&str]| {
+            let said = Command::new(command[0]).args(&command[1..]).output();
+            let said = said.map(|said| [said.stdout, said.stderr].concat());
+            let said = said.map(|said| String::from_utf8_lossy(&said).into_owned());
+            let said = said.unwrap_or_else(|e| e.to_string());
+            let last = said.lines().count().saturating_sub(40);
+            said.lines().skip(last).collect::<Vec<_>>().join("\n")
+        };
+        let image = self._scratch.path().join("fs.img");
+        let kind = self.kind.trim_start_matches("flakey-up-");
+        format!(
+            "{}: {}\nthe folder {listed}\nmounted: {mounted:?}\nthe job completed {} files, \
+             its errors: {}\nthe check: {}\nthe kernel: {}",
+            self.kind,
+            counted(found),
+            report.files_completed,
+            counted(report.errors.iter().map(what)),
+            says(&[&format!("fsck.{kind}"), "-n", image.to_str().unwrap()]),
+            says(&["sudo", "-n", "dmesg"]),
+        )
+    }
+}
+
 /// A stick that takes no writes for a moment while a move replaces files on it:
-/// those not replaced by then keep what they had, although it works again, and
-/// every source is still there or moved in one piece. (While it takes none, each
-/// file fails by its content, before it replaces anything.)
+/// those not replaced by then keep what they had (on FAT, once the stick was
+/// checked, if a folder was torn), although it works again, and every source is
+/// still there or moved in one piece. (While it takes none, each file fails by
+/// its content, before it replaces anything.)
 #[test]
 #[ignore = "needs root (loop device / dm-flakey): run by CI's data-safety (privileged) job"]
 fn dm_flakey_a_stick_that_fails_writes_costs_no_file_that_was_still_to_be_replaced() {
@@ -2722,19 +2799,51 @@ fn dm_flakey_a_stick_that_fails_writes_costs_no_file_that_was_still_to_be_replac
         let ChildEnd::Finished(report) = child.wait() else {
             panic!("the child was killed");
         };
+        let look = || -> Vec<Now> {
+            let now = |i| match std::fs::read(into.join(format!("src/n{i:03}"))) {
+                Ok(now) if now == old(i) => Now::Kept,
+                Ok(now) if now == pattern(i, 20_000) => Now::Replaced,
+                Ok(now) => Now::Other(now.len()),
+                Err(e) => Now::Unread(e.to_string()),
+            };
+            (0..FILES).map(now).collect()
+        };
+        let count = |all: &[Now], of: &Now| all.iter().filter(|now| *now == of).count();
+        let neither = |all: &[Now]| all.len() - count(all, &Now::Kept) - count(all, &Now::Replaced);
         fs.remount();
-        let (mut kept, mut replaced, mut neither) = (0, 0, 0);
-        for i in 0..FILES {
-            let name = format!("n{i:03}");
-            let now = std::fs::read(into.join("src").join(&name)).ok();
-            let moved = now.as_ref() == Some(&pattern(i, 20_000));
-            match now == Some(old(i)) {
-                true => kept += 1,
-                false if moved => replaced += 1,
-                false => neither += 1,
-            }
-            let has_source = std::fs::read(src.join(&name)).ok() == Some(pattern(i, 20_000));
-            assert!(moved || has_source, "{name}: {report:?}");
+        let mut found = look();
+        // That many are not lost one by one: the folder cannot be read. FAT has no
+        // journal, and a name a job adds (a temporary copy's is enough) can make the
+        // folder longer: if apparently only half of that arrives, the kernel reads none
+        // of it any more, although all of it is there. So what counts is what its owner
+        // has once the stick was checked. Only that is checked: a check could hide any
+        // other damage, and on exFAT this has not been seen.
+        let mut seen = String::new();
+        if neither(&found) > at_once {
+            seen = fs.what_is_wrong(&into.join("src"), &found, &report);
+            eprintln!("{seen}");
+            // Refused as a whole: neither listed nor any file of it opened (EIO).
+            let eio = |e: &std::io::Error| e.raw_os_error() == Some(libc::EIO);
+            let unlisted = match std::fs::read_dir(into.join("src")) {
+                Err(e) => eio(&e),
+                Ok(mut all) => all.any(|one| one.is_err_and(|e| eio(&e))),
+            };
+            let refused = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+            let refused = Now::Unread(refused);
+            assert!(
+                fs.kind == "flakey-up-vfat" && unlisted && count(&found, &refused) == found.len(),
+                "not a torn folder on FAT32, so not checked: {report:?}\n{seen}"
+            );
+            eprintln!("the check said: {}", fs.check());
+            found = look();
+            eprintln!("after the check: {}", counted(&found));
+        }
+        let (kept, replaced) = (count(&found, &Now::Kept), count(&found, &Now::Replaced));
+        let neither = neither(&found);
+        for (i, now) in (0..FILES).zip(&found) {
+            let source = std::fs::read(src.join(format!("n{i:03}"))).ok();
+            let is_there = *now == Now::Replaced || source == Some(pattern(i, 20_000));
+            assert!(is_there, "n{i:03} is lost ({now:?}): {report:?}\n{seen}");
         }
         let refused = |e: &&duet_ops::StepFailure| e.message.starts_with("not replaced");
         let refused = report.errors.iter().filter(refused).count();
@@ -2745,7 +2854,12 @@ fn dm_flakey_a_stick_that_fails_writes_costs_no_file_that_was_still_to_be_replac
         );
         in_time += refused;
         assert!(kept >= refused, "{report:?}");
-        assert!(neither <= at_once, "{report:?}");
+        assert!(
+            neither <= at_once,
+            "{neither} files of the user are neither as they were nor replaced (after a check, \
+             if the folder was torn): {}\n{seen}",
+            counted(&found)
+        );
     }
     assert!(
         in_time > 0,

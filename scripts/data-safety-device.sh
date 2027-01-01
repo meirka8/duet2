@@ -58,6 +58,9 @@
 #   flakey-remount <name> <mountpoint>
 #       Unmount, restore normal operation, mount again (replaying the
 #       filesystem journal): the machine coming back up.
+#   flakey-check <name> <mountpoint>
+#       The same for a FAT or exFAT stick whose owner has it checked and repaired
+#       before it is mounted again.
 #   flakey-mount <name> <mountpoint>
 #       Mount it again after bind-down, the device as it is (FAT, exFAT).
 #   flakey-down <name> <mountpoint>
@@ -310,6 +313,29 @@ flakey-remount)
     fi
     mount "/dev/mapper/$name" "$mnt"
     ;;
+flakey-check)
+    name=$1; mnt=$2
+    check_name "$name"
+    read -r loopdev sectors _ < "$state_dir/$name"
+    read -r kind options < "$state_dir/$name.mount"
+    case "$kind" in
+    vfat) check=(fsck.vfat -a) ;;
+    exfat) check=(fsck.exfat -p) ;;
+    *) die "no check for '$kind'" ;;
+    esac
+    # Not lazily: a check must never run under a filesystem still in use.
+    umount "$mnt" || die "cannot unmount $mnt for a check"
+    load_table "$name" "$(allow_table "$sectors" "$loopdev")"
+    # Once is not always enough: until it finds nothing (0).
+    clean=
+    for _ in 1 2 3 4; do
+        if said=$("${check[@]}" "/dev/mapper/$name" 2>&1); then clean=yes; fi
+        printf '%s\n' "$said"
+        [ -z "$clean" ] || break
+    done
+    [ -n "$clean" ] || die "'${check[*]}' still not clean after 4 tries, the last said: $said"
+    mount -t "$kind" -o "$options" "/dev/mapper/$name" "$mnt"
+    ;;
 flakey-mount)
     name=$1; mnt=$2
     check_name "$name"
@@ -405,6 +431,6 @@ bind-down)
     umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
     ;;
 *)
-    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|fat-again|drop-caches|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-btrfs|flakey-up-f2fs|flakey-up-ntfs3|flakey-up-ntfs-3g|flakey-mode|flakey-remount|flakey-mount|flakey-down|bind-up|bind-down|private-up|mount-move|partitioned-up|partitioned-raid-up|partitioned-down ..."
+    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|fat-again|drop-caches|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-btrfs|flakey-up-f2fs|flakey-up-ntfs3|flakey-up-ntfs-3g|flakey-mode|flakey-remount|flakey-check|flakey-mount|flakey-down|bind-up|bind-down|private-up|mount-move|partitioned-up|partitioned-raid-up|partitioned-down ..."
     ;;
 esac
