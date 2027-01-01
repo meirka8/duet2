@@ -9507,6 +9507,7 @@ mod tests {
     mod marks_behind_a_filter;
     mod path_bar_leaves;
     mod prefilled_fields;
+    mod reread_fails;
     mod second_press;
     mod stale_rows;
     mod starts_nothing;

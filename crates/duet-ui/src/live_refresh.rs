@@ -88,7 +88,11 @@ pub(crate) enum ListFailure {
     /// It cannot be read (`EACCES`, `EPERM`): the panel keeps what it
     /// shows and stops watching.
     Denied,
-    /// Anything else (an I/O error, a dropped mount): logged, nothing done.
+    /// Anything else (`EIO`, a mount whose server stopped answering): a
+    /// panel that has rows keeps them, says once that it shows the folder
+    /// as it was, and marks them out of date in its footer until a
+    /// listing succeeds; it goes on watching. A watch that fails so is
+    /// checked with one listing.
     Other,
 }
 
@@ -870,6 +874,28 @@ mod tests {
             panic!("expected Failed");
         };
         assert_eq!((dir, failure), (missing, ListFailure::Gone));
+    }
+
+    /// What a listing's error says to the panel: an I/O error or a server
+    /// that stops answering is neither a folder gone nor one denied (the
+    /// panel keeps its rows, marked out of date).
+    #[test]
+    fn listing_errors_are_classified_by_errno() {
+        use duet_types::ErrorKind;
+        use duet_types::errno::{EACCES, ECONNRESET, EIO, ENOENT, ENOTDIR, EPERM, ETIMEDOUT};
+        let of = |errno| {
+            let vfs = ListFailure::of_vfs(ErrorKind::from_errno(errno));
+            let io = ListFailure::of_io(&std::io::Error::from_raw_os_error(errno));
+            assert_eq!(vfs, io, "errno {errno}");
+            vfs
+        };
+        assert_eq!(of(ENOENT), ListFailure::Gone);
+        assert_eq!(of(ENOTDIR), ListFailure::Gone);
+        assert_eq!(of(EACCES), ListFailure::Denied);
+        assert_eq!(of(EPERM), ListFailure::Denied);
+        for errno in [EIO, ETIMEDOUT, ECONNRESET] {
+            assert_eq!(of(errno), ListFailure::Other, "errno {errno}");
+        }
     }
 
     #[test]

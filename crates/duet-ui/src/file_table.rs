@@ -4282,6 +4282,11 @@ struct LiveState {
     /// The directory found unreadable or unreachable; not watched again
     /// until the tab navigates.
     denied: Option<PathBuf>,
+    /// The directory whose rows are shown as they were: reading it again
+    /// failed (an I/O error, a mount gone bad, permission taken away).
+    /// The footer says so until a listing of it succeeds or the tab
+    /// navigates, and the notice is given once per spell.
+    stale: Option<PathBuf>,
     /// The vanished directory being walked up from, if any.
     relocating: Option<PathBuf>,
     /// When the free-space figure was last refreshed by a live reread.
@@ -6818,12 +6823,17 @@ impl FileTable {
     }
 
     /// What the footer says about live refresh (T-3.2.5), if anything:
+    /// that the rows are out of date (reading the folder again failed),
     /// that it is off, or that this directory is polled (a network or
     /// FUSE mount, or out of inotify watches), so changes made elsewhere
     /// show up seconds late.
     pub(crate) fn live_refresh_marker(&self) -> Option<&'static str> {
         if self.fed.is_some() {
             return None;
+        }
+        if self.live.stale.is_some() {
+            // As an archive that can't be read again says it.
+            return Some("out of date (F2 retries)");
         }
         if !self.live.enabled {
             return Some("auto-refresh off");
@@ -6976,6 +6986,18 @@ impl FileTable {
                     self.ready_check(seq, cx);
                 }
             }
+            LiveEvent::Failed {
+                dir,
+                failure: ListFailure::Other,
+            } if Some(&dir) == watched.as_ref() => {
+                // The watch could not be set up, which by itself says
+                // nothing of the rows: one listing, off the UI thread,
+                // tells whether the folder can still be read. A listing on
+                // its way tells that anyway.
+                if !self.state.read(cx).delegate().loading && self.unlisted.is_none() {
+                    self.verify_listing(cx);
+                }
+            }
             LiveEvent::Failed { dir, failure } if Some(&dir) == watched.as_ref() => {
                 self.listing_failed(&dir, failure, cx);
             }
@@ -6991,8 +7013,14 @@ impl FileTable {
         if current {
             self.tell_missed(cx);
         }
+        let was_stale = current && self.live.stale.take().is_some();
+        let was_denied = self.live.denied.as_ref() == Some(&dir);
+        if was_stale {
+            // The footer's "out of date" goes.
+            cx.notify();
+        }
         self.live.listing = Some((dir, snap));
-        if current && self.unlisted.take().is_some() {
+        if current && (self.unlisted.take().is_some() || (was_stale && was_denied)) {
             // It can be read after all: follow it again.
             self.live.denied = None;
             self.restart_live_watch(cx);
@@ -7104,6 +7132,10 @@ impl FileTable {
                         if shown != Some(fingerprint) {
                             this.live.changes.add(&dir, WatchUpdate::RescanNeeded);
                             this.live_signal(cx);
+                        } else if this.live.stale.take().is_some() {
+                            // It can be read, and the rows are what it
+                            // holds: they are no longer out of date.
+                            cx.notify();
                         }
                     }
                     Err(err) => this.listing_failed(&dir, err.failure, cx),
@@ -7144,6 +7176,8 @@ impl FileTable {
     /// No rows but `..`, and the footer says so.
     fn clear_unlisted(&mut self, has_parent: bool, cx: &mut Context<Self>) {
         self.unlisted = Some("This folder cannot be read. F2 tries again");
+        // No rows are left to be out of date.
+        self.live.stale = None;
         self.state.update(cx, |state, cx| {
             state.delegate_mut().listing_unavailable(has_parent);
             state.refresh(cx);
@@ -7177,6 +7211,7 @@ impl FileTable {
                     // decides what the panel shows and says.
                     return;
                 }
+                self.live.stale = Some(dir.to_path_buf());
                 let name = display_name(dir);
                 self.live_notice(
                     format!(
@@ -7188,8 +7223,49 @@ impl FileTable {
                 );
                 cx.notify();
             }
-            ListFailure::Other => {}
+            ListFailure::Other => {
+                if self.unlisted.is_some() || self.state.read(cx).delegate().awaiting_listing() {
+                    // No rows of `dir` to keep: the listing on its way, or
+                    // the one that failed, says what there is to say.
+                    return;
+                }
+                // EIO from a damaged folder, a mount whose server is gone:
+                // the rows stay as they were, marked out of date in the
+                // footer, and live refresh goes on, so the folder shows
+                // again by itself once it can be read. Said once per
+                // spell, not at every change the watch reports meanwhile.
+                let told = self.live.stale.as_deref() == Some(dir);
+                self.live.stale = Some(dir.to_path_buf());
+                if !told {
+                    let name = display_name(dir);
+                    self.live_notice(
+                        format!(
+                            "\u{201c}{name}\u{201d} can\u{2019}t be read now; the panel shows it \
+                             as it was. F2 tries again."
+                        ),
+                        Notice::Warning,
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
         }
+    }
+
+    /// A reread of `dir` failed. One the user asked for (F2, Ctrl+R) or a
+    /// job's is answered even when the folder was found unreadable
+    /// before; a live one only once per spell ([`Self::listing_failed`]).
+    fn reread_failed(
+        &mut self,
+        dir: &Path,
+        failure: ListFailure,
+        asked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if asked && failure == ListFailure::Other && self.live.stale.as_deref() == Some(dir) {
+            self.live.stale = None;
+        }
+        self.load_failed(dir, failure, cx);
     }
 
     /// TC's behaviour when the shown directory is deleted, renamed away or
@@ -7790,6 +7866,7 @@ impl FileTable {
         self.launch_pause = Pause::begun();
         self.unlisted = None;
         self.live.denied = None;
+        self.live.stale = None;
         self.live.listing = None;
         self.live.pending_ready = None;
         self.live.full_check = false;
@@ -8990,6 +9067,35 @@ pub(crate) mod listing_gate {
         }
         Pass::Go
     }
+
+    static FAILING: Mutex<Vec<(PathBuf, i32)>> = Mutex::new(Vec::new());
+
+    /// Listings of the folder fail with the OS error `errno` (`EIO` from
+    /// a damaged folder, say) until this is dropped. The folder itself is
+    /// left alone.
+    pub(crate) struct Failing(PathBuf);
+
+    pub(crate) fn fail(dir: &Path, errno: i32) -> Failing {
+        let mut failing = FAILING.lock().unwrap_or_else(|e| e.into_inner());
+        failing.push((dir.to_path_buf(), errno));
+        Failing(dir.to_path_buf())
+    }
+
+    impl Drop for Failing {
+        fn drop(&mut self) {
+            let mut failing = FAILING.lock().unwrap_or_else(|e| e.into_inner());
+            failing.retain(|(d, _)| *d != self.0);
+        }
+    }
+
+    /// The error listings of `dir` are to fail with, if any.
+    pub(crate) fn failure(dir: &Path) -> Option<i32> {
+        let failing = FAILING.lock().unwrap_or_else(|e| e.into_inner());
+        failing
+            .iter()
+            .find(|(d, _)| d == dir)
+            .map(|&(_, errno)| errno)
+    }
 }
 
 /// How the free-space figure follows a directory under constant change:
@@ -9039,7 +9145,7 @@ fn spawn_reread(
                 );
                 let _ = this.update(cx, |this, cx| {
                     if this.state.read(cx).delegate().nav_generation() == generation {
-                        this.load_failed(&dir, err.failure, cx);
+                        this.reread_failed(&dir, err.failure, !reread.live, cx);
                     }
                 });
                 None
@@ -9048,7 +9154,7 @@ fn spawn_reread(
                 // The task ended without an answer.
                 let _ = this.update(cx, |this, cx| {
                     if this.state.read(cx).delegate().nav_generation() == generation {
-                        this.load_failed(&dir, ListFailure::Other, cx);
+                        this.reread_failed(&dir, ListFailure::Other, !reread.live, cx);
                     }
                 });
                 None
@@ -9292,6 +9398,14 @@ const PANEL_FIELDS: ListFields = ListFields::MODIFIED
 /// or filters has it, but for how many there are. A reread after the job shows
 /// what it left.
 async fn list_directory(dir: PathBuf) -> Result<(Vec<DirEntry>, usize), ListError> {
+    #[cfg(test)]
+    if let Some(errno) = listing_gate::failure(&dir) {
+        let e = duet_types::VfsError::from_io(std::io::Error::from_raw_os_error(errno));
+        return Err(ListError {
+            failure: ListFailure::of_vfs(e.kind()),
+            message: format!("read_dir: {e}"),
+        });
+    }
     let vpath = local_vpath(&dir).map_err(ListError::other)?;
 
     let fs = LocalFs;
