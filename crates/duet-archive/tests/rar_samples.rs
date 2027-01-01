@@ -13,7 +13,6 @@
 mod common;
 
 use std::io::{Cursor, Read, SeekFrom, Write};
-use std::path::Path;
 use std::sync::Arc;
 
 use common::*;
@@ -28,14 +27,6 @@ use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 // ------------------------------------------------------------- samples
-
-/// `tests/fixtures/rar/test_read_format_<name>.rar`.
-fn sample(name: &str) -> Vec<u8> {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/rar")
-        .join(format!("test_read_format_{name}.rar"));
-    std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
-}
 
 /// The text of the RAR 2.0 archives.
 const DOCUMENT: &[u8] = b"test text document\r\n";
@@ -253,7 +244,7 @@ fn args_for(program: &Program, old: bool) -> &[Arg] {
 #[test]
 fn headers_of_archives_made_by_rar() {
     // RAR 2.0, stored; `\` between folders, a link's target as its data.
-    let bytes = sample("rar");
+    let bytes = made_by_rar("rar");
     let h = read_headers(&bytes);
     assert_eq!(
         (h.version, h.solid, h.locked.is_some()),
@@ -285,12 +276,12 @@ fn headers_of_archives_made_by_rar() {
     assert_eq!(m[3].mode, Some(0o040_755));
 
     // The same, cut after its first file.
-    let h = read_headers(&sample("rar_noeof"));
+    let h = read_headers(&made_by_rar("rar_noeof"));
     assert_eq!(names(&h), ["test.txt"]);
 
     // RAR 2.9: names in RAR's Unicode form (the plain one is Shift-JIS),
     // then one in UTF-8 without it, which is also the compressed one.
-    let h = read_headers(&sample("rar_unicode"));
+    let h = read_headers(&made_by_rar("rar_unicode"));
     assert_eq!(h.version, Version::V4);
     let all = [
         "\u{8868}\u{3060}\u{3088}/\u{65b0}\u{3057}\u{3044}\u{30d5}\u{30a9}\u{30eb}\u{30c0}/\
@@ -319,7 +310,7 @@ fn headers_of_archives_made_by_rar() {
 
     // RAR 4, two of four files compressed and encrypted, with a salt.
     for (name, solid) in [("rar4_encrypted", false), ("rar4_solid_encrypted", true)] {
-        let h = read_headers(&sample(name));
+        let h = read_headers(&made_by_rar(name));
         assert_eq!((h.version, h.solid), (Version::V4, solid), "{name}");
         assert_eq!(names(&h), ["a.txt", "b.txt", "c.txt", "d.txt"]);
         for (m, file) in h.members.iter().zip(['a', 'b', 'c', 'd']) {
@@ -332,7 +323,7 @@ fn headers_of_archives_made_by_rar() {
     }
 
     // RAR 5, compressed.
-    let h = read_headers(&sample("rar5_compressed"));
+    let h = read_headers(&made_by_rar("rar5_compressed"));
     assert_eq!((h.version, h.solid), (Version::V5, false));
     assert_eq!(names(&h), ["test.bin"]);
     let m = &h.members[0];
@@ -344,7 +335,7 @@ fn headers_of_archives_made_by_rar() {
     assert_eq!(m.crc, Some(crc32fast::hash(&generated(0, 1200))));
 
     // RAR 5, solid: the first file builds on nothing, the others on it.
-    let h = read_headers(&sample("rar5_multiple_files_solid"));
+    let h = read_headers(&made_by_rar("rar5_multiple_files_solid"));
     assert_eq!((h.version, h.solid), (Version::V5, true));
     assert_eq!(
         names(&h),
@@ -362,7 +353,7 @@ fn headers_of_archives_made_by_rar() {
     // RAR 5, encrypted: each with a password check, keyed checksums but
     // for the first file of the solid one.
     for (name, solid) in [("rar5_encrypted", false), ("rar5_solid_encrypted", true)] {
-        let h = read_headers(&sample(name));
+        let h = read_headers(&made_by_rar(name));
         assert_eq!((h.version, h.solid), (Version::V5, solid), "{name}");
         assert!(h.locked.is_none(), "{name}");
         assert_eq!(names(&h), ["a.txt", "b.txt", "c.txt", "d.txt"]);
@@ -392,7 +383,7 @@ fn headers_of_archives_made_by_rar() {
 
     // RAR 5, names beyond 16 bits; a hard link says the size of its file
     // and a CRC-32 of 0, which Duet takes as "not given".
-    let h = read_headers(&sample("rar5_unicode"));
+    let h = read_headers(&made_by_rar("rar5_unicode"));
     let (wave, hard, symbolic) = unicode5();
     assert_eq!(names(&h), [wave, hard, symbolic]);
     let m = &h.members;
@@ -433,7 +424,7 @@ fn cuts_and_changed_bits_of_real_archives() {
         "rar5_unicode",
     ];
     for name in all {
-        let bytes = sample(name);
+        let bytes = made_by_rar(name);
         let whole = read_headers(&bytes);
         for n in 0..bytes.len() {
             if let Ok(h) = headers(&bytes[..n]) {
@@ -442,14 +433,13 @@ fn cuts_and_changed_bits_of_real_archives() {
             }
         }
         // Data has no checksum of its own but the member's: the headers
-        // have theirs.
+        // have theirs, the end block's included.
         let data: Vec<_> = whole
             .members
             .iter()
             .map(|m| m.data_at..m.data_at + m.packed)
             .collect();
-        let last = whole.members.last().unwrap();
-        for at in 0..(last.data_at + last.packed) as usize {
+        for at in 0..bytes.len() {
             if data.iter().any(|r| r.contains(&(at as u64))) {
                 continue;
             }
@@ -468,7 +458,7 @@ fn cuts_and_changed_bits_of_real_archives() {
 /// RAR 2.0, all stored: no program is needed.
 #[tokio::test]
 async fn an_archive_of_rar_2() {
-    let o = Opened::plain(&sample("rar")).await;
+    let o = Opened::plain(&made_by_rar("rar")).await;
     assert_eq!(o.tab.hidden_members(), 0);
     assert_eq!(
         o.list("").await,
@@ -491,14 +481,14 @@ async fn an_archive_of_rar_2() {
 /// Archives of RAR 5 cut in a file's data are refused, not read on.
 #[tokio::test]
 async fn an_archive_without_its_end() {
-    let o = Opened::plain(&sample("rar_noeof")).await;
+    let o = Opened::plain(&made_by_rar("rar_noeof")).await;
     assert_eq!(o.list("").await, ["test.txt"]);
     assert_eq!(o.contents("test.txt").await, DOCUMENT);
     assert_eq!(o.tab.hidden_members(), 0);
 
-    let compressed = sample("rar5_compressed");
+    let compressed = made_by_rar("rar5_compressed");
     let at = read_headers(&compressed).members[0].data_at as usize;
-    let solid = sample("rar5_multiple_files_solid");
+    let solid = made_by_rar("rar5_multiple_files_solid");
     let third = read_headers(&solid).members[2].data_at as usize;
     for (name, cut) in [
         ("rar5_compressed", &compressed[..at + 100]),
@@ -516,14 +506,14 @@ async fn an_archive_without_its_end() {
 
 /// `rar5_multiple_files_solid` up to the end of its second file.
 fn solid_cut_after_the_second() -> Vec<u8> {
-    let solid = sample("rar5_multiple_files_solid");
+    let solid = made_by_rar("rar5_multiple_files_solid");
     let second = &read_headers(&solid).members[1];
     solid[..(second.data_at + second.packed) as usize].to_vec()
 }
 
 #[tokio::test]
 async fn names_in_unicode() {
-    let o = Opened::plain(&sample("rar_unicode")).await;
+    let o = Opened::plain(&made_by_rar("rar_unicode")).await;
     assert_eq!(o.tab.hidden_members(), 0);
     let top = "\u{8868}\u{3060}\u{3088}";
     let folder = "\u{65b0}\u{3057}\u{3044}\u{30d5}\u{30a9}\u{30eb}\u{30c0}";
@@ -540,7 +530,7 @@ async fn names_in_unicode() {
     assert_eq!(o.link(&format!("{top}/{link}")).await, long);
     assert_eq!(o.contents(&format!("{top}/{link}")).await, b"kanji");
 
-    let o = Opened::plain(&sample("rar5_unicode")).await;
+    let o = Opened::plain(&made_by_rar("rar5_unicode")).await;
     assert_eq!(o.tab.hidden_members(), 0);
     let (wave, hard, symbolic) = unicode5();
     assert_eq!(o.list("").await, sorted(&[wave, hard, symbolic]));
@@ -554,7 +544,7 @@ async fn names_in_unicode() {
 #[tokio::test]
 async fn encrypted_files_are_listed_and_refused() {
     for name in ["rar4_encrypted", "rar5_encrypted"] {
-        let o = Opened::plain(&sample(name)).await;
+        let o = Opened::plain(&made_by_rar(name)).await;
         assert_eq!(o.list("").await, ["a.txt", "b.txt", "c.txt", "d.txt"]);
         assert_eq!(o.contents("a.txt").await, from('a'), "{name}");
         assert_eq!(o.contents("c.txt").await, from('c'), "{name}");
@@ -567,7 +557,7 @@ async fn encrypted_files_are_listed_and_refused() {
         assert!(!o.w.vfs.content_traits(&o.at("a.txt")).confidential);
     }
     for name in ["rar4_solid_encrypted", "rar5_solid_encrypted"] {
-        let o = Opened::plain(&sample(name)).await;
+        let o = Opened::plain(&made_by_rar(name)).await;
         for secret in ["a.txt", "b.txt", "c.txt", "d.txt"] {
             assert!(o.why_not(secret).await.contains("encrypted"), "{name}");
             assert!(o.w.vfs.content_traits(&o.at(secret)).confidential);
@@ -580,10 +570,11 @@ async fn encrypted_files_are_listed_and_refused() {
 #[tokio::test]
 async fn a_compressed_file_of_rar_5() {
     let want = generated(0, 1200);
+    let bytes = made_by_rar("rar5_compressed");
     for program in each_program() {
         let name = program.name;
         for local in [true, false] {
-            let o = Opened::new(&sample("rar5_compressed"), vec![program.clone()], local).await;
+            let o = Opened::new(&bytes, vec![program.clone()], local).await;
             let at = o.at("test.bin");
             assert_eq!(o.w.vfs.stat(&at, false).await.unwrap().size, 1200);
             let caps = o.w.vfs.caps_for(&at);
@@ -606,7 +597,7 @@ async fn a_compressed_file_of_rar_5() {
 #[tokio::test]
 async fn a_compressed_file_of_rar_3() {
     for program in each_program() {
-        let o = Opened::new(&sample("rar_unicode"), vec![program.clone()], false).await;
+        let o = Opened::new(&made_by_rar("rar_unicode"), vec![program.clone()], false).await;
         let got = o.contents(UNICODE_PACKED).await;
         assert_eq!(got.len(), 16, "{}", program.name);
         assert_eq!(
@@ -625,7 +616,7 @@ async fn a_compressed_file_of_rar_3() {
 
 #[tokio::test]
 async fn a_solid_archive_of_rar_5() {
-    let bytes = sample("rar5_multiple_files_solid");
+    let bytes = made_by_rar("rar5_multiple_files_solid");
     for program in each_program() {
         let name = program.name;
         for local in [true, false] {
@@ -650,7 +641,8 @@ async fn a_solid_archive_of_rar_5() {
 ///
 /// The password is given on the command line here only: that is no way for
 /// Duet to pass one, as any process can read it there. The RAR 5 password
-/// is confirmed by the archives' check values; the RAR 4 one is assumed.
+/// is confirmed by the archives' check values, the RAR 4 one by what is
+/// unpacked.
 #[test]
 fn passwords_as_the_programs_take_them() {
     let with = |args: &[Arg], password: &'static str| -> Vec<Arg> {
@@ -667,7 +659,7 @@ fn passwords_as_the_programs_take_them() {
             ("rar5_solid_encrypted", false),
             ("rar4_solid_encrypted", true),
         ] {
-            let bytes = sample(archive);
+            let bytes = made_by_rar(archive);
             let args = args_for(&program, old);
             assert!(args.iter().any(|a| matches!(a, Arg::Text("-p-"))), "{name}");
             let right = with(args, "-ppassword");
@@ -695,7 +687,7 @@ fn compressed_data_needs_no_threads_and_little_memory() {
     const LITTLE: u64 = 96 << 20;
     // The compressed file of `rar_unicode` in an archive of its own: the
     // main header (13 bytes), then the file's block and the end.
-    let unicode = sample("rar_unicode");
+    let unicode = made_by_rar("rar_unicode");
     let h = read_headers(&unicode);
     let before = &h.members[4];
     let main_end = rar::MAGIC_V4.len() + 13;
@@ -708,11 +700,11 @@ fn compressed_data_needs_no_threads_and_little_memory() {
     for program in each_program() {
         let name = program.name;
         let five = args_for(&program, false);
-        let bytes = sample("rar5_compressed");
+        let bytes = made_by_rar("rar5_compressed");
         let (got, end) = print(&program, five, &bytes, 1200, LITTLE);
         assert!(end.is_ok() && got == generated(0, 1200), "{name}: {end:?}");
 
-        let bytes = sample("rar5_multiple_files_solid");
+        let bytes = made_by_rar("rar5_multiple_files_solid");
         let (got, end) = print(&program, five, &bytes, solid.len() as u64, LITTLE);
         assert!(end.is_ok() && got == solid, "{name}: {end:?}");
 

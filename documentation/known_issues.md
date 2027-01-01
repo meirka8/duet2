@@ -3670,9 +3670,10 @@ is not registered yet, so none of this reaches a user so far.
   it refuses these calls, not how such a kernel behaves.
 - **Threads are not available to the programs,** because one could be used to
   outlive Duet. `unrar` has to be told (`-mt1`). Without threads, and in
-  96 MiB of address space, both programs unpack the compressed archives
-  made by RAR that libarchive's tests have (`tests/fixtures/rar/`): RAR 5,
-  solid and not, and RAR 2.9 (the layout of RAR 3 and 4), not solid. A solid
+  96 MiB of address space with dictionaries up to 1 MiB, both programs
+  unpack the compressed archives made by RAR that libarchive's tests have
+  (`tests/fixtures/rar/`): RAR 5, solid and not, and RAR 2.9 (the layout of
+  RAR 3 and 4), not solid. Larger dictionaries have not been tried. A solid
   RAR 3/4 archive that is not encrypted, RAR 7, and RAR 3's text compression
   (PPMd) have not been tried. These have to be tried before RAR is
   registered.
@@ -3715,8 +3716,8 @@ yet, so none of this reaches a user so far.
   Nothing larger has been tried. Nor have RAR 3/4 solid archives, RAR 7,
   file copies (`rar -oi`), or packed links and older versions of files in a
   solid archive. Encrypted files are listed and do not open. With the right
-  password both programs unpack them in the sandbox, but Duet doesn't pass
-  one yet.
+  password both programs unpack the encrypted solid archives in the sandbox,
+  but Duet doesn't pass one yet.
 - **Reading from the middle of a compressed file starts at its beginning,**
   in a solid archive at the beginning of the archive. Reading on is free.
   A file read a second time is kept on the disk as it is unpacked (up to

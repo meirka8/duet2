@@ -135,7 +135,8 @@ static PROGRAM: extern "C" fn() = {
                 print(&stretch(1, 0, 256 << 10));
                 hang();
             }
-            "hang-at-once" | "hang-until-killed" => hang(),
+            // The last for one test only, so that no other finds its process.
+            "hang-at-once" | "hang-until-killed" | "rar-hang-until-killed" => hang(),
             // As when the drive the archive is on goes away.
             "bus" => {
                 print(&stretch(0, 0, 10));
@@ -1356,15 +1357,6 @@ async fn a_container_cut_short_meanwhile() {
 
 // ------------------------------------------------ archives made by RAR
 
-/// `tests/fixtures/rar/test_read_format_<name>.rar`, from libarchive's tests
-/// (its `README.md` says more).
-fn made_by_rar(name: &str) -> Vec<u8> {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/rar")
-        .join(format!("test_read_format_{name}.rar"));
-    std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
-}
-
 /// `test1.bin` to `test4.bin` of `rar5_multiple_files_solid`, as libarchive's
 /// `verify_data` makes them.
 fn libarchive_data(magic: i64) -> Vec<u8> {
@@ -1434,8 +1426,9 @@ async fn a_program_that_hangs_at_an_archive_made_by_rar() {
     for program in real_ones() {
         let name = program.name;
         let format = |forget| RarFormat {
-            // Also for the real one later: a second is plenty for it.
-            silence: Duration::from_secs(1),
+            // Also for the real one later: plenty for it, also on a busy
+            // machine.
+            silence: Duration::from_secs(3),
             forget,
             ..with(vec![posing_as(&program, "do:hang-at-once")])
         };
@@ -1469,12 +1462,15 @@ async fn a_program_killed_at_an_archive_made_by_rar() {
     let bytes = made_by_rar("rar5_multiple_files_solid");
     for program in real_ones() {
         let name = program.name;
-        let killed = posing_as(&program, "do:hang-until-killed");
+        // Its own: `child` looks for what a command line contains, and
+        // `a_program_killed_by_somebody_else` may run beside it.
+        const HANGS: &str = "do:rar-hang-until-killed";
+        let killed = posing_as(&program, HANGS);
         let mut raw = Raw::new(&bytes, with(vec![killed])).await;
         let kill = async {
             until("started", || raw.state.started() == 1).await;
-            until("it is there", || child("do:hang-until-killed").is_some()).await;
-            let (pid, _) = child("do:hang-until-killed").unwrap();
+            until("it is there", || child(HANGS).is_some()).await;
+            let (pid, _) = child(HANGS).unwrap();
             assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
         };
         let (e, ()) = tokio::join!(raw.error("test2.bin"), kill);

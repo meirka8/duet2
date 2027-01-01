@@ -44,6 +44,8 @@ The tests check the contents as follows:
   header matches.
 - **Only the CRC-32 from its header is known** for the compressed file in
   `test_read_format_rar_unicode.rar`: 16 bytes, CRC-32 `15b6d005`.
-- **The RAR 5 passwords** were confirmed against the password check value
-  each encrypted member carries. RAR 4 has no such value, so the same
-  passwords are only assumed for the RAR 4 archives.
+- **The passwords.** The RAR 5 password is confirmed by the archives' check
+  values, the RAR 4 one by what is unpacked. RAR 4 has no check value:
+  `password` unpacks `test_read_format_rar4_solid_encrypted.rar`. The
+  passwords of the encrypted files in `test_read_format_rar4_encrypted.rar`
+  were not tried; they are presumably the same as in the RAR 5 one.

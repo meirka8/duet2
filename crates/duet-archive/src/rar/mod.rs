@@ -2,7 +2,8 @@
 //! RAR archives (T-6.1.5, read only): the headers, and [`RarFormat`] over
 //! them. Stored members are read in place; packed ones are unpacked by an
 //! installed program (`unpack`), confined by [`crate::sandbox`]. Not in the
-//! registry yet: no archive made by RAR has been through it.
+//! registry yet: only the small archives from libarchive's tests
+//! (`tests/fixtures/rar/`) have been through it.
 //!
 //! Two unrelated layouts share the name: that of RAR 1.5 to 4 (`v4`) and
 //! that of RAR 5 and later (`v5`). Both are a chain of blocks, each a
