@@ -595,7 +595,7 @@ fn keep_time(all: &[Entity<Upstream>], drawn: &Drawn, window: &mut Window, cx: &
                 let _until = window.spawn(cx, async move |cx| {
                     cx.background_executor().timer(LASTS).await;
                     // (It can be gone, and the window.)
-                    let _ = note.update_in(cx, |note, window, cx| dismiss(note, window, cx));
+                    let _ = note.update_in(cx, dismiss);
                 });
                 Time::Runs { _until }
             }
