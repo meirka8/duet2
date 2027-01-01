@@ -237,7 +237,9 @@ impl State {
 /// said to be another name of.
 ///
 /// A size or checksum of 0 counts as not given: such a member has no data of
-/// its own. (Unverified: no description says what RAR writes there.)
+/// its own. (Seen in one archive only, RAR 5 from libarchive's tests: the
+/// file's size and a CRC-32 of 0. No description says what RAR writes
+/// there.)
 fn contradicts(m: &Member, file: &Earlier) -> bool {
     let differs = |said: u64, is: u64| said != 0 && said != is;
     // With a password they may be keyed.
@@ -594,7 +596,7 @@ impl RarFormat {
         let programs = handle
             .spawn_blocking(move || installed(&known, &for_order))
             .await
-            .map_err(|e| refused(format!("looking for a program failed: {e}")))??;
+            .map_err(|e| refused(duet_vfs::mount::why_not_read(&e)))??;
         Ok(Box::new(MemberStream::new(Packed {
             src: src.clone(),
             shared: state.0.clone(),

@@ -838,6 +838,8 @@ pub struct Window {
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
+    // DUET PATCH (finished animations)
+    pub(crate) finished_animations: bool,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
@@ -1223,6 +1225,8 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            // DUET PATCH (finished animations)
+            finished_animations: false,
             requested_autoscroll: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -1866,6 +1870,17 @@ impl Window {
         } else {
             f(self)
         }
+    }
+
+    /// DUET PATCH (finished animations): executes the provided function with
+    /// every `AnimationElement` laid out in it drawn as it ends: its animator
+    /// gets the last animation of the chain and the delta 1.0, not eased, and
+    /// no animation frame is requested for it.
+    pub fn with_finished_animations<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let previous = std::mem::replace(&mut self.finished_animations, true);
+        let result = f(self);
+        self.finished_animations = previous;
+        result
     }
 
     /// The line height associated with the current text style.

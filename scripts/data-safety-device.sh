@@ -58,6 +58,9 @@
 #   flakey-remount <name> <mountpoint>
 #       Unmount, restore normal operation, mount again (replaying the
 #       filesystem journal): the machine coming back up.
+#   flakey-check <name> <mountpoint>
+#       The same for a FAT or exFAT stick whose owner has it checked and repaired
+#       before it is mounted again.
 #   flakey-mount <name> <mountpoint>
 #       Mount it again after bind-down, the device as it is (FAT, exFAT).
 #   flakey-down <name> <mountpoint>
@@ -86,6 +89,16 @@
 set -euo pipefail
 
 die() { echo "data-safety-device: $*" >&2; exit 1; }
+
+# A partition's node appears through udev a moment after `losetup --partscan`.
+wait_for_parts() {
+    local loop=$1 part; shift
+    udevadm settle --timeout=10 2>/dev/null || true
+    for part in "$@"; do
+        for _ in $(seq 50); do [ -b "$loop$part" ] && break; sleep 0.1; done
+        [ -b "$loop$part" ] || die "no $loop$part after the partition scan"
+    done
+}
 
 [ "$(id -u)" -eq 0 ] || die "must run as root (the suite calls it through 'sudo -n')"
 
@@ -300,6 +313,29 @@ flakey-remount)
     fi
     mount "/dev/mapper/$name" "$mnt"
     ;;
+flakey-check)
+    name=$1; mnt=$2
+    check_name "$name"
+    read -r loopdev sectors _ < "$state_dir/$name"
+    read -r kind options < "$state_dir/$name.mount"
+    case "$kind" in
+    vfat) check=(fsck.vfat -a) ;;
+    exfat) check=(fsck.exfat -p) ;;
+    *) die "no check for '$kind'" ;;
+    esac
+    # Not lazily: a check must never run under a filesystem still in use.
+    umount "$mnt" || die "cannot unmount $mnt for a check"
+    load_table "$name" "$(allow_table "$sectors" "$loopdev")"
+    # Once is not always enough: until it finds nothing (0).
+    clean=
+    for _ in 1 2 3 4; do
+        if said=$("${check[@]}" "/dev/mapper/$name" 2>&1); then clean=yes; fi
+        printf '%s\n' "$said"
+        [ -z "$clean" ] || break
+    done
+    [ -n "$clean" ] || die "'${check[*]}' still not clean after 4 tries, the last said: $said"
+    mount -t "$kind" -o "$options" "/dev/mapper/$name" "$mnt"
+    ;;
 flakey-mount)
     name=$1; mnt=$2
     check_name "$name"
@@ -333,7 +369,8 @@ partitioned-up)
     loopdev=$(losetup --find --show --partscan "$image")
     mkdir -p "$state_dir"
     echo "$loopdev" > "$state_dir/$name"
-    "mkfs.$kind" $force "${loopdev}p1" >/dev/null 2>&1 || die "mkfs.$kind failed"
+    wait_for_parts "$loopdev" p1
+    out=$("mkfs.$kind" $force "${loopdev}p1" 2>&1) || die "mkfs.$kind failed: $out"
     sync "$loopdev" "${loopdev}p1"
     ;;
 partitioned-raid-up)
@@ -346,6 +383,7 @@ partitioned-raid-up)
     for n in $(seq 127 -1 100); do [ -e "/sys/block/md$n" ] || break; done
     mkdir -p "$state_dir"
     echo "$loopdev /dev/md$n" > "$state_dir/$name"
+    wait_for_parts "$loopdev" p1 p2
     mdadm --create "/dev/md$n" --run --assume-clean --level 1 --metadata 1.0 --bitmap none \
         -n 2 "${loopdev}p1" "${loopdev}p2" >&2 || die "mdadm failed"
     mkfs.vfat "/dev/md$n" >/dev/null || die "mkfs.vfat failed"
@@ -356,7 +394,10 @@ partitioned-down)
     check_name "$name"
     if [ -f "$state_dir/$name" ]; then
         read -r loopdev array < "$state_dir/$name"
-        if [ -n "$array" ]; then mdadm --stop "$array" 2>/dev/null || true; fi
+        if [ -n "$array" ]; then
+            udevadm settle --timeout=10 2>/dev/null || true
+            mdadm --stop "$array" 2>/dev/null || true
+        fi
         losetup -d "$loopdev"
         rm -f "$state_dir/$name"
     fi
@@ -390,6 +431,6 @@ bind-down)
     umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
     ;;
 *)
-    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|fat-again|drop-caches|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-btrfs|flakey-up-f2fs|flakey-up-ntfs3|flakey-up-ntfs-3g|flakey-mode|flakey-remount|flakey-mount|flakey-down|bind-up|bind-down|private-up|mount-move|partitioned-up|partitioned-raid-up|partitioned-down ..."
+    die "usage: $0 loop-up|loop-down|ntfs-up|ntfs-ignore-case-up|fat-up|fat-again|drop-caches|flakey-up|flakey-up-extjournal|flakey-up-vfat|flakey-up-exfat|flakey-up-ext2|flakey-up-nojournal|flakey-up-xfs|flakey-up-btrfs|flakey-up-f2fs|flakey-up-ntfs3|flakey-up-ntfs-3g|flakey-mode|flakey-remount|flakey-check|flakey-mount|flakey-down|bind-up|bind-down|private-up|mount-move|partitioned-up|partitioned-raid-up|partitioned-down ..."
     ;;
 esac

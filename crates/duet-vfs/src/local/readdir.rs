@@ -252,6 +252,9 @@ fn resolve_chunk(
                 Ok(mut md) => {
                     let name = e.raw.as_deref().unwrap_or(OsStr::new(&e.name));
                     numbers.note(dir_fd, name, opts.follow_symlinks, &mut md);
+                    if opts.fields.contains(ListFields::ACL) && !opts.follow_symlinks {
+                        md.acl = super::meta::access_list_in(dir_fd, name, md.kind);
+                    }
                     md
                 }
                 // Entry vanished between getdents64 and statx (a real

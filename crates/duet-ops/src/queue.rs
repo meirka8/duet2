@@ -467,7 +467,7 @@ impl QueueManager {
                 let _ = self.events.send(JobEvent::Finished {
                     job_id: id,
                     outcome: JobOutcome::Cancelled,
-                    report,
+                    report: Box::new(report),
                 });
                 drop(state);
                 try_start_next(
@@ -776,7 +776,7 @@ fn fail_job(
         let _ = events.send(JobEvent::Finished {
             job_id: id,
             outcome: JobOutcome::Failed,
-            report,
+            report: Box::new(report),
         });
     }
     guard.running = guard.running.saturating_sub(1);
@@ -809,7 +809,7 @@ fn apply_event(state: &Arc<Mutex<QueueState>>, id: JobId, event: &JobEvent) {
         } => {
             entry.job.state = JobState::Terminal {
                 outcome: *outcome,
-                report: report.clone(),
+                report: JobReport::clone(report),
             };
         }
         _ => {}
@@ -1445,8 +1445,11 @@ mod tests {
             space_failing: Arc::clone(&space_flag),
         });
         // A healthy but slower job, so it's still genuinely `Running` (not
-        // already finished) when A's space failure should pause it.
-        let fs_b = slow_fs(Duration::from_millis(200));
+        // already finished) when A's space failure should pause it. Well
+        // slower: each job waits for its journal before it gets to its copy
+        // (the `Completion` of every folder it makes, too), and on a busy
+        // machine a flush can take longer than A's head start was.
+        let fs_b = slow_fs(Duration::from_millis(1000));
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let queue = QueueManager::new(2, tx);

@@ -15,7 +15,7 @@
 //! without a journal every file the job finished there is in question then; on
 //! one with a journal none is.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -78,8 +78,10 @@ fn content(job: u64, i: u64) -> Vec<u8> {
 struct Ran {
     /// What was said to be done before the drive went ...
     before: HashSet<VPath>,
-    /// ... and in the end.
-    said: HashSet<VPath>,
+    /// ... and in the end, with when.
+    said: HashMap<VPath, Instant>,
+    /// The drive began to go, and had gone.
+    cut: [Instant; 2],
     reports: Vec<JobReport>,
 }
 
@@ -91,7 +93,7 @@ fn copy_of(to: &Path, job: u64, i: u64) -> std::path::PathBuf {
 /// Both jobs copy to `to`. Once they have said of `after` files that they are done,
 /// `cut` takes the drive away, with files under way and [`LATE`] of each job to come.
 fn run_both(world: &World, to: &Path, after: usize, cut: impl FnOnce()) -> Ran {
-    let done: Arc<Mutex<HashSet<VPath>>> = Arc::default();
+    let done: Arc<Mutex<HashMap<VPath, Instant>>> = Arc::default();
     let gates: [Arc<Gate>; 2] = Default::default();
     let open_for = |files| gates.iter().for_each(|gate| gate.open_for(files));
     open_for(EARLY);
@@ -117,15 +119,18 @@ fn run_both(world: &World, to: &Path, after: usize, cut: impl FnOnce()) -> Ran {
         let heard = told.recv_timeout(Duration::from_secs(120));
         heard.unwrap_or_else(|e| panic!("only {nth} of {after} files were done: {e}"));
     }
-    let before = done.lock().unwrap().clone();
+    let before = done.lock().unwrap().keys().cloned().collect();
     open_for(FILES - LATE);
+    let began = Instant::now();
     cut();
+    let cut = [began, Instant::now()];
     open_for(u64::MAX);
     let reports = jobs.into_iter().map(|j| j.join().unwrap()).collect();
     let said = done.lock().unwrap().clone();
     Ran {
         before,
         said,
+        cut,
         reports,
     }
 }
@@ -176,29 +181,55 @@ fn two_jobs(make: fn() -> Option<FlakeyFs>, keeps: Keeps) {
             for i in 0..FILES {
                 let file = copy_of(&drive.mnt, job, i);
                 let at = vp(&file);
-                if keeps != Keeps::Journal && ran.said.contains(&at) {
+                if keeps != Keeps::Journal && ran.said.contains_key(&at) {
                     assert!(
                         failed(&at) || in_question(&at),
                         "{case}: {at} was done, and job {job} does not say that it is in \
                          question: {report:?}"
                     );
                 }
-                if std::fs::read(&file).is_ok_and(|now| now == content(job, i)) {
+                let (now, whole) = (std::fs::read(&file), content(job, i));
+                if now.as_ref().is_ok_and(|now| *now == whole) {
                     continue;
                 }
                 damaged += 1;
+                let found = || match &now {
+                    Err(e) => e.to_string(),
+                    Ok(now) => {
+                        let same = now.iter().zip(&whole).take_while(|(a, b)| a == b);
+                        let (is, was) = (now.len(), whole.len());
+                        format!("{is} of {was} bytes, the first {} right", same.count())
+                    }
+                };
+                // Before (-) or after it.
+                let ms = |at: Instant, of: Instant| {
+                    let after = at.saturating_duration_since(of).as_secs_f64();
+                    (after - of.saturating_duration_since(at).as_secs_f64()) * 1000.0
+                };
+                let said = || {
+                    let at = *ran.said.get(&at)?;
+                    let [began, gone] = ran.cut.map(|of| ms(at, of));
+                    Some(format!(
+                        "{began:.1} ms after the drive began to go, {gone:.1} after it had"
+                    ))
+                };
                 assert!(
                     keeps == Keeps::Nothing || !ran.before.contains(&at),
-                    "{case}: {at} was done and is damaged"
+                    "{case}: {at} was done and is damaged: {}, done {:?}",
+                    found(),
+                    said()
                 );
                 assert!(
-                    failed(&at) || in_question(&at) || !ran.said.contains(&at),
-                    "{case}: {at} is damaged, and job {job} does not say so: {report:?}"
+                    failed(&at) || in_question(&at) || !ran.said.contains_key(&at),
+                    "{case}: {at} is damaged, and job {job} does not say so: {}, done {:?}: \
+                     {report:?}",
+                    found(),
+                    said()
                 );
             }
             for entry in &report.in_question {
                 assert!(keeps != Keeps::Journal, "{case}: {entry:?}");
-                assert!(ran.said.contains(&entry.path), "{case}: {entry:?}");
+                assert!(ran.said.contains_key(&entry.path), "{case}: {entry:?}");
                 assert!(!failed(&entry.path), "{case}: {entry:?}");
                 let i: u64 = entry.path.inner().as_str()[entry.path.inner().as_str().len() - 3..]
                     .parse()
@@ -259,7 +290,7 @@ fn run(
     job: u64,
     plan: Plan,
     journal: Journal,
-    done: &Mutex<HashSet<VPath>>,
+    done: &Mutex<HashMap<VPath, Instant>>,
     tell: &mpsc::Sender<()>,
 ) -> JobReport {
     let steps = plan.steps.clone();
@@ -283,7 +314,7 @@ fn run(
                 match event {
                     JobEvent::StepCompleted { step_index, .. } => {
                         if let Step::CopyFile { dest, .. } = &steps[step_index as usize] {
-                            done.lock().unwrap().insert(dest.clone());
+                            done.lock().unwrap().insert(dest.clone(), Instant::now());
                             let _ = tell.send(());
                         }
                     }

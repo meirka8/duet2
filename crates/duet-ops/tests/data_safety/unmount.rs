@@ -232,6 +232,7 @@ impl FileSystem for DeviceFs {
         }))
     }
     async fn stat(&self, p: &VPath, follow: bool) -> VfsResult<Metadata> {
+        self.called("stat", Path::new(p.inner().as_str()))?;
         let mut meta = LocalFs.stat(p, follow).await?;
         self.shift(p, &mut meta);
         Ok(meta)

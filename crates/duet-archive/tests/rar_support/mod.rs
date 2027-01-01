@@ -1,8 +1,78 @@
 // SPDX-License-Identifier: MIT
 //! RAR archives put together by hand, stored only: a writer for each of the
-//! two layouts, that puts down whatever it is told.
+//! two layouts, that puts down whatever it is told. And the archives made by
+//! RAR in `tests/fixtures/rar/`, with the programs that can unpack them here.
 
 #![allow(dead_code)]
+
+use std::io::{Read, Write};
+
+use duet_archive::rar::{self, Program};
+use duet_archive::sandbox::{Limits, StartError, Tool, start};
+
+/// `tests/fixtures/rar/test_read_format_<name>.rar`: an archive made by RAR,
+/// from libarchive's tests (the `README.md` there says more).
+pub fn made_by_rar(name: &str) -> Vec<u8> {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/rar")
+        .join(format!("test_read_format_{name}.rar"));
+    std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// Why `program` can't unpack compressed RAR here, if it can't: confined as
+/// Duet runs it, it is to print `test.bin` of `rar5_compressed` whole. A
+/// 7-Zip built without the RAR codecs, which are not free software (so
+/// Debian's and Ubuntu's `7zip`), reads RAR archives and their stored
+/// members, and prints nothing for a compressed one.
+pub fn cannot_unpack_rar(program: &Program) -> Option<String> {
+    let names: Vec<_> = program.find.iter().map(String::as_str).collect();
+    let tool = match Tool::find(&names) {
+        Ok(tool) => tool,
+        Err(StartError::NoTool) => return Some("it is not installed".into()),
+        Err(e) => return Some(e.to_string()),
+    };
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&made_by_rar("rar5_compressed")).unwrap();
+    let mut out = match start(&tool, &program.args[1], &file, 1200, Limits::default()) {
+        Ok(out) => out,
+        Err(e) => return Some(e.to_string()),
+    };
+    let mut got = Vec::new();
+    match out.read_to_end(&mut got) {
+        // Its CRC-32, as the header says.
+        Ok(_) if crc32fast::hash(&got) == 0x7cca_70cd => None,
+        Ok(_) => Some(format!(
+            "it printed {} bytes that are not the file",
+            got.len()
+        )),
+        Err(e) if program.name == "7-Zip" => {
+            Some(format!("{e}; perhaps it is built without the RAR codec"))
+        }
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+/// The programs Duet knows that unpack compressed RAR here, each by itself;
+/// each of the others is said to be skipped. `DUET_REQUIRE_RAR_TOOLS=1` (set
+/// in CI) requires at least one.
+pub fn unpacking_programs() -> Vec<Program> {
+    let mut here = Vec::new();
+    for p in rar::programs() {
+        match cannot_unpack_rar(&p) {
+            None => here.push(p),
+            Some(why) => eprintln!("SKIPPED {}: it cannot unpack RAR here ({why})", p.name),
+        }
+    }
+    let required = std::env::var_os("DUET_REQUIRE_RAR_TOOLS").is_some_and(|v| v == "1");
+    assert!(
+        !here.is_empty() || !required,
+        "DUET_REQUIRE_RAR_TOOLS=1 but no installed program unpacks compressed RAR"
+    );
+    if here.is_empty() {
+        eprintln!("SKIPPED: no installed program unpacks compressed RAR");
+    }
+    here
+}
 
 /// Appends a RAR 5 number.
 pub fn number(out: &mut Vec<u8>, mut n: u64) {

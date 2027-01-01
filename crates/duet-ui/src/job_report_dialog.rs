@@ -455,13 +455,24 @@ fn not_again(kind: JobKind, why: &NotAgain) -> String {
 /// for the retry command is "re-run the failed/**skipped** items."
 ///
 /// So do the files to check (`JobReport::in_question`): each was done, and has to
-/// be looked at.
+/// be looked at. So do copies that let in fewer people than their source
+/// (`JobReport::noted`), and folders to look at (`JobReport::remarks`).
 pub(crate) fn has_anything_to_report(report: &JobReport) -> bool {
-    has_anything_to_run_again(report) || !report.in_question.is_empty()
+    has_anything_to_run_again(report)
+        || !report.in_question.is_empty()
+        || !report.noted.is_empty()
+        || !report.remarks.is_empty()
+}
+
+/// "3 readable by fewer people", if there are any (`JobReport::noted`).
+pub(crate) fn fewer_people(report: &JobReport) -> Option<String> {
+    let count = report.noted.len();
+    (count > 0).then(|| format!("{count} readable by fewer people"))
 }
 
 /// Whether `R` has anything to do: the files to check are not done again
-/// (`JobReport::in_question`), the user checks them.
+/// (`JobReport::in_question`), the user checks them; nor are those of
+/// `JobReport::noted` and `JobReport::remarks`.
 fn has_anything_to_run_again(report: &JobReport) -> bool {
     !report.errors.is_empty() || !report.skipped.is_empty()
 }
@@ -494,16 +505,23 @@ fn report_title(kind: JobKind, report: &JobReport) -> String {
         return format!("{what} stopped: {skipped} item{} left", plural(skipped));
     }
     let in_question = report.in_question.len();
-    let counts = match (errors, skipped) {
-        (0, 0) if in_question > 0 => format!("{in_question} to check"),
-        (0, 0) => "nothing to report".to_string(),
-        (0, s) => format!("{s} skipped{}", in_question_count(report)),
-        (e, 0) => format!("{e} error{}{}", plural(e), in_question_count(report)),
-        (e, s) => format!(
-            "{e} error{}, {s} skipped{}",
-            plural(e),
-            in_question_count(report)
-        ),
+    let mut counts = Vec::new();
+    if errors > 0 {
+        counts.push(format!("{errors} error{}", plural(errors)));
+    }
+    if skipped > 0 {
+        counts.push(format!("{skipped} skipped"));
+    }
+    if in_question > 0 {
+        counts.push(format!("{in_question} to check"));
+    }
+    counts.extend(fewer_people(report));
+    if counts.is_empty() && !report.remarks.is_empty() {
+        counts.push("others may need access".to_string());
+    }
+    let counts = match counts.is_empty() {
+        true => "nothing to report".to_string(),
+        false => counts.join(", "),
     };
     format!("{} \u{2014} {counts}", describe_kind(kind))
 }
@@ -533,7 +551,11 @@ fn hint_for(
     let lists_what_is_left = report.lists_what_is_left();
     let files_to_check = !report.in_question.is_empty();
     if !has_anything_to_run_again(report) {
-        return only_in_question_hint(commands, copied);
+        return match files_to_check {
+            true => only_in_question_hint(commands, copied),
+            // (Only what lets in fewer people, or folders to look at.)
+            false => "Esc to close".to_string(),
+        };
     }
     // (One that lists what a delete left says that R runs none of it.)
     if !can_rerun && !lists_what_is_left {
@@ -723,6 +745,11 @@ fn error_path(failure: &StepFailure) -> String {
 /// any single row actionable. What the system said is put in plain words,
 /// which say both.
 fn error_detail(failure: &StepFailure) -> String {
+    if duet_ops::is_left_closed(failure) {
+        let begin = duet_ops::PERMISSIONS_NOT_SET;
+        let why = failure.message.strip_prefix(begin).unwrap_or_default();
+        return format!("{begin}{}", crate::plain_errors::in_plain_words(why, None));
+    }
     let why = crate::plain_errors::why_it_failed(failure);
     let says_it_all = failure.kind == duet_types::ErrorKind::CrossMount;
     if says_it_all || why != failure.message {
@@ -735,6 +762,23 @@ fn error_detail(failure: &StepFailure) -> String {
 /// a `StepFailure`'s.
 fn skip_path(entry: &SkipEntry) -> String {
     entry.path.inner().as_str().to_string()
+}
+
+/// How many rows [`by_reason`] has at most.
+const MOST_ROWS: usize = 200;
+
+/// `entries` with each reason once, before the paths it is for, and how many are left
+/// out of that.
+fn by_reason(entries: &[SkipEntry]) -> (Vec<(&str, Vec<String>)>, usize) {
+    let mut all: Vec<(&str, Vec<String>)> = Vec::new();
+    for entry in entries.iter().take(MOST_ROWS) {
+        let reason = entry.reason.as_str();
+        match all.iter_mut().find(|(known, _)| *known == reason) {
+            Some((_, paths)) => paths.push(skip_path(entry)),
+            None => all.push((reason, vec![skip_path(entry)])),
+        }
+    }
+    (all, entries.len().saturating_sub(MOST_ROWS))
 }
 
 /// The first line of a file to check: and what to compare it with, which is not
@@ -773,6 +817,24 @@ impl Render for JobReportDialogState {
         // (`warning` itself is too light on the light theme for text.)
         let skip_rows = shown(skipped, tokens.color.warning_fg);
         let in_question_rows = shown(in_question, tokens.color.warning_fg);
+        let grouped = |heading, intro, entries| {
+            section_by_reason(
+                heading,
+                intro,
+                entries,
+                tokens.color.warning_fg,
+                tokens.color.statusbar_fg,
+            )
+        };
+        let noted = grouped(
+            "Fewer people can read these",
+            Some(
+                "Nothing is missing, and nobody new can read them. If others need them, give \
+                 them access again.",
+            ),
+            &self.report.noted,
+        );
+        let remarks = grouped("Others may need access", None, &self.report.remarks);
 
         div()
             .id("job-report-dialog")
@@ -828,7 +890,9 @@ impl Render for JobReportDialogState {
                             tokens.color.statusbar_fg,
                         ))
                     })
-                    .children(skip_rows),
+                    .children(skip_rows)
+                    .children(noted)
+                    .children(remarks),
             )
             .child(hint_or_preparing(
                 div()
@@ -859,6 +923,43 @@ impl Render for JobReportDialogState {
             )
             .on_action(cx.listener(|this, _: &CloseJobReport, window, cx| this.cancel(window, cx)))
     }
+}
+
+/// A section of the report where many rows have the same reason: each once, over its
+/// paths ([`by_reason`]). `None` without `entries`.
+fn section_by_reason(
+    heading: &'static str,
+    intro: Option<&'static str>,
+    entries: &[SkipEntry],
+    path_color: gpui::Hsla,
+    text_color: gpui::Hsla,
+) -> Option<impl IntoElement> {
+    if entries.is_empty() {
+        return None;
+    }
+    let line = |text: String, color| {
+        div()
+            .px_2()
+            .text_size(px(11.))
+            .min_w(px(0.))
+            .text_color(color)
+            .child(text)
+    };
+    let (groups, more) = by_reason(entries);
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(section_heading(heading, text_color))
+        .children(intro.map(|intro| line(intro.to_string(), text_color)));
+    for (reason, paths) in groups {
+        let paths = paths.into_iter().map(|path| line(path, path_color));
+        section = section
+            .child(line(reason.to_string(), text_color))
+            .children(paths);
+    }
+    let more = (more > 0).then(|| line(format!("and {more} more"), text_color));
+    Some(section.children(more))
 }
 
 /// The keys of a report that `to_check`s a drive or not, that only `lists_what_is_left`
@@ -1146,6 +1247,58 @@ mod tests {
             report_title(JobKind::Copy, &JobReport::default()),
             "Copy \u{2014} nothing to report"
         );
+    }
+
+    #[test]
+    fn a_reason_is_said_once_and_not_all_of_a_long_list_is_shown() {
+        let of = |i: usize| ["one", "other"][i % 2];
+        let all: Vec<_> = (0..203).map(|i| skip(&format!("/{i}"), of(i))).collect();
+        let (groups, more) = by_reason(&all);
+        let sizes: Vec<_> = groups.iter().map(|(why, of)| (*why, of.len())).collect();
+        assert_eq!((sizes, more), (vec![("one", 100), ("other", 100)], 3));
+        assert_eq!(groups[1].1[0], "/1");
+    }
+
+    #[test]
+    fn permissions_left_unset_are_told_without_the_kind_of_error() {
+        let said = |why: &str| {
+            let message = format!("{}{why}", duet_ops::PERMISSIONS_NOT_SET);
+            error_detail(&failure(Some("/a"), ErrorKind::Fatal, &message))
+        };
+        assert_eq!(
+            said("you cancelled again."),
+            "Permissions may not be set, so perhaps only you can read this: you cancelled again."
+        );
+    }
+
+    #[test]
+    fn a_folder_to_look_at_is_reported_and_nothing_to_run_again() {
+        let report = JobReport {
+            remarks: vec![skip("/c", "Copies don't get it.")],
+            ..Default::default()
+        };
+        assert!(has_anything_to_report(&report) && !has_anything_to_run_again(&report));
+        let title = report_title(JobKind::Copy, &report);
+        assert_eq!(title, "Copy \u{2014} others may need access");
+    }
+
+    #[test]
+    fn copies_open_to_fewer_people_are_named_and_not_run_again() {
+        let mut report = JobReport {
+            noted: vec![skip("/c", "Its group (number 5) couldn't be set.")],
+            ..Default::default()
+        };
+        assert_eq!(
+            report_title(JobKind::Copy, &report),
+            "Copy \u{2014} 1 readable by fewer people"
+        );
+        assert!(has_anything_to_report(&report) && !has_anything_to_run_again(&report));
+        report.skipped.push(skip("/d", "already there"));
+        assert_eq!(
+            report_title(JobKind::Copy, &report),
+            "Copy \u{2014} 1 skipped, 1 readable by fewer people"
+        );
+        assert!(has_anything_to_run_again(&report));
     }
 
     // -- has_anything_to_report -------------------------------------------------
