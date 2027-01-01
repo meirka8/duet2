@@ -8669,6 +8669,11 @@ fn panel_footer_text_as(form: FooterForm, table: &FileTable, cx: &App) -> Shared
             }
         }
     };
+    // Reading the folder again failed: the rows are out of date. First,
+    // since a narrow panel cuts the end off.
+    if let Some(stale) = table.out_of_date_text() {
+        text = format!("{stale}{gap}{text}");
+    }
     // An archive being opened, or that this is the inside of one. First,
     // since a narrow panel cuts the end off.
     if let Some(status) = table.archive_status_text() {
@@ -8914,7 +8919,9 @@ fn footer_text_of_list(
 fn name_for_footer(table: &FileTable, cx: &App) -> Option<SharedString> {
     let delegate = table.state().read(cx).delegate();
     let name = delegate.cut_name_at_cursor()?;
+    // Out of date: that comes first, before any name.
     let busy = delegate.model().selection_stats().count > 0
+        || table.out_of_date_text().is_some()
         || table.no_rows_text(cx).is_some()
         || table.is_opening()
         || table.quick_search_indicator_text(cx).is_some();
@@ -9567,6 +9574,7 @@ mod tests {
     mod marks_behind_a_filter;
     mod path_bar_leaves;
     mod prefilled_fields;
+    mod reread_fails;
     mod second_press;
     mod stale_rows;
     mod starts_nothing;
