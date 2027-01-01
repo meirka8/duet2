@@ -42,7 +42,6 @@ fn a_click_on_a_notice_leaves_the_dialog_under_it_open(cx: &mut TestAppContext) 
         push_notice(vcx);
         let focused = vcx.update(|window, cx| window.focused(cx));
         assert!(focused.is_some());
-        // (Where it ends up: it slides in, and the test draws one frame.)
         let at = vcx.debug_bounds("notice").expect("drawn").center();
         vcx.simulate_click(at, gpui::Modifiers::default());
         assert!(workspace.read_with(vcx, |ws, _| ws.mkdir_dialog.is_some()));
@@ -213,9 +212,7 @@ fn notices_without_room_wait_for_it(cx: &mut TestAppContext) {
             });
             let mut left = 3;
             while left > 0 {
-                // (Each comes from above.)
-                draw(vcx);
-                std::thread::sleep(Duration::from_millis(300));
+                draw_until_settled(vcx);
                 places.borrow_mut().clear();
                 draw(vcx);
                 let now = places.borrow().clone();
@@ -417,7 +414,7 @@ fn esc_leaves_a_notice_with_commands(cx: &mut TestAppContext) {
         assert!(vcx.debug_bounds("notice-commands").is_some());
         let close = vcx.debug_bounds("notice-close").unwrap().center();
         vcx.simulate_click(close, gpui::Modifiers::default());
-        // (It fades first.)
+        // (It is taken down 0.15 s later.)
         wait_until(vcx, |vcx| count(vcx) == 0);
     });
 }
@@ -516,6 +513,64 @@ fn the_commands_of_a_long_notice_stay_in_sight(cx: &mut TestAppContext) {
         assert!(text.size.height >= px(40.), "{text:?}");
         assert!(text.bottom() <= cue.top(), "{text:?} {cue:?}");
         assert!(cue.bottom() <= commands.top(), "{cue:?} {commands:?}");
+    });
+}
+
+/// Draws until a notice is drawn, at most a few frames: that one is the first it
+/// is drawn in.
+fn draw_until_shown(vcx: &mut VisualTestContext) {
+    for _ in 0..4 {
+        draw(vcx);
+        let (notes, _) = vcx.update(|window, cx| duet_widgets::toast::areas(window, cx));
+        if !notes.is_empty() {
+            return;
+        }
+    }
+    panic!("no notice was drawn");
+}
+
+/// A long one, pinned to the top of a small window, has its first line and its x
+/// in sight on the first frame it is drawn in, and nothing of it moves later: it
+/// does not slide down from above the window, nor again when it comes back after
+/// a dialog.
+#[gpui::test]
+fn a_notice_is_in_its_place_on_its_first_frame(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        focus_left_panel_at(&workspace, vcx, dir.path());
+        vcx.simulate_resize(gpui::size(px(640.), px(420.)));
+        draw(vcx);
+        // `notice` is where the list puts it and never moves; what is drawn in it
+        // would, while sliding in.
+        let inside = |vcx: &mut VisualTestContext, when: &str| {
+            let bounds = |vcx: &mut VisualTestContext, name| vcx.debug_bounds(name).unwrap();
+            let notice = bounds(vcx, "notice");
+            let close = bounds(vcx, "notice-close");
+            let text = bounds(vcx, "notice-text");
+            assert!(close.top() >= notice.top(), "{when}: {close:?} {notice:?}");
+            assert!(text.top() >= notice.top(), "{when}: {text:?} {notice:?}");
+            (close, text)
+        };
+        push_check(&workspace, vcx, "Check the drive first. ".repeat(60));
+        draw_until_shown(vcx);
+        inside(vcx, "first frame");
+        draw_until_settled(vcx);
+        let settled = inside(vcx, "settled");
+        // Longer than upstream's slide, by the clock it runs on.
+        std::thread::sleep(Duration::from_millis(300));
+        draw(vcx);
+        assert_eq!(inside(vcx, "later"), settled);
+        // Folded into a line while a dialog is open, then back.
+        vcx.simulate_keystrokes("f7");
+        wait_until(vcx, |vcx| {
+            draw(vcx);
+            let (notes, _) = vcx.update(|window, cx| duet_widgets::toast::areas(window, cx));
+            notes.is_empty()
+        });
+        vcx.simulate_keystrokes("escape");
+        assert!(workspace.read_with(vcx, |ws, _| ws.mkdir_dialog.is_none()));
+        draw_until_shown(vcx);
+        inside(vcx, "back");
     });
 }
 

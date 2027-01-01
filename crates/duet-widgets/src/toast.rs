@@ -36,6 +36,7 @@ use gpui_component::ActiveTheme as _;
 use gpui_component::notification::{Notification as Upstream, NotificationType};
 use gpui_component::{Icon, IconName};
 
+use crate::compat;
 use crate::layout::WindowExt as _;
 use crate::theme::TokenPalette;
 
@@ -710,7 +711,12 @@ fn placed(
     for (ix, note) in all.iter().enumerate().rev().take(MOST_SHOWN) {
         let element = over_all().debug_selector(|| "notice".to_string()).w(width);
         let mut element = element.child(note.clone()).into_any_element();
-        let size = element.layout_as_root(of_note, window, cx);
+        // Upstream slides each one down into its place and fades it in, by the
+        // clock, and again when it comes back: from above the window when it
+        // begins at the top. Here it is in its place at once, the x in sight.
+        let size = compat::with_finished_animations(window, |window| {
+            element.layout_as_root(of_note, window, cx)
+        });
         // Those before it take a line, if none of them has room.
         let line = if ix > 0 { line_height + GAP } else { px(0.) };
         if !drawn.notes.is_empty() && bottom - size.height - line < bounds.top() {

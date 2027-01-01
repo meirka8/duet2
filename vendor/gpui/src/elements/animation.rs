@@ -162,7 +162,14 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                     delta %= 1.0;
                 }
             }
-            let delta = (self.animations[animation_ix].easing)(delta);
+            let mut delta = (self.animations[animation_ix].easing)(delta);
+            let mut animation_ix = animation_ix;
+            // DUET PATCH (finished animations): drawn as it ends, at once.
+            if window.finished_animations {
+                animation_ix = self.animations.len() - 1;
+                delta = 1.0;
+                done = true;
+            }
 
             debug_assert!(
                 (0.0..=1.0).contains(&delta),
