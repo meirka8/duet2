@@ -266,6 +266,7 @@ pub struct ChildSpec {
 }
 
 /// How a child run ended.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum ChildEnd {
     /// Died of `SIGKILL` -- its own (a crash point) or the parent's.

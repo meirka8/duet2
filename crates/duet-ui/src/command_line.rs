@@ -674,6 +674,9 @@ pub(crate) struct CommandLineState {
     interrupted: bool,
     /// While a command runs, its input goes here, never into `input`.
     answer: Option<AnswerField>,
+    /// From the first frame of an answer field on: no Enter is for it yet if it
+    /// is empty.
+    answer_pause: crate::pause::Pause,
     /// Ctrl+C copied a selection during a run; the footer says the next
     /// press stops the command.
     copy_hint: bool,
@@ -806,6 +809,7 @@ impl CommandLineState {
             control: None,
             interrupted: false,
             answer: None,
+            answer_pause: Default::default(),
             copy_hint: false,
             footer: None,
             placeholder: SharedString::new_static(PLACEHOLDER),
@@ -994,6 +998,7 @@ impl CommandLineState {
             last_edit: None,
             _subscription: subscription,
         });
+        self.answer_pause = crate::pause::Pause::begun();
         cx.notify();
     }
 
@@ -1022,6 +1027,12 @@ impl CommandLineState {
         }
     }
 
+    /// The time in which an empty answer is none is over.
+    #[cfg(test)]
+    pub(crate) fn answer_was_seen(&mut self) {
+        self.answer_pause = Default::default();
+    }
+
     #[cfg(test)]
     pub(crate) fn answer_entity(&self) -> Option<gpui::WeakEntity<InputState>> {
         self.answer.as_ref().map(|a| a.input.downgrade())
@@ -1047,6 +1058,11 @@ impl CommandLineState {
         }
         match event {
             InputEvent::PressEnter { .. } if self.is_covered(cx) => {}
+            // The Enter that started the command, or sent the last answer, may
+            // come twice. One after something was typed is none of those.
+            InputEvent::PressEnter { .. } if duet_widgets::compat::key_is_held(cx) => {}
+            InputEvent::PressEnter { .. }
+                if !self.answer_pause.is_over(cx) && self.answer_text(cx).trim().is_empty() => {}
             InputEvent::PressEnter { secondary: false } => self.answer_enter(window, cx),
             InputEvent::Change => {
                 if let Some(answer) = self.answer.as_mut() {
@@ -2107,6 +2123,9 @@ impl CommandLineState {
                     let Ok(name) = entry.file_name().into_string() else {
                         continue;
                     };
+                    if duet_vfs::unfinished::is_in_use(&name) {
+                        continue;
+                    }
                     let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
                         || std::fs::metadata(entry.path())
                             .map(|m| m.is_dir())
@@ -2262,6 +2281,7 @@ impl CommandLineState {
 
 impl Render for CommandLineState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::pause::Pause::drawn(self, |this| &mut this.answer_pause, cx);
         let tray = self.tray(window, cx);
         let tokens = TokenPalette::current(cx);
         let hint = self.completion.as_ref().map(|session| {

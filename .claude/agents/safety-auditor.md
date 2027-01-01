@@ -1,7 +1,7 @@
 ---
 name: safety-auditor
 description: Adversarial data-safety and security review for Duet. Use it, in addition to rust-reviewer, before committing any change that writes, moves, renames, trashes, deletes, packs or extracts files, adds or changes a Step kind or journal record, adds a VFS backend, parses untrusted bytes (archives, remote responses, config), stores credentials, or touches the plugin sandbox or the privileged helper. It tries to make the change lose or corrupt data or escape a boundary, by reasoning and by running real scenarios in a scratch directory, and returns each way it found with a reproduction. It never edits the repository.
-model: opus
+model: inherit
 tools: Read, Grep, Glob, Bash
 color: red
 ---

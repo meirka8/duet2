@@ -28,7 +28,7 @@ use duet_platform::clipboard::CutMarkerConvention;
 use duet_types::VPath;
 use duet_vfs::{FileSystem, LocalFs};
 use duet_widgets::{
-    layout::{ClickOutside as _, Root, TitleBar, WindowExt, h_flex, v_flex},
+    layout::{ClearOfNotices as _, ClickOutside as _, Root, TitleBar, WindowExt, h_flex, v_flex},
     list::{IndexPath, List, ListState},
     resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
     theme::{ActiveTheme as _, TokenPalette},
@@ -358,6 +358,10 @@ actions!(duet_workspace, [OpenSearchDialog]);
 // Appendix A.4). The menu's own keys are in `crate::drive_menu`.
 actions!(duet_workspace, [DriveChangeLeft, DriveChangeRight]);
 
+// Shift+Esc closes all notices (`app.close_notices`, design.md Appendix A.4),
+// also those Esc alone leaves.
+actions!(duet_workspace, [CloseNotices]);
+
 /// The default keymap.
 fn bind_all_keys(cx: &mut App) {
     bind_workspace_keys(cx);
@@ -458,6 +462,12 @@ fn bind_workspace_keys(cx: &mut App) {
             Some("Workspace && !PopupMenu && !Input"),
         ),
         KeyBinding::new("f7", MkdirDialog, Some("Workspace && !PopupMenu")),
+        // Not with a dialog open, like the rest here: only its own keys act then.
+        KeyBinding::new(
+            "shift-escape",
+            CloseNotices,
+            Some("Workspace && !PopupMenu"),
+        ),
         KeyBinding::new("shift-f6", RenameDialog, Some("Workspace && !PopupMenu")),
         KeyBinding::new(
             "ctrl-shift-s",
@@ -958,6 +968,8 @@ enum Told {
     /// `session.json` could not be written: what to say, once for as long as
     /// that goes on. `None`: it could be again.
     SessionNotSaved(Option<String>),
+    /// Saves of earlier left files the user has to look at: what to say.
+    Kept(String),
 }
 
 impl Persistence {
@@ -1010,22 +1022,47 @@ impl Persistence {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(tx);
+        if fresh {
+            persistence.look_for_kept_files();
+        }
         (persistence.settings.clone(), persistence.state.clone(), rx)
+    }
+
+    /// Says which files earlier saves left beside `settings.toml` and
+    /// `hotlist.toml`, if any.
+    fn look_for_kept_files(&self) {
+        let subscribers = self.error_subscribers.clone();
+        let hotlist = duet_config::paths::hotlist_path().ok();
+        let files: Vec<_> = self.settings_path.iter().cloned().chain(hotlist).collect();
+        let look = move || {
+            for path in files {
+                let kept = duet_config::kept_files(&path);
+                if let Some(text) = crate::settings_notice::kept_at_start_text(&path, &kept) {
+                    Self::tell(&subscribers, &Told::Kept(text));
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().name("duet-kept-files".into());
+        if let Err(err) = thread.spawn(look) {
+            tracing::warn!(target: "duet_ui::workspace", "kept files not looked for: {err}");
+        }
+    }
+
+    /// Tells every window. Windows that closed drop out here.
+    fn tell(
+        subscribers: &std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Told>>>,
+        told: &Told,
+    ) {
+        subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|tx| tx.send(told.clone()).is_ok());
     }
 
     fn start(settings_path: Option<PathBuf>) -> Self {
         let error_subscribers: Arc<
             std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Told>>>,
         > = Arc::default();
-        let tell =
-            |subscribers: &std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Told>>>,
-             told: Told| {
-                // Windows that closed drop out here.
-                subscribers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|tx| tx.send(told.clone()).is_ok());
-            };
         let subscribers = error_subscribers.clone();
         let settings = settings_path.clone().and_then(|path| {
             let of: Arc<Path> = path.as_path().into();
@@ -1034,7 +1071,7 @@ impl Persistence {
                     path: of.clone(),
                     how: how.map_err(Arc::new),
                 };
-                tell(&subscribers, Told::Settings(saved));
+                Self::tell(&subscribers, &Told::Settings(saved));
             })
             .map_err(|err| {
                 tracing::warn!(
@@ -1058,7 +1095,7 @@ impl Persistence {
                     let text = how
                         .err()
                         .map(|err| crate::settings_notice::session_not_saved_text(path, err));
-                    tell(&subscribers, Told::SessionNotSaved(text));
+                    Self::tell(&subscribers, &Told::SessionNotSaved(text));
                 }
             },
         )
@@ -1307,6 +1344,8 @@ pub struct Workspace {
     pending_theme_notice: Option<Option<String>>,
     /// The same for [`SettingsNotice`].
     pending_settings_notice: Option<Option<String>>,
+    /// What it said last, unless it was taken away.
+    settings_notice_said: Option<String>,
     /// The same for [`Self::set_hotlist_notice`].
     pending_hotlist_notice: Option<Option<String>>,
     /// The same for [`Self::set_session_notice`].
@@ -1488,6 +1527,11 @@ pub struct Workspace {
     /// A paste was refused as another folder is there: one more is of the same
     /// key press until the user has had the time to read that.
     paste_pause: crate::pause::Pause,
+    /// After a folder was taken off the hotlist, for the next one.
+    hotlist_pause: crate::pause::Pause,
+    /// What the last single click was on: the layer on top, and whether a menu
+    /// was open.
+    clicked_on: (Option<Layer>, bool),
     /// How many were prepared: tells one [`PreparingDialog`] from the next.
     dialogs_prepared: u64,
     /// Saved by `open_delete_dialog`, restored and cleared by
@@ -1789,6 +1833,8 @@ fn copied_text_notice(count: usize, names_only: bool) -> String {
 pub(crate) struct PendingNotice {
     level: NoticeLevel,
     message: String,
+    /// To type in a terminal: such a notice stays until its x is clicked.
+    commands: Vec<String>,
 }
 
 /// A drive action in flight (`Workspace::drive_pending`).
@@ -1847,8 +1893,8 @@ impl Workspace {
             .clamp(SPLITTER_MIN_RATIO, SPLITTER_MAX_RATIO);
         // The app-wide writers (one per app, not per window, so windows
         // never race each other on the same file); a failed settings save
-        // is surfaced once as a notice (the loop below), which for a broken
-        // file is the one that is there until it is fixed. The change is
+        // is surfaced once as a notice (the loop below), and every one for a
+        // broken file, by the one that is there until it is fixed. The change is
         // then dropped, and the next one is written once the file is
         // fixed.
         let (settings_writer, state_writer, mut errors_rx) =
@@ -1857,6 +1903,15 @@ impl Workspace {
             while let Some(told) = errors_rx.recv().await {
                 let Saved { path, how } = match told {
                     Told::Settings(saved) => saved,
+                    Told::Kept(message) => {
+                        let level = NoticeLevel::WarningThatStays;
+                        let alive =
+                            this.update(cx, |ws, cx| ws.push_pending_notice(level, message, cx));
+                        match alive {
+                            Ok(()) => continue,
+                            Err(_) => break,
+                        }
+                    }
                     Told::SessionNotSaved(message) => {
                         let alive = this.update(cx, |ws, cx| ws.set_session_notice(message, cx));
                         match alive {
@@ -1870,8 +1925,17 @@ impl Workspace {
                     Ok(()) => SettingsNotice::was_read(&path, false, None, cx),
                     Err(why) if SettingsNotice::was_not_saved(&path, &why, cx) => {}
                     Err(why) => {
-                        let message = crate::settings_notice::not_saved_text(&path, &why);
-                        ws.push_pending_notice(NoticeLevel::Warning, message, cx);
+                        let (level, message) = match crate::settings_notice::kept_text(&why) {
+                            Some(kept) => (NoticeLevel::WarningThatStays, kept),
+                            None => (
+                                match why.is_saved() {
+                                    true => NoticeLevel::Warning,
+                                    false => NoticeLevel::WarningThatStays,
+                                },
+                                crate::settings_notice::not_saved_text(&path, &why),
+                            ),
+                        };
+                        ws.push_pending_notice(level, message, cx);
                     }
                 });
                 if alive.is_err() {
@@ -2065,6 +2129,7 @@ impl Workspace {
             for (id, key) in [
                 ("drive.change_left", "alt-shift-f1"),
                 ("drive.change_right", "alt-shift-f2"),
+                ("app.close_notices", "shift-escape"),
             ] {
                 if let (Ok(id), Ok(key)) = (CommandId::new(id), keymap::KeyChord::parse(key)) {
                     index.add_binding(&id, key);
@@ -2084,6 +2149,7 @@ impl Workspace {
         let mut pending_notice: Vec<PendingNotice> = pending_notice
             .into_iter()
             .map(|message| PendingNotice {
+                commands: Vec::new(),
                 level: NoticeLevel::WarningThatStays,
                 message,
             })
@@ -2112,6 +2178,7 @@ impl Workspace {
         // corrupt journal as to a corrupt session file.
         if let Some(message) = recovery_scan_notice {
             pending_notice.push(PendingNotice {
+                commands: Vec::new(),
                 level: NoticeLevel::Error,
                 message,
             });
@@ -2302,6 +2369,7 @@ impl Workspace {
             crumbs: Default::default(),
             pending_theme_notice: None,
             pending_settings_notice: SettingsNotice::text(cx).map(Some),
+            settings_notice_said: None,
             pending_hotlist_notice: hotlist_notice.map(Some),
             pending_session_notice: None,
             hotlist_file,
@@ -2353,6 +2421,8 @@ impl Workspace {
                 .observe_window_activation(window, Self::take_pasted_cuts_off_the_clipboard),
             files_going: Vec::new(),
             paste_pause: Default::default(),
+            hotlist_pause: Default::default(),
+            clicked_on: (None, false),
             dialogs_prepared: 0,
             delete_dialog_previous_focus: None,
             mkdir_dialog: None,
@@ -2848,6 +2918,10 @@ impl Workspace {
             }
             "tab.new" => {
                 panel.update(cx, |panel, cx| panel.new_tab(window, cx));
+                true
+            }
+            "app.close_notices" => {
+                window.clear_notifications(cx);
                 true
             }
             "ops.queue.resume_all" => {
@@ -3429,6 +3503,7 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| {
                 if choices.is_empty() {
                     this.pending_notice.push(PendingNotice {
+                        commands: Vec::new(),
                         level: NoticeLevel::Warning,
                         message: if mimes.len() > 1 {
                             format!(
@@ -3515,6 +3590,7 @@ impl Workspace {
             if let Err(message) = result {
                 let _ = this.update(cx, |this, cx| {
                     this.pending_notice.push(PendingNotice {
+                        commands: Vec::new(),
                         level: NoticeLevel::Error,
                         message,
                     });
@@ -4079,8 +4155,8 @@ impl Workspace {
     /// persists the change immediately. A no-op if nothing is selected
     /// (an empty hotlist).
     fn remove_selected_hotlist_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Held down it would empty the list.
-        if duet_widgets::compat::key_is_held(cx) {
+        // One press, one folder.
+        if !self.hotlist_pause.takes_a_press(cx) {
             return;
         }
         let Some(state) = self.hotlist.clone() else {
@@ -4105,8 +4181,11 @@ impl Workspace {
             // changes via `ListDelegate::set_selected_index`, it doesn't
             // read the delegate's own copy back.
             state.set_selected_index(new_selected.map(IndexPath::new), window, cx);
+            // That does not draw it.
+            cx.notify();
             entries
         });
+        self.hotlist_pause = crate::pause::Pause::begun();
         self.hotlist_entries = entries;
         self.persist_hotlist(None, cx);
     }
@@ -4138,6 +4217,7 @@ impl Workspace {
             delegate.entries.swap(selected, target);
             let entries = delegate.entries.clone();
             state.set_selected_index(Some(IndexPath::new(target)), window, cx);
+            cx.notify();
             entries
         });
         self.hotlist_entries = entries;
@@ -4162,23 +4242,27 @@ impl Workspace {
         writer.send("hotlist.toml", move || {
             let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
             let how = duet_config::hotlist::save(&mut file, &entries);
-            use duet_config::ConfigError;
-            let saved = matches!(how, Ok(()) | Err(ConfigError::NotSynced { .. }));
-            let notice = how
-                .as_ref()
-                .err()
+            let err = how.as_ref().err();
+            let saved = err.is_none_or(duet_config::ConfigError::is_saved);
+            // (That one stays whatever becomes of the next save.)
+            let kept = err.and_then(crate::settings_notice::kept_text);
+            let notice = err
+                .filter(|_| kept.is_none())
                 .map(|err| crate::settings_notice::hotlist_not_saved_text(file.path(), err));
-            let _ = tx.send((saved, notice));
+            let _ = tx.send((saved, notice, kept));
             how
         });
         cx.spawn(async move |this, cx| {
             // (Without an answer this one went into a later change, which says
             // how that went.)
-            let Ok((saved, notice)) = saved.await else {
+            let Ok((saved, notice, kept)) = saved.await else {
                 return;
             };
             let _ = this.update(cx, |ws, cx| {
                 ws.set_hotlist_notice(notice, cx);
+                if let Some(message) = kept {
+                    ws.push_pending_notice(NoticeLevel::WarningThatStays, message, cx);
+                }
                 if let (true, Some(added)) = (saved, added) {
                     let message = format!("Bookmarked {added}");
                     ws.push_pending_notice(NoticeLevel::Success, message, cx);
@@ -4249,10 +4333,32 @@ impl Workspace {
         message: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
+        self.push_notice_with_commands(level, message, Vec::new(), cx);
+    }
+
+    /// Whether the recovery dialog that is open is this one.
+    pub(crate) fn shows_recovery_dialog(&self, id: gpui::EntityId) -> bool {
+        let open = self.recovery_dialog.as_ref();
+        open.is_some_and(|open| open.entity_id() == id)
+    }
+
+    /// The same with `commands` below it that can be copied; only its x
+    /// or Shift+Esc takes it down ([`toast::with_commands`]).
+    pub(crate) fn push_notice_with_commands(
+        &mut self,
+        level: NoticeLevel,
+        message: impl Into<String>,
+        commands: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         let message = message.into();
         #[cfg(test)]
         self.told.push(message.clone());
-        self.pending_notice.push(PendingNotice { level, message });
+        self.pending_notice.push(PendingNotice {
+            level,
+            message,
+            commands,
+        });
         cx.notify();
     }
 
@@ -7043,6 +7149,7 @@ impl Render for Workspace {
         let bg = theme.background;
         let fg = theme.foreground;
         let viewport_height = window.viewport_size().height;
+        crate::pause::frame_begins(cx);
         #[cfg(test)]
         {
             RENDERS.set(RENDERS.get() + 1);
@@ -7092,6 +7199,13 @@ impl Render for Workspace {
         // original shape): a background job-completion callback can push
         // more than one of these before the next render ever runs.
         for notice in self.pending_notice.drain(..) {
+            if !notice.commands.is_empty() {
+                let is_error = notice.level == NoticeLevel::Error;
+                let copy = |text, cx: &mut App| crate::clipboard::write_text(cx, text);
+                let toast = toast::with_commands(is_error, notice.message, &notice.commands, copy);
+                window.push_notification_to_keep(toast, cx);
+                continue;
+            }
             let toast = match notice.level {
                 NoticeLevel::Success => toast::success(notice.message),
                 NoticeLevel::Warning => toast::warning(notice.message),
@@ -7110,12 +7224,22 @@ impl Render for Workspace {
         }
         match self.pending_settings_notice.take() {
             Some(Some(message)) => {
-                #[cfg(test)]
-                self.told.push(message.clone());
-                let note = toast::warning(message).id::<SettingsFileNotice>();
-                window.push_notification(note.autohide(false), cx);
+                // (Every change that isn't saved says so: once if it is still
+                // there, again if it was dismissed.)
+                if self.settings_notice_said.as_ref() != Some(&message)
+                    || !window.has_notification::<SettingsFileNotice>(cx)
+                {
+                    #[cfg(test)]
+                    self.told.push(message.clone());
+                    self.settings_notice_said = Some(message.clone());
+                    let note = toast::warning_that_stays(message).id::<SettingsFileNotice>();
+                    window.push_notification(note, cx);
+                }
             }
-            Some(None) => window.remove_notification::<SettingsFileNotice>(cx),
+            Some(None) => {
+                self.settings_notice_said = None;
+                window.remove_notification::<SettingsFileNotice>(cx);
+            }
             None => {}
         }
         match self.pending_hotlist_notice.take() {
@@ -7165,6 +7289,7 @@ impl Render for Workspace {
             .size_full()
             .bg(bg)
             .text_color(fg)
+            .child(layers::clicks_go_to_what_is_seen(cx.weak_entity()))
             .capture_action(
                 cx.listener(|this, _: &file_table::EnterDirectory, window, cx| {
                     if this.enter_is_early(window, cx) {
@@ -7341,10 +7466,13 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &file_table::QuickSearchCancel, window, cx| {
                     if !this.give_up_pastes(window, cx) {
-                        window.clear_notifications(cx);
+                        window.dismiss_notifications(cx);
                     }
                 }),
             )
+            .on_action(cx.listener(|_, _: &CloseNotices, window, cx| {
+                window.clear_notifications(cx);
+            }))
             // The command line has an Esc of its own.
             .capture_action(
                 cx.listener(|this, _: &duet_widgets::input::Escape, window, cx| {
@@ -7411,7 +7539,8 @@ impl Render for Workspace {
                     .child(self.dual_pane(window, cx))
                     // Drawn over everything, dialogs and viewer included,
                     // but placed by the panels: above the command line and
-                    // the panels' footers, never over a field to type in.
+                    // the panels' footers. Never over a dialog and its
+                    // fields: there they fold into a line beside it.
                     .children(duet_widgets::toast::layer(window, cx)),
             )
             .child(self.command_line_row(cx))
@@ -7480,7 +7609,11 @@ impl Render for Workspace {
             })
             // On top: it comes by itself, over whatever is open.
             .when_some(self.conflict_dialog.clone(), |this, state| {
-                this.child(Layer::Conflict.over_all(conflict_dialog_overlay(&state, cx)))
+                this.child(Layer::Conflict.over_all(conflict_dialog_overlay(
+                    &state,
+                    window.viewport_size().height,
+                    cx,
+                )))
             })
     }
 }
@@ -7531,6 +7664,7 @@ fn search_dialog_overlay(
         .child(
             gpui::div()
                 .id("search-dialog-card")
+                .clear_of_notices()
                 .debug_selector(|| "search-dialog-card".into())
                 .occlude()
                 .overflow_hidden()
@@ -7616,6 +7750,7 @@ fn command_palette_overlay(
         .child(
             gpui::div()
                 .id("command-palette-card")
+                .clear_of_notices()
                 .debug_selector(|| "command-palette-card".into())
                 .occlude()
                 .w(px(560.))
@@ -7666,6 +7801,7 @@ fn open_with_overlay(
         .child(
             gpui::div()
                 .id("open-with-card")
+                .clear_of_notices()
                 .occlude()
                 .w(px(480.))
                 .bg(tokens.color.panel_bg_active)
@@ -7706,6 +7842,8 @@ fn hotlist_overlay(
         .child(
             gpui::div()
                 .id("hotlist-card")
+                .debug_selector(|| "hotlist-card".into())
+                .clear_of_notices()
                 .key_context("HotlistOverlay")
                 .occlude()
                 .w(crate::hotlist::CARD_WIDTH)
@@ -7759,6 +7897,7 @@ fn copy_move_dialog_overlay(
         .child(
             gpui::div()
                 .id("copy-move-dialog-card")
+                .clear_of_notices()
                 .occlude()
                 .w(px(480.))
                 .bg(tokens.color.panel_bg_active)
@@ -7810,6 +7949,7 @@ fn delete_dialog_overlay(
         .child(
             gpui::div()
                 .id("delete-dialog-card")
+                .clear_of_notices()
                 .occlude()
                 .w(px(420.))
                 .bg(tokens.color.panel_bg_active)
@@ -7850,6 +7990,7 @@ fn mkdir_dialog_overlay(
         .child(
             gpui::div()
                 .id("mkdir-dialog-card")
+                .clear_of_notices()
                 .occlude()
                 .w(px(480.))
                 .bg(tokens.color.panel_bg_active)
@@ -7884,6 +8025,7 @@ fn password_dialog_overlay(
         .child(
             gpui::div()
                 .id("password-dialog-card")
+                .clear_of_notices()
                 .debug_selector(|| "password-dialog-card".into())
                 .occlude()
                 .w(px(480.))
@@ -7956,6 +8098,7 @@ fn rename_dialog_overlay(
         .child(
             gpui::div()
                 .id("rename-dialog-card")
+                .clear_of_notices()
                 .occlude()
                 .w(px(480.))
                 .bg(tokens.color.panel_bg_active)
@@ -7990,6 +8133,7 @@ fn link_dialog_overlay(
         .child(
             gpui::div()
                 .id("link-dialog-card")
+                .clear_of_notices()
                 .occlude()
                 .w(px(480.))
                 .bg(tokens.color.panel_bg_active)
@@ -8026,6 +8170,7 @@ fn attributes_dialog_overlay(
         .child(
             gpui::div()
                 .id("attributes-dialog-card")
+                .clear_of_notices()
                 .occlude()
                 .w(px(560.))
                 .bg(tokens.color.panel_bg_active)
@@ -8063,6 +8208,7 @@ fn recovery_dialog_overlay(
         .child(
             gpui::div()
                 .id("recovery-dialog-card")
+                .clear_of_notices()
                 .debug_selector(|| "recovery-dialog-card".into())
                 .occlude()
                 .w(px(560.))
@@ -8108,6 +8254,7 @@ fn trash_dialog_overlay(
         .child(
             gpui::div()
                 .id("trash-dialog-card")
+                .clear_of_notices()
                 .debug_selector(|| "trash-dialog-card".into())
                 .occlude()
                 .w(px(560.))
@@ -8149,6 +8296,7 @@ fn operation_manager_overlay(
         .child(
             gpui::div()
                 .id("operation-manager-card")
+                .clear_of_notices()
                 .debug_selector(|| "operation-manager-card".into())
                 .occlude()
                 .w(px(560.))
@@ -8221,6 +8369,7 @@ fn job_report_dialog_overlay(
         .child(
             gpui::div()
                 .id("job-report-dialog-card")
+                .clear_of_notices()
                 .occlude()
                 .w(px(560.))
                 .bg(tokens.color.panel_bg_active)
@@ -8256,8 +8405,11 @@ fn job_report_dialog_overlay(
 /// own root.
 fn conflict_dialog_overlay(
     state: &Entity<ConflictDialogState>,
+    viewport_height: Pixels,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
+    // Its keys are all in sight in the lowest window, but for long paths.
+    let top = if viewport_height < px(600.) { 48. } else { 96. };
     let tokens = TokenPalette::current(cx);
     gpui::div()
         .id("conflict-dialog-backdrop")
@@ -8267,13 +8419,18 @@ fn conflict_dialog_overlay(
         .flex()
         .items_start()
         .justify_center()
-        .pt(px(96.))
+        .pt(px(top))
         .bg(gpui::hsla(0., 0., 0., 0.5))
         .child(
             gpui::div()
                 .id("conflict-dialog-card")
+                .clear_of_notices()
+                .debug_selector(|| "conflict-dialog-card".into())
                 .occlude()
                 .w(px(600.))
+                .max_h(viewport_height - px(top + 8.))
+                .flex()
+                .flex_col()
                 .bg(tokens.color.panel_bg_active)
                 .border_1()
                 .border_color(tokens.color.border_focus)
@@ -8683,11 +8840,31 @@ fn footer_line(long: SharedString, panel: Entity<Panel>) -> impl IntoElement {
         )
 }
 
-/// What the footer of `table` says in `width`, and whether it fits: `long`,
+/// What the footer of `table` says in `width`, and whether it fits:
+/// [`footer_text_of_list`], and which files are not in the list if there is room
+/// for that as well.
+fn footer_text(
+    long: SharedString,
+    table: &FileTable,
+    width: Pixels,
+    window: &Window,
+    cx: &App,
+) -> (SharedString, bool) {
+    let (text, fits) = footer_text_of_list(long, table, width, window, cx);
+    if let (true, Some(unfinished)) = (fits, table.unfinished_text()) {
+        let whole = SharedString::from(format!("{text} \u{b7} {unfinished}"));
+        if line_width(&whole, window) <= width {
+            return (whole, true);
+        }
+    }
+    (text, fits)
+}
+
+/// What the footer says of what is in the list of `table`: `long`,
 /// or the longest of the shorter forms there is room for. With nothing
 /// selected, a name its row has no room for comes before the counts: names
 /// that differ in the middle can be cut to the same.
-fn footer_text(
+fn footer_text_of_list(
     long: SharedString,
     table: &FileTable,
     width: Pixels,
@@ -9187,14 +9364,28 @@ fn what_is_left(items: usize, list_is_open: bool) -> String {
 /// human-readable toast, for `Workspace::new`'s `QueueManager` event-
 /// consumer loop. A job that did everything asked gets none: the panels show
 /// the result, and the operation manager keeps the record. Neither does
-/// `Cancelled` -- the user asked for it. Every other `JobEvent` variant is ignored by
+/// `Cancelled` -- the user asked for it. Unless files it finished are in
+/// question (`JobReport::in_question`): nothing else would say so. Every other `JobEvent` variant is ignored by
 /// that loop entirely; a live progress UI (T-5.2.2) is a separate, later
 /// task this one deliberately doesn't attempt.
 fn summarize_job_finished(
     outcome: JobOutcome,
     report: &JobReport,
 ) -> Option<(NoticeLevel, String)> {
-    match outcome {
+    // Each of them was done, so nothing else would say it.
+    let in_question = match report.in_question.len() {
+        0 => None,
+        1 => Some(
+            "A write to a drive failed. 1 file already written to it may be lost: press Ctrl+O, \
+             select the job, then Enter, to see it."
+                .to_string(),
+        ),
+        n => Some(format!(
+            "A write to a drive failed. {n} files already written to it may be lost: press \
+             Ctrl+O, select the job, then Enter, to see them."
+        )),
+    };
+    let notice = match outcome {
         JobOutcome::Completed | JobOutcome::Cancelled => None,
         JobOutcome::CompletedWithSkips => Some((
             NoticeLevel::Warning,
@@ -9212,6 +9403,17 @@ fn summarize_job_finished(
                 String::new()
             };
             Some((NoticeLevel::Error, format!("Failed: {first}{suffix}")))
+        }
+    };
+    // First, and staying until it is read: what follows can end in commands.
+    match (notice, in_question) {
+        (notice, None) => notice,
+        (None, Some(lost)) => Some((NoticeLevel::WarningThatStays, lost)),
+        (Some((NoticeLevel::Error, said)), Some(lost)) => {
+            Some((NoticeLevel::Error, format!("{lost} {said}")))
+        }
+        (Some((_, said)), Some(lost)) => {
+            Some((NoticeLevel::WarningThatStays, format!("{lost} {said}")))
         }
     }
 }
@@ -9307,7 +9509,9 @@ mod tests {
     mod prefilled_fields;
     mod second_press;
     mod stale_rows;
+    mod starts_nothing;
     mod the_same_file;
+    mod unfinished_files;
     mod while_planning;
 
     /// Marks the calling thread as the UI thread for both guards
@@ -9458,6 +9662,75 @@ mod tests {
         }
     }
 
+    /// Ends the saving of the session: quitting saves it once more, when the
+    /// test's folders are gone, and would make one of them again.
+    /// When dropped, while the folders are still there, also as a test fails.
+    struct NoMoreSaves {
+        cx: TestAppContext,
+        settings: Option<duet_config::SettingsWriter>,
+        state: Option<duet_config::SerialWriter>,
+    }
+
+    impl NoMoreSaves {
+        fn new(cx: &mut TestAppContext) -> Self {
+            let (settings, state) = cx.read(|cx| {
+                let saving = cx.global::<Persistence>();
+                (saving.settings.clone(), saving.state.clone())
+            });
+            Self {
+                cx: cx.clone(),
+                settings,
+                state,
+            }
+        }
+    }
+
+    impl Drop for NoMoreSaves {
+        fn drop(&mut self) {
+            // (One that fails may have done so in the middle of an update. There
+            // is no quitting after it.)
+            if !std::thread::panicking() {
+                self.cx.update(|cx| {
+                    for workspace in cx.global::<Persistence>().workspaces.clone() {
+                        let _ = workspace.update(cx, |ws, _| ws.session_path = None);
+                    }
+                });
+            }
+            let within = Duration::from_secs(10);
+            let (settings, state) = (self.settings.as_ref(), self.state.as_ref());
+            duet_config::writer::flush_all(settings, state, within);
+        }
+    }
+
+    /// What was still to be saved when a test failed doesn't bring back its
+    /// folders.
+    #[gpui::test]
+    fn a_test_that_fails_leaves_no_folder(cx: &mut TestAppContext) {
+        let seen = std::cell::RefCell::new(None);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_workspace(cx, |workspace, vcx| {
+                let folder = duet_config::paths::duet_state_dir().unwrap();
+                let (writer, file) = workspace.read_with(vcx, |ws, _| {
+                    (ws.state_writer.clone().unwrap(), ws.session_path.clone())
+                });
+                assert!(file.unwrap().starts_with(&folder));
+                *seen.borrow_mut() = Some((workspace, folder.clone()));
+                writer.send("late", move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    std::fs::create_dir_all(&folder).unwrap();
+                    Ok(())
+                });
+                panic!("as a test that fails");
+            });
+        }));
+        assert!(failed.is_err());
+        let (workspace, folder) = seen.take().unwrap();
+        // (This one quits.)
+        workspace.update(cx, |ws, _| ws.session_path = None);
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!folder.parent().unwrap().exists());
+    }
+
     fn with_configured_workspace_inner(
         cx: &mut TestAppContext,
         settings_toml: Option<&str>,
@@ -9528,7 +9801,9 @@ mod tests {
             ws.trash_mount_scan = MountScan::Explicit(Vec::new());
         });
 
+        let saves = NoMoreSaves::new(&mut vcx.cx.clone());
         f(workspace, vcx, data_dir.path());
+        drop(saves);
 
         // SAFETY: still serialized by ENV_LOCK.
         unsafe {
@@ -9687,6 +9962,55 @@ mod tests {
         let both = notice().unwrap();
         assert!(both.starts_with(&drives), "{both}");
         assert!(both.contains("Move the file away"), "{both}");
+    }
+
+    /// Files a job finished that a failing drive may have lost are told of, also
+    /// when nothing else would be.
+    #[test]
+    fn a_job_with_files_in_question_is_told_of() {
+        let at = VPath::local(UnixPathBuf::new("/m/a").unwrap());
+        let mut report = JobReport {
+            in_question: vec![duet_ops::InQuestion {
+                step_index: 0,
+                path: at,
+                source: None,
+                reason: 0,
+            }],
+            in_question_reasons: vec!["why".to_string()],
+            ..JobReport::default()
+        };
+        let one = "A write to a drive failed. 1 file already written to it may be lost: press \
+                   Ctrl+O, select the job, then Enter, to see it.";
+        for outcome in [JobOutcome::Completed, JobOutcome::Cancelled] {
+            let told = super::summarize_job_finished(outcome, &report);
+            assert_eq!(told, Some((NoticeLevel::WarningThatStays, one.to_string())));
+        }
+        report.skipped.push(duet_ops::SkipEntry {
+            step_index: 1,
+            path: VPath::local(UnixPathBuf::new("/m/b").unwrap()),
+            reason: "there".to_string(),
+        });
+        let (level, said) =
+            super::summarize_job_finished(JobOutcome::CompletedWithSkips, &report).unwrap();
+        assert_eq!(level, NoticeLevel::WarningThatStays);
+        assert_eq!(said, format!("{one} Finished, but 1 item was skipped."));
+        report.errors.push(duet_ops::StepFailure {
+            step_index: 2,
+            path: None,
+            kind: duet_types::ErrorKind::Fatal,
+            message: "boom".to_string(),
+        });
+        let (level, said) = super::summarize_job_finished(JobOutcome::Failed, &report).unwrap();
+        assert_eq!(level, NoticeLevel::Error);
+        assert!(said.starts_with(one), "{said}");
+        report.in_question.push(report.in_question[0].clone());
+        let (_, said) = super::summarize_job_finished(JobOutcome::Failed, &report).unwrap();
+        assert!(
+            said.starts_with("A write to a drive failed. 2 files already"),
+            "{said}"
+        );
+        let (report, ok) = (JobReport::default(), JobOutcome::Completed);
+        assert_eq!(super::summarize_job_finished(ok, &report), None);
     }
 
     #[test]
@@ -12185,6 +12509,7 @@ mod tests {
                 Some(note.clone())
             );
 
+            questions_take_keys(vcx);
             vcx.dispatch_action(EnterDirectory);
             wait_until(vcx, |_| fixture.launches() == 1);
             assert_eq!(fixture.recorded(), std::slice::from_ref(&note));
@@ -12244,6 +12569,7 @@ mod tests {
             });
             let targets = table.read_with(vcx, |t, cx| t.open_targets(cx));
             assert_eq!(targets.len(), 2, "both selected files");
+            questions_take_keys(vcx);
             vcx.dispatch_action(OpenDefault);
             wait_until(vcx, |_| fixture.launches() == 3);
             assert_eq!(
@@ -12371,7 +12697,8 @@ mod tests {
             left_table.read_with(vcx, |t, cx| t.focus_handle(cx))
         };
         vcx.update(|window, _cx| window.focus(&handle));
-        let _ = vcx.update(|window, cx| window.draw(cx));
+        // The files have been there for a while.
+        questions_take_keys(vcx);
         expected
     }
 
@@ -12426,7 +12753,7 @@ mod tests {
             );
 
             // Enter in the chooser launches exactly those files.
-            let _ = vcx.update(|window, cx| window.draw(cx));
+            questions_take_keys(vcx);
             vcx.simulate_keystrokes("enter");
             wait_until(vcx, |_| fixture.recorded() == expected);
             let right_focus = workspace.read_with(vcx, |ws, cx| {
@@ -14157,17 +14484,34 @@ mod tests {
     #[track_caller]
     fn run_until_idle(vcx: &mut VisualTestContext) {
         let deadline = std::time::Instant::now() + WAIT_UNTIL_DEADLINE;
+        let mut rounds = 0;
         loop {
             vcx.run_until_parked();
-            if !vcx.executor().drain_was_cut() {
+            rounds += 1;
+            let (here, elsewhere) = vcx.executor().held_back();
+            if here + elsewhere == 0 {
                 return;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "there is always something left to run"
+            if std::time::Instant::now() < deadline {
+                continue;
+            }
+            // While a job is not over there may always be something: it reports
+            // ten times a second, and on a busy machine a frame takes longer.
+            // What there was at first has long been run, as each round begins
+            // with what the one before left.
+            if rounds >= ROUNDS_ENOUGH {
+                return;
+            }
+            panic!(
+                "run_until_idle, called at {}: after {rounds} rounds there is still \
+                 something to run ({here} tasks of the main thread, {elsewhere} others)",
+                std::panic::Location::caller()
             );
         }
     }
+
+    /// So many steps one after the other nothing takes that a test waits for.
+    const ROUNDS_ENOUGH: usize = 50;
 
     /// Draws take none of the test's time from here on, for a test that counts
     /// the milliseconds itself (each test has a thread of its own).
@@ -15131,6 +15475,17 @@ mod tests {
                 });
             }
             assert!(!queued(more[0]) && queued(more[1]));
+            // Nor is a second press: the cursor went with its job.
+            vcx.simulate_keystrokes("c");
+            questions_take_keys(vcx);
+            vcx.simulate_keystrokes("c");
+            assert!(queued(more[1]));
+            let row = state.read_with(vcx, |s, _| s.cursor_for_test());
+            assert_eq!(order(vcx)[row], more[0]);
+            let up = row - order(vcx).iter().position(|id| *id == more[1]).unwrap();
+            for _ in 0..up {
+                vcx.dispatch_action(OperationManagerCursorUp);
+            }
             vcx.simulate_keystrokes("c");
             assert!(!queued(more[1]));
             assert_eq!(order(vcx)[..3], [started, second, first]);
@@ -15633,7 +15988,9 @@ mod tests {
             });
 
             // Pause via the manager's own keyboard control -- the cursor
-            // defaults to row 0, and this is the only job in the queue.
+            // defaults to row 0, and this is the only job in the queue. (It
+            // came under the cursor by itself.)
+            questions_take_keys(vcx);
             vcx.dispatch_action(OperationManagerPauseSelected);
             // (It pauses after the files in hand.)
             drop(held);
@@ -18635,6 +18992,7 @@ mod tests {
         wait_until(vcx, |vcx| {
             workspace.read_with(vcx, |ws, _| ws.job_report_dialog.is_some())
         });
+        questions_take_keys(vcx);
         workspace
             .read_with(vcx, |ws, _| ws.job_report_dialog.clone())
             .expect("the report dialog must be open by now")
@@ -18787,6 +19145,59 @@ mod tests {
                     "and the manager the keystroke was aimed at must stay open"
                 );
             });
+        });
+    }
+
+    /// A reason that asks to check the drive first: Enter, pressed without
+    /// reading, writes nothing to it. R does.
+    #[gpui::test]
+    fn enter_re_runs_nothing_when_the_drive_is_to_be_checked_first(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, vcx| {
+            let dir = tempfile::tempdir().unwrap();
+            let at = crate::file_table::local_vpath(&dir.path().join("a")).unwrap();
+            for (reason, by_enter) in [("Check it for errors first: x", false), ("x", true)] {
+                let plan = duet_ops::Plan::new(
+                    vec![duet_ops::Step::Skip {
+                        path: at.clone(),
+                        reason: reason.to_string(),
+                    }],
+                    duet_ops::PlanOptions::default(),
+                );
+                let (queue, state_dir, tokio_handle) = queue_state_dir_and_handle(&workspace, vcx);
+                let _in_runtime = tokio_handle.enter();
+                let fs = Arc::new(duet_vfs::LocalFs);
+                let job_id = queue.enqueue(JobKind::Copy, plan, 0, fs, state_dir, 1, None);
+                wait_for_terminal(vcx, &queue, job_id);
+                let job = queue.job(job_id).unwrap();
+                focus_left_panel(&workspace, vcx);
+                workspace.update_in(vcx, |ws, window, cx| {
+                    ws.open_job_report_dialog(job, window, cx);
+                });
+                draw(vcx);
+                // Neither the second one of a double Enter in the operation
+                // manager, nor one that is held down.
+                vcx.simulate_keystrokes("enter r");
+                questions_take_keys(vcx);
+                for key in ["enter", "r"] {
+                    vcx.simulate_event(gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse(key).unwrap(),
+                        is_held: true,
+                    });
+                }
+                vcx.run_until_parked();
+                let jobs = queue.snapshot().len();
+                assert!(workspace.read_with(vcx, |ws, _| ws.job_report_dialog.is_some()));
+                vcx.simulate_keystrokes("enter");
+                if !by_enter {
+                    vcx.run_until_parked();
+                    assert_eq!((jobs, queue.snapshot().len()), (1, 1));
+                    assert!(workspace.read_with(vcx, |ws, _| ws.job_report_dialog.is_some()));
+                    vcx.simulate_keystrokes("r");
+                }
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| ws.job_report_dialog.is_none())
+                });
+            }
         });
     }
 
@@ -19156,6 +19567,7 @@ mod tests {
                         vcx.dispatch_action(RecoveryDialogResume);
                     }
                     wait_until(vcx, |vcx| state.read_with(vcx, |state, _| !state.busy()));
+                    questions_take_keys(vcx);
                     state.read_with(vcx, |state, _| assert_eq!(state.reports().len(), 1));
                     workspace.read_with(vcx, |ws, _| assert!(ws.recovery_dialog.is_some()));
                 }
@@ -19212,6 +19624,30 @@ mod tests {
                 assert_eq!(original.incomplete_steps, [0]);
                 assert!(original.last_outcome.is_none());
                 assert!(!away.exists());
+
+                // Why, in the dialog itself: all of it inside the smallest
+                // window, with a key for the commands.
+                let size = gpui::size(px(640.), px(420.));
+                vcx.simulate_resize(size);
+                draw(vcx);
+                workspace.read_with(vcx, |ws, _| assert!(ws.told.is_empty(), "{:?}", ws.told));
+                let shown = vcx.debug_bounds("recovery-refusal").unwrap();
+                let hint = vcx.debug_bounds("recovery-hint").unwrap();
+                assert!(shown.size.height > px(60.), "{shown:?}");
+                assert!(shown.bottom() < hint.top(), "{shown:?} {hint:?}");
+                assert!(hint.bottom() <= size.height, "{hint:?}");
+                questions_take_keys(vcx);
+                vcx.simulate_keystrokes("c");
+                let copied = vcx.update(|_, cx| cx.read_from_clipboard()).unwrap();
+                let copied = copied.text().unwrap();
+                // Pasted, the last one waits for Enter.
+                let checks = duet_ops::DriveCheck::UNKNOWN.commands().join("\n");
+                assert_eq!(copied, checks);
+                state.read_with(vcx, |state, _| assert_eq!(state.scrolled(), px(0.)));
+                vcx.simulate_keystrokes("pagedown");
+                state.read_with(vcx, |state, _| assert!(state.scrolled() < px(0.)));
+                vcx.simulate_keystrokes("pageup pageup");
+                state.read_with(vcx, |state, _| assert_eq!(state.scrolled(), px(0.)));
 
                 std::fs::create_dir(&away).unwrap();
                 vcx.dispatch_action(RecoveryDialogResume);
@@ -19290,6 +19726,103 @@ mod tests {
                     );
                     assert_eq!(original.last_outcome, Some(JobOutcome::Cancelled));
                 }
+            },
+        );
+    }
+
+    /// A copy cut off, whose drive is away at the discard: what is said about
+    /// it, with the check, is still there after Esc in the panel.
+    #[gpui::test]
+    fn esc_after_a_discard_leaves_what_it_said_about_the_leftovers(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let away = crate::file_table::local_vpath(&dir.path().join("dst")).unwrap();
+        let dest = away.join("a.txt").unwrap();
+        with_configured_workspace_and_recovery_seed(
+            cx,
+            move |state_dir| {
+                let mut plan = duet_ops::Plan::new(
+                    vec![duet_ops::Step::CopyFile {
+                        source: dest.clone(),
+                        dest: dest.clone(),
+                        size: 4,
+                        conflict: None,
+                    }],
+                    duet_ops::PlanOptions::default(),
+                );
+                plan.roots = vec![duet_ops::JobRoot {
+                    path: away.clone(),
+                    identity: None,
+                    born: None,
+                    mount: None,
+                    role: duet_ops::AnchorRole::Destination,
+                }];
+                let partial = Some(".duet-partial-1-a");
+                write_dangling_journal(state_dir, JobId(304), JobKind::Copy, &plan, 0, partial);
+            },
+            move |workspace, vcx, _data_dir| {
+                let _ = recovery_dialog_state(&workspace, vcx);
+                vcx.dispatch_action(RecoveryDialogDiscard);
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| {
+                        ws.recovery_dialog.is_none() && !ws.told.is_empty()
+                    })
+                });
+                draw(vcx);
+                let told = workspace.read_with(vcx, |ws, _| ws.told.concat());
+                assert!(told.contains("Check it first:\n1. "), "{told}");
+                focus_left_panel(&workspace, vcx);
+                vcx.simulate_keystrokes("escape escape");
+                draw(vcx);
+                let left = vcx.update(|window, cx| window.notifications(cx).len());
+                assert_eq!(left, 1);
+                assert!(vcx.debug_bounds("notice-commands").is_some());
+            },
+        );
+    }
+
+    /// Enter, and Esc before the answer: a refusal is not lost with the dialog, or
+    /// the user takes the job for resumed.
+    #[gpui::test]
+    fn a_refusal_after_the_recovery_dialog_was_closed_is_a_notice(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let away = dir.path().join("away");
+        with_configured_workspace_and_recovery_seed(
+            cx,
+            move |state_dir| {
+                let mut plan = duet_ops::Plan::new(
+                    vec![duet_ops::Step::CreateDir {
+                        dest: crate::file_table::local_vpath(&away.join("new")).unwrap(),
+                        mode: None,
+                    }],
+                    duet_ops::PlanOptions::default(),
+                );
+                plan.roots = vec![duet_ops::JobRoot {
+                    path: crate::file_table::local_vpath(&away).unwrap(),
+                    identity: None,
+                    born: None,
+                    mount: None,
+                    role: duet_ops::AnchorRole::Destination,
+                }];
+                write_dangling_journal(state_dir, JobId(205), JobKind::CreateDir, &plan, 0, None);
+            },
+            move |workspace, vcx, _data_dir| {
+                let _ = recovery_dialog_state(&workspace, vcx);
+                // Both before the answer can come in.
+                vcx.update(|window, cx| {
+                    window.dispatch_action(Box::new(RecoveryDialogResume), cx);
+                    window.dispatch_action(Box::new(CloseRecoveryDialog), cx);
+                });
+                wait_until(vcx, |vcx| {
+                    workspace.read_with(vcx, |ws, _| {
+                        assert!(ws.recovery_dialog.is_none());
+                        !ws.told.is_empty()
+                    })
+                });
+                draw(vcx);
+                let told = workspace.read_with(vcx, |ws, _| ws.told.concat());
+                assert!(told.contains("Nothing was changed"), "{told}");
+                assert!(told.contains("offered again the next time"), "{told}");
+                assert!(vcx.debug_bounds("notice-commands").is_some());
             },
         );
     }
@@ -20562,7 +21095,19 @@ mod tests {
             let viewer = quick_view_viewer(&workspace, vcx);
             settle_quick_view(vcx, |vcx| !viewer_rows(&viewer, vcx).is_empty());
 
+            // The keys in its bottom line are those that work: with the
+            // keyboard in the panel, Esc is the panel's.
+            let keys = |vcx: &mut VisualTestContext| {
+                let _ = vcx.update(|window, cx| window.draw(cx));
+                viewer.read_with(vcx, |v, _| v.drawn_status().1)
+            };
+            assert_eq!(keys(vcx), "Ctrl+Q close \u{b7} Tab to the quick view");
+            vcx.simulate_keystrokes("escape");
+            assert!(workspace.read_with(vcx, |ws, _| ws.quick_view.is_some()));
+
             vcx.dispatch_action(FocusOtherPanel);
+            let there = keys(vcx);
+            assert!(there.starts_with("Esc / Ctrl+Q close"), "{there}");
             let viewer_handle = viewer.read_with(vcx, |v, cx| v.focus_handle(cx));
             vcx.update(|window, _| {
                 assert!(viewer_handle.is_focused(window), "Tab lands on the preview");

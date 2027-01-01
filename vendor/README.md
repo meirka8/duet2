@@ -1,21 +1,22 @@
 # Vendored, patched dependencies (ADR-007)
 
-This directory holds byte-for-byte copies of three crates.io releases with a
+This directory holds byte-for-byte copies of four crates.io releases with a
 small local patch each, wired in through the root `Cargo.toml`'s
 `[patch.crates-io]` table. Nothing else in the workspace is aware of them:
 every crate still declares the same versions it always did (`gpui = "0.2.2"`,
-`blade-graphics 0.7.1` via gpui, and `lzxd = "=0.2.7"`), Cargo just resolves
+`blade-graphics 0.7.1` via gpui, `lzxd = "=0.2.7"`, and `xattr 0.2.3` via gpui), Cargo just resolves
 those packages from here instead of the registry.
 
 | Directory | Upstream | Patch |
 |---|---|---|
-| `gpui/` | `gpui 0.2.2` (crates.io) | `src/platform/blade/blade_renderer.rs`: `BladeRenderer::draw` recreates the swapchain and re-acquires when the acquired frame is out of date; plus the six patches described at the end of this file |
+| `gpui/` | `gpui 0.2.2` (crates.io) | `src/platform/blade/blade_renderer.rs`: `BladeRenderer::draw` recreates the swapchain and re-acquires when the acquired frame is out of date; plus the seven patches described at the end of this file |
 | `blade-graphics/` | `blade-graphics 0.7.1` (crates.io) | `src/vulkan/mod.rs`: `Frame::is_out_of_date()` accessor (the field it reads is private upstream) |
 | `lzxd/` | `lzxd 0.2.7` (crates.io) | `src/lib.rs`: three mistakes in reading LZX, see the end of this file |
+| `xattr/` | `xattr 0.2.3` (crates.io) | `src/sys/mod.rs`: `ENOATTR` is `ENODATA` on Linux and Android, see the end of this file |
 
 Everything not needed to *build* was dropped from the copies (gpui's
 `examples/`, `docs/`, `tests/` and their `[[example]]`/`[[test]]` targets;
-blade-graphics's `etc/`; lzxd's `.github/`, `.gitignore`, `.cargo-ok` and
+blade-graphics's `etc/`; xattr's `tests/` and CI files; lzxd's `.github/`, `.gitignore`, `.cargo-ok` and
 `Cargo.toml.orig`; the registry `Cargo.lock`s). The sources are otherwise untouched, and every patched hunk is marked `DUET PATCH`.
 
 ## Why (gpui, blade-graphics)
@@ -62,7 +63,7 @@ frame from `acquire_frame`.
    directory here and its `[patch.crates-io]` line; if not, copy the new
    source over the directory, re-apply the `DUET PATCH` hunks, and trim the
    same non-build files.
-   `gpui/` can only go when the six patches at the end of this file are
+   `gpui/` can only go when the seven patches at the end of this file are
    upstream or no longer needed as well; until then drop just the
    `blade_renderer.rs` hunk.
 3. Rebuild, then run the verification recipe below against the real
@@ -259,12 +260,57 @@ the job waited for the test's answer.
   that only the test's own thread feeds.
 - `tick` and the next `run_until_parked`: what was held back is run first, the
   oldest before the others.
-- `drain_was_cut`: whether something was held back. A test that says that
-  something did *not* happen must not pass because of that: `duet-ui`'s
-  `run_until_idle` goes on until nothing is left, and panics after 10 s.
+- `held_back`: how many tasks were. A test that says that something did *not* happen must not pass because
+  of that: `duet-ui`'s `run_until_idle` goes on until nothing is left. After
+  60 s it stops if it has gone on at least 50 times, and panics otherwise.
 - `let_time_pass`: moves the clock and runs nothing, for a slow draw.
 
 Covered by `duet-ui`'s
 `workspace::tests::slow_draws_do_not_keep_a_key_until_the_job_is_over`. To
 look for tests that depend on fast draws, run them with
 `DUET_TEST_SLOW_DRAWS_MS=150`. Not filed upstream.
+
+## Patch: animations drawn as they end (`DUET PATCH (finished animations)` hunks)
+
+gpui-component 0.5.1's `Notification::render` wraps each notice in a 250 ms
+`with_animation("slide-down", ...)` that moves it from 45 px above its place
+and fades it in, by the wall clock. Duet stacks notices from the bottom
+(`duet_widgets::toast`), so a long one pinned to the top began with its
+first line and its x above the window, and the slide ran again whenever a
+notice came back after a dialog or from "N more notices". Upstream has no
+switch for it, and the animator overrides any `top` or `opacity` set through
+`Styled`.
+
+- `window.rs`: `Window::with_finished_animations(|window| ...)`, and the
+  field `finished_animations` it sets for the call.
+- `elements/animation.rs`, `AnimationElement::request_layout`: inside that
+  call the animator gets the last animation of the chain and the delta 1.0,
+  not eased, and no animation frame is requested. A repeating animation in it
+  is drawn still, at its end.
+
+Only `duet_widgets::toast::placed` calls it (through
+`duet_widgets::compat::with_finished_animations`), around the layout of each
+notice, so dialogs, switches and checkboxes keep their animations. A notice
+closed with its x, a click or its time would therefore be invisible at once
+(upstream's closing animation at delta 1 is opacity 0) but still take clicks
+for 0.15 s, until upstream takes it down; `duet_widgets::toast` marks it as
+closing itself (upstream's flag is private) and no longer draws it from the
+next frame on. There is no global switch. Covered by `duet-ui`'s
+`workspace::tests::notices::a_notice_is_in_its_place_on_its_first_frame` and
+`a_closed_notice_takes_no_more_clicks`.
+Drop the hunks if gpui-component lets a notification appear without the
+slide, or no longer animates it. Not filed upstream.
+
+## Patch: a libc without `ENOATTR` (`DUET PATCH (ENOATTR)` hunk)
+
+libc 0.2.190 and later no longer define `ENOATTR` on Linux, and xattr 0.2.3,
+the last 0.2 release, does not build against them. It comes in through gpui
+(`gpui_http_client` <- `zed-async-tar`, which asks for `xattr = "0.2"`, so
+xattr 1.x cannot stand in). Without the patch libc is stuck at 0.2.189, and
+so is `duet-platform`'s zbus below 6.7, which RUSTSEC-2026-0724 and -0740
+affect. `ENOATTR` was another name for `ENODATA` there, so nothing behaves
+differently.
+
+Drop the directory and its `[patch.crates-io]` line when `cargo tree -i
+xattr@0.2.3` finds nothing (a gpui bump that leaves `zed-async-tar` or its
+xattr 0.2 behind). Not filed upstream.

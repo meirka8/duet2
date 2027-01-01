@@ -105,6 +105,13 @@ impl RenderOnce for HotlistRow {
         };
         div()
             .id(("hotlist-row", self.ix))
+            .relative()
+            .debug_selector(|| format!("hotlist-{}", self.path))
+            .when(self.selected, |row| {
+                // The row has a selector of its own already.
+                let mark = div().debug_selector(|| "hotlist-cursor".into());
+                row.child(mark.absolute().top_0().left_0().size_full())
+            })
             .w_full()
             .px_2()
             .py_1()

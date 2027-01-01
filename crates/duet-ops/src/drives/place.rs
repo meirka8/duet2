@@ -5,7 +5,9 @@
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use duet_platform::mounts::mountinfo::{self, MountEntry};
 use duet_types::{UnixPathBuf, VPath};
@@ -112,22 +114,159 @@ const NOT_SYSTEM: [&str; 2] = ["/var/mnt", "/var/media"];
 /// somebody's stick or cloud folder.
 const HOMES: [&str; 2] = ["/home", "/var/home"];
 
-/// Of the drive `at` is on: whether the system runs from it or the user's own
-/// files are on it, by any of the places it is mounted at; and whether that is
-/// more than one.
-pub(super) fn standing_of(at: &Path, home: Option<&Path>) -> Option<(bool, bool)> {
-    let on = entry_of(&open(at).ok()?)?;
-    let table = std::fs::read("/proc/self/mountinfo").ok()?;
-    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let home = home.map(real);
-    Some(standing(
-        &mountinfo::parse_mountinfo(&table),
-        &on,
-        home.as_deref(),
-    ))
+/// Where the links in the path of the user's folder lead. It can be on a drive of
+/// another computer that does not answer: so a thread of its own looks.
+static HOME: Leads = Leads::new();
+
+/// How long the user's folder is waited for ([`known_home`]).
+const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
+
+struct Leads {
+    to: Mutex<Looked>,
+    answered: Condvar,
 }
 
-fn standing(table: &[MountEntry], on: &MountEntry, home: Option<&Path>) -> (bool, bool) {
+/// After so many looks in a row that found nothing at `HOME`, it names no folder
+/// ([`known_home`]). It is still looked for: it can be mounted later.
+const MISSING_AFTER: u32 = 3;
+
+enum Looked {
+    /// Not yet, or in vain: it may not be mounted yet. `missing`: so many looks in a
+    /// row found nothing there.
+    Not {
+        missing: u32,
+    },
+    Since {
+        asked: Instant,
+        missing: u32,
+    },
+    To(PathBuf),
+}
+
+impl Leads {
+    const fn new() -> Leads {
+        Leads {
+            to: Mutex::new(Looked::Not { missing: 0 }),
+            answered: Condvar::new(),
+        }
+    }
+
+    fn to(&self) -> MutexGuard<'_, Looked> {
+        self.to.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has a thread `look` where `at` leads, unless that is known or one is at it.
+    /// Does not wait.
+    fn ask(
+        &'static self,
+        at: &Path,
+        look: impl FnOnce(&Path) -> std::io::Result<PathBuf> + Send + 'static,
+    ) {
+        let mut to = self.to();
+        let Looked::Not { missing } = *to else {
+            return;
+        };
+        let at = at.to_path_buf();
+        let looks = move || {
+            *self.to() = match look(&at) {
+                Ok(real) => Looked::To(real),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Looked::Not {
+                    missing: missing.saturating_add(1),
+                },
+                Err(_) => Looked::Not { missing: 0 },
+            };
+            self.answered.notify_all();
+        };
+        // (It has to wait for `to`.)
+        if std::thread::Builder::new()
+            .name("home".into())
+            .spawn(looks)
+            .is_ok()
+        {
+            *to = Looked::Since {
+                asked: Instant::now(),
+                missing,
+            };
+        }
+    }
+
+    /// `None` if it is not known, after `within` from when it was asked.
+    fn answer(&self, within: Duration) -> Option<PathBuf> {
+        let mut to = self.to();
+        loop {
+            let left = match &*to {
+                Looked::Not { .. } => return None,
+                Looked::To(real) => return Some(real.clone()),
+                Looked::Since { asked, .. } => within.checked_sub(asked.elapsed())?,
+            };
+            let woken = self.answered.wait_timeout(to, left);
+            to = woken.unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    /// Where it leads, or that it names no folder: [`answer`](Self::answer), and
+    /// `Some(None)` once [`MISSING_AFTER`] looks in a row found nothing there.
+    fn known(&self, within: Duration) -> Option<Option<PathBuf>> {
+        if let Some(real) = self.answer(within) {
+            return Some(Some(real));
+        }
+        let missing = match &*self.to() {
+            Looked::Not { missing } | Looked::Since { missing, .. } => *missing,
+            Looked::To(real) => return Some(Some(real.clone())),
+        };
+        (missing >= MISSING_AFTER).then_some(None)
+    }
+}
+
+/// The folder of the user as `HOME` says it; where that leads is being looked for
+/// then. Does not wait.
+pub(super) fn look_for_home() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    HOME.ask(&home, |home| std::fs::canonicalize(home));
+    Some(home)
+}
+
+/// The folder of the user, without links once that is known. Does not wait.
+pub(super) fn home() -> Option<PathBuf> {
+    let home = look_for_home()?;
+    Some(HOME.answer(Duration::ZERO).unwrap_or(home))
+}
+
+/// The folder of the user, without links, or that there is none; `None` if it cannot
+/// be told now. Waits for it, but not for long.
+pub(super) fn known_home() -> Option<Option<PathBuf>> {
+    match look_for_home() {
+        Some(_) => HOME.known(ANSWERS_WITHIN),
+        None => Some(None),
+    }
+}
+
+/// Whether `at` is on a drive of this computer that the system runs from or that has
+/// the user's own files, by [`known_home`]. One that can be it is taken for it.
+pub(super) fn is_on_own_disk(at: &Path, home: Option<Option<PathBuf>>) -> bool {
+    home.is_none_or(|home| is_the_systems(at, home.as_deref())) && !is_remote(at)
+}
+
+/// Whether the system runs from the drive `at` is on, or the user's own files are on
+/// it (`home`, without links), by any of the places it is mounted at.
+pub(super) fn is_the_systems(at: &Path, home: Option<&Path>) -> bool {
+    let on = open(at).ok().and_then(|there| entry_of(&there));
+    let table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+    let table = mountinfo::parse_mountinfo(&table);
+    on.is_some_and(|on| holds_the_system(&table, &on, home, &|| is_removable_mount(&on)))
+}
+
+/// The same of the mount `on`, by the table and `is_removable`, which says whether its
+/// drive can be taken out: one that is mounted only somewhere below a folder of the
+/// system (`/srv/stick`, `/opt/games`, `/var/lib/x`) is the system's if it can't. A
+/// stick there is unmounted for a check like any other, and restarting never checks
+/// it. Asked only for that.
+pub(super) fn holds_the_system(
+    table: &[MountEntry],
+    on: &MountEntry,
+    home: Option<&Path>,
+    is_removable: &dyn Fn() -> bool,
+) -> bool {
     // (The mounts of one btrfs have a device number each.)
     let is_it = |other: &MountEntry| {
         (other.dev_major, other.dev_minor) == (on.dev_major, on.dev_minor)
@@ -148,15 +287,14 @@ fn standing(table: &[MountEntry], on: &MountEntry, home: Option<&Path>) -> (bool
         });
         below(&SYSTEM) && !below(&NOT_SYSTEM) && !is_users && !is_in_a_home
     };
-    let places: Vec<_> = table.iter().filter(|entry| is_it(entry)).collect();
-    let system = holds(Path::new("/"))
+    holds(Path::new("/"))
         || home.is_some_and(holds)
         || SYSTEM
             .iter()
             .chain(&SYSTEM_ITSELF)
             .any(|part| holds(Path::new(part)))
-        || places.iter().any(|entry| is_system(&entry.mount_point));
-    (system, places.len() > 1)
+        || ((table.iter()).any(|entry| is_it(entry) && is_system(&entry.mount_point))
+            && !is_removable())
 }
 
 /// Whether the drive `at` is on can be taken out, as far as the kernel says. (A disk
@@ -166,32 +304,47 @@ pub(super) fn is_removable(at: &Path) -> bool {
     is_removable_at(at, 0)
 }
 
+/// Whether the drive of an image's file can be taken out, `depth` images deep.
+type Holds = dyn Fn(&Path, u32) -> bool;
+
+/// The same of the drive of the mount `on`, from what the kernel says alone: no other
+/// drive is asked, so it never waits for one ([`super::DriveCheck::of`]). An image is
+/// taken for not removable: its file can be on a share that does not answer.
+pub(super) fn is_removable_mount(on: &MountEntry) -> bool {
+    is_removable_of(on, 0, None)
+}
+
 fn is_removable_at(at: &Path, depth: u32) -> bool {
     let on = open(at).ok().and_then(|there| entry_of(&there));
-    let Some(on) = on else {
-        return false;
-    };
+    let images: &Holds = &is_removable_at;
+    on.is_some_and(|on| is_removable_of(&on, depth, Some(images)))
+}
+
+/// `images`: how to tell it of the file of an image; `None`: an image isn't.
+fn is_removable_of(on: &MountEntry, depth: u32, images: Option<&Holds>) -> bool {
     let sys = Path::new("/sys/dev/block");
-    let of = |major, minor| {
-        is_removable_in(
-            sys.join(format!("{major}:{minor}")),
-            depth,
-            &is_removable_at,
-        )
-    };
-    // A btrfs has no device in that table but the one it was mounted from.
-    let source = std::fs::metadata(&on.source).map(|meta| {
+    let of = |major, minor| is_removable_in(sys.join(format!("{major}:{minor}")), depth, images);
+    // A btrfs has no device in that table but the one it was mounted from. (Only a
+    // device: `server:/export` would be a path from the current folder, on any drive.)
+    let source = Path::new(&on.source);
+    let is_plain = |part| matches!(part, Component::RootDir | Component::Normal(_));
+    let is_a_device = source.starts_with("/dev") && source.components().all(is_plain);
+    let source = is_a_device
+        .then(|| std::fs::metadata(source))
+        .and_then(Result::ok);
+    let source = source.map(|meta| {
         use std::os::unix::fs::MetadataExt;
         meta.rdev()
     });
     of(on.dev_major, on.dev_minor)
-        || source.is_ok_and(|dev| dev != 0 && of(libc::major(dev), libc::minor(dev)))
+        || source.is_some_and(|dev| dev != 0 && of(libc::major(dev), libc::minor(dev)))
 }
 
 /// `device`: its folder in `/sys`, or a link to that. A partition is in its disk's; an
 /// encrypted one names what it is made of, and an image the file it is; `holds` says
-/// whether that one's drive can be taken out.
-fn is_removable_in(device: PathBuf, depth: u32, holds: &dyn Fn(&Path, u32) -> bool) -> bool {
+/// whether that one's drive can be taken out (`None`: an image is not looked into, and
+/// isn't).
+fn is_removable_in(device: PathBuf, depth: u32, holds: Option<&Holds>) -> bool {
     if depth > 8 {
         return false;
     }
@@ -221,6 +374,9 @@ fn is_removable_in(device: PathBuf, depth: u32, holds: &dyn Fn(&Path, u32) -> bo
         return true;
     }
     if let Some(image) = both().find_map(|at| std::fs::read(at.join("loop/backing_file")).ok()) {
+        let Some(holds) = holds else {
+            return false;
+        };
         use std::os::unix::ffi::OsStrExt;
         let image = Path::new(std::ffi::OsStr::from_bytes(image.trim_ascii_end()));
         // (One that can't be found any more says nothing.)
@@ -355,7 +511,7 @@ mod tests {
             .unwrap();
             at
         });
-        let holds = |file: &Path, _: u32| file.ends_with("card.img");
+        let holds: &Holds = &|file, _| file.ends_with("card.img");
         for (at, expected) in [
             (&sd, true),
             (&sd.join("part1"), true),
@@ -375,7 +531,16 @@ mod tests {
             (&on_card, true),
             (&sys.path().join("none"), false),
         ] {
-            assert_eq!(is_removable_in(at.clone(), 0, &holds), expected, "{at:?}");
+            assert_eq!(
+                is_removable_in(at.clone(), 0, Some(holds)),
+                expected,
+                "{at:?}"
+            );
+            // Where nothing may wait, an image is not looked into.
+            let is_image = at.starts_with(sys.path().join("devices/virtual"))
+                && at.to_string_lossy().contains(".img");
+            let unasked = is_removable_in(at.clone(), 0, None);
+            assert_eq!(unasked, expected && !is_image, "{at:?}");
         }
     }
 
@@ -480,33 +645,33 @@ mod tests {
         let table = mountinfo::parse_mountinfo(table);
         let of = |at: &str, home: Option<&str>| {
             let on = mounted_at(&table, Path::new(at)).expect(at);
-            standing(&table, on, home.map(Path::new))
+            holds_the_system(&table, on, home.map(Path::new), &|| false)
         };
         for (at, expected) in [
-            ("/", (true, true)),
-            ("/var/log", (true, true)),
-            ("/mnt/log", (true, true)),
-            ("/data", (true, true)),
+            ("/", true),
+            ("/var/log", true),
+            ("/mnt/log", true),
+            ("/data", true),
             // The drive of the home folder, somewhere else.
-            ("/mnt/share", (true, true)),
-            ("/data/me/stick", (false, false)),
-            ("/mnt/two", (false, true)),
-            ("/opt/games", (true, false)),
-            ("/mnt/btrfs", (false, false)),
-            ("/var/mnt/usb", (false, false)),
-            ("/home/other/x", (false, false)),
-            ("/home/other", (true, false)),
-            ("/var/home/me/vault", (false, false)),
-            ("/run", (true, false)),
-            ("/run/media/me/usb", (false, false)),
-            ("/tmp", (true, false)),
-            ("/tmp/x", (false, false)),
-            ("/root", (true, false)),
+            ("/mnt/share", true),
+            ("/data/me/stick", false),
+            ("/mnt/two", false),
+            ("/opt/games", true),
+            ("/mnt/btrfs", false),
+            ("/var/mnt/usb", false),
+            ("/home/other/x", false),
+            ("/home/other", true),
+            ("/var/home/me/vault", false),
+            ("/run", true),
+            ("/run/media/me/usb", false),
+            ("/tmp", true),
+            ("/tmp/x", false),
+            ("/root", true),
         ] {
             assert_eq!(of(at, Some("/data/me")), expected, "{at}");
         }
-        assert_eq!(of("/mnt/share", None), (false, true));
-        assert_eq!(of("/home/other/x", Some("/home/other")), (false, false));
+        assert!(!of("/mnt/share", None));
+        assert!(!of("/home/other/x", Some("/home/other")));
     }
 
     #[test]
@@ -523,20 +688,131 @@ mod tests {
             let table = mountinfo::parse_mountinfo(table.as_bytes());
             let on = mounted_at(&table, Path::new("/home")).unwrap();
             assert_eq!(is_another_computers(on), is_remote, "{home}");
-            // (What helps when it is damaged is still that of the system's.)
-            assert!(standing(&table, on, Some(Path::new("/home/me"))).0);
+            // (It cannot be unmounted all the same.)
+            assert!(holds_the_system(
+                &table,
+                on,
+                Some(Path::new("/home/me")),
+                &|| true
+            ));
         }
     }
 
+    /// One mounted below a folder of the system is the system's only if it can't be
+    /// taken out: restarting the computer never checks a stick in `/srv/stick`. At such
+    /// a folder itself it is all the same.
     #[test]
-    fn the_home_folder_is_found_behind_a_link() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let link = dir.path().join("home");
-        std::os::unix::fs::symlink("/proc/self", &link).unwrap();
-        let standing = standing_of(Path::new("/proc/sys"), Some(&link)).unwrap();
-        assert!(standing.0, "its drive is that of the home folder");
-        assert!(standing_of(Path::new("/"), None).unwrap().0);
-        assert!(!standing_of(Path::new("/proc"), None).unwrap().0);
+    fn a_stick_below_a_folder_of_the_system_is_not_the_systems() {
+        let table = b"20 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+            21 20 8:17 / /srv/stick rw - vfat /dev/sdb1 rw\n\
+            22 20 8:33 / /opt/games rw - ext4 /dev/sdc1 rw\n\
+            23 20 8:49 / /var/lib/x rw - ext4 /dev/sdd1 rw\n\
+            24 20 8:65 / /srv rw - ext4 /dev/sde1 rw\n\
+            25 20 8:65 /sub /mnt/sub rw - ext4 /dev/sde1 rw\n\
+            26 20 8:81 / /data rw - ext4 /dev/sdf1 rw\n";
+        let table = mountinfo::parse_mountinfo(table);
+        let asked = std::cell::Cell::new(0);
+        for (at, home, fixed, removable) in [
+            ("/srv/stick", None, true, false),
+            ("/opt/games", None, true, false),
+            ("/var/lib/x", None, true, false),
+            ("/srv", None, true, true),
+            ("/mnt/sub", None, true, true),
+            ("/", None, true, true),
+            ("/data", Some("/data/me"), true, true),
+            ("/data", None, false, false),
+        ] {
+            for (is_removable, expected) in [(false, fixed), (true, removable)] {
+                let on = mounted_at(&table, Path::new(at)).expect(at);
+                let ask = || {
+                    asked.set(asked.get() + 1);
+                    is_removable
+                };
+                let holds = holds_the_system(&table, on, home.map(Path::new), &ask);
+                assert_eq!(holds, expected, "{at} {is_removable}");
+            }
+        }
+        // Only where it decides.
+        assert_eq!(asked.get(), 6);
+    }
+
+    #[test]
+    fn the_drive_of_the_home_folder_is_the_systems() {
+        assert!(is_the_systems(
+            Path::new("/proc/sys"),
+            Some(Path::new("/proc"))
+        ));
+        assert!(is_the_systems(Path::new("/"), None));
+        assert!(!is_the_systems(Path::new("/proc"), None));
+    }
+
+    /// Longer than any test: for a look that answers.
+    const LONG: Duration = Duration::from_secs(3600);
+
+    #[test]
+    fn the_links_to_the_home_folder_are_followed_once_it_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("real");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let home: &'static Leads = Box::leak(Box::new(Leads::new()));
+        assert_eq!(home.answer(LONG), None);
+        // Not mounted yet: that is not the last word.
+        home.ask(&link, |at| std::fs::canonicalize(at));
+        assert_eq!(home.answer(LONG), None);
+        std::fs::create_dir(&real).unwrap();
+        home.ask(&link, |at| std::fs::canonicalize(at));
+        assert_eq!(home.answer(LONG).as_ref(), Some(&real));
+        // Known now.
+        home.ask(&link, |_| panic!("asked again"));
+        assert_eq!(home.answer(Duration::ZERO), Some(real));
+    }
+
+    /// `HOME` names a folder that isn't there, and doesn't come: after a few looks that
+    /// is the answer, and the drives are not taken for those of the user's folder.
+    #[test]
+    fn a_home_folder_that_is_never_there_is_none_after_a_few_looks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("real");
+        let home: &'static Leads = Box::leak(Box::new(Leads::new()));
+        let look = |at: &Path| std::fs::canonicalize(at);
+        for _ in 1..MISSING_AFTER {
+            home.ask(&real, look);
+            assert_eq!(home.known(LONG), None);
+        }
+        home.ask(&real, look);
+        assert_eq!(home.known(LONG), Some(None));
+        // Another error is no answer, and starts again.
+        home.ask(&real, |_| Err(std::io::Error::from_raw_os_error(libc::EIO)));
+        assert_eq!(home.known(LONG), None);
+        // It is still looked for.
+        std::fs::create_dir(&real).unwrap();
+        home.ask(&real, look);
+        assert_eq!(home.known(LONG), Some(Some(real)));
+    }
+
+    #[test]
+    fn a_home_folder_that_does_not_answer_holds_up_nothing() {
+        let (answers, answer) = std::sync::mpsc::channel();
+        let home: &'static Leads = Box::leak(Box::new(Leads::new()));
+        home.ask(Path::new("/home/me"), move |_| {
+            Ok(answer.recv().expect("it answers in the end"))
+        });
+        assert_eq!(home.answer(Duration::ZERO), None);
+        home.ask(Path::new("/home/me"), |_| panic!("one is at it"));
+        assert_eq!(home.answer(Duration::from_millis(1)), None);
+        answers.send(PathBuf::from("/real")).unwrap();
+        assert_eq!(home.answer(LONG), Some(PathBuf::from("/real")));
+    }
+
+    /// (`/proc` is a mount of its own.)
+    #[test]
+    fn a_drive_can_be_the_systems_until_the_home_folder_is_known() {
+        let at = Path::new("/proc");
+        assert!(is_on_own_disk(at, None));
+        assert!(!is_on_own_disk(at, Some(None)));
+        assert!(!is_on_own_disk(at, Some(Some("/".into()))));
+        assert!(is_on_own_disk(at, Some(Some("/proc".into()))));
     }
 
     #[test]

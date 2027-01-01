@@ -1,7 +1,7 @@
 ---
 name: ops-engineer
 description: Builds Duet's operation engine, where a bug loses files - duet-ops (planner, executor, steps, journal, recovery, conflicts, queue, trash, rerun), duet-commands, and the duet-privileged helper. Use it for capability-driven strategy selection for non-POSIX backends (copy into/out of archives through F5), pack/unpack jobs, remote-aware jobs (resume on reconnect, per-connection concurrency), the EACCES elevation path and polkit helper, multi-rename execution and undo, directory compare/synchronise plans, split/merge and checksums, and any new Step kind. It edits code and tests; it does not commit.
-model: opus
+model: inherit
 tools: Read, Grep, Glob, Bash, Edit, Write
 color: red
 ---

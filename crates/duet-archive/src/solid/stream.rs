@@ -259,9 +259,7 @@ impl<U: Unpack> AsyncRead for MemberStream<U> {
             if let Some((task, _)) = this.task.as_mut() {
                 let joined = ready!(Pin::new(task).poll(cx));
                 this.task = None;
-                let fetched = joined
-                    .map_err(|e| io::Error::other(format!("archive read task failed: {e}")))
-                    .flatten();
+                let fetched = joined.map_err(duet_vfs::mount::not_read).flatten();
                 let fetched = match fetched {
                     Ok(f) => f,
                     Err(e) => {

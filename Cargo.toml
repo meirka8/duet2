@@ -186,3 +186,4 @@ codegen-units = 1
 gpui = { path = "vendor/gpui" }
 blade-graphics = { path = "vendor/blade-graphics" }
 lzxd = { path = "vendor/lzxd" }
+xattr = { path = "vendor/xattr" }

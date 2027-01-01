@@ -92,6 +92,7 @@ use crate::live_refresh::{
 };
 use crate::location::{LocalAction, PanelLocation, escape_for_display, require_local};
 use crate::own_removals::{OwnJobs, OwnRemovals};
+use crate::pause::Pause;
 use crate::settings_notice::SettingsNotice;
 use crate::tree_view::{EnterHandler, TreeView};
 use crate::view_mode::{
@@ -4233,6 +4234,10 @@ pub struct FileTable {
     /// `location` could not be listed, so there are no rows: the
     /// footer's word on it, until a listing succeeds.
     unlisted: Option<&'static str>,
+    /// No program is started before the user saw the files of the folder the
+    /// tab went to, nor by the second half of the press that started one.
+    /// (Going into folders does not wait.)
+    launch_pause: Pause,
 }
 
 /// A tab's live refresh (T-3.2.5, `panels.auto_refresh`): see
@@ -5007,6 +5012,7 @@ impl FileTable {
             branch_cross_filesystems: settings.branch_cross_filesystems,
             branch_max_entries: settings.branch_max_entries,
             dir_size_queue: None,
+            launch_pause: Pause::default(),
             live: LiveState {
                 enabled: settings.auto_refresh,
                 window: Some(window.window_handle()),
@@ -5546,6 +5552,23 @@ impl FileTable {
     /// comment.
     pub(crate) fn location(&self) -> &PanelLocation {
         &self.location
+    }
+
+    /// That a running job has files here which are not listed: a folder that
+    /// looks empty may not be. (Not for a branch view, which has another
+    /// listing.)
+    pub(crate) fn unfinished_text(&self) -> Option<String> {
+        let (listed, snap) = self.live.listing.as_ref()?;
+        if self.branch.is_some() || self.location != *listed {
+            return None;
+        }
+        match snap.unfinished {
+            0 => None,
+            1 => Some("1 unfinished file of a running job is not shown".to_string()),
+            n => Some(format!(
+                "{n} unfinished files of running jobs are not shown"
+            )),
+        }
     }
 
     /// Which folder the listing of `dir` shown here is of; `None` if that is not
@@ -7059,7 +7082,7 @@ impl FileTable {
         self.tokio_handle.spawn(async move {
             let result = list_directory(list_dir)
                 .await
-                .map(|entries| ListingFingerprint::of(&entries));
+                .map(|(entries, unfinished)| (ListingFingerprint::of(&entries), unfinished));
             let _ = tx.send(result);
         });
         cx.spawn(async move |this, cx| {
@@ -7077,7 +7100,7 @@ impl FileTable {
                             .listing
                             .as_ref()
                             .filter(|(at, _)| *at == dir)
-                            .map(|(_, snap)| snap.fingerprint);
+                            .map(|(_, snap)| (snap.fingerprint, snap.unfinished));
                         if shown != Some(fingerprint) {
                             this.live.changes.add(&dir, WatchUpdate::RescanNeeded);
                             this.live_signal(cx);
@@ -7764,6 +7787,7 @@ impl FileTable {
             let back = self.list_mode;
             self.set_view_mode(back, cx);
         }
+        self.launch_pause = Pause::begun();
         self.unlisted = None;
         self.live.denied = None;
         self.live.listing = None;
@@ -7821,8 +7845,7 @@ impl FileTable {
             };
             self.accept_cursor(cx);
             self.navigate_to(target, History::Push, NextCursor::First, window, cx);
-        } else if !duet_widgets::compat::key_is_held(cx) {
-            // (Held down, it would start a program many times.)
+        } else {
             self.open_cursor_file(window, cx);
         }
     }
@@ -7882,12 +7905,19 @@ impl FileTable {
         if self.tell_lossy_names(true, window, cx) {
             return;
         }
-        if kind == EntryKind::Directory || self.enter_named_archive(&name, mode, window, cx) {
+        if kind == EntryKind::Directory {
+            return;
+        }
+        let may_start = self.launch_pause.takes_a_press(cx);
+        if self.enter_named_archive(&name, mode, may_start, window, cx) {
             return;
         }
         let Some(dir) = require_local(&self.location, LocalAction::Open, window, cx) else {
             return;
         };
+        if !may_start {
+            return;
+        }
         self.accept_cursor(cx);
         let target = OpenTarget {
             path: dir.join(&name),
@@ -7906,6 +7936,9 @@ impl FileTable {
             return;
         }
         if self.tell_marks_left_out(window, cx) {
+            return;
+        }
+        if !self.launch_pause.takes_a_press(cx) {
             return;
         }
         let targets = self.open_targets(cx);
@@ -7946,6 +7979,8 @@ impl FileTable {
         if targets.is_empty() {
             return;
         }
+        self.launch_pause = Pause::begun();
+        cx.notify();
         let overrides = LaunchSettings::overrides(cx);
         let source = launcher::TablesSource::current(cx);
         let archives = crate::archives::Archives::current(&self.tokio_handle, cx);
@@ -8191,6 +8226,10 @@ impl Focusable for FileTable {
 
 impl Render for FileTable {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Not before the rows are there.
+        if !self.state.read(cx).delegate().awaiting_listing() {
+            Pause::drawn(self, |this| &mut this.launch_pause, cx);
+        }
         // T-4.2.6: rows listed before the icon tables finished loading get
         // their icons on the first frame after (a flag check per frame,
         // one pass over the rows once).
@@ -8783,6 +8822,8 @@ struct ListingSnap {
     /// When the directory was made, where the filesystem says: one made
     /// again can get the inode number of the one deleted (ext4 does that).
     dir_created: Option<SystemTime>,
+    /// How many files of a running job were left out.
+    unfinished: usize,
     /// The mount the directory is on, see [`duet_ops::ShownFolder::mount`].
     dir_mount: Option<u64>,
 }
@@ -8870,13 +8911,14 @@ fn spawn_listing(
         let seq = crate::live_refresh::next_seq();
         let (dir_mtime, dir_id, dir_created) = dir_stamp(&dir);
         let dir_mount = dir_mount(&dir, dir_id).await;
-        let result = list_directory(dir).await.map(|entries| {
+        let result = list_directory(dir).await.map(|(entries, unfinished)| {
             let snap = ListingSnap {
                 fingerprint: ListingFingerprint::of(&entries),
                 seq,
                 dir_mtime,
                 dir_id,
                 dir_created,
+                unfinished,
                 dir_mount,
             };
             (entries, snap)
@@ -9244,7 +9286,12 @@ const PANEL_FIELDS: ListFields = ListFields::MODIFIED
 /// a panel over a directory with hundreds of thousands of live entries
 /// would want to apply chunks incrementally instead (a future refinement,
 /// not required by this task's AC).
-async fn list_directory(dir: PathBuf) -> Result<Vec<DirEntry>, ListError> {
+///
+/// What a running job of this Duet is still writing is left out
+/// ([`duet_vfs::unfinished`]), so that nothing the panel shows, counts, marks
+/// or filters has it, but for how many there are. A reread after the job shows
+/// what it left.
+async fn list_directory(dir: PathBuf) -> Result<(Vec<DirEntry>, usize), ListError> {
     let vpath = local_vpath(&dir).map_err(ListError::other)?;
 
     let fs = LocalFs;
@@ -9253,15 +9300,19 @@ async fn list_directory(dir: PathBuf) -> Result<Vec<DirEntry>, ListError> {
         follow_symlinks: false,
     };
     let mut stream = fs.read_dir(&vpath, opts);
-    let mut entries = Vec::new();
+    let (mut entries, mut unfinished) = (Vec::new(), 0);
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| ListError {
             failure: ListFailure::of_vfs(e.kind()),
             message: format!("read_dir: {e}"),
         })?;
-        entries.extend(chunk);
+        let count = chunk.len();
+        let before = entries.len();
+        let is_whole = |entry: &DirEntry| !duet_vfs::unfinished::is_in_use(&entry.name);
+        entries.extend(chunk.into_iter().filter(is_whole));
+        unfinished += count - (entries.len() - before);
     }
-    Ok(entries)
+    Ok((entries, unfinished))
 }
 
 /// Starts a background query (T-4.2.7) for the volume's free/total space
@@ -9544,6 +9595,7 @@ mod tests {
             dir_mtime: None,
             dir_id,
             dir_created,
+            unfinished: 0,
             dir_mount: None,
         };
         let shown = snap(Some((1, 7)), at(100));

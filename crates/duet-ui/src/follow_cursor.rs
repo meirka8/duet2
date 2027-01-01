@@ -59,6 +59,16 @@ impl FollowCursor {
         &self.handle
     }
 
+    /// The cursor's row has another number, but nobody moved the cursor: left
+    /// behind by the wheel it stays so.
+    pub(crate) fn row_is_now(&mut self, row: usize) {
+        if let Some(last) = self.last
+            && !self.is_in_sight(last.row)
+        {
+            self.last = Some(Layout { row, ..last });
+        }
+    }
+
     /// Whether some of the row was, as last drawn.
     fn is_in_sight(&self, row: usize) -> bool {
         let list = self.handle.bounds();
@@ -76,6 +86,14 @@ fn show(handle: &ScrollHandle, row: usize) {
         Some(item) if item.size.height > list => handle.scroll_to_top_of_item(row),
         _ => handle.scroll_to_item(row),
     }
+}
+
+/// PgUp (`by` is -1) and PgDn (1) in a text that is longer than its box.
+pub(crate) fn scroll_by_pages(scroll: &ScrollHandle, by: f32) {
+    let mut offset = scroll.offset();
+    let page = scroll.bounds().size.height * 0.8;
+    offset.y = (offset.y - page * by).clamp(-scroll.max_offset().height, px(0.));
+    scroll.set_offset(offset);
 }
 
 #[cfg(test)]

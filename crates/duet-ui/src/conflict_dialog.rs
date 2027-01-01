@@ -185,6 +185,7 @@ use duet_widgets::input::{
     Escape, IndentInline, InputEvent, InputState, NameField, OutdentInline, focus_and_select,
 };
 use duet_widgets::theme::TokenPalette;
+use gpui::StatefulInteractiveElement as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement,
@@ -194,6 +195,7 @@ use gpui::{
 use tokio::io::AsyncReadExt;
 
 use crate::file_table::{write_byte_count, write_date};
+use crate::location::escape_for_display;
 use crate::pause::Pause;
 use crate::rename_dialog::split_stem_extension;
 use crate::workspace::Workspace;
@@ -392,9 +394,16 @@ fn rename_alternate(dest: &VPath, new_name: &str) -> Result<VPath, String> {
     let Some(parent) = dest.parent() else {
         return Err("The destination has no parent directory to rename within.".to_string());
     };
-    parent
+    let shown = escape_for_display(trimmed);
+    let new = parent
         .join(trimmed)
-        .map_err(|e| format!("\u{201c}{trimmed}\u{201d} isn't a valid name: {e}"))
+        .map_err(|e| format!("\u{201c}{shown}\u{201d} isn't a valid name: {e}"))?;
+    if new == *dest {
+        return Err(format!(
+            "\u{201c}{shown}\u{201d} is the name that is taken. Enter another one."
+        ));
+    }
+    Ok(new)
 }
 
 /// T-5.2.3's conflict dialog: side-by-side source/destination metadata, an
@@ -429,6 +438,7 @@ pub(crate) struct ConflictDialogState {
     /// `Window`" section for why this can't simply be built in `Self::new`.
     rename_input: Option<NameField>,
     rename_error: Option<String>,
+    scroll: gpui::ScrollHandle,
     /// See [`Self::takes_no_key`].
     pause: Pause,
     _subscriptions: Vec<Subscription>,
@@ -459,6 +469,7 @@ impl ConflictDialogState {
             renaming: false,
             rename_input: None,
             rename_error: None,
+            scroll: gpui::ScrollHandle::new(),
             pause: Pause::begun(),
             _subscriptions: Vec::new(),
         }
@@ -681,6 +692,8 @@ impl ConflictDialogState {
         }
         self.renaming = true;
         self.rename_error = None;
+        // The field is at the bottom.
+        self.scroll.scroll_to_bottom();
         if let Some(input) = &self.rename_input {
             input
                 .state()
@@ -1034,6 +1047,9 @@ impl Render for ConflictDialogState {
             .id("conflict-dialog")
             .key_context("ConflictDialog")
             .track_focus(&self.focus_handle)
+            .track_scroll(&self.scroll)
+            .min_h(px(0.))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_2()
@@ -1059,7 +1075,11 @@ impl Render for ConflictDialogState {
                                 .text_size(px(11.))
                                 .child("New name (Enter to confirm):"),
                         )
-                        .child(input.element(cx))
+                        .child(
+                            div()
+                                .debug_selector(|| "conflict-new-name".into())
+                                .child(input.element(cx)),
+                        )
                         .when_some(self.rename_error.clone(), |this, message| {
                             this.child(
                                 div()
@@ -1309,6 +1329,17 @@ mod tests {
     fn rename_alternate_rejects_a_name_containing_a_slash() {
         let dest = VPath::local(UnixPathBuf::new("/tmp/dst/a.txt").unwrap());
         assert!(rename_alternate(&dest, "sub/b.txt").is_err());
+    }
+
+    #[test]
+    fn rename_alternate_rejects_the_name_that_is_taken() {
+        let dest = VPath::local(UnixPathBuf::new("/tmp/dst/a.txt").unwrap());
+        for name in ["a.txt", " a.txt "] {
+            assert_eq!(
+                rename_alternate(&dest, name).unwrap_err(),
+                "\u{201c}a.txt\u{201d} is the name that is taken. Enter another one."
+            );
+        }
     }
 
     #[test]

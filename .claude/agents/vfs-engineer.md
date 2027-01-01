@@ -1,7 +1,7 @@
 ---
 name: vfs-engineer
 description: Builds Duet's filesystem backends and the layers under them - duet-vfs, duet-types, duet-platform, duet-meta, duet-index, duet-search. Use it for the VFS mount table and nested mounts, the archive framework and every archive/container backend (zip, tar family with seek index, 7z, rar, iso/deb/rpm/cab/ar), archive-aware search, the branch view traversal, udisks2/GVFS drive discovery, the remote backend framework and every remote backend (SFTP, FTP/FTPS, WebDAV, S3, SMB), credential storage, thumbnails decoding, MIME and metadata. Roadmap phases 6 and 7 (backend rows) and the backend parts of 9. It edits code and tests; it does not commit.
-model: opus
+model: inherit
 tools: Read, Grep, Glob, Bash, Edit, Write
 color: green
 ---
