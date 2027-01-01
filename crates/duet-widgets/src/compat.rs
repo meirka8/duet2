@@ -114,7 +114,8 @@ pub fn key_is_held(cx: &App) -> bool {
 }
 
 /// `f`, with every animation laid out in it drawn as it ends, on the first
-/// frame, and none asking for another frame.
+/// frame, and none asking for another frame. A repeating animation in it is
+/// drawn still, at its end.
 ///
 /// Wrapped because it is a patch of the vendored gpui (`vendor/README.md`,
 /// "animations drawn as they end"): upstream has no such switch, and

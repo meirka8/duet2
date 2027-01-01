@@ -285,15 +285,19 @@ switch for it, and the animator overrides any `top` or `opacity` set through
   field `finished_animations` it sets for the call.
 - `elements/animation.rs`, `AnimationElement::request_layout`: inside that
   call the animator gets the last animation of the chain and the delta 1.0,
-  not eased, and no animation frame is requested.
+  not eased, and no animation frame is requested. A repeating animation in it
+  is drawn still, at its end.
 
 Only `duet_widgets::toast::placed` calls it (through
 `duet_widgets::compat::with_finished_animations`), around the layout of each
 notice, so dialogs, switches and checkboxes keep their animations. A notice
-closed with its x or a click is therefore invisible at once (upstream's
-closing animation at delta 1 is opacity 0), and its place is given up 0.15 s
-later, when upstream takes it down. There is no global switch. Covered by
-`duet-ui`'s `workspace::tests::notices::a_notice_is_in_its_place_on_its_first_frame`.
+closed with its x, a click or its time would therefore be invisible at once
+(upstream's closing animation at delta 1 is opacity 0) but still take clicks
+for 0.15 s, until upstream takes it down; `duet_widgets::toast` marks it as
+closing itself (upstream's flag is private) and no longer draws it from the
+next frame on. There is no global switch. Covered by `duet-ui`'s
+`workspace::tests::notices::a_notice_is_in_its_place_on_its_first_frame` and
+`a_closed_notice_takes_no_more_clicks`.
 Drop the hunks if gpui-component lets a notification appear without the
 slide, or no longer animates it. Not filed upstream.
 

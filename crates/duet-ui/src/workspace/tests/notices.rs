@@ -516,6 +516,46 @@ fn the_commands_of_a_long_notice_stay_in_sight(cx: &mut TestAppContext) {
     });
 }
 
+/// One taken down with its x or a click is no longer drawn from the next frame on,
+/// though upstream removes it only 0.15 s later: a click where it was is for what
+/// is under it, here the right panel.
+#[gpui::test]
+fn a_closed_notice_takes_no_more_clicks(cx: &mut TestAppContext) {
+    with_workspace(cx, |workspace, vcx| {
+        let dir = tempfile::tempdir().unwrap();
+        vcx.simulate_resize(gpui::size(px(640.), px(420.)));
+        let count =
+            |vcx: &mut VisualTestContext| vcx.update(|window, cx| window.notifications(cx).len());
+        for by in ["its x", "a click on it"] {
+            focus_left_panel_at(&workspace, vcx, dir.path());
+            match by {
+                "its x" => push_check(&workspace, vcx, "Check the drive.".to_string()),
+                _ => push_notice(vcx),
+            }
+            draw_until_shown(vcx);
+            draw_until_settled(vcx);
+            let notice = vcx.debug_bounds("notice").unwrap();
+            let at = match by {
+                "its x" => vcx.debug_bounds("notice-close").unwrap().center(),
+                _ => notice.center(),
+            };
+            vcx.simulate_click(at, gpui::Modifiers::default());
+            draw(vcx);
+            let (notes, line) = vcx.update(|window, cx| duet_widgets::toast::areas(window, cx));
+            assert_eq!((notes, line), (Vec::new(), None), "{by}");
+            // Still there, not yet removed.
+            assert_eq!(count(vcx), 1, "{by}");
+            let side = |vcx: &mut VisualTestContext| {
+                workspace.update_in(vcx, |ws, window, cx| ws.panel_side_with_focus(window, cx))
+            };
+            assert_eq!(side(vcx), Some(PanelSide::Left), "{by}");
+            vcx.simulate_click(notice.center(), gpui::Modifiers::default());
+            assert_eq!(side(vcx), Some(PanelSide::Right), "{by}");
+            wait_until(vcx, |vcx| count(vcx) == 0);
+        }
+    });
+}
+
 /// Draws until a notice is drawn, at most a few frames: that one is the first it
 /// is drawn in.
 fn draw_until_shown(vcx: &mut VisualTestContext) {
