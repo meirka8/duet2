@@ -3715,8 +3715,14 @@ is not registered yet, so none of this reaches a user so far.
   the list of system calls is the only thing in the way; the tests show that
   it refuses these calls, not how such a kernel behaves.
 - **Threads are not available to the programs,** because one could be used to
-  outlive Duet. `unrar` has to be told (`-mt1`). Only archives with stored
-  members were tried; compressed ones have to be before RAR is registered.
+  outlive Duet. `unrar` has to be told (`-mt1`). Without threads, and in
+  96 MiB of address space with dictionaries up to 1 MiB, both programs
+  unpack the compressed archives made by RAR that libarchive's tests have
+  (`tests/fixtures/rar/`): RAR 5, solid and not, and RAR 2.9 (the layout of
+  RAR 3 and 4), not solid. Larger dictionaries have not been tried. A solid
+  RAR 3/4 archive that is not encrypted, RAR 7, and RAR 3's text compression
+  (PPMd) have not been tried. These have to be tried before RAR is
+  registered.
 - **Where core dumps are disabled with a hard limit of 0,** the kernel still
   offers a crashed program's dump to a handler such as `systemd-coredump`.
   Duet has the kernel leave all memory out of it; processor registers stay in.
@@ -3732,10 +3738,13 @@ is not registered yet, so none of this reaches a user so far.
 - **A stored member with neither a CRC-32 nor a BLAKE2 checksum is read
   unchecked:** there is nothing to notice damage by. (RAR 5 allows it.) A
   compressed one without either does not open.
-- **What RAR writes as the size and checksum of a hard link is not known
-  here.** Duet takes 0 as "not given" and leaves a link out whose size or
-  CRC-32 is not that of its file. If RAR writes something else there, such
-  links are missing from the listing (counted with the hidden members).
+- **What RAR writes as the size and checksum of a hard link is known from
+  one archive only.** That archive is a RAR 5 one from libarchive's tests.
+  Its link has the size of its file and a CRC-32 of 0, which Duet takes as
+  "not given", so the link is listed as a second name of the file. Duet
+  leaves a link out whose size or CRC-32 is not that of its file. If other
+  versions of RAR write something else there, such links are missing from
+  the listing (counted with the hidden members).
 
 ## T-6.1.5 (read): what unpacking RAR costs, and what was not tried
 
@@ -3743,8 +3752,18 @@ is not registered yet, so none of this reaches a user so far.
 (branch `feature/phase-6-rar-driver`, 2026-12-25). RAR is not registered
 yet, so none of this reaches a user so far.
 
-- **No archive made by RAR has been unpacked with it.** There was none to
-  test with. The real programs were tried on stored members only.
+- **Only a few small archives made by RAR have been unpacked with it.**
+  They are ten archives from libarchive's test suite, of 90 to 677 bytes
+  (`tests/fixtures/rar/`, BSD-2-Clause). Compressed RAR 5 files unpack
+  through `unrar` and 7-Zip, in solid archives too, and so does a
+  compressed RAR 2.9 file. So does what is left of an archive cut at a
+  file's end, and the archive is still unpacked after a program hung, was
+  killed or printed nothing. Damaged compressed data is reported as damage.
+  Nothing larger has been tried. Nor have RAR 3/4 solid archives, RAR 7,
+  file copies (`rar -oi`), or packed links and older versions of files in a
+  solid archive. Encrypted files are listed and do not open. With the right
+  password both programs unpack the encrypted solid archives in the sandbox,
+  but Duet doesn't pass one yet.
 - **Reading from the middle of a compressed file starts at its beginning,**
   in a solid archive at the beginning of the archive. Reading on is free.
   A file read a second time is kept on the disk as it is unpacked (up to
