@@ -514,7 +514,7 @@ fn a_paste_does_not_fill_a_folder_that_took_the_place(cx: &mut TestAppContext) {
         let from = photos.parent().unwrap().with_file_name("from");
         assert!(from.join("a").exists());
         wait_for_the_panel(&workspace, vcx, &photos);
-        vcx.executor().advance_clock(crate::pause::ENTER_HELD);
+        questions_take_keys(vcx);
         workspace.update_in(vcx, |ws, window, cx| {
             ws.paste_files_from_clipboard(PanelSide::Right, window, cx);
         });
@@ -527,6 +527,7 @@ fn a_paste_does_not_fill_a_folder_that_took_the_place(cx: &mut TestAppContext) {
 /// folder: nothing goes there until the key is pressed again.
 #[gpui::test]
 fn a_held_paste_does_not_go_into_the_folder_it_was_refused_for(cx: &mut TestAppContext) {
+    count_no_draws();
     with_workspace(cx, |workspace, vcx| {
         let (_dir, photos) = panels(&workspace, vcx);
         vcx.dispatch_action(CopyFiles);

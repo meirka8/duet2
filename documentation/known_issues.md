@@ -79,15 +79,37 @@ computer.
 
 **Copies of files and folders that not everybody may read** are for your eyes only
 until the job ends, or for good if Duet is killed and the job not resumed: the mode,
-group and access list are set after the last file. Cancelling a job sets them on what
-is finished, which can take a moment on a slow network drive; the other finished
-copies then keep the time they were made at.
+group and access list are set after the last file. Cancelling a job, or losing the
+drive with its sources, sets them on what is finished; the other finished copies then
+keep the time they were made at. Duet stops setting them after 5 seconds, or when you
+cancel again. Copies not reached stay closed; the job's report names them, and "Re-run"
+there sets them. A new folder that would be read-only for you is left writable, so you
+can copy the rest into it.
+
+**A folder that is there already** keeps its own mode, access list and time when another
+of the same name is copied or moved over it; only what is in it is added. Where Duet
+can't tell whether a folder was there, it leaves its permissions as they are, and the
+job's report names it: after an error in the middle of making it, when a job is resumed
+that an older Duet began, or when the folder is not the one the job had made. (That can be
+wrong on a network drive that was mounted again, over sshfs for one: check the folders the
+report names.) There are two exceptions, in which the job takes your folder for its own
+and gives it the permissions of the original:
+
+- Duet is killed, and before you resume the job you make a folder that it was just about
+  to make, or replace one that it had just made;
+- the drive doesn't record when a folder was made and gives a deleted folder's number to
+  the next one (ext4 with 128-byte inodes, probably ext3), and you delete any folder the
+  job made and make it again before you resume or re-run the job.
 
 **The group or access list of a copy cannot always be kept:** only a member of a group,
-or root, can give it a file, and many network drives take neither. The copy then allows to nobody but its owner what only that group was allowed, and the
-job's report names it among what was skipped, although it was copied. A copy does not
-get the access list its new folder has for new files either, if the source has none:
-who shares a folder that way has to give the others access to what is copied into it.
+or root, can give it a file, and many network drives take neither. The copy then allows
+to nobody but its owner what only that group was allowed, and the job's report (Ctrl+O,
+then Enter) names it under "Fewer people can read these". The same goes for a file whose
+access list the drive fails to read.
+
+**A copy doesn't get the access its new folder normally gives to new files**, so
+colleagues may be unable to read it. Give them access yourself. The job's report says so,
+once per job.
 
 **Extended attributes and SELinux labels of what is inside a copied folder** are not
 copied, only those of the files and folders that were selected themselves. Nothing says
@@ -399,13 +421,24 @@ many small files on a USB stick slower than copying new ones
 copies that wait for their group keep the space their unfinished files take
 until the job goes on or is cancelled.
 
-There are four cases where more can be lost, or more is refused than needed:
+There are five cases where more can be lost or be out of reach, or more is refused
+than needed:
 
 - `ext2`, and `ext4` made without a journal, have no groups: if such a drive
   fails, every older file the copy has replaced since its last flush can be gone.
   Each is named in the report.
 - If another drive is mounted inside the destination folder, a failure of the
   outer one can also cost up to eight older files on the inner one.
+- A FAT stick that fails while a job writes a file whose name makes its folder longer
+  (the file's temporary copy is enough) can end up with a folder that Linux refuses as a
+  whole ("Input/output error"), and none of the files in it can be opened. The files are
+  still there: `fsck.vfat -a` on the unmounted stick makes the folder readable again.
+  (Apparently Linux writes the longer folder in two steps, and only one arrived. Any
+  program that adds a file at that moment can cause it.) The report names the files
+  that Duet didn't replace and asks to check the drive, as for any failed drive; it
+  can't tell that the folder itself is damaged. Opening the folder in a panel says
+  "“name” cannot be read: listing this folder failed." A panel that already showed it
+  can go on showing the old list.
 - A network drive that didn't answer in time (`ETIMEDOUT`) counts as one that
   failed. Files on it aren't replaced until it is mounted again, even if it
   answers by then.
@@ -2273,8 +2306,9 @@ PR #101 (both merged 2026-12-18).
   in that moment, or the file can't be put back, it is beside `settings.toml`
   as `settings.toml.kept-<time>` (where the file really is, if that is a link).
   So is one of two edits if both are made within that moment, the later one
-  written into the file.
-  A notice names it, then and at each start until it is deleted, which Duet
+  written into the file. An access list (`setfacl`) that the file is given in the
+  microseconds after Duet's last look at it is lost, and nothing is said.
+  A notice names the kept file, then and at each start until it is deleted, which Duet
   never does. After a kill it is often only what Duet was saving.
   **An editor that writes the file in two steps** (empties it, then writes
   through the same handle): Duet waits up to 0.3 s before it saves a setting in
@@ -2288,7 +2322,9 @@ PR #101 (both merged 2026-12-18).
   app does not reload `settings.toml` when it changes, so an edit made while
   Duet runs takes effect at the next start.
 - **A setting changed in Duet while `settings.toml` has a mistake in it is
-  not saved, also not later.** The file is left as it is and a notice says so;
+  not saved, also not later.** The file is left as it is and a notice says so,
+  again with the next such change if it was dismissed (so for a file that a
+  newer Duet wrote);
   once it is fixed, the next change is saved. If the mistake was there when Duet
   started, Duet runs with its default settings (also for the question before a
   delete) until it is restarted, and says so when the file is fixed.
@@ -2572,10 +2608,27 @@ it was pressed. So for 0.3 s after something new is shown some keys do nothing:
 - **Trash:** Enter, D and E, after it opens and after each of them. "Press D
   again" and "Press E again" want a second press after that time.
 - **A job's report:** Enter and R, after it opens.
-- **After a job's question is answered:** all keys in the panels, and Enter in
-  the command line.
-- **After another dialog or list closed with Enter,** and in a dialog opened
-  from the command palette: Enter.
+- **After a job's question is answered:** all keys in the panels, and Enter and
+  Esc in the command line. In a dialog below it all keys but those that type
+  into a text field.
+- **After another dialog or list closed with Enter,** after a dialog was left
+  with Esc, and in a dialog opened from the command palette: Enter.
+- **On a file,** Enter, "Open" and a double click after the panel went to
+  another folder, and after a program was started. Going into folders and
+  archives does not wait.
+- **In "Open With":** Enter, after the list opens.
+- **In the field for a running command's answer:** Enter while the field is
+  empty, after the command started and after each answer. A question that comes
+  later than that has no time of its own: an Enter pressed just as it appears
+  answers it.
+- **In the hotlist:** Delete, after each Delete.
+- **In the list of operations:** all keys but the arrows, after another job has
+  come under the cursor. That happens only when the list was empty or the job is
+  gone from it: the cursor goes with its job, also down to the finished ones.
+
+The second click of a double click whose first one closed a question or a menu
+does nothing either. The time that Duet takes to draw is not part of the 0.3 s,
+up to 1.5 s in all: Duet knows when it handles a key, not when it was pressed.
 
 Keys held down stop at a change of window, too: an arrow key must be pressed
 again. Except in the delete and the attributes dialog nothing says that a key
@@ -3662,8 +3715,14 @@ is not registered yet, so none of this reaches a user so far.
   the list of system calls is the only thing in the way; the tests show that
   it refuses these calls, not how such a kernel behaves.
 - **Threads are not available to the programs,** because one could be used to
-  outlive Duet. `unrar` has to be told (`-mt1`). Only archives with stored
-  members were tried; compressed ones have to be before RAR is registered.
+  outlive Duet. `unrar` has to be told (`-mt1`). Without threads, and in
+  96 MiB of address space with dictionaries up to 1 MiB, both programs
+  unpack the compressed archives made by RAR that libarchive's tests have
+  (`tests/fixtures/rar/`): RAR 5, solid and not, and RAR 2.9 (the layout of
+  RAR 3 and 4), not solid. Larger dictionaries have not been tried. A solid
+  RAR 3/4 archive that is not encrypted, RAR 7, and RAR 3's text compression
+  (PPMd) have not been tried. These have to be tried before RAR is
+  registered.
 - **Where core dumps are disabled with a hard limit of 0,** the kernel still
   offers a crashed program's dump to a handler such as `systemd-coredump`.
   Duet has the kernel leave all memory out of it; processor registers stay in.
@@ -3679,10 +3738,13 @@ is not registered yet, so none of this reaches a user so far.
 - **A stored member with neither a CRC-32 nor a BLAKE2 checksum is read
   unchecked:** there is nothing to notice damage by. (RAR 5 allows it.) A
   compressed one without either does not open.
-- **What RAR writes as the size and checksum of a hard link is not known
-  here.** Duet takes 0 as "not given" and leaves a link out whose size or
-  CRC-32 is not that of its file. If RAR writes something else there, such
-  links are missing from the listing (counted with the hidden members).
+- **What RAR writes as the size and checksum of a hard link is known from
+  one archive only.** That archive is a RAR 5 one from libarchive's tests.
+  Its link has the size of its file and a CRC-32 of 0, which Duet takes as
+  "not given", so the link is listed as a second name of the file. Duet
+  leaves a link out whose size or CRC-32 is not that of its file. If other
+  versions of RAR write something else there, such links are missing from
+  the listing (counted with the hidden members).
 
 ## T-6.1.5 (read): what unpacking RAR costs, and what was not tried
 
@@ -3690,8 +3752,18 @@ is not registered yet, so none of this reaches a user so far.
 (branch `feature/phase-6-rar-driver`, 2026-12-25). RAR is not registered
 yet, so none of this reaches a user so far.
 
-- **No archive made by RAR has been unpacked with it.** There was none to
-  test with. The real programs were tried on stored members only.
+- **Only a few small archives made by RAR have been unpacked with it.**
+  They are ten archives from libarchive's test suite, of 90 to 677 bytes
+  (`tests/fixtures/rar/`, BSD-2-Clause). Compressed RAR 5 files unpack
+  through `unrar` and 7-Zip, in solid archives too, and so does a
+  compressed RAR 2.9 file. So does what is left of an archive cut at a
+  file's end, and the archive is still unpacked after a program hung, was
+  killed or printed nothing. Damaged compressed data is reported as damage.
+  Nothing larger has been tried. Nor have RAR 3/4 solid archives, RAR 7,
+  file copies (`rar -oi`), or packed links and older versions of files in a
+  solid archive. Encrypted files are listed and do not open. With the right
+  password both programs unpack the encrypted solid archives in the sandbox,
+  but Duet doesn't pass one yet.
 - **Reading from the middle of a compressed file starts at its beginning,**
   in a solid archive at the beginning of the archive. Reading on is free.
   A file read a second time is kept on the disk as it is unpacked (up to

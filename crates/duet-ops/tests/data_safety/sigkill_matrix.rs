@@ -32,8 +32,8 @@ use crate::harness::{
     crash_at, discard, resume, vp, write_file,
 };
 use crate::model::{
-    Node, StepStatus, Tree, check_carried_over, check_finished, check_interrupted,
-    check_no_content_lost, compare, read_journal, real,
+    Node, StepStatus, Tree, check_carried_over, check_interrupted, check_no_content_lost, compare,
+    read_journal, real,
 };
 use crate::scenarios::{self, CopyOpts, Scenario, StormKind};
 
@@ -187,6 +187,30 @@ pub fn check_all_carried_over(
     Ok(())
 }
 
+/// The folders that `crashed` made, and that its journal does not say it made: a
+/// `CreateDir` with only its `Intent`, a folder there that was not there before, and
+/// a `SetMeta` of it still to come.
+fn unproven_folders(crashed: &Crashed<'_>) -> Vec<PathBuf> {
+    let steps = &crashed.scenario.plan.steps;
+    let has_meta = |dest: &PathBuf| {
+        let of_it =
+            |step: &Step| matches!(step, Step::SetMeta { target, .. } if real(target) == *dest);
+        steps.iter().any(of_it)
+    };
+    let in_flight = steps.iter().zip(&crashed.statuses);
+    in_flight
+        .filter_map(|(step, status)| match (step, status) {
+            (Step::CreateDir { dest, .. }, StepStatus::InFlight { .. }) => Some(real(dest)),
+            _ => None,
+        })
+        .filter(|dest| {
+            crashed.before.get(dest).is_none()
+                && matches!(crashed.after.get(dest), Some(Node::Dir { .. }))
+                && has_meta(dest)
+        })
+        .collect()
+}
+
 /// Resumes the crashed job the way the product does and requires the
 /// result to be exactly the finished job: every destination complete,
 /// every hardlink a hardlink, no scratch file, no journal left dangling,
@@ -194,7 +218,8 @@ pub fn check_all_carried_over(
 ///
 /// Except for a copy or link caught before it replaced the file at its destination:
 /// a resume cannot tell that file from one changed since, so it leaves it
-/// and the source alone, whatever the job's policy, and says so.
+/// and the source alone, whatever the job's policy, and says so. And for a folder
+/// the job made whose record is not on disk ([`unproven_folders`]).
 #[track_caller]
 pub fn finish_by_resume(crashed: &Crashed<'_>, backend: Backend) -> Option<Resumed> {
     let world = crashed.world;
@@ -257,10 +282,57 @@ pub fn finish_by_resume(crashed: &Crashed<'_>, backend: Backend) -> Option<Resum
         // since the interrupted job's own report died with the process.
         assert_reports_exactly(report, &crashed.scenario.expected_skips, "the resumed job");
     }
+    // A folder the job made, whose record did not reach the disk: it can't be told
+    // from one somebody made after the crash, so it keeps the mode it was made with,
+    // does not get its times, and the job that finishes names it
+    // (`executor::folders::on_record`; docs/crash-safety.md, "Whose a folder is").
+    let unproven = unproven_folders(crashed);
+    // Left as it is, but never more open than it was made: closed.
+    for dest in &unproven {
+        // (A folder made with the backend's default has nothing to be closed to: its
+        // source's mode was not known, and no `SetMeta` could set one either.)
+        let made_with = plan.steps.iter().find_map(|step| match step {
+            Step::CreateDir { dest: at, mode } if real(at) == *dest => *mode,
+            _ => None,
+        });
+        let now = match crashed.after.get(dest) {
+            Some(Node::Dir { mode, .. }) => *mode,
+            _ => None,
+        };
+        if let (Some(now), Some(closed)) = (now, made_with) {
+            assert_eq!(
+                now & 0o7777 & !closed,
+                0,
+                "{dest:?} was left {now:o}, more open than the {closed:o} it is made with"
+            );
+        }
+    }
+    if !unproven.is_empty() {
+        let report = resumed.as_ref().and_then(|r| r.report.as_ref());
+        let report = report.expect("a job that names the folders it left alone");
+        for dest in &unproven {
+            // (`executor::folders::remarks`.)
+            let is_named = report.remarks.iter().any(|r| {
+                real(&r.path) == *dest && r.reason.contains("couldn't tell whether this folder")
+            });
+            assert!(is_named, "{dest:?} is not named: {:?}", report.remarks);
+        }
+    }
     let finished = world.capture();
     let journal_has_the_job = !read_journal(&world.state, JOB).is_empty();
     let verdict = if journal_has_the_job {
-        check_finished(&crashed.before, plan, &finished)
+        let mut expected = crashed.before.clone();
+        expected.apply_all(plan);
+        for dest in &unproven {
+            if let Some(Node::Dir { mode, .. }) = crashed.after.get(dest) {
+                let left = Node::Dir {
+                    mode: *mode,
+                    mtime: None,
+                };
+                expected.nodes.insert(dest.clone(), left);
+            }
+        }
+        compare(&expected, &finished)
     } else {
         // Killed before `JobStarted` was durable: the job never existed,
         // and nothing about the tree may say otherwise.
@@ -1105,17 +1177,35 @@ fn createdir_sigkill_mid_mkdir_dest_absent_or_fully_present() {
     storm_rounds(|| StormKind::CreateDir, Backend::Local, |_| {});
 }
 
+/// The `Completion` of a `CreateDir` goes to disk right after its `mkdir`, before
+/// anything else (`executor::folders::on_record`): the last moment it is not there is
+/// just before that record is written.
 #[test]
 fn createdir_sigkill_after_mkdir_before_completion_record_recovery_treats_as_done() {
     row(
         scenarios::create_dir,
         Backend::Local,
-        "step.after_effect@0",
+        "journal.completion.before_write@0",
         |c| {
             c.assert_status(0, "in-flight");
             assert!(matches!(c.node("dst/new"), Some(Node::Dir { .. })));
             // `finish_by_resume` then requires the redo to merge into the
             // existing directory with no error and no skip.
+        },
+    );
+}
+
+/// After the `mkdir` and its record, before the rest of the step: the folder is the
+/// job's, and on record as made.
+#[test]
+fn createdir_sigkill_after_mkdir_and_its_record_step_is_done() {
+    row(
+        scenarios::create_dir,
+        Backend::Local,
+        "step.after_effect@0",
+        |c| {
+            c.assert_status(0, "succeeded");
+            assert!(matches!(c.node("dst/new"), Some(Node::Dir { .. })));
         },
     );
 }

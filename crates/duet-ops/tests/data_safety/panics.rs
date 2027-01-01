@@ -50,12 +50,18 @@ fn panics(
 /// `step` is the one the report says panicked, by its path, and the only one.
 #[track_caller]
 fn names_the_step(crashed: &Crashed<'_>, report: &JobReport, step: usize) {
+    names_the_step_left(crashed, report, step, "in-flight");
+}
+
+/// The same, with the step `left` so in the journal.
+#[track_caller]
+fn names_the_step_left(crashed: &Crashed<'_>, report: &JobReport, step: usize, left: &str) {
     let its_own = |e: &&duet_ops::StepFailure| e.message.starts_with(MISTAKE);
     let said: Vec<_> = report.errors.iter().filter(its_own).collect();
     assert_eq!(said.len(), 1, "step {step}: {report:?}");
     assert_eq!(said[0].step_index as usize, step, "{report:?}");
     assert!(said[0].path.is_some(), "{report:?}");
-    crashed.assert_status(step, "in-flight");
+    crashed.assert_status(step, left);
 }
 
 #[test]
@@ -163,8 +169,16 @@ fn sources_stay(crashed: &Crashed<'_>, at: &str) {
 #[test]
 fn data_safety_whatever_step_of_a_move_panics_no_source_goes_without_its_copy() {
     let setup = |world: &World| scenarios::move_tree_across_devices(world, false);
-    let steps = setup(&World::with_second_device()).plan.steps.len();
+    let plan = setup(&World::with_second_device()).plan;
+    let steps = plan.steps.len();
     assert!(steps > 10, "{steps}");
+    // A folder is on record as made as soon as it is (`executor::folders::on_record`):
+    // after that a `CreateDir` that panics is done in the journal, though the report
+    // names it.
+    let left = |step: usize, point: &str| match &plan.steps[step] {
+        Step::CreateDir { .. } if point.starts_with("step.after_effect") => "succeeded",
+        _ => "in-flight",
+    };
     let points: Vec<(usize, String)> = (0..steps)
         .flat_map(|step| {
             let at = |point| (step, format!("step.{point}@{step}"));
@@ -180,7 +194,7 @@ fn data_safety_whatever_step_of_a_move_panics_no_source_goes_without_its_copy() 
                 {
                     let new = World::with_second_device;
                     panics(setup, new, Backend::Local, point, |crashed, report| {
-                        names_the_step(crashed, report, *step);
+                        names_the_step_left(crashed, report, *step, left(*step, point));
                         sources_stay(crashed, point);
                     });
                 }
@@ -476,7 +490,7 @@ pub fn re_run(
                 outcome, report, ..
             } = event
             {
-                return Ok((outcome, report));
+                return Ok((outcome, *report));
             }
         }
     })
@@ -670,7 +684,7 @@ fn data_safety_what_the_user_cancelled_is_not_done_by_a_re_run() {
                     if let JobEvent::Finished { report, .. } = told.recv().await.unwrap() {
                         let plan = Plan::clone(&queue.job(id).unwrap().plan);
                         let _ = closed.await;
-                        return Ok::<_, NotAgain>((plan, report));
+                        return Ok::<_, NotAgain>((plan, *report));
                     }
                 }
             })
@@ -943,6 +957,7 @@ fn data_safety_a_step_not_attempted_counts_as_never_reached() {
             kind: duet_types::ErrorKind::Fatal,
             message: message.to_string(),
         }),
+        made: None,
     };
     let mut records = vec![started(&plan, JobKind::Copy)];
     records.extend((0..4).map(|i| intent(&plan, i)));
@@ -971,7 +986,7 @@ fn data_safety_a_job_that_never_began_is_not_run_again_in_part() {
         queue.enqueue(JobKind::Copy, plan.clone(), 0, fs, no_folder, 4, None);
         loop {
             if let JobEvent::Finished { report, .. } = told.recv().await.unwrap() {
-                return report;
+                return *report;
             }
         }
     });

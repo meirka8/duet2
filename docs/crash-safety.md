@@ -75,6 +75,7 @@ Between the write and the `Completion` sits the step's durability (FR-OPS-07 und
 | 2 | After `Intent` fsync'd, before `mkdirat` is issued | `Intent`, no `Completion` | `dest` does not exist yet; recovery re-attempts the same `mkdirat`. | `createdir_sigkill_after_intent_before_mkdir_dest_absent` |
 | 3 | Mid-`mkdirat` (kernel-atomic) | `Intent`, no `Completion` | `dest` is either fully absent or fully present as an empty directory with the planned mode bits — never a directory entry pointing at an inconsistent inode. | `createdir_sigkill_mid_mkdir_dest_absent_or_fully_present` |
 | 4 | After `mkdirat` returns, before `Completion` fsync'd | `Intent`, no `Completion`, but `dest` exists on disk | `dest` exists as a valid, empty directory; recovery notices it already exists and treats the step as done rather than erroring on `EEXIST` or, worse, retrying destructively. | `createdir_sigkill_after_mkdir_before_completion_record_recovery_treats_as_done` |
+| 4a | After `mkdirat` and its own early `Completion { Succeeded, made }` fsync'd, before the step ends | `Intent` + `Completion { Succeeded, made }` | `dest` exists and is recorded as the job's own by its identity; recovery treats the step as done, and a folder it did not make (another identity) is left alone and named. | `createdir_sigkill_after_mkdir_and_its_record_step_is_done` |
 | 5 | After `Completion` fsync'd | `Intent` + `Completion { Succeeded }` | Fully durable; steps that write *inside* `dest` (which the planner ordered after this one) are safe to (re-)run. | `createdir_sigkill_after_completion_record_step_is_stable` |
 
 ## `Rename`
@@ -129,7 +130,7 @@ the swap `CopyFile` rows 5b to 5d apply.
 
 ## `SetMeta`
 
-Applies a `MetaPatch` to `target`. A patch of a mode and times sets them in that order. With an owner, a group or extended attributes in it, `target` is at no moment open to somebody whom the whole patch would not let in: first its mode is closed to what both the group and everybody else will have (nothing with an access list) and its owner can write, which the kernel asks for to set a `user.` attribute; then owner and group (the group alone if the owner is refused); extended attributes, the access list last; the mode as asked; times. If the group or the access list cannot be kept, the rights that depended on it are given to nobody but the owner and the job's report names the copy (`meta::a_group_that_cannot_be_kept_leaves_its_rights_to_nobody`, `meta::a_list_that_cannot_be_kept_lets_in_nobody_it_kept_out`). Unlike the previous kinds, this step is **not** a single syscall — it is genuinely multi-phase, so "mid-apply" is a real, not merely notional, state.
+Applies a `MetaPatch` to `target`. A patch of a mode and times sets them in that order. With an owner, a group or extended attributes in it, `target` is at no moment open to somebody whom the whole patch would not let in: first its mode is closed to what both the group and everybody else will have (nothing with an access list) and its owner can write, which the kernel asks for to set a `user.` attribute; then owner and group (the group alone if the owner is refused); extended attributes, the access list last and shut to all but the owner, as some filesystems (btrfs, f2fs, tmpfs) set the mode that goes with it a moment earlier; the mode as asked, which opens the list too; times. If the group or the access list cannot be kept, the rights that depended on it are given to nobody but the owner and the job's report names the copy, neither as skipped nor as failed (`JobReport::noted`). Refused is whatever the drive says that is no failure of its own (`EPERM`, but `EINVAL` from an NFSv4 server or in a container too), and a yes that changed nothing (`meta::what_a_drive_says_of_the_owner_is_checked`, `private_files::data_safety_a_group_nobody_knows_here_is_refused`, `meta::a_group_that_cannot_be_kept_leaves_its_rights_to_nobody`, `meta::a_list_that_cannot_be_kept_lets_in_nobody_it_kept_out`). Unlike the previous kinds, this step is **not** a single syscall — it is genuinely multi-phase, so "mid-apply" is a real, not merely notional, state.
 
 | # | Interruption point | Journal state observed | Invariant | Verifying test (T-10.2.1) |
 |---|---|---|---|---|
@@ -521,10 +522,68 @@ by the mode and access list of the source, and a new folder
 
 A job that is cancelled still runs the `SetMeta` of what it finished, if that is not as
 open yet as it is to be or its source was removed by the move already
-(`executor::finished`). They are journaled as always: killed in the middle of it, the
-job is offered for a resume. A folder that was there before is left alone
+(`executor::finished`). So does one that was stopped because the drive of its sources
+is gone: a `SetMeta` asks only for the copy's own drive. They are journaled as always:
+killed in the middle of it, the job is offered for a resume. Several run at once, a
+folder after what is in it. After 5 seconds in all, or a second cancel (the first, if
+the job was not cancelled before), the job ends, also if a call has not returned: those
+left are in the report as failed, and in the journal, so the job is not offered. A call
+that returns after that does nothing more, and what it had begun it does to the entry it
+opened first, not to what is at the path by then (`duet_vfs::until_given_up`,
+`private_files::data_safety_a_late_call_leaves_a_new_file_alone`). A new folder that its
+owner may not write to can be written to after that, so that the copy can be made again.
+
+**Whose a folder is.** A folder that was there is the user's: no run, resume or re-run
+of the job changes its mode, access list or times. One the job made was made closed and
+has to get them. So the job looks at where its folders go before it writes their
+`Intent`s, and a `WasThere` for each that is there goes to disk in the same batch, ahead
+of those (`executor::folders`). Right after its `mkdir`, before anything else, the step
+waits for its `Completion` to be on disk (`folders::on_record`; one `fsync` for each
+folder the job makes). If the journal can't take it (its drive is full), the step fails
+with that error, as one whose `Intent` can't be written: it is not paused for space like
+a full destination, which would retry it for ever. The folder stays, and a resume
+leaves it as it is and names it. To a resume a folder is the job's own if it has an `Intent`, no
+`WasThere` and a `Completion` that says it succeeded; a re-run goes by the report, which
+names the steps that made one. A step with only its `Intent` may have been killed before
+its `mkdir`, and a folder there by the resume may be one the user made since: it is
+left as it is and named
+(`private_files::data_safety_a_folder_made_after_a_kill_before_its_mkdir_is_the_users`;
+until 2026-12-31 such a folder counted as the job's own, and its mode, access list and
+times were set). Where it is not known otherwise (it could not be looked at, came to be
+there between the look and the `mkdir`, or the `mkdir` failed in a way that may have
+made it; the last is on record before it is tried again), the `WasThere` says
+`is_unsure`: the folder is left as it is, and named in the report. So are all folders in
+the journal of an older Duet, whose plan has no `looks_first`.
+
+The user can also put a folder of their own in the place of one the job made. So the job
+notes the number and time of birth of each it makes (`made`, in the `Completion` of its
+step, and in the report), and a resume or re-run leaves one alone, and names it, that is
+not the same. (Not on FAT and exFAT, which number their entries anew and have no rights
+to give. On a network drive that does that, sshfs for one, the job's own folders can be
+left closed and named after it was mounted again.) A folder whose `Completion` has no
+`made` (its number could not be read) counts as the job's own. So does any folder of the job that the user deleted and made
+again on a drive without times of birth that uses numbers again (ext4 with 128-byte
+inodes, probably ext3): the new one has the number of the old, and nothing else tells
+them apart
+(`plan::tests::a_folder_with_the_same_number_and_no_time_of_birth_counts_as_the_same`).
+(`private_files::data_safety_a_folder_that_was_there_keeps_its_mode_and_list`,
+`private_files::data_safety_a_resume_opens_no_private_folder_of_the_users`,
+`private_files::data_safety_a_re_run_opens_no_private_folder_of_the_users`,
+`private_files::data_safety_a_resume_knows_the_folders_the_job_made`,
+`private_files::data_safety_folders_in_an_older_journal_are_left_and_named`,
+`private_files::data_safety_a_folder_in_the_place_of_the_jobs_is_the_users`,
+`private_files::data_safety_a_re_run_leaves_a_folder_in_the_place_of_the_jobs`)
+
+A drive that does not answer when it is asked what is there does not hold a cancelled job
+(`private_files::data_safety_a_drive_that_does_not_answer_does_not_hold_a_cancelled_job`).
+A `mkdir` or a copy under way still does.
+
+For the end of a cancelled job:
 (`private_files::data_safety_a_cancelled_job_leaves_no_finished_copy_closed`,
-`private_files::data_safety_what_a_cancelled_move_removed_has_its_times`).
+`private_files::data_safety_what_a_cancelled_move_removed_has_its_times`,
+`private_files::data_safety_copies_whose_source_is_gone_are_not_left_closed`,
+`private_files::data_safety_what_a_cancelled_job_still_does_has_an_end`,
+`private_files::data_safety_one_cancel_ends_a_job_that_lost_its_source`).
 
 ## A source in an archive (not a step kind)
 
@@ -593,7 +652,7 @@ the source:
 |---|---|
 | `CopyFile` | 18 (7 + the batched-durability states 4a, 4b, 6a + the publish-by-link state 5a + the overwrite-by-exchange states 5b, 5c, 5d + the withdrawal 6b to 6e) |
 | `Reflink` | 7 |
-| `CreateDir` | 5 |
+| `CreateDir` | 6 |
 | `Rename` | 13 (5 + the rename-by-link states 3a to 3h) |
 | `Link` | 8 (5 + the overwriting states 6 to 8) |
 | `SetMeta` | 6 (5 + the read-only-with-xattr mid-apply split 3b) |
@@ -606,9 +665,9 @@ the source:
 | One folder seen twice (not a step kind) | 2 |
 | Items with the same name (not a step kind) | 3 |
 | Alternate names (`Landed` record) | 3 |
-| **Total rows** | **93** |
+| **Total rows** | **94** |
 
-Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). The two device-guard rows came with the drive-menu audit (2026-12-23), the three same-name rows and the three `Landed` rows with the fix for items of the same name from a flat list (2026-12-24). The two one-folder rows came with the fix for a second mount of the same storage (2026-12-25). `CopyFile` 5a and `Rename` 3a to 3h came with the fix for filesystems without rename flags (2026-12-24), `Link` 6 to 8 and `Symlink` 5 to 7 with the one for links that replace a file (2026-12-25). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
+Every row names a distinct T-10.2.1 test. T-10.2.1's AC ("Every injection point satisfies the §9.3 invariant... 100%, no exceptions") is therefore a checklist of exactly these named tests — not an open-ended fuzz target. The first 45 are the rows T-2.3.2 wrote; `Symlink` and `WriteTrashInfo` are the two `Step` variants added since, and their rows were added with the suite; `Skip` came with FR-OPS-01's fix and brought its own; `CopyFile` 4a, 4b and 6a came with batched durability (G3 audit item 7). The two device-guard rows came with the drive-menu audit (2026-12-23), the three same-name rows and the three `Landed` rows with the fix for items of the same name from a flat list (2026-12-24). The two one-folder rows came with the fix for a second mount of the same storage (2026-12-25), `CreateDir` 4a with the record of a folder the job made (2027-01-01). `CopyFile` 5a and `Rename` 3a to 3h came with the fix for filesystems without rename flags (2026-12-24), `Link` 6 to 8 and `Symlink` 5 to 7 with the one for links that replace a file (2026-12-25). Any further `Step` variant must extend this table: `checklist.rs` fails the build of the suite when a row has no test or a test no row, and a new variant without rows shows up as a non-exhaustive `match` in `tests/data_safety/model.rs`.
 
 ## Batching (2026-09-06): what changed in the mechanism and why every row above still holds
 
@@ -702,6 +761,7 @@ what the parent inspects is what the kernel kept.
 | Withdrawn: back under the partial's name, not removed | `copy.withdrawn@<step>` |
 | Renamed by link: linked; old name set aside; old name given back; scratch files made | `vfs.rename.linked`, `vfs.rename.set_aside`, `vfs.rename.given_back`, `vfs.rename.numbers` |
 | Mid-apply (`SetMeta`) | `vfs.set_meta.phase_done@<phase>` |
+| Mid-apply (`SetMeta`), the access list set and still shut | `vfs.set_meta.list_set` |
 | Mid-recursive-removal | `vfs.remove_recursive.unlinked#<n>` |
 | Mid-hash (`Verify`) | `verify.mid_hash` |
 | After the effect, before `Completion` | `step.after_effect@<step>` |

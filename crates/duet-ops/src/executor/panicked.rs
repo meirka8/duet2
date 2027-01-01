@@ -127,6 +127,6 @@ pub(super) async fn end_job(
     let _ = events.send(JobEvent::Finished {
         job_id,
         outcome: JobOutcome::Failed,
-        report: report.clone(),
+        report: Box::new(report.clone()),
     });
 }

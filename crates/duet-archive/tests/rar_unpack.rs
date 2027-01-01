@@ -2,11 +2,14 @@
 //! Packed RAR members (T-6.1.5): the driver between a member and the
 //! program that unpacks it.
 //!
-//! **No archive here was packed by RAR**: there is nothing that could make
-//! one. So the real programs get stored members, sent through the driver all
+//! **Few archives here were packed by RAR**: nothing here can make one. So
+//! the real programs mostly get stored members, sent through the driver all
 //! the same (`stored_too`), and packed ones go to programs of our own: this
 //! test program, confined ([`PROGRAM`]), which "unpacks" a format of its own
-//! ([`toy`]) and misbehaves on request.
+//! ([`toy`]) and misbehaves on request. The exceptions are the archives from
+//! libarchive's tests in `tests/fixtures/rar/` ([`made_by_rar`]). With them,
+//! a program of our own misbehaves first, and then the real one unpacks
+//! real compressed data. `rar_samples.rs` reads them in the ordinary way.
 
 mod common;
 mod iso_util;
@@ -132,7 +135,8 @@ static PROGRAM: extern "C" fn() = {
                 print(&stretch(1, 0, 256 << 10));
                 hang();
             }
-            "hang-at-once" | "hang-until-killed" => hang(),
+            // The last for one test only, so that no other finds its process.
+            "hang-at-once" | "hang-until-killed" | "rar-hang-until-killed" => hang(),
             // As when the drive the archive is on goes away.
             "bus" => {
                 print(&stretch(0, 0, 10));
@@ -1349,6 +1353,200 @@ async fn a_container_cut_short_meanwhile() {
     let e = raw.error("f").await;
     assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof, "{e}");
     assert_eq!((raw.state.started(), raw.state.memory()), (0, 0));
+}
+
+// ------------------------------------------------ archives made by RAR
+
+/// `test1.bin` to `test4.bin` of `rar5_multiple_files_solid`, as libarchive's
+/// `verify_data` makes them.
+fn libarchive_data(magic: i64) -> Vec<u8> {
+    (1..=1024i64)
+        .flat_map(|k| ((k * k - 3 * k + 1 + magic).max(0) as u32).to_le_bytes())
+        .collect()
+}
+
+fn members_of(bytes: &[u8]) -> Vec<rar::Member> {
+    let h = rar::read(
+        &mut std::io::Cursor::new(bytes),
+        bytes.len() as u64,
+        &ArchiveLimits::DEFAULT,
+        &|| Ok(()),
+        &mut |_| Ok(()),
+    );
+    h.unwrap_or_else(|e| panic!("{e}")).members
+}
+
+/// This program under the name of a real one. What Duet remembers about a
+/// run, it remembers by the names of the programs.
+fn posing_as(real: &Program, what: &'static str) -> Program {
+    Program {
+        name: real.name,
+        ..own(what)
+    }
+}
+
+/// The real programs that unpack compressed RAR here: not [`real`], which
+/// has a 7-Zip without the RAR codec too (it reads stored members).
+fn real_ones() -> Vec<Program> {
+    unpacking_programs()
+}
+
+/// A solid archive made by RAR is unpacked by one run, from its start: the
+/// AC's "without O(n²) extraction".
+#[tokio::test]
+async fn one_run_through_a_solid_archive_made_by_rar() {
+    let bytes = made_by_rar("rar5_multiple_files_solid");
+    for program in real_ones() {
+        let name = program.name;
+        let format = no_spills(with(vec![program.clone()]));
+        let (raw, _file) = Raw::local(&bytes, format).await;
+        for i in 1..=4 {
+            let got = raw.read(&format!("test{i}.bin")).await.unwrap();
+            assert!(got == libarchive_data(i), "{name}: test{i}.bin");
+        }
+        assert_eq!(raw.state.started(), 1, "{name}: one after another");
+        assert!(raw.read("test2.bin").await.unwrap() == libarchive_data(2));
+        assert_eq!(raw.state.started(), 2, "{name}: back");
+        assert_eq!(raw.state.waiting().1, 0, "{name}");
+        assert_eq!(raw.space.bytes_in_use(), 0, "{name}: read where it is");
+    }
+}
+
+/// A program that hangs at the archive is given up after the second try,
+/// for every file, and not for ever: after a while the real one unpacks all
+/// of it, as it was never damaged.
+#[tokio::test]
+async fn a_program_that_hangs_at_an_archive_made_by_rar() {
+    let bytes = made_by_rar("rar5_multiple_files_solid");
+    let kind = async |raw: &Raw, name: &str| VfsError::from_io(raw.error(name).await).kind();
+    let (again, enough) = (ErrorKind::Retryable, ErrorKind::Fatal);
+    for program in real_ones() {
+        let name = program.name;
+        let format = |forget| RarFormat {
+            // Also for the real one later: plenty for it, also on a busy
+            // machine.
+            silence: Duration::from_secs(3),
+            forget,
+            ..with(vec![posing_as(&program, "do:hang-at-once")])
+        };
+        let mut raw = Raw::new(&bytes, format(FOREVER)).await;
+        assert_eq!(kind(&raw, "test3.bin").await, again, "{name}");
+        for file in ["test3.bin", "test1.bin", "test4.bin"] {
+            assert_eq!(kind(&raw, file).await, enough, "{name}: {file}");
+        }
+        assert_eq!(raw.state.started(), 2, "{name}");
+        // What is known is known of the program by that name.
+        raw.fmt.programs = vec![program.clone()];
+        assert_eq!(kind(&raw, "test1.bin").await, enough, "{name}");
+        assert_eq!(raw.state.started(), 2, "{name}");
+
+        let mut raw = Raw::new(&bytes, format(Duration::ZERO)).await;
+        assert_eq!(kind(&raw, "test3.bin").await, again, "{name}");
+        assert_eq!(kind(&raw, "test3.bin").await, enough, "{name}");
+        raw.fmt.programs = vec![program.clone()];
+        for i in 1..=4 {
+            let got = raw.read(&format!("test{i}.bin")).await.unwrap();
+            assert!(got == libarchive_data(i), "{name}: test{i}.bin");
+        }
+        assert_eq!(raw.state.started(), 3, "{name}");
+    }
+}
+
+/// A program killed from outside is no reason to think the archive damaged:
+/// the next read starts the real one at once, and all of it unpacks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_killed_at_an_archive_made_by_rar() {
+    let bytes = made_by_rar("rar5_multiple_files_solid");
+    for program in real_ones() {
+        let name = program.name;
+        // Its own: `child` looks for what a command line contains, and
+        // `a_program_killed_by_somebody_else` may run beside it.
+        const HANGS: &str = "do:rar-hang-until-killed";
+        let killed = posing_as(&program, HANGS);
+        let mut raw = Raw::new(&bytes, with(vec![killed])).await;
+        let kill = async {
+            until("started", || raw.state.started() == 1).await;
+            until("it is there", || child(HANGS).is_some()).await;
+            let (pid, _) = child(HANGS).unwrap();
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        };
+        let (e, ()) = tokio::join!(raw.error("test2.bin"), kill);
+        assert!(e.to_string().contains("ended from outside"), "{name}: {e}");
+        assert_eq!(VfsError::from_io(e).kind(), ErrorKind::Retryable, "{name}");
+        raw.fmt.programs = vec![program.clone()];
+        for i in [2, 3, 4, 1] {
+            let got = raw.read(&format!("test{i}.bin")).await.unwrap();
+            assert!(got == libarchive_data(i), "{name}: test{i}.bin");
+        }
+        assert_eq!(raw.state.started(), 3, "{name}");
+    }
+}
+
+/// Trouble that may pass (here: no program printed anything) is forgotten
+/// after a while, and then the archive unpacks, as it is not damaged.
+#[tokio::test]
+async fn a_passing_failure_at_an_archive_made_by_rar() {
+    let solid = made_by_rar("rar5_multiple_files_solid");
+    let one = made_by_rar("rar5_compressed");
+    for program in real_ones() {
+        let name = program.name;
+        for (bytes, file) in [(&solid, "test3.bin"), (&one, "test.bin")] {
+            let format = RarFormat {
+                forget: Duration::ZERO,
+                ..with(vec![posing_as(&program, "do:nothing")])
+            };
+            let mut raw = Raw::new(bytes, format).await;
+            let e = raw.error(file).await;
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{name}: {e}");
+            assert!(
+                e.to_string().contains("none of the installed"),
+                "{name}: {e}"
+            );
+            raw.fmt.programs = vec![program.clone()];
+            // `test.bin` is the first 1200 bytes of the same sequence.
+            let want = if file == "test.bin" {
+                libarchive_data(0)[..1200].to_vec()
+            } else {
+                libarchive_data(3)
+            };
+            assert!(raw.read(file).await.unwrap() == want, "{name}: {file}");
+        }
+    }
+}
+
+/// Damage in the compressed data of a real archive: found, by the program or
+/// by Duet's checks; in a solid one the files behind it are not unpacked
+/// again for each, and those before it still open.
+#[tokio::test]
+async fn damage_in_an_archive_made_by_rar() {
+    // A byte in the middle of the `i`th member's data.
+    let middle = |bytes: &[u8], i: usize| {
+        let m = &members_of(bytes)[i];
+        (m.data_at + m.packed / 2) as usize
+    };
+    let mut solid = made_by_rar("rar5_multiple_files_solid");
+    let at = middle(&solid, 1);
+    solid[at] ^= 0x55;
+    let mut one = made_by_rar("rar5_compressed");
+    let at = middle(&one, 0);
+    one[at] ^= 0x55;
+    let invalid = std::io::ErrorKind::InvalidData;
+    for program in real_ones() {
+        let name = program.name;
+        let raw = Raw::new(&solid, no_spills(with(vec![program.clone()]))).await;
+        assert!(raw.read("test1.bin").await.unwrap() == libarchive_data(1));
+        for file in ["test2.bin", "test3.bin", "test4.bin", "test3.bin"] {
+            let e = raw.error(file).await;
+            assert_eq!(e.kind(), invalid, "{name}: {file}: {e}");
+        }
+        assert_eq!(raw.state.started(), 1, "{name}: not again for each");
+        assert!(raw.read("test1.bin").await.unwrap() == libarchive_data(1));
+        assert_eq!(raw.state.started(), 2, "{name}");
+
+        let raw = Raw::new(&one, with(vec![program.clone()])).await;
+        let e = raw.error("test.bin").await;
+        assert_eq!(e.kind(), invalid, "{name}: {e}");
+    }
 }
 
 // --------------------------------------------------------- conformance

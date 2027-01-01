@@ -124,7 +124,9 @@ pub fn plan_from_report(original: &Plan, report: &JobReport) -> Plan {
     include_consequences(original, &mut redo, &|_| report.no_destination);
 
     let copies = copies_of_ungated(original, &redo, &report.landed);
-    compare_before_removal(rebuild_subset(original, redo, &report.landed), &copies)
+    let mut plan = rebuild_subset(original, redo, &report.landed);
+    plan.folders = original.folders.and(original, &report.folders);
+    compare_before_removal(plan, &copies)
 }
 
 /// The steps `report` names as failed or skipped, but for what the user chose to
@@ -534,6 +536,7 @@ pub(crate) fn rebuild_subset(
     plan.claimed = claimed;
     plan.drives = crate::drives::Drives::of_the_rest(original);
     plan.containers = original.containers.clone();
+    plan.folders = original.folders.clone();
     plan
 }
 

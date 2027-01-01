@@ -337,6 +337,8 @@ use crate::plan::{Durability, Plan, is_within};
 use crate::step::{RemoveMode, Step, StepKind, VerifyAlgorithm};
 
 mod finished;
+pub use finished::{PERMISSIONS_NOT_SET, is_left_closed};
+mod folders;
 mod in_order;
 mod in_question;
 mod its_archive;
@@ -363,6 +365,12 @@ pub struct ExecutionControl(Arc<AtomicU8>, crate::Published);
 const RUNNING: u8 = 0;
 const PAUSED: u8 = 1;
 const CANCELLED: u8 = 2;
+/// Cancelled, and what is finished gets its mode.
+const CLOSING: u8 = 3;
+/// Cancelled again during that.
+const CUT_SHORT: u8 = 4;
+/// The same as `CLOSING` for a job that lost its source and was not cancelled.
+const CLOSING_UNCANCELLED: u8 = 5;
 
 /// A snapshot of [`ExecutionControl`]'s current state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,14 +410,39 @@ impl ExecutionControl {
             .compare_exchange(PAUSED, RUNNING, Ordering::Relaxed, Ordering::Relaxed);
     }
 
+    /// Ends the job. Called again while what the job finished gets its mode, it
+    /// ends that too.
     pub fn cancel(&self) {
-        self.0.store(CANCELLED, Ordering::Relaxed);
+        let next = |now| match now {
+            CLOSING | CLOSING_UNCANCELLED | CUT_SHORT => Some(CUT_SHORT),
+            _ => Some(CANCELLED),
+        };
+        let _ = self
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, next);
+    }
+
+    /// What is finished gets its mode from now on: a cancel (another one, if the job
+    /// was cancelled already) leaves the rest ([`Self::is_cut_short`]).
+    fn begin_closing(&self) {
+        let next = |now| match now {
+            CANCELLED => Some(CLOSING),
+            RUNNING | PAUSED => Some(CLOSING_UNCANCELLED),
+            _ => None,
+        };
+        let _ = self
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, next);
+    }
+
+    fn is_cut_short(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == CUT_SHORT
     }
 
     pub fn state(&self) -> ControlState {
         match self.0.load(Ordering::Relaxed) {
             PAUSED => ControlState::Paused,
-            CANCELLED => ControlState::Cancelled,
+            CANCELLED | CLOSING | CUT_SHORT => ControlState::Cancelled,
             _ => ControlState::Running,
         }
     }
@@ -612,8 +645,10 @@ struct OwnOutputs {
     no_destination: std::sync::atomic::AtomicBool,
     /// Files where a folder of the job was to go, which the user chose to keep.
     kept: Mutex<HashSet<VPath>>,
-    /// The `CreateDir` steps whose folder was there already.
-    was_there: Mutex<HashSet<u32>>,
+    /// Whose the job's folders are, those that are there ([`folders`]).
+    folders: Mutex<HashMap<VPath, crate::plan::Whose>>,
+    /// Folders of the user's with an access list for what is new in them ([`folders`]).
+    lists_for_new: Arc<Mutex<HashSet<VPath>>>,
     /// Copies that somebody who may read the source cannot read, for the job's
     /// report ([`finished::closed_to_somebody`]).
     closed: Mutex<Vec<crate::job::SkipEntry>>,
@@ -954,7 +989,11 @@ where
         }
         Identity::After { at, kind } => {
             create.await?;
-            if let Ok(entry) = ctx.fs.entry_identity(at).await {
+            let entry = ctx.fs.entry_identity(at).await;
+            if kind == EntryKind::Directory {
+                folders::made(ctx, at, entry.as_ref().ok());
+            }
+            if let Ok(entry) = entry {
                 // Someone may have put a file of theirs there already.
                 if entry.made.is_some_and(|(made, _)| made == kind) {
                     ctx.control.published().note(step_index, &entry);
@@ -1538,6 +1577,7 @@ fn made_but_not_on_disk(ctx: &ExecutorContext, step_index: u32, at: VPath, e: &V
         step_index,
         not_tried: false,
         outcome,
+        made: None,
     });
     let _ = ctx.events.send(JobEvent::StepFailed {
         job_id: ctx.job_id,
@@ -2808,6 +2848,7 @@ async fn run_job(
     }
     crate::drives::remember(&plan.drives.failed);
     plan.drives.failed = crate::drives::known_to_have_failed();
+    plan.looks_first = true;
     if let Err(e) = journal
         .append(JournalRecord::JobStarted {
             job_id: journal_id,
@@ -2839,6 +2880,9 @@ async fn run_job(
             renamed: Vec::new(),
             landed: Vec::new(),
             no_destination: false,
+            noted: Vec::new(),
+            folders: Default::default(),
+            remarks: Vec::new(),
             // The record can be there all the same.
             left_open: Some(plan.goes_on_with.unwrap_or(journal_id)),
             was_cancelled: control.state() == ControlState::Cancelled,
@@ -2848,7 +2892,7 @@ async fn run_job(
         let _ = events.send(JobEvent::Finished {
             job_id,
             outcome: JobOutcome::Failed,
-            report: report.clone(),
+            report: Box::new(report.clone()),
         });
         return;
     }
@@ -2914,7 +2958,10 @@ async fn run_job(
         sync_window,
         plan: Arc::clone(&plan),
         guard,
-        own: Arc::new(OwnOutputs::default()),
+        own: Arc::new(OwnOutputs {
+            folders: Mutex::new(plan.folders.by_path()),
+            ..OwnOutputs::default()
+        }),
         folders: Arc::new(Folders::of(&plan)),
         copies_at_once: concurrency,
         largest_copy: plan
@@ -2946,6 +2993,8 @@ async fn run_job(
         ctx.guard.stop(reason);
     }
 
+    folders::ask_for_lists(&ctx).await;
+
     let mut index = 0usize;
     'steps: while index < plan.steps.len() {
         if wait_out_pause(&ctx).await == ControlState::Cancelled {
@@ -2955,9 +3004,17 @@ async fn run_job(
         // A folder of the job is no longer on its drive: nothing more acts.
         // Every remaining step is reported, not dropped, so the report says
         // what was left undone and "re-run failed" brings it back.
+        // (But what is finished is not left closed because its source is gone.)
         if let Some(reason) = ctx.guard.halted() {
+            if ctx.guard.halted_only_for_a_source() {
+                finished::give_their_modes(&ctx, &plan, report).await;
+            }
             for (i, step) in plan.steps.iter().enumerate().skip(index) {
                 let step_index = i as u32;
+                let is_done = ctx.outcomes.lock().unwrap().contains_key(&step_index);
+                if is_done || folders::is_left_alone(&ctx, i) {
+                    continue;
+                }
                 ctx.counters.abandon(step);
                 // A step held back by a *skipped* prerequisite is that
                 // skip's consequence, not news (`StepRun::FollowsSkip`):
@@ -2990,6 +3047,11 @@ async fn run_job(
             break;
         }
 
+        if folders::is_left_alone(&ctx, index) {
+            index += 1;
+            continue;
+        }
+
         // Collect a batch of consecutive copy-class steps starting here.
         let batch_start = index;
         while index < plan.steps.len() && is_copy_class(&plan.steps[index]) {
@@ -3017,7 +3079,11 @@ async fn run_job(
                 .take_while(|step| !is_copy_class(step) && redo_safe(step))
                 .count();
         if window_end > index {
-            let mut intents = Vec::with_capacity(window_end - index);
+            let window = &plan.steps[index..window_end];
+            let Some(mut intents) = folders::look(&ctx, index, window).await else {
+                cancelled = true;
+                break;
+            };
             let mut partials = Vec::with_capacity(window_end - index);
             for (i, step) in plan.steps[index..window_end].iter().enumerate() {
                 let partial_name = copy_partial_name(step);
@@ -3048,6 +3114,16 @@ async fn run_job(
             }
             for (i, partial_name) in partials.into_iter().enumerate() {
                 let step_index = (index + i) as u32;
+                if folders::is_left_alone(&ctx, index + i) {
+                    // (Its folder was found in this window, after the `Intent`.)
+                    ctx.journal.append_nowait(JournalRecord::Completion {
+                        step_index,
+                        not_tried: false,
+                        outcome: StepOutcome::Succeeded,
+                        made: None,
+                    });
+                    continue;
+                }
                 let step = &plan.steps[index + i];
                 match run_step(&ctx, step_index, step, Some(partial_name), None).await {
                     StepRun::Done(outcome) => apply_outcome(report, step_index, step, outcome),
@@ -3085,9 +3161,9 @@ async fn run_job(
         cancelled = !settle_what_no_file_settled(&ctx, &plan).await;
     }
     if cancelled {
-        finished::give_their_modes(&ctx, kind, &plan, report).await;
+        finished::give_their_modes(&ctx, &plan, report).await;
     }
-    report.skipped.append(&mut ctx.own.closed.lock().unwrap());
+    report.noted.append(&mut ctx.own.closed.lock().unwrap());
     for failure in std::mem::take(&mut *ctx.own.unconfirmed.lock().unwrap()) {
         if plan.steps[failure.step_index as usize].kind() == StepKind::Symlink {
             report.files_completed = report.files_completed.saturating_sub(1);
@@ -3124,6 +3200,8 @@ async fn run_job(
     ctx.control.published().settle();
     report.renamed = renamed_items(&plan, &ctx.outcomes.lock().unwrap());
     report.landed = ctx.own.landings();
+    report.folders = folders::known(&ctx);
+    report.remarks = folders::remarks(&ctx);
     report.no_destination = ctx.own.no_destination.load(Ordering::Relaxed);
 
     // Awaited: this is also what makes every fire-and-forget `Completion`
@@ -3155,7 +3233,7 @@ async fn run_job(
     let _ = ctx.events.send(JobEvent::Finished {
         job_id,
         outcome: job_outcome,
-        report: report.clone(),
+        report: Box::new(report.clone()),
     });
 }
 
@@ -3516,6 +3594,7 @@ async fn run_step_with_retry(
                     step_index,
                     not_tried,
                     outcome: outcome.clone(),
+                    made: None,
                 };
                 if redo_safe(step) {
                     ctx.journal.append_nowait(completion);
@@ -3756,6 +3835,7 @@ async fn run_step_with_retry(
             step_index,
             not_tried: false,
             outcome: outcome.clone(),
+            made: folders::made_by(ctx, step),
         };
         // The window panicked, perhaps with the copy at its final name already:
         // that is for a resume to find out, so the step stays open ([`panicked`]).
@@ -4395,11 +4475,11 @@ async fn create_dir_step(
     )
     .await
     {
-        Ok(()) => Ok(StepAttempt::Done(StepOutcome::Succeeded)),
+        Ok(()) => Ok(made_on_record(ctx, step_index, dest).await),
         Err(e) if e.kind() == ErrorKind::Conflict => {
             let existing = ctx.fs.stat(dest, false).await?;
             if existing.is_dir() {
-                ctx.own.was_there.lock().unwrap().insert(step_index);
+                folders::is_there(ctx, step_index, dest).await;
                 return Ok(StepAttempt::Done(StepOutcome::Succeeded));
             }
             // Whatever the policy: nothing can go below a file, nor elsewhere.
@@ -4428,7 +4508,10 @@ async fn create_dir_step(
             }
             attempt
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            folders::failed(ctx, step_index, dest, &e);
+            Err(e)
+        }
     }
 }
 
@@ -4476,7 +4559,7 @@ async fn apply_create_dir_conflict_resolution(
                     ctx.fs.create_dir(dest, mode.map(Mode::new)),
                 )
                 .await?;
-                Ok(StepAttempt::Done(StepOutcome::Succeeded))
+                Ok(made_on_record(ctx, step_index, dest).await)
             })
             .await
         }
@@ -4493,7 +4576,7 @@ async fn apply_create_dir_conflict_resolution(
                     ctx.fs.create_dir(&alt, mode.map(Mode::new)),
                 )
                 .await?;
-                Ok(StepAttempt::Done(StepOutcome::Succeeded))
+                Ok(made_on_record(ctx, step_index, &alt).await)
             }
             None => Ok(rename_target_needs_a_name(dest)),
         },
@@ -4510,9 +4593,28 @@ async fn apply_create_dir_conflict_resolution(
                 ctx.fs.create_dir(&alt, mode.map(Mode::new)),
             )
             .await?;
-            Ok(StepAttempt::Done(StepOutcome::Succeeded))
+            Ok(made_on_record(ctx, step_index, &alt).await)
         }
     }
+}
+
+/// What a `CreateDir` that made `at` comes to: done once that is on disk
+/// ([`folders::on_record`]). If the journal can't take it, the step fails with the
+/// journal's error, as a step does whose `Intent` can't be written. That is not an
+/// error of the step's own: a full drive of the journal's is not waited out like a
+/// full destination (the pause for space would retry the step for ever), and the
+/// folder stays, for a resume to find.
+async fn made_on_record(ctx: &ExecutorContext, step_index: u32, at: &VPath) -> StepAttempt {
+    let outcome = match folders::on_record(ctx, step_index, at).await {
+        Ok(()) => StepOutcome::Succeeded,
+        Err(e) => StepOutcome::Failed(StepFailure {
+            step_index,
+            path: Some(at.clone()),
+            kind: e.kind(),
+            message: format!("couldn't write the job's record: {e}"),
+        }),
+    };
+    StepAttempt::Done(outcome)
 }
 
 /// Attempts `fs.rename(from, dest, NO_REPLACE)`; on a real conflict,
@@ -5888,8 +5990,11 @@ async fn set_meta_step(
     target: &VPath,
     patch: &MetaPatch,
 ) -> Result<StepAttempt> {
+    if folders::is_replaced(ctx, step_index, target).await {
+        return Ok(StepAttempt::Done(StepOutcome::Succeeded));
+    }
     ctx.fs.set_meta(target, patch).await?;
-    if let Some(note) = finished::closed_to_somebody(ctx, step_index, target, patch).await {
+    if let Some(note) = finished::closed_to_somebody(ctx, step_index, target, patch).await? {
         ctx.own.closed.lock().unwrap().push(note);
     }
     Ok(StepAttempt::Done(StepOutcome::Succeeded))
@@ -7228,6 +7333,11 @@ fn journal_failpoints(records: &[JournalRecord], moment: JournalMoment) {
                 "journal.withdrawing.after_fsync",
                 u64::from(*step_index),
             ),
+            JournalRecord::WasThere { step_index, .. } => (
+                "journal.was_there.before_write",
+                "journal.was_there.after_fsync",
+                u64::from(*step_index),
+            ),
             JournalRecord::DriveFailed { .. } => (
                 "journal.drive_failed.before_write",
                 "journal.drive_failed.after_fsync",
@@ -8512,7 +8622,7 @@ mod tests {
             [JobEvent::Finished {
                 job_id: JobIdT(1),
                 outcome: JobOutcome::Failed,
-                report,
+                report: Box::new(report),
             }]
         );
         assert!(!made.exists());

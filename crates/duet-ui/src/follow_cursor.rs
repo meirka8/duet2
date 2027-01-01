@@ -59,6 +59,16 @@ impl FollowCursor {
         &self.handle
     }
 
+    /// The cursor's row has another number, but nobody moved the cursor: left
+    /// behind by the wheel it stays so.
+    pub(crate) fn row_is_now(&mut self, row: usize) {
+        if let Some(last) = self.last
+            && !self.is_in_sight(last.row)
+        {
+            self.last = Some(Layout { row, ..last });
+        }
+    }
+
     /// Whether some of the row was, as last drawn.
     fn is_in_sight(&self, row: usize) -> bool {
         let list = self.handle.bounds();
