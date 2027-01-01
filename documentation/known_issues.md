@@ -2556,8 +2556,12 @@ panel moves up to the nearest directory that still exists, with the
 cursor on `..` (never on an entry, not even one of the vanished name:
 a file key already on its way must hit nothing), and a notice says so;
 one that can no longer be read keeps
-its listing, says so once and stops being watched. What live refresh
-does not do:
+its listing, and the footer starts with "Out of date (F2 retries)". If
+it is denied, a notice says so as an error and it stops being watched;
+F2 says so again, and watching resumes once the folder can be read. If
+the read fails for another reason (an I/O error, a timeout, a lost
+connection), a warning says so once and live refresh keeps trying.
+What live refresh does not do:
 
 - **A replaced folder is not always noticed.** If another folder takes
   the shown one's place under the same name, a reread drops the marks and
